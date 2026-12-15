@@ -515,7 +515,7 @@ pub fn respond(
     respond_with(composers, webview, request, poster, |_| None)
 }
 
-/// Task 248: a media file served whole up to this size; a larger one only by ranges.
+/// A media file served whole up to this size; a larger one only by ranges.
 pub const MEDIA_WHOLE: usize = 64 * 1024 * 1024;
 /// The most bytes one range answer of a media file carries; a media element asks on.
 const MEDIA_PART: usize = 8 * 1024 * 1024;
@@ -540,13 +540,17 @@ fn media_answer(request: &Request<Vec<u8>>, file: &Path) -> Response<Vec<u8>> {
     if (&mut handle).take(HEAD_BYTES as u64).read_to_end(&mut head).is_err() {
         return status(StatusCode::NOT_FOUND);
     }
+    let mime = served_type(&head);
+    if !mime.starts_with("image/") && !mime.starts_with("video/") {
+        return status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
     let (start, count) = part.map_or((0, len), |(start, end)| (start, end - start + 1));
     let mut body = Vec::with_capacity(count);
     if handle.seek(SeekFrom::Start(start as u64)).is_err() || handle.take(count as u64).read_to_end(&mut body).is_err() || body.len() != count {
         return status(StatusCode::NOT_FOUND);
     }
     let builder = guarded(Response::builder())
-        .header(header::CONTENT_TYPE, served_type(&head))
+        .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes");
     match part {
         Some((start, end)) => finish(
@@ -838,7 +842,7 @@ mod tests {
 
     #[test]
     fn media_tokens_serve_only_their_granted_file_whole_or_by_ranges() {
-        // Task 248: `media/{token}` reads the file `session_media` granted, never a named path.
+        // `media/{token}` reads the file `session_media` granted, never a named path.
         let root = dir("media-route");
         let (c, _) = hub(&root);
         let file = root.join("shot.png");

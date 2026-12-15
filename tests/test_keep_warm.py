@@ -45,7 +45,7 @@ class KeepWarm(unittest.TestCase):
     received = fixtures.InputTransport.received
 
     def command(self, *args, payload=None, ok=True):
-        result = subprocess.run([str(fixtures.HGS), *args], env=self.env, text=True, capture_output=True,
+        result = fixtures.run_with_helpers(self, [str(fixtures.HGS), *args], env=self.env, text=True, capture_output=True,
                                 input=json.dumps(payload) if payload is not None else None, timeout=15)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -102,7 +102,7 @@ class KeepWarm(unittest.TestCase):
         import hook_caller_fixtures
         env=dict(self.env,HGS_SESSION=self.name,HGS_RUN_ID=self.run_id)
         event=dict(hook_event_name=kind,session_id=self.conversation_id,**values)
-        result=hook_caller_fixtures.run(self,event,env) if self.record['agent']=='claude' else subprocess.run(
+        result=hook_caller_fixtures.run(self,event,env) if self.record['agent']=='claude' else fixtures.run_with_helpers(self,
             [str(fixtures.HGS),'__state','hook'],env=env,input=json.dumps(event),text=True,capture_output=True,timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -408,6 +408,7 @@ class KeepWarm(unittest.TestCase):
                             expected_revision=0, enabled=True, hours=3)
                 child = subprocess.Popen([str(fixtures.HGS), 'keep-warm', self.name, '--json'],
                                          env=self.env, text=True, stdin=subprocess.PIPE,
+                                         pass_fds=(fixtures.input_helpers(self).writer,),
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 child.stdin.write(json.dumps(body))
                 child.stdin.close()
@@ -548,7 +549,7 @@ class KeepWarm(unittest.TestCase):
         with cache_path.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             child = subprocess.Popen([str(fixtures.HGS), "recovery", "tick"], env=self.env,
-                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                     pass_fds=(fixtures.input_helpers(self).writer,), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 self.wait_for_usage_lock(child.pid)
                 with path.open("a") as out:

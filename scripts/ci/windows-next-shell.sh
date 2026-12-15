@@ -89,7 +89,23 @@ if (len(images) != 1 or images[0].is_symlink() or not images[0].is_file()
 shutil.copyfile(images[0], 'artifacts/zerus-next-windows-shell/windows-core-tests.exe')
 PYTHON
 mkdir -p artifacts/zerus-next-windows-shell/native-tests
-cp tests/windows_frontend_auth.py tests/test_desktop.py artifacts/zerus-next-windows-shell/native-tests/
+cp tests/windows_frontend_auth.py tests/test_desktop.py tests/helper_custody.py artifacts/zerus-next-windows-shell/native-tests/
+python - <<'PYTHON'
+from pathlib import Path
+import shutil
+import sys
+sys.path.insert(0, 'tests')
+import test_desktop
+
+# Retain the same schema inputs read by test_desktop at import time.
+sources = []
+test_desktop.current_store_schema(sources)
+for path in sources:
+    output = Path('artifacts/zerus-next-windows-shell') / path.relative_to(Path.cwd())
+    output.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(path, output)
+PYTHON
+(cd artifacts/zerus-next-windows-shell/native-tests && python -IB -c 'import sys; sys.path.insert(0, "."); import windows_frontend_auth')
 # Run independent runtime suites after preserving exact compiled bytes.
 # Any failure remains the shell step's exit status and the job stays failed.
 HGS_DESKTOP_REGISTRATION_TRACE=1 python tests/test_windows_desktop_registration.py --hgs "$CARGO_TARGET_DIR/debug/hgs.exe" || native_status=1

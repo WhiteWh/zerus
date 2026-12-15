@@ -9,6 +9,15 @@ pub(super) fn ask(ctx: &mut Context<'_>) -> Result<()> {
     else {
         unreachable!()
     };
+    question(ctx, node, generation, body)
+}
+
+pub(super) fn question(
+    ctx: &mut Context<'_>,
+    node: &u32,
+    generation: &u32,
+    body: &str,
+) -> Result<()> {
     ctx.active()?;
     let n = ctx.live_node(*node)?;
     let holder = handout::recipient(ctx, *node)?;
@@ -26,7 +35,7 @@ pub(super) fn ask(ctx: &mut Context<'_>) -> Result<()> {
         return Err(invalid("Question needs a current active attempt."));
     }
     reason(body)?;
-    let count:u32=ctx.db.query_row("SELECT count(*) FROM inbox WHERE team=?1 AND node=?2 AND generation=?3 AND kind LIKE 'question:%' AND state='open'",params![ctx.team.id,node,generation],|r|r.get(0)).map_err(storage)?;
+    let count:u32=ctx.db.query_row("SELECT count(*) FROM inbox WHERE team=?1 AND node=?2 AND generation=?3 AND kind GLOB 'question:*' AND state='open'",params![ctx.team.id,node,generation],|r|r.get(0)).map_err(storage)?;
     if count >= ctx.team.settings.caps.max_open_questions {
         return Err(over("Open question cap reached."));
     }
@@ -72,7 +81,13 @@ pub(super) fn open_card(ctx: &mut Context<'_>) -> Result<()> {
         return person_contact::open_note(ctx, text, *node, decisions.as_deref(), parameters.as_deref());
     }
     planning::ordinary_card(ctx, *node)?;
-    if matches!(kind.as_str(), "integration" | "pipeline_acceptance") {
+    if kind == choices::KIND {
+        return Err(invalid("Use ask-owner to open a design choice."));
+    }
+    if matches!(
+        kind.as_str(),
+        "integration" | "pipeline_acceptance" | linked::KIND
+    ) {
         return Err(invalid(
             "Acceptance cards are opened by their pipeline or decision.",
         ));
@@ -223,7 +238,23 @@ pub(super) fn decide_card(ctx: &mut Context<'_>) -> Result<()> {
             takes.join(" or ")
         )));
     }
-    let stale = if kind == "integration" {
+    if kind == choices::KIND {
+        return choices::answer(ctx, *card, node.ok_or_else(missing)?, None, Some(decision));
+    }
+    let stale = if kind == linked::KIND {
+        let pass = match decision.as_str() {
+            "approve" => true,
+            "reject" => false,
+            _ => return Err(invalid("Invalid review decision.")),
+        };
+        let findings = if pass {
+            "The person approved the reviewed task."
+        } else {
+            "The person requested rework on the original task."
+        };
+        linked::decide(ctx, node.ok_or_else(missing)?, Some(*card), pass, findings)?;
+        false
+    } else if kind == "integration" {
         decide_integration(
             ctx,
             node.ok_or_else(missing)?,
@@ -276,6 +307,7 @@ fn decide_integration(ctx: &Context<'_>, node: u32, seq: u64, answer: &str) -> R
     ctx.active()?;
     match answer {
         "approve" => {
+            review::ready(ctx, &ctx.node(node)?)?;
             ctx.db
                 .execute(
                     "UPDATE decisions SET state=?2 WHERE seq=?1",

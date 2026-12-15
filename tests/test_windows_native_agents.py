@@ -34,6 +34,9 @@ which hgs never writes. Each case covers one area for one agent:
   the listing, `inspect` and the journal; `hgs send` delivers a plain, a non-ASCII, a
   backslash-terminated and a multiline message, each exactly once, and a replayed
   request delivers nothing.
+- literal tab (Claude): the ordinary hgs sends to a private fixture build of the
+  session host. It records a single bracketed Paste, the decoded ConPTY screen at
+  Enter, and exactly one Enter. Claude records one matching user submission.
 - question: the fake model asks (Claude's AskUserQuestion, Codex's
   request_user_input_async) and `hgs answer` answers from Activity.
 - approval: Claude's Write permission prompt, and Codex's review of the hooks hgs
@@ -54,6 +57,7 @@ model, and waits for every agent and supervisor through handles opened while the
 and until nothing holds its executables, before its folders go.
 """
 from contextlib import closing
+import base64
 import hashlib
 import json
 import os
@@ -80,6 +84,49 @@ CODEX = os.environ.get("HGS_CODEX_TEST_BIN")
 CONPTY = os.environ.get("HGS_TEST_CONPTY_DIR")
 KEY = "fixture-key"
 DEAD_PROXY = "http://127.0.0.1:9"
+
+
+def tab_composer(screen, cursor_y):
+    """Only the current prompt between its two rules can prove readiness for Enter."""
+    rows = screen.splitlines()
+    if 0 < cursor_y < len(rows) - 1 and all(
+        len(line.strip()) >= 8 and set(line.strip()) <= {"─", "━", "╌", "╍", "-"}
+        for line in (rows[cursor_y - 1], rows[cursor_y + 1])
+    ):
+        # Claude Code 2.1.346 uses a non-breaking space after the prompt.
+        for marker in ("❯ ", "❯\u00a0", "> "):
+            if rows[cursor_y].startswith(marker):
+                return rows[cursor_y][len(marker):].rstrip()
+    return None
+
+
+class WindowsSendWitness(unittest.TestCase):
+    @unittest.skipUnless(HGS_SET, "set HGS_TEST_BIN to the built CLI's VT decoder")
+    def test_split_paint_is_read_from_the_decoded_composer(self):
+        def shown(tape):
+            result = subprocess.run(
+                [str(host.HGS), "__screen-capture", "--cols", "80", "--rows", "24", "--json"],
+                input=tape, capture_output=True, timeout=10, check=True, creationflags=host.HIDDEN,
+            )
+            frame = json.loads(result.stdout)
+            screen = base64.b64decode(frame["plain"]).decode("utf-8")
+            return tab_composer(screen, int(frame["info"].split()[1]))
+
+        tape = (b"\x1b[2;1H--------\x1b[3;1H> zerus-left    zerus-"
+                b"\x1b[3;23H\x1b[32mright\x1b[0m\x1b[4;1H--------\x1b[3;28H")
+        self.assertNotIn(b"zerus-right", tape)
+        self.assertEqual(shown(tape), "zerus-left    zerus-right")
+        self.assertIsNone(shown(tape + b"\x1b[3;1H\x1b[2K> "))
+
+    def test_only_the_visible_composer_can_prove_the_paste(self):
+        for text in ("zerus-left\tzerus-right", "zerus-left    zerus-right"):
+            frame = f"❯ {text}\n─────────────\n❯ {text}\n─────────────\n"
+            self.assertEqual(tab_composer(frame, 2), text)
+            self.assertEqual(tab_composer(frame.replace("❯ ", "❯\u00a0"), 2), text)
+            self.assertIsNone(tab_composer(frame, 0), "history is not a composer")
+            self.assertIsNone(tab_composer(frame, 3), "the cursor must be inside the composer")
+            self.assertIsNone(tab_composer(frame.splitlines()[0] + "\n─────────\n❯ \n", 2))
+
 
 # Claude 2.1.319's shared permission dialog rejects input for 150 ms after
 # first paint. A complete hook card is an observation, not an input-ready ACK.
@@ -874,6 +921,74 @@ class NativeWindowsClaude(NativeAgent, host.HostCase):
         self.assertTrue({"SessionStart", "UserPromptSubmit", "Stop"} <= set(events), events)
         journal = self.journal(row["run_id"])
         self.assertEqual(journal.count("UserPromptSubmit"), len(MESSAGES), journal)
+
+    def test_a_literal_tab_settles_and_submits_with_one_enter(self):
+        # Only this case replaces the host image in its isolated test state.
+        # The portable CLI, supervisor and hooks remain the production build.
+        witness = host.HGS.parent / "examples" / "windows_send_witness.exe"
+        self.assertTrue(witness.is_file(), "build the Windows tab fixture with --cfg zerus_tab_fixture")
+        fixture = self.root / "tab-host" / "hgs.exe"
+        fixture.parent.mkdir()
+        shutil.copy2(witness, fixture)
+        if CONPTY:
+            for name in ("conpty.dll", "OpenConsole.exe"):
+                shutil.copy2(Path(CONPTY) / name, fixture.parent / name)
+        self.env.update(HGS_HOST_IMAGE=str(fixture), HGS_HOST_ALLOW_UNSTAGED="1")
+        name = self.launch("literal-tab")
+        self.until("Claude's conversation", lambda: self.row(name).get("conversation_id"))
+        row = self.ready(name)
+        run_id, conversation = row["run_id"], row["conversation_id"]
+        text = "zerus-left\tzerus-right"
+        before = len(self.transcript_rows(conversation))
+        info = self.ok({"op": "pane_info", "target": {"name": name}})
+        server = self.status()["host"]
+        self.assertTrue(os.path.samefile(server["image"], fixture))
+        self.assertEqual((info["server_pid"], info["session_name"], info["run_marker"]),
+                         (server["pid"], name, run_id))
+        pane = {"pane": info["pane"]}
+        trace = self.state / f"tab-{server['pid']}-{run_id}-{info['pane']}.jsonl"
+        request_body = self.message(row, text)
+        # Arm only this host/run/pane after startup. Every input through the
+        # end of the turn counts, including a retry after the first Enter.
+        trace.touch(exist_ok=False)
+        self.addCleanup(self.retain_tab_evidence, trace)
+        receipt = self.send(name, request_body)
+        self.assertEqual(
+            (receipt["status"], receipt["submitted_text"], receipt["request_id"], receipt["run_id"]),
+            ("submitted", text, request_body["request_id"], run_id),
+            receipt,
+        )
+        self.until("the tab message's turn to stop", lambda: self.turn_ended(name, receipt["submitted_at"]))
+        self.settled(name)
+        frames = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([frame.get("request") for frame in frames], [
+            {"op": "paste", "target": pane, "text": text, "bracketed": True},
+            {"op": "send_keys", "target": pane, "keys": [{"named": "Enter"}]},
+        ], frames)
+        self.assertTrue(frames[0]["bracketed_paste"], "Claude had not enabled bracketed paste")
+        shown = tab_composer(frames[1]["screen"], frames[1]["cursor_y"])
+        self.assertIn(shown, (text, text.replace("\t", "    ")), frames[1]["screen"])
+        submitted = []
+        for event in self.transcript_rows(conversation)[before:]:
+            if event.get("type") != "user" or event.get("isMeta") or event.get("promptSource") not in (None, "typed"):
+                continue
+            content = event.get("message", {}).get("content")
+            if isinstance(content, list):
+                if not any(block.get("type") == "text" for block in content):
+                    continue
+                content = "\n".join(block["text"] for block in content if block.get("type") == "text")
+            if isinstance(content, str):
+                submitted.append(api.pasted_text(content))
+        self.assertEqual(len(submitted), 1, submitted)
+        self.assertIn(submitted[0], (text, text.replace("\t", "    ")), submitted)
+        self.assertEqual(self.journal(run_id).count("UserPromptSubmit"), 1)
+
+    def retain_tab_evidence(self, trace):
+        if os.environ.get("GITHUB_ACTIONS") == "true" and trace.is_file():
+            folder = TESTS.parent / "artifacts" / "test-results" / "claude-literal-tab"
+            folder.mkdir(parents=True, exist_ok=True)
+            with trace.open("rb") as source:
+                (folder / "input.jsonl").write_bytes(source.read(192 * 1024))
 
     def test_hgs_answers_ask_user_question(self):
         name = self.launch("question")

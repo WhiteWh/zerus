@@ -181,20 +181,19 @@ fn archived_task_counts_are_capped_without_losing_the_lower_bound() {
             atomic::{AtomicUsize, Ordering::Relaxed},
             Arc,
         };
-        let store = h.store();
+        let mut store = h.store();
         let rows = store.teams(200, None).unwrap().rows;
-        let db = store.db.as_ref().unwrap();
         let steps = Arc::new(AtomicUsize::new(0));
         let counted = steps.clone();
-        db.progress_handler(
+        store.db.as_mut().unwrap().progress_handler(
             1,
             Some(move || {
                 counted.fetch_add(1, Relaxed);
                 false
             }),
-        );
+        ).unwrap();
         let p = store.team_progress(&rows).unwrap().remove(TEAM).unwrap();
-        db.progress_handler(0, None::<fn() -> bool>);
+        store.db.as_mut().unwrap().progress_handler(0, None::<fn() -> bool>).unwrap();
         (serde_json::to_value(p).unwrap(), steps.load(Relaxed))
     };
     let (exact, _) = measure();

@@ -240,6 +240,7 @@ fn candidate_path_tooling_is_never_used_for_discovery_or_ownership() {
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", f._root.path())
+        .env("TMPDIR", f._root.path())
         .env("ZERUS_LAND_TOOL_SCOPE", manifest)
         .env("ZERUS_LAND_TOOL_MARKER", &marker)
         .args([

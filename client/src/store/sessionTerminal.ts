@@ -20,8 +20,8 @@ let confirmResume: ((row: ActionRow) => Promise<boolean>) | undefined;
 /** Resume and open terminal's one confirmation (ui/sessions/ActionDialogs.tsx) binds itself here. */
 export function bindResumeTerminalConfirm(ask: (row: ActionRow) => Promise<boolean>) { confirmResume = ask; }
 
-const unavailable = (s: Pick<ActionRow, "cmd">) =>
-  ["dsh", "deepseek", "agy"].includes(s.cmd) ? tr("This native adapter does not provide Terminal.") : tr("Terminal is unavailable for this session.");
+const unavailable = (s: Pick<ActionRow, "cmd" | "backend">) =>
+  ["dsh", "deepseek"].includes(s.cmd) || s.backend === "agy" ? tr("This native adapter does not provide Terminal.") : tr("Terminal is unavailable for this session.");
 
 /** The identity-bound attach of a running row: `hgs a NAME --existing --run-id RUN` (tauri/session_folders.rs). */
 function openTerminal(row: ActionRow) {

@@ -233,54 +233,46 @@ describe("advisorFieldOf", () => {
 describe("candidateScan", () => {
   const row = (computer: string, name: string): Session =>
     toSession(computer, `run:${name}`, { name, session_id: `session:${name}` }) as Session;
-  const catalogOf = (entries: [string, string][]): { order: string[]; rows: Record<string, Session> } => {
-    const order: string[] = [];
-    const rows: Record<string, Session> = {};
-    entries.forEach(([computer, name], index) => {
-      const id = `${computer}\nrun:${index}`;
-      order.push(id);
-      rows[id] = row(computer, name);
-    });
-    return { order, rows };
-  };
+  const catalogOf = (entries: [string, string][]): Session[] =>
+    entries.map(([computer, name]) => row(computer, name));
 
   it("finds the copied session ID and omits the requesting session", () => {
-    const { order, rows } = catalogOf([["", "codex/task"], ["", "opencode/review"]]);
-    rows[order[0]].sessionId = "durable-requester";
-    rows[order[1]].sessionId = "durable-advisor";
-    rows[order[1]].conversationId = "ses_Example";
-    expect(candidateScan(order, rows, "", "ses_example", 50, undefined, "durable-requester").rows)
-      .toEqual([rows[order[1]]]);
-    expect(candidateScan(order, rows, "", "", 50, undefined, "durable-requester").rows)
-      .toEqual([rows[order[1]]]);
+    const rows = catalogOf([["", "codex/task"], ["", "opencode/review"]]);
+    rows[0].sessionId = "durable-requester";
+    rows[1].sessionId = "durable-advisor";
+    rows[1].conversationId = "ses_Example";
+    expect(candidateScan(rows, { savedOn: "", exclude: "durable-requester" }, "ses_example", 50).rows)
+      .toEqual([rows[1]]);
+    expect(candidateScan(rows, { savedOn: "", exclude: "durable-requester" }, "", 50).rows)
+      .toEqual([rows[1]]);
   });
 
   it("omits archived sessions and resumes with the next candidate when a page fills", () => {
-    const { order, rows } = catalogOf([["", "codex/archive"], ["", "codex/one"], ["", "claude/two"]]);
-    rows[order[0]].state = "archived";
-    const first = candidateScan(order, rows, "", "", 10, undefined, undefined, 1);
-    expect(first.rows).toEqual([rows[order[1]]]);
-    expect(candidateScan(order, rows, "", "", 10, first.cursor, undefined, 1).rows)
-      .toEqual([rows[order[2]]]);
+    const rows = catalogOf([["", "codex/archive"], ["", "codex/one"], ["", "claude/two"]]);
+    rows[0].state = "archived";
+    const first = candidateScan(rows, { savedOn: "" }, "", 10, undefined, 1);
+    expect(first.rows).toEqual([rows[1]]);
+    expect(candidateScan(rows, { savedOn: "" }, "", 10, first.cursor, 1).rows)
+      .toEqual([rows[2]]);
   });
 
   it("collects a computer's rows in arrival order, honouring the search", () => {
-    const { order, rows } = catalogOf([
+    const rows = catalogOf([
       ["peer", "codex/one/alpha"],
       ["", "claude/two/beta"],
       ["peer", "codex/three/gamma"],
       ["peer", "other/four/delta"],
     ]);
-    expect(candidateScan(order, rows, "peer", "", 50).rows.map((s) => s.name))
+    expect(candidateScan(rows, { savedOn: "peer" }, "", 50).rows.map((s) => s.name))
       .toEqual(["codex/one/alpha", "codex/three/gamma", "other/four/delta"]);
-    expect(candidateScan(order, rows, "peer", "gamma", 50).rows.map((s) => s.name))
+    expect(candidateScan(rows, { savedOn: "peer" }, "gamma", 50).rows.map((s) => s.name))
       .toEqual(["codex/three/gamma"]);
     // The search is case-insensitive on the caller's lowercased needle.
-    expect(candidateScan(order, rows, "peer", "delta", 50).rows.map((s) => s.name))
+    expect(candidateScan(rows, { savedOn: "peer" }, "delta", 50).rows.map((s) => s.name))
       .toEqual(["other/four/delta"]);
     // The whole catalog fits one page: the scan reports its end, with no
     // cursor left to advance.
-    const whole = candidateScan(order, rows, "peer", "", 50);
+    const whole = candidateScan(rows, { savedOn: "peer" }, "", 50);
     expect(whole.done).toBe(true);
     expect(whole.cursor).toBeUndefined();
   });
@@ -292,17 +284,17 @@ describe("candidateScan", () => {
     for (let index = 0; index < 5_000; index += 1) {
       entries.push([index % 50 === 0 ? "peer" : "other", `agent/project/${index}`]);
     }
-    const { order, rows } = catalogOf(entries);
+    const rows = catalogOf(entries);
     // The bound is 100: with entries mostly on `other`, a `peer` search reads
     // at most the bound's rows per page and collects the sparse matches within them.
-    const found = candidateScan(order, rows, "peer", "", 100);
+    const found = candidateScan(rows, { savedOn: "peer" }, "", 100);
     expect(found.rows.length).toBeLessThanOrEqual(2);
     expect(found.done).toBe(false);
     // The bound caps the reads: a no-match computer returns nothing without
     // visiting the whole catalog.
-    expect(candidateScan(order, rows, "absent", "", 100).rows).toEqual([]);
+    expect(candidateScan(rows, { savedOn: "absent" }, "", 100).rows).toEqual([]);
     // A larger bound reaches further into the same catalog in one page.
-    const wide = candidateScan(order, rows, "peer", "", 5_000);
+    const wide = candidateScan(rows, { savedOn: "peer" }, "", 5_000);
     expect(wide.rows.length).toBe(100);
     expect(wide.done).toBe(true);
   });
@@ -313,15 +305,15 @@ describe("candidateScan", () => {
     const entries: [string, string][] = [];
     for (let index = 0; index < 1_000; index += 1) entries.push(["peer", `agent/project/${index}`]);
     entries.push(["peer", "agent/project/the-match"]);
-    const { order, rows } = catalogOf(entries);
+    const rows = catalogOf(entries);
     // The first page reads its bound of global rows and stops before the match.
-    const first = candidateScan(order, rows, "peer", "the-match", 600);
+    const first = candidateScan(rows, { savedOn: "peer" }, "the-match", 600);
     expect(first.rows).toEqual([]);
     expect(first.done).toBe(false);
-    expect(first.cursor).toEqual({ key: order[599], index: 599 });
+    expect(first.cursor).toEqual({ key: rows[599].key, index: 599 });
     // Advancing from the cursor reaches the match anywhere in the catalog,
     // and the scan then reports its end.
-    const second = candidateScan(order, rows, "peer", "the-match", 600, first.cursor);
+    const second = candidateScan(rows, { savedOn: "peer" }, "the-match", 600, first.cursor);
     expect(second.rows.map((s) => s.name)).toEqual(["agent/project/the-match"]);
     expect(second.done).toBe(true);
     expect(second.cursor).toBeUndefined();
@@ -332,13 +324,13 @@ describe("candidateScan", () => {
     // exactly once, in arrival order.
     const entries: [string, string][] = [];
     for (let index = 0; index < 250; index += 1) entries.push([index % 2 === 0 ? "peer" : "other", `agent/project/${index}`]);
-    const { order, rows } = catalogOf(entries);
+    const rows = catalogOf(entries);
     const collected: Session[] = [];
     let cursor: ReturnType<typeof candidateScan>["cursor"];
     let done = false;
     let pages = 0;
     while (!done) {
-      const page = candidateScan(order, rows, "peer", "", 60, cursor);
+      const page = candidateScan(rows, { savedOn: "peer" }, "", 60, cursor);
       collected.push(...page.rows);
       cursor = page.cursor;
       done = page.done;
@@ -355,12 +347,12 @@ describe("candidateScan", () => {
     for (let index = 0; index < 5_000; index += 1) {
       entries.push([index % 50 === 0 ? "peer" : "other", `agent/project/${index}`]);
     }
-    const { order, rows } = catalogOf(entries);
+    const rows = catalogOf(entries);
     // A removed cursor row cannot be located: the scan restarts from the
     // beginning, and the bound still caps that page's reads — it visits the
     // same bounded first page, never the whole catalog.
-    const restarted = candidateScan(order, rows, "peer", "", 100, { key: "peer\nrun:removed", index: 99 });
-    expect(restarted.rows).toEqual(candidateScan(order, rows, "peer", "", 100).rows);
+    const restarted = candidateScan(rows, { savedOn: "peer" }, "", 100, { key: "peer\nrun:removed", index: 99 });
+    expect(restarted.rows).toEqual(candidateScan(rows, { savedOn: "peer" }, "", 100).rows);
     expect(restarted.done).toBe(false);
   });
 });

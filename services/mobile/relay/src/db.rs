@@ -154,10 +154,12 @@ fn dialect(sql: &str, pg: bool) -> String {
     s
 }
 fn bind<'q>(
-    s: &'q str,
+    s: String,
     args: &'q [Arg<'q>],
-) -> sqlx::query::Query<'q, Any, sqlx::any::AnyArguments<'q>> {
-    let mut q = sqlx::query(s).persistent(false);
+) -> sqlx::query::Query<'q, Any, sqlx::any::AnyArguments> {
+    // The dialect rewrite produces SQL from application statements.
+    // Request values stay separate and are bound below.
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(s)).persistent(false);
     for a in args {
         q = match a {
             Arg::Text(x) => q.bind(*x),
@@ -195,7 +197,7 @@ fn row(r: sqlx::any::AnyRow) -> Result<RowValue> {
 impl Tx {
     pub async fn all(&mut self, s: &str, a: &[Arg<'_>]) -> Result<Vec<RowValue>> {
         let s = dialect(s, self.postgres);
-        bind(&s, a)
+        bind(s, a)
             .fetch_all(&mut *self.inner)
             .await?
             .into_iter()
@@ -204,7 +206,7 @@ impl Tx {
     }
     pub async fn one(&mut self, s: &str, a: &[Arg<'_>]) -> Result<Option<RowValue>> {
         let s = dialect(s, self.postgres);
-        bind(&s, a)
+        bind(s, a)
             .fetch_optional(&mut *self.inner)
             .await?
             .map(row)
@@ -212,7 +214,7 @@ impl Tx {
     }
     pub async fn exec(&mut self, s: &str, a: &[Arg<'_>]) -> Result<u64> {
         let s = dialect(s, self.postgres);
-        Ok(bind(&s, a).execute(&mut *self.inner).await?.rows_affected())
+        Ok(bind(s, a).execute(&mut *self.inner).await?.rows_affected())
     }
     pub async fn commit(self) -> Result<()> {
         Ok(self.inner.commit().await?)
@@ -680,7 +682,10 @@ impl Db {
         } else {
             schema.into()
         };
-        sqlx::raw_sql(&schema).execute(&mut *t.inner).await?;
+        // Only the embedded schemas and the static SQLite migration above.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(schema))
+            .execute(&mut *t.inner)
+            .await?;
         if t.one("SELECT max(version) AS version FROM relay_schema", &[])
             .await?
             .is_none_or(|r| r["version"] != 1)

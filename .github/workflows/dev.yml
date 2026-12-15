@@ -16,7 +16,8 @@ cache-mode: none
 jobs:
   desktop:
     if: >-
-      !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+      !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' &&
+      github.event.repository.private == false && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -67,11 +68,12 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-  # The caller requires the uploaded Android candidate (dev-android.yml).
+  # The caller checks Android signing. An Android-only run skips Desktop sealing.
   channel:
     needs: [desktop]
     if: >-
-      !cancelled() && needs.desktop.result == 'success' &&
+      !cancelled() && needs.desktop.result == (vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' && 'success' || 'skipped') &&
+      github.event.repository.private == false && (vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' || vars.DEV_ANDROID_UPDATES_ENABLED == 'true') &&
       github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -82,8 +84,10 @@ jobs:
       group: dev-channel-tag
       cancel-in-progress: false
     steps:
-      - name: Advance only the dev channel tag, preserving newer completed builds
+      - name: Advance the selected platform tags and the compatible dev tag
         env:
+          DESKTOP: ${{ vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' }}
+          ANDROID: ${{ vars.DEV_ANDROID_UPDATES_ENABLED == 'true' }}
           GH_TOKEN: ${{ github.token }}
           DEV_COMMIT: ${{ github.sha }}
         run: |
@@ -97,20 +101,25 @@ jobs:
               return json.loads(result.stdout)
           # A successful complete list distinguishes absence from denied/failed lookup.
           refs = api('git/matching-refs/tags/dev')
-          current = [r for r in refs if r['ref'] == 'refs/tags/dev']
-          if len(current) > 1:
-              raise SystemExit('Ambiguous dev tag.')
           commit = os.environ['DEV_COMMIT']
-          if not current:
-              api('git/refs', '--method', 'POST', '-f', 'ref=refs/tags/dev', '-f', 'sha='+commit)
-          else:
+          tags = ['dev-' + p for p in ('desktop', 'android') if os.environ[p.upper()] == 'true']
+          if not tags:
+              raise SystemExit('No Dev platform selected.')
+          for tag in [*tags, 'dev']:
+              ref = 'refs/tags/' + tag
+              current = [r for r in refs if r['ref'] == ref]
+              if len(current) > 1:
+                  raise SystemExit('Ambiguous dev tag.')
+              if not current:
+                  api('git/refs', '--method', 'POST', '-f', 'ref='+ref, '-f', 'sha='+commit)
+                  continue
               obj = current[0]['object']
               if obj['type'] != 'commit':
                   raise SystemExit('The dev channel must use a lightweight commit tag.')
               if obj['sha'] != commit:
                   comparison = api('compare/'+obj['sha']+'...'+commit)['status']
                   if comparison == 'ahead':
-                      api('git/refs/tags/dev', '--method', 'PATCH', '-f', 'sha='+commit, '-F', 'force=false')
+                      api('git/'+ref, '--method', 'PATCH', '-f', 'sha='+commit, '-F', 'force=false')
                   elif comparison != 'behind':
                       raise SystemExit('Diverged dev source history; channel unchanged.')
           PY

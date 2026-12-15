@@ -21,11 +21,150 @@ impl TaskTeam {
     }
 }
 
+impl TaskView {
+    /// Only the one applied result from this attempt's executor can
+    /// authorize a team decision. An old report can still be displayed.
+    pub fn team_report_index(&self) -> Option<usize> {
+        let execution = self.execution.as_ref()?;
+        let current = execution.current.as_ref()?;
+        let holder = current.executor.as_ref()?;
+        if !matches!(self.stage, Stage::Review | Stage::Done)
+            || !self.writable
+            || self.cancelled_at.is_some()
+            || execution.conflict
+            || !execution.unknown.is_empty()
+            || !execution.unexplained.is_empty()
+            || current.legacy
+            || current.phase != execution::Phase::Ready
+            || current.requirement != execution.requirement
+            || holder.session_id.is_empty()
+            || self.session.as_ref() != Some(holder)
+        {
+            return None;
+        }
+        let mut reports = self.log.iter().enumerate().filter(|(_, entry)| {
+            entry.kind == "report"
+                && entry.stale.is_none()
+                && entry.report_applied != Some(false)
+                && entry.reported_attempt.as_deref() == Some(&current.id)
+        });
+        let (index, report) = reports.next()?;
+        (reports.next().is_none()
+            && matches!(&report.actor, Actor::Agent(key) if key == holder)
+            && (self.stage == Stage::Done || report.at == self.stage_at)
+            && report.text == self.summary
+            && report
+                .considered
+                .is_none_or(|rev| rev == execution.requirement))
+        .then_some(index)
+    }
+}
+
 impl TaskDoc {
+    /// Only a canonical queued assignment can be taken into the reviewed
+    /// queue. Never reinterpret a report classification or a newer policy.
+    pub fn queued_team_review(&self) -> Result<(ReviewAssignment, String)> {
+        let invalid = || Error::new("A current queued Tasks review is required.");
+        let assignment = self.review_assignment().ok_or_else(invalid)?;
+        let (view, ids) = self.view_with_history_ids()?;
+        let i = view
+            .log
+            .iter()
+            .rposition(|e| e.kind == "review_assignment")
+            .ok_or_else(invalid)?;
+        if self.fields().get(REPORTED_REVIEW).is_some()
+            || view.review_assignment.as_ref() != Some(&assignment)
+            || string(&self.fields(), QUEUED_REVIEW) != Some(serde_json::to_string(&assignment)?)
+            || view.log[i].text
+                != format!("{}: {}", assignment.owner.as_str(), assignment.criterion)
+        {
+            return Err(invalid());
+        }
+        Ok((assignment, ids[i].clone()))
+    }
+
+    /// The caller holds the project writer and checks the corresponding
+    /// queue binding. Keep a monotonic floor even after release.
+    pub fn link_team_review(&mut self, link: &str) -> Result<()> {
+        self.writable()?;
+        self.require_unlinked_review()?;
+        self.queued_team_review()?;
+        if !crate::ids::is_uuid(link)
+            || self.team()?.is_none()
+            || !matches!(self.stage()?, Stage::Backlog | Stage::Todo)
+        {
+            return Err(Error::new("Only a queued team task can retain review."));
+        }
+        self.meta().insert(TEAM_REVIEW, 1_i64)?;
+        self.fields().insert(TEAM_REVIEW, link)?;
+        self.commit()
+    }
+
+    pub fn team_review_link(&self) -> Result<Option<String>> {
+        if self.fields().get(TEAM_REVIEW).is_none() {
+            return Ok(None);
+        }
+        string(&self.fields(), TEAM_REVIEW)
+            .filter(|s| {
+                crate::ids::is_uuid(s) && self.supports_schema() && !self.needs_schema_repair()
+            })
+            .map(Some)
+            .ok_or_else(|| Error::new("The task review link is not valid."))
+    }
+
+    /// Team pipelines cannot discharge a queued Tasks review. Check raw
+    /// presence too, so a newer or malformed policy cannot silently vanish.
+    /// A valid post-report classification applies only to its old report.
+    pub fn check_team_review(&self) -> Result<()> {
+        self.require_unlinked_review()?;
+        if self.fields().get(QUEUED_REVIEW).is_some()
+            || (self.fields().get(REPORTED_REVIEW).is_some()
+                && (self.report_review_assignment().is_none()
+                    || self.view()?.review_assignment.is_some()))
+        {
+            return Err(Error::new(
+                "This task requires a separate review. Keep it in Tasks for personal or technical review. Teams cannot satisfy that requirement.",
+            ));
+        }
+        Ok(())
+    }
+
     /// The caller proves the team's stored acceptance before entering here.
     /// No report is invented on behalf of the attempt's holder.
     pub fn finish_team_accepted(&mut self, actor: &Actor, now: i64) -> Result<()> {
         self.writable()?;
+        self.check_team_review()?;
+        self.finish_team(actor, now, "Finished by the team")
+    }
+
+    /// The caller verifies the exact approved result in the team writer and
+    /// retains both locks. This separate entry never accepts an active task.
+    pub fn finish_team_reviewed(
+        &mut self,
+        actor: &Actor,
+        now: i64,
+        link: &str,
+        attempt: &str,
+        verdict: &str,
+    ) -> Result<()> {
+        self.writable()?;
+        self.queued_team_review()?;
+        let view = self.view()?;
+        if self.team_review_link()?.as_deref() != Some(link)
+            || view.stage != Stage::Review
+            || view.execution_id().as_deref() != Some(attempt)
+            || !crate::ids::is_uuid(verdict)
+        {
+            return Err(Error::new("The approved task review changed."));
+        }
+        self.finish_team(
+            actor,
+            now,
+            &format!("Finished by the team after Tasks review {verdict}"),
+        )
+    }
+
+    fn finish_team(&mut self, actor: &Actor, now: i64, message: &str) -> Result<()> {
         let key = self
             .team()?
             .ok_or_else(|| Error::new("A valid team key is required."))?;
@@ -48,6 +187,17 @@ impl TaskDoc {
         if view.cancelled_at.is_some() || !matches!(view.stage, Stage::Active | Stage::Review) {
             return Err(Error::new(
                 "Only an active or reviewed team task can finish.",
+            ));
+        }
+        if view.stage == Stage::Review
+            && !view.team_report_index().is_some_and(|index| {
+                let entry = &view.log[index];
+                entry.report_applied == Some(true)
+                    && entry.report_outcome == Some(ReportKind::Ready)
+            })
+        {
+            return Err(Error::new(
+                "The team needs one confirmed ready report for this attempt.",
             ));
         }
         self.not_held()?;
@@ -86,7 +236,7 @@ impl TaskDoc {
         self.fields().insert("stage", Stage::Done.as_str())?;
         self.fields().insert("stage_at", now)?;
         self.log("stage", actor, now, Stage::Done.as_str(), None)?;
-        self.log("team", actor, now, "Finished by the team", None)?;
+        self.log("team", actor, now, message, None)?;
         self.commit()
     }
 
@@ -166,6 +316,7 @@ impl TaskDoc {
             .transpose()?
             .unwrap_or_default();
         if team.is_some() {
+            self.require_unlinked_review()?;
             self.fields().insert("team", raw.as_str())?;
             // A task that a team takes is not cancelled: the mark and its
             // reason go with the binding, in the same commit
@@ -174,6 +325,7 @@ impl TaskDoc {
             self.fields().delete("cancel_reason")?;
         } else {
             self.fields().delete("team")?;
+            self.fields().delete(TEAM_REVIEW)?;
         }
         let text = format!(
             "{} team {}",
@@ -202,6 +354,7 @@ impl TaskDoc {
             return Err(Error::new("task history is full"));
         }
         self.fields().delete("team")?;
+        self.fields().delete(TEAM_REVIEW)?;
         self.commit()
     }
 }

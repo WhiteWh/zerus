@@ -32,7 +32,7 @@ fn hex(value: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 fn provider(value: &str) -> bool {
-    matches!(value, "claude" | "codex" | "kimi" | "qwen" | "dsh" | "opencode")
+    matches!(value, "claude" | "codex" | "kimi" | "qwen" | "agy" | "dsh" | "opencode")
 }
 impl DeliveryQuery {
     pub(in crate::state) fn validate(&self, name: &str) -> Result<()> {
@@ -318,7 +318,7 @@ pub(in crate::state) fn claude_outbox_prompt(receipt: &Value) -> Option<&str> {
 }
 
 fn terminal_outbox_identity(name: &str, query: &OutboxQuery) -> bool {
-    (name.starts_with("codex/") || name.starts_with("kimi/") || name.starts_with("claude/"))
+    (name.starts_with("codex/") || name.starts_with("kimi/") || name.starts_with("claude/") || name.starts_with("agy/"))
         && bounded_identity(name, 512)
         && uuid(&query.request_id)
         && bounded_identity(&query.expected_run_id, 128)

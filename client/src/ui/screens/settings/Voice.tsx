@@ -91,6 +91,7 @@ export function VoiceSection() {
   const [documentationFailure, setDocumentationFailure] = createSignal("");
   onMount(() => {
     if (!inTauri()) return;
+    refreshVoice();
     let stop: (() => void) | undefined;
     let gone = false;
     // Shown again once listening: a change in between would otherwise wait
@@ -119,7 +120,7 @@ export function VoiceSection() {
         <Check label={trNoop("Preview before sending")} checked={flag("speech/preview_before_send")} onChange={(on) => void setSetting("speech/preview_before_send", on)} />
         <p class="set-group-hint">{tr("Show Stop instead of Send while recording audio or video. Stop retains a preview for review and a separate Send. This preference applies on this device.")}</p>
       </Group>
-      <Group title={trNoop("Recognition providers")}>
+      <Group anchor="speech" title={trNoop("Recognition providers")}>
         <p class="set-group-hint">{tr("Manage recognition providers on a processing computer. Recording starts on this device; Send voice uses the provider selected beside your recording.")}</p>
         <div class="set-row">
           <div class="set-row-text"><label class="set-label" for="voice-host">{tr("Configure providers on")}</label></div>
@@ -169,9 +170,9 @@ export function VoiceSection() {
             <button type="button" class="btn" disabled={!v()?.can_check} onClick={() => void input("check")}>{tr("Check operation status")}</button>
           </Show>
         </div>
-        <Show when={documentationFailure()}>{(failure) => <Lines class="selectable dlg-error" text={failure()} />}</Show>
+        <Show when={documentationFailure()}>{(failure) => <Lines class="dlg-error" text={failure()} />}</Show>
       </Group>
-      <Group title={trNoop("This device")}>
+      <Group anchor="microphone" title={trNoop("This device")}>
         <Show when={media()}>
           <div class="set-row">
             <div class="set-row-text"><label class="set-label" for="voice-mic">{tr("Microphone on this device")}</label></div>
@@ -319,7 +320,7 @@ function ProviderEditor(props: { editor: EditorView }) {
             {documentationLabel()}<Icon name="external-link" size={12} />
           </button>
         </div>
-        <Show when={documentationFailure()}>{(failure) => <Lines class="selectable dlg-error" text={failure()} />}</Show>
+        <Show when={documentationFailure()}>{(failure) => <Lines class="dlg-error" text={failure()} />}</Show>
         <Show when={editor().status}>{(status) => <p class="voice-editor-status">{status()}</p>}</Show>
         <Show when={editor().check_visible}>
           <button type="button" class="btn" disabled={!editor().check_enabled} onClick={() => void input("check")}>{tr("Check operation status")}</button>

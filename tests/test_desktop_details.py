@@ -46,6 +46,29 @@ class Details(unittest.TestCase):
         self.assertFalse(result['accepted'])
         self.assertEqual(result['code'], 'details_unavailable')
 
+    def test_dashboard_refresh_delivers_new_metrics_on_the_same_source(self):
+        state = self.ready()
+        source = next(c for c in state['background_runtime']['computers'] if c['computer'] == '')
+        _, hello, frames = self.d.watch()
+        result = self.d.cli('desktop', 'request', '--json', data={
+            'op': 'fleet_dashboard', 'request_id': new_id(), 'visible': True, 'refresh': True})
+        self.assertTrue(result['accepted'])
+        self.assertEqual(result['sent'], 1)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            frame = frames.get(timeout=8)
+            if frame['t'] != 'source':
+                continue
+            delivery = frame['value']
+            native = delivery['frame']
+            if native.get('topic') != 'catalog.meta':
+                continue
+            if native['value']['metrics'].get('dashboard_interval_ms') == 2000:
+                self.assertEqual(delivery['lease'], hello['value']['details']['lease'])
+                self.assertEqual(delivery['generation'], source['generation'])
+                return
+        self.fail('expected a new machine sample on the existing service subscription')
+
     def test_real_watch_lease_bootstrap_and_disconnect_cleanup_share_local_source(self):
         status = self.ready()
         watcher, hello, _ = self.d.watch()

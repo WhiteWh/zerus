@@ -1268,20 +1268,24 @@ pub async fn untracked_shell_identity(
 #[tauri::command]
 pub async fn run_action(
     app: tauri::AppHandle,
-    source: State<'_, crate::commands::AppState>,
     cleanup: State<'_, crate::termination_cleanup::TerminationCleanup>,
     state: State<'_, Actions>,
     target: Target,
     action: Action,
     delay: Option<crate::action_delay::Reference>,
+    folder: Option<zerus_client_core::end_action::FolderChoice>,
 ) -> Result<ActionReply, String> {
     use tauri::Manager;
     // Without a delay reference an Archive, Terminate, Kill or Forget is
     // refused at the dispatcher's entry, before any lane, probe or hgs call
     // (`uncaptured_end`, zerus-sa9qn.25).
+    if folder.is_some() && (action != Action::Terminate || delay.is_none()) {
+        return Err(zerus_client_core::end_action::STATE_CHANGED.into());
+    }
     let ending = matches!(action, Action::Archive | Action::Terminate);
     let stop_saved = matches!(action, Action::StopSaved);
     let machine = if ending {
+        let source = app.state::<crate::commands::AppState>();
         crate::worktree_cleanup::machine(&source, &target.computer).unwrap_or_default()
     } else {
         String::new()
@@ -1295,7 +1299,13 @@ pub async fn run_action(
             target.clone(),
             action,
             machine.clone(),
-            move |hgs, inv| run_delayed(hgs, inv, stop_saved),
+            move |hgs, inv| match folder.filter(|_| inv.request_id.is_some()) {
+                Some(choice) => match choice.bind(inv) {
+                    Ok(bound) => run_delayed(hgs, &bound, false),
+                    Err(error) => zerus_client_core::Exit::StartFailed(error),
+                },
+                None => run_delayed(hgs, inv, stop_saved),
+            },
             Some(captured),
             None,
         )
@@ -1524,7 +1534,12 @@ pub(crate) async fn dispatch_outbox_as(
     if blocked() {
         return Ok(Some(failed(REPLAY_NEEDS_HGS)));
     }
-    if !guarded_outbox_send(&action) {
+    // A compacted queue head uses the CLI's exact compaction guard. An
+    // ordinary unguarded send or a subagent send still cannot use this route.
+    let compacted = matches!(&action, Action::Send {
+        agent_id: None, expected_compaction_id: Some(id), ..
+    } if !id.is_empty());
+    if !guarded_outbox_send(&action) && !compacted {
         return Err("Expected a guarded Send.".into());
     }
     let probe = session_selector::probe(&target.computer);

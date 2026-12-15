@@ -808,7 +808,7 @@ impl Store {
             return Ok(false);
         }
         progress.files += 1;
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
@@ -816,7 +816,7 @@ impl Store {
         db.busy_timeout(Duration::from_millis(25))
             .map_err(|e| e.to_string())?;
         let deadline = budget.deadline;
-        db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        db.progress_handler(1000, Some(move || Instant::now() >= deadline)).map_err(|e| e.to_string())?;
         let name = if string(record, "journal_name").is_empty() {
             string(record, "name")
         } else {

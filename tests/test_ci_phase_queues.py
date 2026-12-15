@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -17,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def evaluate(expression, *, event='push', repository='ufna/zerus', ref='refs/heads/main',
-             enabled='true', private=False, test_ref=None, run_id=100, cancelled=False):
+             enabled='true', private=False, test_ref=None, run_id=100, cancelled=False, android=None):
     # BaseLoader preserves the event key 'on' and string defaults such as 'off'.
     workflow = yaml.load((ROOT / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)
     inputs = {}
@@ -35,7 +37,7 @@ def evaluate(expression, *, event='push', repository='ufna/zerus', ref='refs/hea
         'github': SimpleNamespace(repository=repository, ref=ref, event_name=event,
             sha='a' * 40, workflow='CI', run_id=run_id,
             event=SimpleNamespace(repository=SimpleNamespace(private=private))),
-        'vars': SimpleNamespace(DEV_UPDATES_ENABLED=enabled),
+        'vars': SimpleNamespace(DEV_DESKTOP_UPDATES_ENABLED=enabled, DEV_ANDROID_UPDATES_ENABLED=enabled if android is None else android),
         'inputs': SimpleNamespace(**inputs), 'cancelled': lambda: cancelled,
         'format': lambda template, *values: template.format(*values),
     })
@@ -107,6 +109,77 @@ class PhaseQueues(unittest.TestCase):
     def selected(self, **context):
         return [name for name in ('automatic', 'review', 'qualification')
                 if evaluate(field(job(self.ci, name), 'if'), **context)]
+
+    def test_platform_switches_select_only_required_builds_and_signers(self):
+        dev = (ROOT / '.github/workflows/dev.yml').read_text()
+        cancel = yaml.load(self.ci, Loader=yaml.BaseLoader)['concurrency']['cancel-in-progress']
+        for desktop, android, macos in itertools.product((False, True), repeat=3):
+            flags = dict(enabled=str(desktop).lower(), android=str(android).lower())
+            with self.subTest(desktop=desktop, android=android, macos=macos):
+                self.assertEqual(self.selected(**flags), ['qualification' if desktop else 'automatic'])
+                self.assertEqual(evaluate(cancel, **flags), not (desktop or android))
+                def selected(workflow, name, results):
+                    return self.helper.dev_selected(workflow, name, results, macos=str(macos).lower(), **flags)
+                checks = dict(gate='success', qualification='success' if desktop else 'skipped',
+                              automatic='skipped' if desktop else 'success')
+                self.assertEqual(selected(self.ci, 'dev-tail', checks), desktop or android)
+                for bad in ('skipped', 'failure', 'cancelled'):
+                    self.assertFalse(selected(self.ci, 'dev-tail',
+                                     {**checks, 'qualification' if desktop else 'automatic': bad}))
+                self.assertEqual(selected(self.tail, 'dev-android', {}), android)
+                self.assertEqual(selected(self.tail, 'dev-macos', {}), desktop and macos)
+                self.assertEqual(selected(dev, 'desktop', {}), desktop)
+                for a, m in itertools.product(('success', 'failure', 'skipped', 'cancelled'), repeat=2):
+                    ready = (a == ('success' if android else 'skipped')
+                             and m == ('success' if desktop and macos else 'skipped'))
+                    self.assertEqual(selected(self.tail, 'dev', {'dev-android': a, 'dev-macos': m}),
+                                     (desktop or android) and ready)
+                for result in ('success', 'failure', 'cancelled', 'skipped'):
+                    self.assertEqual(selected(dev, 'channel', {'desktop': result}),
+                                     (desktop or android) and result == ('success' if desktop else 'skipped'))
+
+    def test_tag_updates_preserve_paused_and_newer_platforms(self):
+        source = (ROOT / '.github/workflows/dev.yml').read_text()
+        code = compile(inline_python(job(source, 'channel')), 'dev-tag', 'exec')
+        refs = [{'ref': 'refs/tags/' + tag, 'object': {'type': 'commit', 'sha': sha}}
+                for tag, sha in [('dev', 'c'*40), ('dev-desktop', 'a'*40), ('dev-android', 'b'*40)]]
+        for active in ('desktop', 'android'):
+            updates = []
+            def api(command, **kwargs):
+                path = command[2]
+                if path.endswith('matching-refs/tags/dev'):
+                    result = refs
+                elif '/compare/' in path:
+                    result = {'status': 'behind' if 'c'*40 in path else 'ahead'}
+                else:
+                    self.assertIn('force=false', command)
+                    updates.append(path)
+                    result = {}
+                return subprocess.CompletedProcess(command, 0, stdout=json.dumps(result))
+            with patch.dict(os.environ, {'DEV_COMMIT': 'd'*40, 'DESKTOP': 'false', 'ANDROID': 'false',
+                                         active.upper(): 'true'}), patch.object(subprocess, 'run', side_effect=api):
+                exec(code, {})
+            self.assertEqual(updates, ['repos/ufna/zerus/git/refs/tags/dev-' + active])
+
+    def test_homebrew_requires_confirmed_desktop_delivery_for_this_exact_run(self):
+        code = compile(inline_python(job(self.publisher, 'publish')), 'dev-publisher', 'exec')
+        for platform, mode, run_id, expected in [('desktop', 'published', 101, True),
+                ('desktop', 'unchanged', 101, True), ('desktop', 'published', 102, False),
+                ('android', 'published', 101, False), ('desktop', 'superseded', 101, False)]:
+            with self.subTest(platform=platform, mode=mode, run=run_id), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'output'
+                def ssh(command, *, input, **kwargs):
+                    self.assertEqual(json.loads(input)['platforms'], [platform])
+                    report = {'platform': platform, 'buildId': run_id, 'mode': mode}
+                    return subprocess.CompletedProcess(command, 0, stdout=json.dumps({'results': [report]}))
+                with patch.dict(os.environ, {'CI_RUN_ID': '101', 'GH_TOKEN': 'fixture', 'GITHUB_OUTPUT': str(output),
+                        'RUNNER_TEMP': tmp, 'DEV_MIRROR_TARGET': 'zerus-dev-publisher@example.invalid',
+                        'DEV_MIRROR_SSH_KEY': 'fixture', 'DEV_MIRROR_KNOWN_HOSTS': 'fixture',
+                        'DESKTOP': 'false', 'ANDROID': 'false', platform.upper(): 'true'}), \
+                        patch.object(subprocess, 'run', side_effect=ssh):
+                    exec(code, {})
+                self.assertEqual(output.read_text().strip(), 'desktop=' + str(expected).lower())
+        self.assertIn("needs.publish.outputs.desktop == 'true'", field(job(self.publisher, 'homebrew'), 'if'))
 
     def test_only_public_upstream_dev_main_push_enters_the_new_qualification(self):
         # Includes pre-rollout, private/fork pushes, PR/manual/full-Stable reuse

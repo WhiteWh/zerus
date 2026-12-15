@@ -236,7 +236,9 @@ fn permit(store: &Store, body: &Input, here: &str) -> Result<Permit> {
             return Err(rule("Member or lead has no active local session binding."));
         }
     }
-    if member.id == lead.id {
+    if member.id == lead.id
+        && !crate::teams::store::phase_controls::lead_work(db, &team, &node).map_err(problem)?
+    {
         return Err(rule("Lead cannot receive a member hand-out."));
     }
     let owns:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM live_tasks WHERE task_project=?1 AND task_uuid=?2 AND team=?3 AND node=?4)",params![task.project,task.uuid,body.team,body.node],|r|r.get(0)).map_err(fail)?;
@@ -438,6 +440,7 @@ fn request(
         .rev()
         .find(|e| {
             e.kind == "report"
+                && e.report_applied != Some(false)
                 && e.stale.is_none()
                 && view
                     .session
@@ -842,6 +845,14 @@ fn run(
         }
         let permit = permit(&teams_store, body, &here)?;
         marker(&task, &body.team, &here)?;
+        crate::teams::ops::linked::delivery(
+            teams_store.db.as_ref().expect("team store"),
+            &permit.team,
+            body.node,
+            &body.member,
+            &task,
+        )
+        .map_err(|error| rule(error.message))?;
         let machines = machines_for(config, here.clone())?;
         let settings = tasks.project().map_err(fail)?.settings();
         let (frozen, to, who) = request(
@@ -1013,6 +1024,14 @@ fn permit_for_reservation(
         .map_err(problem)?;
     }
     marker(task, &body.team, here)?;
+    crate::teams::ops::linked::delivery(
+        store.db.as_ref().expect("team store"),
+        &fresh.team,
+        body.node,
+        &body.member,
+        task,
+    )
+    .map_err(|error| rule(error.message))?;
     let current = task.view().map_err(fail)?;
     if fresh.task != old.task
         || fresh.kind != old.kind

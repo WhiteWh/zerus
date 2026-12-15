@@ -1,6 +1,6 @@
 import { createMemo, untrack, type Accessor } from "solid-js";
 import type { ComputerState } from "./catalog";
-import { attentionNeeded, countedAttention, isActive, quietAttention } from "./attention";
+import { actionNeeded, attentionNeeded, countedAttention, isActive, isWorking, needsAttention, quietAttention } from "./attention";
 import type { ComputerId, MachineMeta } from "../types";
 import type { Session } from "../ui/sessions/types";
 import type { MachineState } from "../ui/components/MachineTile";
@@ -93,18 +93,6 @@ export function overviewStats(rows: readonly Session[], computers: Record<Comput
 }
 
 /**
- * Working, attention and draft sessions of current machines' activity:
- * `session.needsAttention()` first (DashboardPage.cpp:453), then the latest
- * event, then the key (DashboardPage.cpp:452-456).
- */
-export function liveSessions(rows: readonly Session[], computers: Record<ComputerId, ComputerState>): Session[] {
-  return rows.filter((s) => isActive(s, fresh(computers, s.computer))).sort((a, b) =>
-    Number(attentionNeeded(b)) - Number(attentionNeeded(a))
-    || (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
-    || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-}
-
-/**
  * The Overview's Main only cards (owner 2026-11-14): hide a child whose parent
  * exists in the non-archived catalog, even when that parent is idle, limited
  * or not shown here. Keep starred sessions, the child's own non-quiet request, Review later,
@@ -136,6 +124,29 @@ export function mainSessions(live: readonly Session[], catalog: readonly Session
   return live.filter((s) => isFavorite(s) || !parent(s) || (attentionNeeded(s) && !quietAttention(s)) || ownMark(s) || !rooted(s));
 }
 
+// Retain the previous order only while a key stays in the same lane. New
+// requests move ahead of replies. A heartbeat never changes a row's position.
+export function liveBands(rows: readonly Session[], computers: Record<ComputerId, ComputerState>, previous: readonly string[][] = []) {
+  const lanes: Session[][] = [[], [], [], []];
+  for (const s of rows) {
+    const online = fresh(computers, s.computer);
+    if (!isActive(s, online)) continue;
+    const lane = needsAttention(s, online) ? (online && actionNeeded(s) && attentionNeeded(s) ? 0 : 1)
+      : isWorking(s, online) ? 2 : 3;
+    lanes[lane].push(s);
+  }
+  return lanes.map((lane, i) => {
+    const incoming = new Map(lane.map(s => [s.key, s]));
+    const retained: Session[] = [];
+    for (const key of previous[i] ?? []) {
+      const row = incoming.get(key);
+      if (row) { retained.push(row); incoming.delete(key); }
+    }
+    const added = [...incoming.values()].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return retained.concat(added);
+  });
+}
+
 /**
  * The Overview's selectors, each recomputed once per catalog batch. Give
  * them the catalog's plain rows and computers (`plainRows`, `plainComputers`),
@@ -151,9 +162,16 @@ export function createOverview(
   compute: typeof overviewStats = overviewStats,
   view: (s: Session) => Session = (s) => s,
 ) {
+  let order: string[][] = [];
+  const bands = createMemo(() => {
+    const next = liveBands(rows(), computers(), order);
+    order = next.map(lane => lane.map(s => s.key));
+    return [next[0].concat(next[1]), next[2], next[3]];
+  });
   return {
+    bands,
     stats: createMemo(() => compute(rows(), computers())),
-    live: createMemo(() => { const live = liveSessions(rows(), computers()); return untrack(() => live.map(view)); }),
+    live: createMemo(() => { const live = bands().flat(); return untrack(() => live.map(view)); }),
     cards: createMemo(() => fleetCards(computers(), cards())),
   };
 }

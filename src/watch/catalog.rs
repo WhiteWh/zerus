@@ -1,6 +1,7 @@
 //! Catalog rows: keys, change detection with volatile observation fields
 //! masked, removal reasons and paging.
 use serde_json::{json, Value};
+use serde_json::value::{RawValue, to_raw_value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use zerus_watch_protocol::{self as protocol, reason};
@@ -139,24 +140,51 @@ pub(super) fn slots(rows: &mut [(String, Value)]) -> BTreeMap<String, Slot> {
 /// and parent resolution. Children stay expanded because decoration can
 /// mutate them. Only locally encoded, round-trippable values enter this cache.
 pub(super) struct Packed {
-    wire: Box<str>,
+    wire: Box<RawValue>,
     pub digest: Digest32,
+}
+
+// A Value contains valid UTF-8 and finite numbers, and serde_json builds
+// here with float_roundtrip. Only deep nesting and serde_json's reserved
+// object keys need the more expensive decode-and-compare check.
+fn simple_json(value: &Value, depth: usize) -> bool {
+    if depth >= 64 {
+        return false;
+    }
+    match value {
+        Value::Array(values) => values.iter().all(|v| simple_json(v, depth + 1)),
+        Value::Object(fields) => fields.iter().all(|(key, v)| {
+            !key.starts_with("$serde_json::") && simple_json(v, depth + 1)
+        }),
+        _ => true,
+    }
 }
 
 impl Packed {
     pub fn new(row: &mut Value) -> Option<Self> {
+        Self::pack(row, None)
+    }
+
+    pub fn pack(row: &mut Value, encoded: Option<Box<RawValue>>) -> Option<Self> {
         if row["parent"].is_object() || row["cwd_source"] != "saved"
             || !matches!(row["state"].as_str(), Some("stopped" | "paused"))
             || !matches!(row["backend"].as_str(), None | Some("" | "tmux"))
         {
             return None;
         }
-        let wire = serde_json::to_string(row).ok()?.into_boxed_str();
-        // A projected row can be nested more deeply than its input.
-        if serde_json::from_str::<Value>(&wire).ok().as_ref() != Some(row) {
+        let wire = encoded.or_else(|| to_raw_value(row).ok())?;
+        if !simple_json(row, 0) && serde_json::from_str::<Value>(wire.get()).ok().as_ref() != Some(row) {
             return None;
         }
-        let digest = row_digest(row);
+        // Most stopped rows have no observation clocks. Their exact wire
+        // bytes are already the masked digest input, including key order.
+        let digest = if VOLATILE_ROW.iter().any(|path| {
+            path.iter().try_fold(&*row, |value, field| value.get(*field)).is_some()
+        }) {
+            row_digest(row)
+        } else {
+            Sha256::digest(wire.get().as_bytes()).into()
+        };
         row.as_object_mut()?.retain(|field, _| matches!(field.as_str(),
             "name" | "run_id" | "session_id" | "conversation_id" | "launch_id" |
             "state" | "process_state" | "parent" | "backend" | "tracked" | "activity" |
@@ -168,7 +196,25 @@ impl Packed {
     }
 
     pub fn expand(&self) -> Value {
-        serde_json::from_str(&self.wire).expect("immutable verified catalog JSON")
+        serde_json::from_str(self.wire.get()).expect("immutable verified catalog JSON")
+    }
+}
+
+/// Use the same exact bytes for page sizing and transmission. The only
+/// pre-encoded rows are the immutable ones verified in Packed::new.
+pub(super) fn snapshot_item(
+    key: &str,
+    row: &Value,
+    packed: Option<&Packed>,
+) -> serde_json::Result<Box<RawValue>> {
+    #[derive(serde::Serialize)]
+    struct Entry<'a, T: ?Sized> {
+        key: &'a str,
+        row: &'a T,
+    }
+    match packed {
+        Some(body) => to_raw_value(&Entry { key, row: body.wire.as_ref() }),
+        None => to_raw_value(&Entry { key, row }),
     }
 }
 
@@ -388,6 +434,61 @@ mod tests {
         names.get_mut("codex/p/live").unwrap().pop();
         rows[0].1["tracked"] = false.into();
         assert!(live_subset(&rows, &slots, &names).is_none());
+    }
+
+    #[test]
+    fn snapshot_items_match_regular_frames_for_packed_and_live_rows() {
+        let key = "run:a\n\"\\";
+        let mut saved = json!({"name":"codex/p/a","state":"paused","cwd_source":"saved",
+            "unknown":{"items":["🚀",null,-0.0,1.23456789012345]}});
+        let live = json!({"name":"codex/p/b","state":"running","clock":u64::MAX});
+        let normal = protocol::Body::Snapshot(protocol::Snapshot {
+            topic: protocol::topic::CATALOG.into(),
+            key: None,
+            items: Some(vec![json!({"key": key, "row": saved}), json!({"key":"run:b","row":live})]),
+            value: None,
+            page: 5,
+            last: true,
+            cursor: i64::MAX,
+        });
+        let packed = Packed::new(&mut saved).unwrap();
+        let items = [
+            snapshot_item(key, &saved, Some(&packed)).unwrap(),
+            snapshot_item("run:b", &live, None).unwrap(),
+        ];
+        let wire = protocol::encode_catalog_snapshot(&items, 5, true, i64::MAX).unwrap();
+        assert_eq!(wire, protocol::encode_body(&normal).unwrap());
+        let line = protocol::envelope(9, &wire).unwrap();
+        assert_eq!(protocol::decode(&line).unwrap().body, normal);
+        let oversized = vec!["x".repeat(protocol::MAX_FRAME_BYTES)];
+        assert!(protocol::encode_catalog_snapshot(&oversized, 0, true, 1).is_err());
+    }
+
+    #[test]
+    fn packed_digests_match_expanded_rows_with_or_without_observation_clocks() {
+        for clocks in [json!({}), json!({"process_work":{"sampled_at":null,"jobs":2}}),
+                       json!({"goal_observed_at":null}), json!({"process_work":null})] {
+            let mut row = json!({"state":"paused","cwd_source":"saved","summary":"a\\b\n\"z\"","busy":false});
+            row.as_object_mut().unwrap().extend(clocks.as_object().unwrap().clone());
+            let expected = row_digest(&row);
+            assert_eq!(Packed::new(&mut row).unwrap().digest, expected);
+        }
+    }
+
+    #[test]
+    fn packing_preserves_numeric_edges_and_rejects_non_round_trippable_rows() {
+        let mut row = json!({"state":"paused", "cwd_source":"saved",
+            "numbers":[u64::MAX, i64::MIN, -0.0, f64::MAX, f64::from_bits(1)]});
+        let original = row.clone();
+        assert!(simple_json(&row, 0));
+        assert_eq!(Packed::new(&mut row).unwrap().expand().to_string(), original.to_string());
+        let mut reserved = original.clone();
+        reserved["extra"] = json!({"$serde_json::private::RawValue":"null"});
+        assert!(!simple_json(&reserved, 0));
+        assert!(Packed::new(&mut reserved).is_none());
+        let mut deep = original;
+        deep["extra"] = (0..130).fold(Value::Null, |v, _| Value::Array(vec![v]));
+        assert!(Packed::new(&mut deep).is_none());
     }
 
     #[test]

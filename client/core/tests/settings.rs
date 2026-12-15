@@ -62,11 +62,15 @@ fn every_key_has_qt_s_default_and_range() {
     assert_eq!(default("client/darkSkin"), "zerus-dark");
     assert_eq!(default("client/lightSkin"), "zerus-light");
     assert!(find("client/skin").is_none());
+    assert_eq!(default("client/analyticsWidth"), 1200);
+    assert_eq!(default("client/analyticsFullWidth"), false);
     assert_eq!(default("client/overviewWidth"), 1200);
     assert_eq!(default("client/overviewFullWidth"), false);
     let clamp = |name: &str, value: Value| effective(find(name).unwrap().kind, Some(&value));
     assert_eq!(clamp("workspace/contentScale", json!(5)), 2.0);
     assert_eq!(clamp("workspace/activityWidth", json!(100)), 480);
+    assert_eq!(clamp("client/analyticsWidth", json!(100)), 720);
+    assert_eq!(clamp("client/analyticsWidth", json!(3000)), 2400);
     assert_eq!(clamp("processes/loadingSeconds", json!(-1)), 0.0);
     assert_eq!(clamp("workspace/theme", json!("sepia")), "system");
     assert_eq!(clamp("workspace/language", json!("de")), "en");

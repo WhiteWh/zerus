@@ -206,6 +206,16 @@ pub(super) fn change_settings(ctx: &mut Context<'_>) -> Result<()> {
     };
     ctx.active()?;
     validation::settings(settings)?;
+    let old = ctx.team.settings.delegations.autonomy;
+    let new = settings.delegations.autonomy;
+    if old.is_some() && new.is_none()
+        || old.and_then(|a| a.choice_minutes).is_some()
+            && new.and_then(|a| a.choice_minutes).is_none()
+    {
+        return Err(invalid(
+            "Include the complete current autonomy policy when changing this team's settings.",
+        ));
+    }
     let members: u32 = ctx
         .db
         .query_row(

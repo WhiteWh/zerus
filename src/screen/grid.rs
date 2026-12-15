@@ -5,7 +5,10 @@
 //! cell followed by allocated default cells prints a trailing colour reset that
 //! an unallocated tail does not. Each stored cell keeps whether tmux would hold
 //! it as an "extended" entry, since a plain entry reads back as one byte of
-//! width 1 (a padding cell then counts one column when lines are reflowed).
+//! width 1. From tmux 3.8a on, padding also reads back at zero width in
+//! compact entries.
+
+use super::Compat;
 
 pub(super) const UTF8_SIZE: usize = 32;
 
@@ -192,7 +195,7 @@ impl Line {
     }
 
     /// Store a cell the way tmux does and keep what it would read back.
-    fn store(&mut self, px: usize, gc: &Cell) {
+    fn store(&mut self, px: usize, gc: &Cell, compat: Compat) {
         let entry = &mut self.cells[px];
         if Self::need_extended(entry, gc) {
             let mut cell = *gc;
@@ -207,7 +210,11 @@ impl Line {
             self.flags |= LINE_EXTENDED;
         } else {
             let cell = Cell {
-                data: Glyph::ascii(gc.data.bytes[0]),
+                data: if compat == Compat::Tmux38a && gc.flags & FLAG_PADDING != 0 {
+                    PADDING_CELL.data
+                } else {
+                    Glyph::ascii(gc.data.bytes[0])
+                },
                 attr: gc.attr & 0xff,
                 flags: gc.flags & !FLAG_CLEARED,
                 fg: (gc.fg & 0xff) | (gc.fg & COLOUR_FLAG_256),
@@ -280,6 +287,7 @@ impl Line {
 
 #[derive(Clone, Debug)]
 pub(super) struct Grid {
+    pub(super) compat: Compat,
     pub(super) sx: usize,
     pub(super) sy: usize,
     pub(super) hsize: usize,
@@ -290,8 +298,9 @@ pub(super) struct Grid {
 }
 
 impl Grid {
-    pub(super) fn new(sx: usize, sy: usize, hlimit: usize) -> Self {
+    pub(super) fn new(sx: usize, sy: usize, hlimit: usize, compat: Compat) -> Self {
         Self {
+            compat,
             sx,
             sy,
             hsize: 0,
@@ -370,7 +379,7 @@ impl Grid {
         if px + 1 > line.cellused {
             line.cellused = px + 1;
         }
-        line.store(px, gc);
+        line.store(px, gc, self.compat);
     }
 
     /// `grid_set_padding` (tmux 3.7: a padding cell has no colour).
@@ -391,7 +400,7 @@ impl Grid {
         for (offset, byte) in text.iter().enumerate() {
             let mut cell = *gc;
             cell.data = Glyph::ascii(*byte);
-            line.store(px + offset, &cell);
+            line.store(px + offset, &cell, self.compat);
         }
     }
 

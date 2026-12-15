@@ -19,13 +19,13 @@ class TestSchedulingGuards(unittest.TestCase):
         self.shell = shutil.which("bash", path="/bin:/usr/bin")
         self.assertIsNotNone(self.shell, "System Bash is required for the release scripts")
         self.bin = self.root / 'bin'; self.bin.mkdir()
-        for name, text in {'cargo': 'echo reached-builder; exit 77', 'tmux': 'exit 0',
+        for name, text in {'cargo': 'if [ "$1" = metadata ]; then exit 0; fi; echo reached-builder; exit 77', 'tmux': 'exit 0',
                            'git': 'printf "%s\\n" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
                            'id': 'echo 1000',
                            'makepkg': 'if [ "$1" = --printsrcinfo ]; then cat "' + str(ROOT / 'packaging/aur/zerus-git/.SRCINFO') + '"; else echo reached-builder; exit 77; fi'}.items():
             p = self.bin / name; p.write_text('#!' + self.shell + '\n' + text + '\n'); p.chmod(0o755)
         for name in ('VERSION', 'DEV_VERSION', 'scripts/build-arch-package.sh', 'scripts/ci/macos-bundle.sh',
-                     'packaging/aur/zerus-git/PKGBUILD', 'packaging/aur/zerus-git/.SRCINFO'):
+                     'scripts/ci/fetch-package-crates.sh', 'packaging/aur/zerus-git/PKGBUILD', 'packaging/aur/zerus-git/.SRCINFO'):
             p = self.root / name; p.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(ROOT / name, p)
 
     def run_script(self, script, args=(), **values):

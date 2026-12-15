@@ -189,8 +189,11 @@ pub(super) fn discover(args: &[String]) -> Result<Value> {
         .take(wire::MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
+    if bytes.len() > wire::MAX_BYTES {
+        return Err("program_discovery_oversized".into());
+    }
     let config = selected_config()?;
-    discover_bytes(&config, &bytes)
+    discover_bytes(&config, crate::state::without_bom(&bytes))
         .and_then(|value| serde_json::to_value(value).map_err(|e| e.to_string()))
 }
 

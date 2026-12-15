@@ -66,21 +66,23 @@ export function settingsView(input: ModelContext, changing = false) {
     : input.answering ? tr("Wait for the answer to be delivered.")
     : input.inspectError || !d ? tr("Refresh the session before changing model settings.")
     : d.settings_change_supported !== true ? text(d.settings_change_reason) || tr("Model settings are not available for this session.") : "";
-  const shownModel = model || "Model", suffix = (effort ? `  ${effort}` : "") + (pending ? "  ◷" : "");
+  const shownModel = model || tr("Model"), suffix = (effort ? `  ${effort}` : "") + (pending ? "  ◷" : "");
   let hint = reason || (applyWhen === "resume" ? tr("Saved for the next resume. The session stays stopped.")
     : applyWhen === "ready" ? tr("Applies when the agent is ready. Messages sent while it is working use the current model.") : tr("Applies to this session only."));
   const changeNotice = text(d?.settings_change_notice) || (row.cmd === "claude" ? tr("Claude re-reads the conversation with the new model on its next turn.") : "");
-  if (pending) hint = `Pending: ${pendingModel || model}${pendingEffort ? `  ${pendingEffort}` : ""}\nCurrent: ${model}${effort ? `  ${effort}` : ""}\n${hint}`;
+  const currentLabel = tr("Current: %1%2", shownModel, effort ? `  ${effort}` : "");
+  const pendingLabel = pending ? tr("Pending: %1%2", pendingModel || shownModel, pendingEffort ? `  ${pendingEffort}` : "") : "";
+  if (pending) hint = `${pendingLabel}\n${currentLabel}\n${hint}`;
   const defaults = accountDefaultsNotice(d?.account_defaults);
-  let tooltip = `Current: ${shownModel}${effort ? `  ${effort}` : ""}`;
-  if (pending) tooltip += `\nPending: ${pendingModel || model}${pendingEffort ? `  ${pendingEffort}` : ""}`;
+  let tooltip = currentLabel;
+  if (pending) tooltip += `\n${pendingLabel}`;
   if (reason) tooltip += `\n${reason}`;
   if (defaults) tooltip += `\n${defaults.title}`;
   return { model, effort, shownModel, suffix, tooltip, defaults,
     accessible: tr("Model and reasoning effort: %1%2", shownModel, suffix) + (defaults ? `\n${defaults.title}` : ""),
     pending, pendingModel, pendingEffort, applyWhen, reason, hint, changeNotice, enabled: !reason,
     intendedModel: pendingModel || model, intendedEffort: pending ? pendingEffort : effort,
-    applyLabel: applyWhen === "resume" ? tr("Save for resume") : applyWhen === "ready" ? tr("Save change") : "Apply",
+    applyLabel: applyWhen === "resume" ? tr("Save for resume") : applyWhen === "ready" ? tr("Save change") : tr("Apply"),
     openCode: row.cmd === "opencode", terminal: row.cmd === "claude" && online && row.state === "running" && !text(d?.expected_id),
     options: modelChoices(d?.model_options) };
 }

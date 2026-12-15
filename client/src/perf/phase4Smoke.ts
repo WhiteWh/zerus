@@ -626,9 +626,9 @@ async function longSelectionCopyStep() {
     }
     scroller.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 400, clientY: 300 }));
     await until(() => !!document.querySelector(".menu"), 1000, "the long-selection Copy menu did not open");
-    // Menu focus may collapse WebKit's live range; Activity captures the full
-    // selection when the context menu opens, before moving focus to its buttons.
+    if (selection.toString() !== expected) throw new Error("opening the Activity menu cleared the selection");
     menuAction("Copy").click();
+    if (selection.toString() !== expected) throw new Error("copying from the Activity menu cleared the selection");
     // Rust's private-X11 native clipboard path reads back and verifies its write.
     await until(() => notices().some((notice) => !noticesBefore.has(notice.id) && notice.text === "The selected text is on the clipboard"),
       5000, "the long-selection clipboard write did not succeed");

@@ -30,7 +30,7 @@ fn an_external_foreign_pin_is_binding_changed_before_any_worker_pass() {
     // dsh-balance-cl's PR2109 probe: only the cached conversation is changed.
     for source in Source::ALL {
         let temp = tempfile::tempdir().unwrap();
-        let catalog = Catalog::open(temp.path(), true).unwrap();
+        let mut catalog = Catalog::open(temp.path(), true).unwrap();
         let record = unresolved(source);
         let path = put(&catalog, source, &record);
         migrate(temp.path());

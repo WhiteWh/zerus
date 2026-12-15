@@ -27,6 +27,9 @@ allocations! {
     TIMER_CARD_DECISIONS = 10;
     TIMER_HOLD_OWNERS = 11;
     TIMER_KEY_REFUSAL_ORDER = 12;
+    TIMER_TASK_RESULTS = 13;
+    TIMER_IMPLEMENTATION_CHOICES = 14;
+    TIMER_TASK_REVIEWS = 15;
     PINNED_LAYOUT_FLAG = 1 << 31;
     PINNED_EXTENSION = PINNED_LAYOUT_FLAG | TIMER_CURRENT;
 }
@@ -34,7 +37,7 @@ allocations! {
 // TODO(reserved PRs above): promote only with the real older-store migration
 // and its writer tests. Update these aliases and the controls below in that PR.
 pub(crate) const CORE_CURRENT: u32 = CORE_NATIVE_FLOOR;
-pub(crate) const TIMER_CURRENT: u32 = TIMER_KEY_REFUSAL_ORDER;
+pub(crate) const TIMER_CURRENT: u32 = TIMER_TASK_REVIEWS;
 
 #[cfg(test)]
 mod tests {
@@ -50,6 +53,9 @@ mod tests {
         TIMER_CARD_DECISIONS,
         TIMER_HOLD_OWNERS,
         TIMER_KEY_REFUSAL_ORDER,
+        TIMER_TASK_RESULTS,
+        TIMER_IMPLEMENTATION_CHOICES,
+        TIMER_TASK_REVIEWS,
     ];
 
     #[test]
@@ -113,14 +119,17 @@ mod tests {
                 10,
                 11,
                 12,
+                13,
+                14,
+                15,
                 0x8000_0000,
-                0x8000_000c
+                0x8000_000f
             ]
         );
         assert_eq!(CORE_CURRENT, CORE_NATIVE_FLOOR);
         assert_eq!(super::super::LEGACY_QUEUE_LAYOUT, CORE_LEGACY);
         assert_eq!(super::super::LEGACY_PLANNING_LAYOUT, CORE_PLANNING);
-        assert_eq!(TIMER_CURRENT, TIMER_KEY_REFUSAL_ORDER);
+        assert_eq!(TIMER_CURRENT, TIMER_TASK_REVIEWS);
         assert_eq!(super::super::SCHEMA_VERSION, CORE_CURRENT);
         assert_eq!(timers::EXTENSION, TIMER_CURRENT);
         assert_eq!(super::super::bases::PINNED_EXTENSION, PINNED_EXTENSION);
@@ -224,7 +233,7 @@ mod tests {
                 observed.lock().unwrap().push(value.parse::<u32>().unwrap());
             }
             Authorization::Allow
-        }));
+        })).unwrap();
         super::super::initialize(&mut db).unwrap();
         assert_eq!(*writes.lock().unwrap(), [CORE_LEGACY, CORE_NATIVE_FLOOR]);
         assert_eq!(

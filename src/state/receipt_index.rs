@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -474,7 +474,7 @@ impl Catalog {
         } else {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let db = sql(Connection::open_with_flags(&path, flags))?;
+        let mut db = sql(Connection::open_with_flags(&path, flags))?;
         db.set_prepared_statement_cache_capacity(8);
         sql(db.busy_timeout(if create {
             Duration::from_millis(20)
@@ -482,7 +482,7 @@ impl Catalog {
             wait
         }))?;
         if create {
-            admission::install(&db)?;
+            admission::install(&mut db)?;
         }
         let verified = rowset_protocol(&db);
         if !create && !verified {
@@ -849,12 +849,12 @@ impl Catalog {
         sql(self.db.execute("INSERT INTO receipt_errors VALUES(?,?,?) ON CONFLICT(source,name) DO UPDATE SET reason=excluded.reason",params![source.key(),name,reason]))?;
         Ok(())
     }
-    fn page(&self, scope: &Scope, cursor: &str, limit: usize, files: bool) -> Result<Page> {
+    fn page(&mut self, scope: &Scope, cursor: &str, limit: usize, files: bool) -> Result<Page> {
         self.page_until(scope, cursor, limit, files, None)
             .map_err(|error| error.message().to_owned())
     }
     fn page_until(
-        &self,
+        &mut self,
         scope: &Scope,
         cursor: &str,
         limit: usize,
@@ -870,34 +870,51 @@ impl Catalog {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(PageFailure::Deadline);
         }
+        // Install the hook before the transaction borrows the connection.
+        // Only the deadline applies during the bounded row-set witness check
+        // (zerus-z5uax). Exhausting the page budget must never make coverage
+        // appear unverified (zerus-hn36l).
+        let page_started = Arc::new(AtomicBool::new(false));
+        let count_work = page_started.clone();
+        let mut work = 0;
+        sql(self.db.progress_handler(
+            1000,
+            Some(move || {
+                if count_work.load(Ordering::Relaxed) {
+                    if work >= 50_000 {
+                        return true;
+                    }
+                    work += 1000;
+                }
+                deadline.is_some_and(|d| Instant::now() >= d)
+            }),
+        ))?;
+        // Remove the hook after the snapshot drops, including on early errors.
+        let result = self.page_snapshot(scope, cursor, limit, files, deadline, &page_started);
+        sql(self.db.progress_handler(0, None::<fn() -> bool>))?;
+        result
+    }
+
+    fn page_snapshot(
+        &self,
+        scope: &Scope,
+        cursor: &str,
+        limit: usize,
+        files: bool,
+        deadline: Option<Instant>,
+        page_started: &AtomicBool,
+    ) -> std::result::Result<Page, PageFailure> {
         // Pin locator rows, namespace coverage and the high-water in one WAL
         // snapshot. Backfill finishing between separate queries must not turn
         // a prefix snapshot into complete legacy coverage.
         let transaction = sql(self.db.unchecked_transaction())?;
-        // Run the coverage check first in the same snapshot, bounded by the
-        // deadline alone: an exhausted page budget must never read as
-        // unverified coverage (zerus-hn36l). Its row-set witness token keeps
-        // the check bounded whatever the history size (zerus-z5uax). The
-        // page's own bounded queries keep their work cap below.
-        self.db.progress_handler(
-            1000,
-            Some(move || deadline.is_some_and(|d| Instant::now() >= d)),
-        );
         let verified = if scope.source == Source::Question {
             self.coverage_verified_for(Some(Source::Question))
         } else {
             self.coverage_verified()
         };
         let protocol = rowset_protocol(&self.db);
-        let work = Arc::new(AtomicUsize::new(0));
-        let counter = work.clone();
-        self.db.progress_handler(
-            1000,
-            Some(move || {
-                counter.fetch_add(1000, Ordering::Relaxed) >= 50_000
-                    || deadline.is_some_and(|d| Instant::now() >= d)
-            }),
-        );
+        page_started.store(true, Ordering::Relaxed);
         let epoch: String = sql(self.db.query_row(
             "SELECT value FROM receipt_meta WHERE key='epoch'",
             [],
@@ -1818,7 +1835,7 @@ pub(super) fn page(
 }
 pub(super) fn scoped_page(record: &Value, agent: &str, cursor: &str, limit: usize, files: bool) -> Result<(Catalog, Page)> {
     let state = root();
-    let catalog = Catalog::open(&state, false)?;
+    let mut catalog = Catalog::open(&state, false)?;
     let page = catalog.page(&Scope::new(record, agent), cursor, limit, files)?;
     if page.metadata["migration_complete"] != true || catalog.verification_due() {
         migration::request(&state);
@@ -1889,6 +1906,9 @@ fn receipt_entries(path: &Path) -> Option<ReceiptEntries> {
             ffi::OsStrExt,
             fs::{DirEntryExt, MetadataExt},
         };
+        let budget = Duration::from_millis(20);
+        #[cfg(test)]
+        let budget = tests::SCAN_BUDGET.get().unwrap_or(budget);
         let started = Instant::now();
         let parent = path.parent()?;
         let target = path.file_name()?;
@@ -1928,7 +1948,7 @@ fn receipt_entries(path: &Path) -> Option<ReceiptEntries> {
         };
         let mut entries: Vec<[u8; 32]> = Vec::new();
         for (number, entry) in fs::read_dir(parent).ok()?.enumerate() {
-            if number >= 65_536 || started.elapsed() >= Duration::from_millis(20) {
+            if number >= 65_536 || started.elapsed() >= budget {
                 return None;
             }
             let entry = entry.ok()?;
@@ -1955,7 +1975,7 @@ fn receipt_entries(path: &Path) -> Option<ReceiptEntries> {
             hash.update(entry);
         }
         result.fingerprint = hash.finalize().into();
-        if started.elapsed() >= Duration::from_millis(20)
+        if started.elapsed() >= budget
             || !unchanged(&fs::symlink_metadata(parent).ok()?)
             || migration::stamp(parent).ok()? != result.stamp
         {

@@ -15,7 +15,7 @@ fn a_symlinked_parent_keeps_no_follow_database_opens_working() {
     put(&catalog, Source::Terminal, &record);
     let mut migration = migration::Migration::new(&state).unwrap();
     while !migration.step().unwrap() {}
-    let reader = Catalog::open(&state, false).unwrap();
+    let mut reader = Catalog::open(&state, false).unwrap();
     let page = reader
         .page(&scope("conversation", "run", ""), "", 100, true)
         .unwrap();

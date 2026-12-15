@@ -1097,7 +1097,7 @@ fn rework_migration_rolls_back_the_real_parent_rebuild_on_a_storage_fault() {
     // all application rows still come from the product's own writers.
     f.h.store
         .db
-        .as_ref()
+        .as_mut()
         .unwrap()
         .authorizer(Some(|c: AuthContext<'_>| {
             if matches!(
@@ -1110,7 +1110,7 @@ fn rework_migration_rolls_back_the_real_parent_rebuild_on_a_storage_fault() {
             } else {
                 Authorization::Allow
             }
-        }));
+        })).unwrap();
     let result = f.h.run(
         &person(),
         Operation::SendBackPhase {
@@ -1121,9 +1121,9 @@ fn rework_migration_rolls_back_the_real_parent_rebuild_on_a_storage_fault() {
     );
     f.h.store
         .db
-        .as_ref()
+        .as_mut()
         .unwrap()
-        .authorizer(Some(|_: AuthContext<'_>| Authorization::Allow));
+        .authorizer(Some(|_: AuthContext<'_>| Authorization::Allow)).unwrap();
     ops::tests::refused(result, zerus_team_plan::problem::code::STORAGE_FAILED);
     assert_eq!(f.h.store.phase_draft(TEAM, 1).unwrap(), before);
     assert_eq!(

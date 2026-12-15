@@ -8,6 +8,7 @@ vi.hoisted(() => {
   // The dialogs module registers Solid's delegated events when it loads; nothing renders here.
   vi.stubGlobal("window", { document: { addEventListener: () => {} } });
 });
+vi.mock("./SessionPicker", () => ({ SessionPicker: () => null }));
 // The undo window, answered at once: each capture gets its own delay reference.
 vi.mock("../../store/endActions", () => ({ endActions: { schedule: async (captures: unknown[], run: (refs: unknown[], key: string) => Promise<unknown>) => run(captures.map((_, index) => ({ id: "test-delay", index })), "test-end") } }));
 vi.mock("../../bridge", () => ({

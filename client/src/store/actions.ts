@@ -56,7 +56,8 @@ export function targetOf(s: Pick<ActionRow, "computer" | "name" | "runId" | "con
 /** The selected row and the open subagent, which decide whose details a copy reads. */
 export interface Selection { key?: string; subagent?: string }
 
-export interface PerformOptions { quiet?: boolean; cleanupId?: string; delay?: EndReference; skipDelay?: boolean; noticeKey?: string }
+type FolderChoice = { choice: "keep" } | { choice: "review"; root: string };
+export interface PerformOptions { folder?: FolderChoice; quiet?: boolean; cleanupId?: string; delay?: EndReference; skipDelay?: boolean; noticeKey?: string }
 export type EndDriver = (row: ActionRow, action: Action, execute: (reference: EndReference, key: string) => Promise<Outcome>, current: () => boolean, remove: boolean, cleanupId?: string) => Promise<Outcome | undefined>;
 
 export function createActions(
@@ -66,7 +67,7 @@ export function createActions(
   notificationMarks: Pick<Marks, "currentNotificationRow" | "applyNotifications" | "notificationRevisionOf"> = appMarks,
   /** Where notices show: the window's bus for the app, a private one in tests. */
   bus: NoticeBus = createNoticeBus(),
-  cleanupReport?: (out: Extract<Outcome, { outcome: "done" }>, row: ActionRow, prompt: boolean) => void,
+  cleanupReport?: (out: Extract<Outcome, { outcome: "done" }>, row: ActionRow, prompt: boolean, reviewRoot?: string) => void,
   delayEnd?: EndDriver,
 ) {
   /** The write in flight per session (its kind), and whether an interrupt is. */
@@ -77,7 +78,7 @@ export function createActions(
   const updating = (computer: string, name: string) => !!writes[sessionId(computer, name)] || (!!delayEnd && pendingEnd(computer, name));
   const interrupting = (computer: string, name: string) => !!interrupts[sessionId(computer, name)];
 
-  function report(action: Action, out: Outcome, row: ActionRow, cleanupHandled = false, key?: string) {
+  function report(action: Action, out: Outcome, row: ActionRow, cleanupHandled = false, key?: string, reviewRoot?: string) {
     const notify: NoticeBus["notify"] = (tone, text, sticky, _key, title, options) => bus.notify(tone, text, sticky, key ?? _key, title, options);
     if (action.kind === "interrupt") {
       const target = `${row.name} (${row.machine})`;
@@ -129,7 +130,11 @@ export function createActions(
       return;
     }
     if (!cleanupHandled && out.outcome === "done" && out.cleanup && ["kept", "unconfirmed"].includes(out.cleanup.status)) {
-      reportCleanup(out, row); return;
+      reportCleanup(out, row, true, reviewRoot); return;
+    }
+    if (reviewRoot && out.outcome === "done") {
+      notify("warn", tr("Session archived. No matching folder review was returned. Check the working folder manually."), true);
+      return;
     }
     if (action.kind !== "rename") notify("info", tr("Session updated. Refreshing…"));
     else if (row.archiveId) notify("info", tr("Session renamed. Refreshing…"));
@@ -137,22 +142,25 @@ export function createActions(
   }
 
   /** The worktree lines of an Archive or Terminate (Qt's worktreeCleanupFinished), shown also during a selection batch. */
-  function reportCleanup(out: Outcome, row: ActionRow, prompt = true) {
+  function reportCleanup(out: Outcome, row: ActionRow, prompt = true, reviewRoot?: string) {
     if (out.outcome !== "done" || !out.cleanup) return;
     const cleanup = out.cleanup;
     if (cleanup.status === "kept" || cleanup.status === "unconfirmed") {
-      if (cleanupReport) cleanupReport(out, row, prompt);
+      if (cleanupReport) cleanupReport(out, row, prompt, reviewRoot);
       else notify("warn", tr("Working folder kept for review."), false, sessionNoticeKey(row.computer, row.name), tr("Session archived"));
     }
   }
 
   /** One guarded call in its lane; a session with a call in that lane gets none. */
-  async function call(target: Target, action: Action, cleanupId?: string, delay?: EndReference): Promise<{ out: Outcome; busy: boolean }> {
+  async function call(target: Target, action: Action, cleanupId?: string, delay?: EndReference, folder?: FolderChoice): Promise<{ out: Outcome; busy: boolean }> {
     const id = sessionId(target.computer, target.name);
     const interrupt = action.kind === "interrupt";
     if (interrupt ? interrupts[id] : writes[id]) return { out: failed("busy"), busy: true };
     if (interrupt) setInterrupts(id, true); else setWrites(id, action.kind);
     try {
+      if (folder && action.kind === "terminate" && !cleanupId) {
+        return { out: await bridge.runAction(target, action, delay, folder.choice), busy: false };
+      }
       return { out: await (cleanupId ? (delay ? bridge.terminationCleanupConfirm(cleanupId, delay) : bridge.terminationCleanupConfirm(cleanupId)) : (delay ? bridge.runAction(target, action, delay) : bridge.runAction(target, action))), busy: false };
     } catch (error) {
       const detail = typeof error === "string" ? error : error instanceof Error ? error.message : String(error);
@@ -188,8 +196,8 @@ export function createActions(
       return out ?? failed(tr("Action cancelled."));
     }
     if (!options.delay && action.kind !== "interrupt" && updating(target.computer, target.name)) return failed("busy");
-    const { out, busy } = await call(target, action, options.cleanupId, options.delay);
-    if (!busy) { if (options.quiet) reportCleanup(out, row, false); else report(action, out, row, !!options.cleanupId, options.noticeKey); }
+    const { out, busy } = await call(target, action, options.cleanupId, options.delay, options.folder);
+    if (!busy) { if (options.quiet) reportCleanup(out, row, false); else report(action, out, row, !!options.cleanupId, options.noticeKey, options.folder?.choice === "review" ? options.folder.root : undefined); }
     return out;
   }
 
@@ -211,7 +219,9 @@ export function createActions(
    * opened; then `action` is the call the dialog chose. A computer that went
    * offline meanwhile gets no call and no notice, as in Qt.
    */
-  async function end(row: ActionRow, action: "terminate" | "kill" | Extract<Action, { kind: "terminate_shell" }>, cleanupId?: string): Promise<Outcome> {
+  async function end(row: ActionRow, action: "terminate" | "kill" | Extract<Action, { kind: "terminate_shell" }>, choice?: string | FolderChoice): Promise<Outcome> {
+    const cleanupId = typeof choice === "string" ? choice : undefined;
+    const folder = action === "terminate" && typeof choice === "object" ? choice : undefined;
     try {
       if (!online(row.computer)) return failed("offline");
       const live = catalog.rows[row.key];
@@ -227,7 +237,7 @@ export function createActions(
         notify("error", tr(STATE_CHANGED), true);
         return failed(STATE_CHANGED);
       }
-      return await perform(row, typeof action === "string" ? { kind: action } : action, { cleanupId: action === "terminate" ? cleanupId : undefined });
+      return await perform(row, typeof action === "string" ? { kind: action } : action, { folder, cleanupId: action === "terminate" ? cleanupId : undefined });
     } finally {
       if (cleanupId) await bridge.terminationCleanupCancel(cleanupId).catch(() => {});
     }
@@ -466,7 +476,7 @@ export function createActions(
   async function copyCommand(row: ActionRow): Promise<Outcome> {
     const live = current(row);
     if (!live) return failed(tr(GONE));
-    if (live.cmd === "agy") return failed(tr("Antigravity integration has been retired from Zerus."));
+    if (live.backend === "agy") return failed(tr("Legacy Antigravity sessions are read-only."));
     const archived = live.state === "archived";
     if (archived && !live.archiveId) return failed("nothing to copy");
     let command: string;
@@ -533,8 +543,15 @@ export function bindSearchActionRow(lookup: (key: string) => Session | undefined
 /** Hands the store the loaded archived rows (store/archive.ts), which this module cannot import: archive.ts reads ui.ts. */
 export function bindArchivedRows(lookup: (key: string) => Session | undefined) { archivedRow = lookup; }
 
-const app = createActions(withArchived(appCatalog, (key) => archivedRow(key) ?? searchRow(key)), (computer) => !computerOffline(computer), () => selection(), appMarks, appBus,
-  (out, row, prompt) => { void import("./cleanupNotices").then((m) => m.reportCleanup(out, row, prompt)).catch(() => {
+let recoveryArchive: Session | undefined;
+/** Hold one exact checked row only for the existing Restore preflight. */
+export async function withRecoveryArchive(row: Session, restore: (row: Session) => Promise<void>) {
+  if (recoveryArchive) throw Error(tr("Another task change is being written. Nothing was sent."));
+  recoveryArchive = row;
+  try { await restore(row); } finally { recoveryArchive = undefined; }
+}
+const app = createActions(withArchived(appCatalog, (key) => archivedRow(key) ?? searchRow(key) ?? (recoveryArchive?.key === key ? recoveryArchive : undefined)), (computer) => !computerOffline(computer), () => selection(), appMarks, appBus,
+  (out, row, prompt, root) => { void import("./cleanupNotices").then((m) => m.reportCleanup(out, row, prompt, root)).catch(() => {
     appBus.notify("warn", tr("Working folder kept for review."), false, sessionNoticeKey(row.computer, row.name), tr("Session archived"));
   }); }, async (row, action, execute, current, remove, cleanupId) => {
     const { endActions } = await import("./endActions");

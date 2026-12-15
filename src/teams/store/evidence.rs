@@ -6,12 +6,15 @@ use super::*;
 use crate::teams::ops::ReportNote;
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
+use zerus_team_plan::choice::ActiveAttempt;
 
 /// The most stages one read returns (rounds times stages of a pipeline).
 pub const MAX_STAGES: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportEvidence {
+    pub outcome: String,
+    pub attempt: Option<String>,
     pub generation: u32,
     /// The member the report's own generation was handed to (its received
     /// effect), the only member the report writer accepts it from; `None`
@@ -36,6 +39,8 @@ pub struct VerdictEvidence {
 /// never read on this path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageEvidence {
+    /// Stable link even when completion has cleared the task's team marker.
+    pub task_uuid: Option<String>,
     pub node: NodeId,
     /// The stage's kind in the team's bundle, or `None` when the bundle has
     /// no such pipeline stage.
@@ -50,7 +55,11 @@ pub struct StageEvidence {
 pub struct TaskEvidence {
     /// The team's revision in the same snapshot as the evidence.
     pub revision: u64,
+    pub generation: u32,
+    pub active_attempt: Option<ActiveAttempt>,
+    pub recent: choices::Recent,
     pub report: Option<ReportEvidence>,
+    pub task_review: Option<Value>,
     /// Stage nodes of the task, newest first, with each one's latest verdict.
     pub stages: Vec<StageEvidence>,
     pub more_stages: bool,
@@ -112,6 +121,15 @@ impl Store {
     /// stage node has no evidence of its own: its verdict is read with its
     /// task.
     pub fn task_evidence(&self, team: &str, id: NodeId) -> Result<TaskEvidence> {
+        self.evidence_for(team, id, None)
+    }
+
+    pub(crate) fn evidence_for(
+        &self,
+        team: &str,
+        id: NodeId,
+        reviewer: Option<&crate::teams::ops::Actor>,
+    ) -> Result<TaskEvidence> {
         self.active()?;
         let db = self
             .db
@@ -120,6 +138,9 @@ impl Store {
         let tx = db.unchecked_transaction().map_err(storage)?;
         let pinned = rows::team(&tx, team)?
             .ok_or_else(|| Problem::new(code::NOT_FOUND, "Team does not exist."))?;
+        if let Some(actor) = reviewer {
+            crate::teams::ops::linked::can_read(&tx, &pinned, id, actor)?;
+        }
         let task = node_meta(&tx, team, id)?
             .ok_or_else(|| Problem::new(code::NOT_FOUND, "Task does not exist in this team."))?;
         if task.kind == NodeKind::Stage {
@@ -130,10 +151,14 @@ impl Store {
         }
         let report = tx
             .query_row(
-                "SELECT generation,text,commit_id,notes FROM reports WHERE team=?1 AND node=?2 ORDER BY generation DESC LIMIT 1",
+                "SELECT r.generation,r.text,r.commit_id,r.notes,COALESCE(t.outcome,'unresolved'),t.attempt
+                 FROM reports r LEFT JOIN task_results t USING(team,node,generation)
+                 WHERE r.team=?1 AND r.node=?2 ORDER BY r.generation DESC LIMIT 1",
                 params![team, id],
                 |r| {
                     Ok(ReportEvidence {
+                        outcome: r.get(4)?,
+                        attempt: r.get(5)?,
                         generation: r.get(0)?,
                         member: None,
                         text: r.get(1)?,
@@ -212,7 +237,17 @@ impl Store {
             } else {
                 None
             };
+            let task_uuid = tx
+                .query_row(
+                    "SELECT NULLIF(task_uuid,'') FROM node_identity WHERE team=?1 AND id=?2",
+                    params![team, stage],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(storage)?
+                .flatten();
             stages.push(StageEvidence {
+                task_uuid,
                 node: stage,
                 kind,
                 round: meta.round,
@@ -221,9 +256,29 @@ impl Store {
                 land_receipt,
             });
         }
+        let active_attempt = if task.state == NodeState::InProgress {
+            tx.query_row(
+                "SELECT request_id,member,state FROM effects WHERE team=?1 AND node=?2 AND generation=?3 ORDER BY seq DESC LIMIT 1",
+                params![team,id,task.generation], |r| {
+                    let state: String = r.get(2)?;
+                    Ok((state == "submitted").then_some(ActiveAttempt {
+                        generation:task.generation,
+                        attempt:r.get(0)?,
+                        member:r.get(1)?,
+                    }))
+                }).optional().map_err(storage)?.flatten()
+        } else {
+            None
+        };
+        let recent = choices::recent(&tx, team, id, None)?;
+        let task_review = crate::teams::ops::linked::projection(&tx, &pinned, id, task.generation)?;
         tx.commit().map_err(storage)?;
         Ok(TaskEvidence {
+            task_review,
             revision: pinned.revision,
+            generation: task.generation,
+            recent,
+            active_attempt,
             report,
             stages,
             more_stages,

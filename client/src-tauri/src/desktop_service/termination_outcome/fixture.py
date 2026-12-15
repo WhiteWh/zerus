@@ -40,6 +40,11 @@ if args[:1] == ['--expect-machine']:
     args = args[2:]
 else:
     machine = None
+if original_args == ['worktrees', 'program-stop-status', '--json']:
+    with (root / 'stop-lookup').open('x') as out:
+        json.dump(json.load(sys.stdin), out)
+    print((root / 'stop-reply').read_text())
+    sys.exit(0)
 fixture = json.loads((root / 'fixture.json').read_text())
 offer_case = fixture.get('termination_offer_case')
 if args[:2] == ['desktop', 'status'] and offer_case == 'status':

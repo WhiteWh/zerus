@@ -141,6 +141,57 @@ class WorktreeLifecycle(test_pause.Harness):
         self.assertEqual(len(outcomes),1,result.stderr)
         return outcomes[0]
 
+    def folder_choice(self,name,choice,run=None,ok=True):
+        record=self.binding(name)
+        machine=json.loads(self.hgs('dirs','--creation',str(self.project)))['computer_id']
+        request=dict(request_id=str(uuid.uuid4()),action='terminate',folder_choice=choice,
+                     expected_run_id=run or record['run_id'],expected_conversation_id=record['conversation_id'])
+        result=subprocess.run([str(test_pause.HGS),'--expect-machine',machine,'session-action',name,'--json'],
+                              env=self.env,input=json.dumps(request),capture_output=True,text=True,timeout=40)
+        self.assertEqual(result.returncode,0,result.stderr)
+        receipt=json.loads(result.stdout)
+        self.assertEqual(receipt['status']=='completed',ok,receipt)
+        self.assertEqual(receipt['request_id'],request['request_id'])
+        return [json.loads(line.split(' ',1)[1]) for line in result.stderr.splitlines()
+                if line.startswith('ZERUS_WORKTREE_CLEANUP ')]
+
+    def test_explicit_keep_in_subfolder_protects_the_launch_checkout_across_archive_and_sweeps(self):
+        nested=self.project/'src';nested.mkdir()
+        (nested/'file').write_text('tracked')
+        self.git('-C',str(self.project),'add','src/file');self.commit(self.project,'nested')
+        (self.root/'cfg/projects.local').write_text('p='+str(nested)+'\n')
+        name=self.start('kimi')
+        self.folder_choice(name,'keep',str(uuid.uuid4()),ok=False)
+        self.folder_choice(name,'review',ok=False)
+        self.assertEqual(self.archives(),[])
+        self.assertEqual(self.folder_choice(name,'keep'),[])
+        self.assertTrue(nested.is_dir());self.assertEqual(len(self.archives()),1)
+        db_path=self.root/'state/worktree-maintenance/queue.sqlite3'
+        with sqlite3.connect(db_path) as db:
+            self.assertEqual(db.execute('SELECT status FROM checkouts').fetchall(),[('protected',)])
+            db.execute('UPDATE checkouts SET next_check=0')
+        self.assertEqual(json.loads(self.hgs('worktrees','sweep','--json'))['status'],'waiting')
+        self.assertTrue(nested.is_dir())
+        # Reusing the same path does not inherit the first checkout's choice.
+        self.git('-C',str(self.repo),'worktree','remove',str(self.project))
+        self.hgs('worktrees','create','--path',str(self.repo),'--destination',str(self.project),'--branch','replacement','--json')
+        with sqlite3.connect(db_path) as db:
+            self.assertEqual(db.execute('SELECT status FROM checkouts').fetchall(),[('pending',)])
+
+    def test_manual_review_of_unowned_folder_has_an_exact_receipt_even_with_cleanup_disabled(self):
+        folder=self.root/'third party'
+        self.git('-C',str(self.repo),'worktree','add','--detach',str(folder),'HEAD')
+        (self.root/'cfg/projects.local').write_text('p='+str(folder)+'\n')
+        (self.root/'state/worktree-maintenance/policy.json').write_text(json.dumps({
+            'version':1,'revision':1,'enabled':False,'after_session':False,
+            'unused_integrated':False,'missing':False,'grace_hours':24}))
+        name=self.start('kimi')
+        result,=self.folder_choice(name,'review')
+        self.assertEqual(result['path'],str(folder));self.assertEqual(result['status'],'kept')
+        self.assertFalse(result['archive']['launch_owned'])
+        self.assertEqual(result['archive']['archive_id'],self.archives()[0]['archive_id'])
+        self.assertTrue(folder.is_dir())
+
     def test_last_terminate_removes_managed_integrated_tree_and_explicit_restore_keeps_identity(self):
         name=self.start('claude');identity=self.binding(name)['conversation_id']
         result=self.command('terminate',name);self.assertEqual(result['status'],'removed',result);self.assertFalse(self.project.exists())

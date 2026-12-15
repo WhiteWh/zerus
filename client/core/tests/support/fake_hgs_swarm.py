@@ -114,7 +114,11 @@ deadline = time.monotonic() + 20
 while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline:
     time.sleep(.02)
 """
+    # Adoption closes its private process group when the command exits.
+    # An independent reader test needs the inherited output writers to
+    # survive that boundary until the fixture explicitly releases them.
     subprocess.Popen([sys.executable, "-c", code, os.path.join(here, reply["hold_output"])],
+                     start_new_session=reply.get("independent_holder", False),
                      stdin=subprocess.DEVNULL,
                      env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": here, "TMPDIR": here})
 if reply.get("orphan"):

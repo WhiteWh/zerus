@@ -11,8 +11,10 @@ const calls = vi.hoisted(() => ({
   offer: vi.fn(), cancel: vi.fn(), end: vi.fn(), perform: vi.fn(), notify: vi.fn(), endAfter: vi.fn(), refresh: vi.fn((out: unknown) => out),
   children: { ending: [], staying: [] } as ChildOffer, asked: [] as string[],
 }));
+vi.mock("./SessionPicker", () => ({ SessionPicker: () => null }));
 vi.mock("../../bridge", () => ({ terminationCleanupOffer: calls.offer, terminationCleanupCancel: calls.cancel }));
 vi.mock("../../store/actions", () => ({
+  clearNotice: vi.fn(),
   GONE: "gone", change: vi.fn(), copyCommand: vi.fn(), copyFolder: vi.fn(), copyName: vi.fn(), copyReference: vi.fn(),
   end: calls.end, forget: vi.fn(), interrupting: () => false, notify: calls.notify, perform: calls.perform, stillListed: () => true,
   pendingNotifications: () => ({ total: 0, conversation: false }), toggleMute: vi.fn(), updating: () => false,
@@ -20,7 +22,7 @@ vi.mock("../../store/actions", () => ({
 }));
 vi.mock("../../store/batch", () => ({ bindBatchConfirm: vi.fn(), endAfter: calls.endAfter, running: () => false }));
 vi.mock("../../store/endChildren", () => ({ childOfferFor: (_row: ActionRow, a: string) => { calls.asked.push(a); return calls.children; } }));
-vi.mock("../../store/settings", () => ({ setSetting: vi.fn(), settings: {} }));
+vi.mock("../../store/settings", () => ({ flag: () => false, setSetting: vi.fn(), settings: {} }));
 vi.mock("../../store/sessionForks", () => ({ sessionForks: { available: () => false } }));
 vi.mock("../../store/restores", () => ({ cancelRestoreFollow: vi.fn(), forgetArchived: vi.fn(), refreshArchiveWhenDone: calls.refresh, restoreSession: vi.fn() }));
 vi.mock("../../i18n", () => ({ trNoop: (s: string) => s, trc: (_context: string, s: string) => s, tr: (s: string, ...args: unknown[]) => s.replace(/%(\d+)|%n/g, (token, n) => String(token === "%n" ? args[0] : args[Number(n) - 1])) }));

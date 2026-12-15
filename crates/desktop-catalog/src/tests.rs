@@ -101,6 +101,20 @@ pub(super) fn visible(db: &Connection) -> Vec<Value> {
 }
 
 #[test]
+fn snapshot_keeps_unknown_fields_and_sequence_encoded_items_compatible() {
+    let (mut db, source) = setup();
+    let mut snap = snapshot(2, 0, true, 1, vec![item(1), item(2)]);
+    let Body::Snapshot(payload) = &mut snap.body else {
+        unreachable!()
+    };
+    let items = payload.items.as_mut().unwrap();
+    items[0]["future"] = json!(true);
+    items[1] = json!([item(2).key, item(2).row]);
+    assert_eq!(put(&mut db, &source, &snap), Applied::Visible);
+    assert_eq!(visible(&db), vec![item(1).row, item(2).row]);
+}
+
+#[test]
 fn snapshot_swap_is_atomic_and_preserves_exact_private_rows() {
     let (mut db, source) = setup();
     assert_eq!(

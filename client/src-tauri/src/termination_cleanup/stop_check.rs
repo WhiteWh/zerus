@@ -14,6 +14,8 @@ pub(super) struct Unconfirmed {
 pub(super) struct Availability {
     pub(super) can_check: bool,
     pub(super) has_request: bool,
+    pub(super) releasing: bool,
+    pub(super) can_review: bool,
 }
 
 pub(super) fn check_entry<'a>(model: &Model, job: &'a Job) -> Result<&'a Entry, String> {
@@ -21,6 +23,9 @@ pub(super) fn check_entry<'a>(model: &Model, job: &'a Job) -> Result<&'a Entry, 
     let stop = job.unconfirmed_stop.as_ref().ok_or(STATE_CHANGED)?;
     if job.dismissed
         || job.busy
+        // A separate inspector cannot distinguish the holder's pinned root
+        // descriptor from real occupants. Wait for its physical release.
+        || job.has_programs()
         || model.unknown_folder(job)
         || entry.status != Some(Status::Kept)
         || !entry.host.is_empty()
@@ -73,11 +78,27 @@ pub(super) fn status(original: &Input) -> Recorded {
 }
 
 fn status_with(original: &Input, run: impl FnOnce(&Invocation) -> Exit) -> Recorded {
-    let Ok(bytes) = serde_json::to_vec(original) else {
-        return Recorded::StatusUnavailable;
-    };
+    match lookup(original, Duration::from_secs(8), run) {
+        Err(()) => Recorded::StatusUnavailable,
+        Ok(None) => Recorded::ReceiptMissing,
+        Ok(Some(report)) => match report.state {
+            State::Complete => Recorded::Complete,
+            State::Incomplete => Recorded::Incomplete,
+            State::Refused => Recorded::Refused,
+            State::Unknown | State::Started => Recorded::Unconfirmed,
+        },
+    }
+}
+
+/// Wire validation shared by diagnostic reads and the original worker. The
+/// latter supplies its own pinned runner and never consumes a UI read.
+pub(crate) fn lookup(
+    original: &Input,
+    timeout: Duration,
+    run: impl FnOnce(&Invocation) -> Exit,
+) -> Result<Option<Report>, ()> {
     if !original.valid() {
-        return Recorded::StatusUnavailable;
+        return Err(());
     }
     let invocation = Invocation {
         args: vec![
@@ -85,31 +106,29 @@ fn status_with(original: &Input, run: impl FnOnce(&Invocation) -> Exit) -> Recor
             "program-stop-status".into(),
             "--json".into(),
         ],
-        stdin: Some(bytes),
-        timeout: Duration::from_secs(8),
+        stdin: Some(serde_json::to_vec(original).map_err(|_| ())?),
+        timeout,
         request_id: None,
     };
     let Exit::Code {
         code: 0, stdout, ..
     } = run(&invocation)
     else {
-        return Recorded::StatusUnavailable;
+        return Err(());
     };
+    if stdout.len() > MAX_BYTES + 1024 {
+        return Err(());
+    }
     match serde_json::from_slice::<Reply>(&stdout) {
         Ok(Reply {
             found: false,
             report: None,
-        }) => Recorded::ReceiptMissing,
+        }) => Ok(None),
         Ok(Reply {
             found: true,
             report: Some(report),
-        }) if report.valid(original) => match report.state {
-            State::Complete => Recorded::Complete,
-            State::Incomplete => Recorded::Incomplete,
-            State::Refused => Recorded::Refused,
-            State::Unknown | State::Started => Recorded::Unconfirmed,
-        },
-        _ => Recorded::StatusUnavailable,
+        }) if report.valid(original) => Ok(Some(report)),
+        _ => Err(()),
     }
 }
 

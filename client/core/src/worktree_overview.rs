@@ -274,7 +274,7 @@ pub fn project(
         },
         size: review::size(detail),
         bytes: detail["disk_bytes"].as_u64(),
-        complete: detail["disk_complete"] == true || detail["verdict"] == "missing",
+        complete: detail["disk_complete"] == true || review::metadata_only(detail),
         activity: detail["last_activity"].as_f64().filter(|n| n.is_finite()),
         fresh: verified,
         sessions,

@@ -210,6 +210,8 @@ impl Screens {
                 ))
             } else if selected.provider == "opencode" {
                 Some("OpenCode accounts stay on this computer".into())
+            } else if selected.provider == "agy" {
+                Some("Google Antigravity accounts stay on this computer".into())
             } else if raw.is_none() || id.is_none() {
                 Some(account_actions::UPDATING.into())
             } else {

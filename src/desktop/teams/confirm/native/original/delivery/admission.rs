@@ -68,7 +68,7 @@ fn writer(
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
         WAITING.with(|s| *s.borrow_mut() = Some(tx));
-        let db = team_db(&state);
+        let mut db = team_db(&state);
         db.busy_handler(Some(busy)).unwrap();
         change.apply(&db).unwrap();
         committed.store(1, Ordering::Release);

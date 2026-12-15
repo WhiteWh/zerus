@@ -4,6 +4,7 @@
 //   --title "Zerus Accounts keyboard regression (synthetic)"
 // Add --accessibility to verify WebKit's native list/item/button tree too.
 import { render } from "solid-js/web";
+import { catalogScrollClearance } from "./catalogScroll";
 import { applySkin, skin } from "../skin/runtime";
 import { setAccountMachine, setAccountsPage, setRequestedProfile } from "../store/accounts";
 import { setSessionsWidth } from "../store/ui";
@@ -129,6 +130,7 @@ async function checkLoadingScroll() {
     setSessionsWidth(width);
     setAccountsPage(initial); await frame();
     rows()[0].click(); await frame();
+    check(catalogScrollClearance(list, rows()[0]) >= 12, `${width}: scrollbar clears the selected account`);
     const reading = find("Profile 12");
     list.scrollTop += offset(reading) + 13;
     const top = list.scrollTop;
@@ -154,6 +156,7 @@ async function checkLoadingScroll() {
     check(list.scrollTop === latest, `${width}: completion keeps the newest scroll position`);
     list.scrollTop = list.scrollHeight;
     const plan = find("Plan"), planTop = offset(plan);
+    check(catalogScrollClearance(list, plan) >= 12, `${width}: scrollbar clears subscriptions`);
     setAccountsPage({ ...initial, accounts: [single, ...identified] }); await frame();
     check(Math.abs(offset(plan) - planTop) < 1, `${width}: subscriptions stay in place as accounts arrive (${planTop} -> ${offset(plan)})`);
     setRequestedProfile(accounts[1].members[0].key); await frame();

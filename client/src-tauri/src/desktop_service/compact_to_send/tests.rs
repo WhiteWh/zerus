@@ -73,6 +73,7 @@ pub(crate) fn receipt(
                     request_id: plan.send_request_id.clone(),
                     status: zerus_client_core::desktop::deferred_send::SUBMITTED.into(),
                     input_sha256: plan.input_sha256.clone(),
+                    claude_native_input: None,
                 }
             }),
         },

@@ -35,7 +35,7 @@ export function ServiceRefresh() {
       </Show>
       <details>
         <summary>{tr("Technical details")}</summary>
-        <dl class="selectable">
+        <dl>
           <dt>{tr("Original service")}</dt><dd><code>{desktopService.state()?.epoch}</code></dd>
           <Show when={view()?.configuration ?? view()?.offer?.configuration}>{(configuration) => <>
             <dt>{tr("Configuration")}</dt><dd><code title={configuration()}>{configuration().slice(0, 12)}…</code></dd>
@@ -60,7 +60,7 @@ export function ServiceRefresh() {
       </Actions>
       <Show when={!view()?.settled && !view()?.offer}>
         <p class="set-group-hint">{tr("Keep the selected service mode and the original request. To inspect the registration with the same CLI and configuration:")}</p>
-        <p class="selectable"><code>hgs desktop registration status --json</code></p>
+        <p><code>hgs desktop registration status --json</code></p>
       </Show>
     </Group>
   </Show>;

@@ -97,10 +97,10 @@ class FakeGitHub:
         self.run = run(number)
         self.info, self.path = candidate(base, platform, number)
         self.commit = COMMIT
-    def runs(self):
+    def runs(self, commit):
         return [self.run]
     def tag_commit(self, tag):
-        assert tag == 'dev'
+        assert tag == 'dev-' + self.info['platform']
         return self.commit
     def candidate(self, selected, platform, root):
         for path in self.path.iterdir():
@@ -157,13 +157,51 @@ class DevUpdateTests(unittest.TestCase):
         apk = next(a for a in self.client.info['artifacts'] if a['kind'] == 'apk')
         self.assertEqual(apk['packageName'], 'app.zerus.mobile')
         self.assertEqual(apk['signingCertSha256'], 'b'*64)
+    def test_receiver_publishes_only_selected_platform_and_skips_stale_other_tag(self):
+        self.client.api = lambda path: self.client.run
+        self.client.runs = lambda commit: self.fail('Receiver must pin the requested run')
+        tags = {'dev-android': 'b'*40, 'dev-desktop': COMMIT}
+        self.client.tag_commit = tags.__getitem__
+        with patch.object(receiver, 'DevGitHub', return_value=self.client):
+            def send(platforms):
+                payload = {'runId': 101, 'platforms': platforms, 'token': TOKEN}
+                return receiver.receive(json.dumps(payload).encode(), self.root)
+            self.assertEqual([r['mode'] for r in send(['desktop', 'android'])], ['published', 'superseded'])
+            self.assertFalse((self.root / 'updates/v2/android').exists())
+            desktop = self.root / 'updates/v2/desktop/dev.json'
+            before = desktop.read_bytes()
+            self.client.info, self.client.path = candidate(self.base, 'android')
+            tags.clear()
+            tags['dev-android'] = COMMIT
+            self.assertEqual(send(['android'])[0]['mode'], 'published')
+            self.assertEqual(desktop.read_bytes(), before)
+            self.assertEqual(json.loads((self.root / 'updates/v2/android/dev.json').read_text()), self.client.info)
+
+    def test_receiver_requires_an_explicit_bounded_platform_list(self):
+        with patch.object(receiver, 'DevGitHub', side_effect=AssertionError('Must reject before API access')):
+            for platforms in (None, [], 'desktop', ['android', 'android'], ['ios'], ['../desktop']):
+                with self.subTest(platforms=platforms), self.assertRaises(ValueError):
+                    request = {'runId': 101, 'token': TOKEN}
+                    if platforms is not None:
+                        request['platforms'] = platforms
+                    receiver.receive(json.dumps(request).encode(), self.root)
+        self.assertFalse(self.root.exists())
+
+    def test_periodic_lookup_filters_by_platform_commit_before_pagination(self):
+        client = dev.DevGitHub()
+        with patch.object(client, 'api', return_value={'workflow_runs': [run()]}) as api:
+            self.assertEqual(client.runs(COMMIT), [run()])
+        self.assertIn('head_sha=' + COMMIT, api.call_args.args[0])
+        self.assertIn('per_page=20', api.call_args.args[0])
+
     def test_job_token_receiver_checks_main_run_and_uses_shared_publisher(self):
         self.client.api = lambda path: self.client.run if path.endswith('/101') else self.fail('Unexpected API path')
-        request = json.dumps({'runId': 101, 'token': 'fixture-ephemeral-read-token'}).encode()
-        def publish(client, root, platforms, execute, max_bytes):
+        request = json.dumps({'runId': 101, 'platforms': ['desktop'], 'token': 'fixture-ephemeral-read-token'}).encode()
+        def publish(client, root, platforms, execute, max_bytes, *, requested_run):
             import fcntl
             self.assertIs(client, self.client)
-            self.assertEqual((root, platforms, execute), (self.root, ['desktop', 'android'], True))
+            self.assertEqual((root, platforms, execute), (self.root, ['desktop'], True))
+            self.assertEqual(requested_run, self.client.run)
             with (root / '.mirror.lock').open('a') as lock:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -176,7 +214,7 @@ class DevUpdateTests(unittest.TestCase):
         self.assertEqual(result, [{'buildId': 101, 'mode': 'published'}])
         self.assertEqual([p.name for p in self.root.iterdir()], ['.mirror.lock'])
     def test_job_token_receiver_refuses_foreign_failed_and_wrong_run_evidence(self):
-        request = json.dumps({'runId': 101, 'token': 'fixture-ephemeral-read-token'}).encode()
+        request = json.dumps({'runId': 101, 'platforms': ['desktop'], 'token': 'fixture-ephemeral-read-token'}).encode()
         for key, value in [('head_repository', {'full_name': 'example/zerus'}),
                            ('head_branch', 'feature'), ('conclusion', 'failure'),
                            ('event', 'pull_request'), ('id', 102)]:
@@ -191,16 +229,17 @@ class DevUpdateTests(unittest.TestCase):
     def test_job_token_receiver_skips_superseded_tag_and_rejects_oversized_request(self):
         self.client.api = lambda path: self.client.run
         self.client.commit = 'c'*40
-        request = json.dumps({'runId': 101, 'token': 'fixture-ephemeral-read-token'}).encode()
+        request = json.dumps({'runId': 101, 'platforms': ['desktop'], 'token': 'fixture-ephemeral-read-token'}).encode()
         with patch.object(receiver, 'DevGitHub', return_value=self.client), \
-             patch.object(receiver, 'publisher', side_effect=AssertionError('Must not publish')):
-            self.assertEqual(receiver.receive(request, self.root), [{'buildId': 101, 'mode': 'superseded'}])
+             patch.object(self.client, 'candidate', side_effect=AssertionError('Must not publish')):
+            self.assertEqual(receiver.receive(request, self.root),
+                             [{'platform': 'desktop', 'buildId': 101, 'mode': 'superseded'}])
             with self.assertRaises(ValueError):
                 receiver.receive(b'x'*8193, self.root)
         self.assertEqual([p.name for p in self.root.iterdir()], ['.mirror.lock'])
     def test_job_receiver_failure_logs_exclude_token_and_provider_error(self):
         credential = 'fixture-ephemeral-read-token'
-        request = json.dumps({'runId': 101, 'token': credential}).encode()
+        request = json.dumps({'runId': 101, 'platforms': ['desktop'], 'token': credential}).encode()
         self.client.api = lambda path: (_ for _ in ()).throw(ValueError(credential + ' private transport detail'))
         output = io.StringIO()
         with patch.object(sys, 'argv', ['receiver', '--root', str(self.root)]), \
@@ -537,7 +576,7 @@ class EntryPointFailureTests(unittest.TestCase):
                 stack.enter_context(patch.object(publisher, name, side_effect=error))
             return self.run_main(publisher.main, ['publisher', '--root', str(self.root), '--platform', 'desktop'])
     def receive(self, client=None, **failures):
-        request = json.dumps({'runId': 101, 'token': TOKEN}).encode()
+        request = json.dumps({'runId': 101, 'platforms': ['desktop'], 'token': TOKEN}).encode()
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(receiver, 'DevGitHub', return_value=client or self.client))
             for name, error in failures.items():

@@ -143,12 +143,12 @@ export function UpdatesSection() {
       <SectionHead title={trNoop("Updates")} />
       <Group title={trText(updates().heading)}>
         <div class="updates-card" data-available={updates().available ? "1" : "0"}>
-          <Row label={trNoop("Installed")}><span class="selectable">{trText(updates().installed)}</span></Row>
-          <Row label={trNoop("Latest release")}><span class="selectable">{trText(updates().latest)}</span></Row>
+          <Row label={trNoop("Installed")}><span>{trText(updates().installed)}</span></Row>
+          <Row label={trNoop("Latest release")}><span>{trText(updates().latest)}</span></Row>
           <Show when={!updates().busy && updates().comparison}>{(comparison) =>
-            <p class="set-group-hint selectable updates-comparison">{trText(comparison())}</p>}
+            <p class="set-group-hint updates-comparison">{trText(comparison())}</p>}
           </Show>
-          <p class="set-group-hint selectable">{tr("Last successful check: %1", lastCheckedText(updates().last_checked))}</p>
+          <p class="set-group-hint">{tr("Last successful check: %1", lastCheckedText(updates().last_checked))}</p>
           <Show when={updates().cached}><p class="set-group-hint">{tr("Showing the last verified catalog.")}</p></Show>
           <Show when={updates().error}>{(error) => <Status kind="error">{trText(error())}</Status>}</Show>
           <Actions>
@@ -164,7 +164,7 @@ export function UpdatesSection() {
 
       <ForkUpdates />
 
-      <Group title={trNoop("Update checks")}>
+      <Group anchor="update-checks" title={trNoop("Update checks")}>
         <ToggleRow label={trNoop("Check for updates automatically")} checked={updates().automatic}
           disabled={changing()}
           hint={trNoop("Available updates appear in the tray and workspace, with a system notification.")}
@@ -186,16 +186,16 @@ export function UpdatesSection() {
         </Actions>
         <Show when={details()}>
           <div id="updates-installation-details" class="updates-details">
-            <Lines class="selectable" text={trText(updates().details.ownership)} />
+            <Lines text={trText(updates().details.ownership)} />
             <Show when={updates().details.command}>{(command) => <>
-              <Lines class="selectable mono updates-command" text={trText(command())} />
+              <Lines class="mono updates-command" text={trText(command())} />
               <Actions>
                 <button type="button" class="btn" aria-label={updates().details.copy_name ? trText(updates().details.copy_name!) : undefined}
                   onClick={() => { void updateCommands.copyCommand().catch(failed); }}>{tr("Copy command")}</button>
               </Actions>
             </>}</Show>
             <Show when={updates().details.instructions}>{(instructions) =>
-              <Lines class="selectable" text={trText(instructions())} />}
+              <Lines text={trText(instructions())} />}
             </Show>
             <Actions>
               <button type="button" class="btn" onClick={() => open("instructions")}>{tr("Installation instructions")}</button>

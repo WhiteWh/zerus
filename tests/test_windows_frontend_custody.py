@@ -9,6 +9,31 @@ import windows_frontend_auth as native_fixture
 
 
 class WindowsFrontendCustody(unittest.TestCase):
+    def test_only_the_busy_private_copy_is_retried(self):
+        cli, frontend = mock.Mock(), mock.Mock()
+        busy = PermissionError()
+        busy.winerror = 32
+        frontend.unlink.side_effect = [busy, None]
+        with mock.patch.object(native_fixture.time, 'sleep') as sleep:
+            native_fixture.remove_fixture_images(cli, frontend)
+        cli.unlink.assert_called_once_with(missing_ok=True)
+        self.assertEqual(frontend.unlink.call_args_list, [mock.call(missing_ok=True)] * 2)
+        sleep.assert_called_once_with(.1)
+
+    def test_persistent_sharing_violation_and_other_denials_fail_cleanup(self):
+        for code, elapsed in [(32, 10), (5, 0)]:
+            with self.subTest(code=code):
+                image, denied = mock.Mock(), PermissionError()
+                denied.winerror = code
+                image.unlink.side_effect = denied
+                with mock.patch.object(native_fixture.time, 'monotonic', side_effect=[0, elapsed]), \
+                        mock.patch.object(native_fixture.time, 'sleep') as sleep, \
+                        self.assertRaises(PermissionError) as caught:
+                    native_fixture.remove_fixture_images(image)
+                self.assertIs(caught.exception, denied)
+                image.unlink.assert_called_once_with(missing_ok=True)
+                sleep.assert_not_called()
+
     def child(self, *, exited=False, timeout=False):
         events = []
         process = SimpleNamespace(returncode=78 if exited else None)

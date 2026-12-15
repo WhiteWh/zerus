@@ -493,6 +493,7 @@ pub struct AssignmentChange {
     catalog_key: Option<String>,
     session_id: Option<String>,
     mode: Option<String>,
+    recovery: Option<crate::task_recovery::Decision>,
 }
 #[tauri::command]
 pub async fn task_assign(
@@ -507,6 +508,7 @@ pub async fn task_assign(
         catalog_key,
         session_id,
         mode,
+        recovery,
     } = input;
     let mode = mode.unwrap_or_else(|| "session".into());
     if !matches!(mode.as_str(), "session" | "subagent" | "new_session") {
@@ -524,7 +526,7 @@ pub async fn task_assign(
         let _permit = permit;
         let reply = tasks_write::run(&zerus_client_core::default_hgs(), &read)?;
         let detail = task_details::checked(&reply, &project, &task)?;
-        if !matches!(detail["stage"].as_str(), Some("todo" | "backlog")) || detail["writable"] == false {
+        if recovery.is_none() && (!matches!(detail["stage"].as_str(), Some("todo" | "backlog")) || detail["writable"] == false) {
             return Err("Assignment can be edited in To do or Backlog. Nothing was changed.".into());
         }
         let (assignment, machine) = if let Some(target) = target {
@@ -534,11 +536,24 @@ pub async fn task_assign(
                 return Err("The selected session is offline or belongs to another project. Nothing was changed.".into());
             }
             let mut assignment=assignment_target(&row, &target, session_id.as_deref().unwrap_or(""))?;
-            if mode!="session" {assignment.mode=mode.clone();}(assignment,row.machine)
+            if mode != "session" { assignment.mode = mode.clone(); }
+            // The project uses the display host. A task pins the swarm machine UUID.
+            let machine = pump.live_machine(&zerus_client_core::ComputerId::from(target.computer.as_str()))
+                .and_then(|m| m.machine_id).filter(|id| !id.is_empty())
+                .ok_or("Refresh the selected computer before assigning this task.")?;
+            (assignment, machine)
         } else {
             if catalog_key.is_some() || session_id.is_some() || mode!="session" { return Err("Invalid task assignment.".into()); }
             (tasks_write::TaskTarget::default(), String::new())
         };
+        if let Some(decision) = recovery {
+            let call = decision.call(&project, &task, &detail, &assignment, &machine)?;
+            let result = tasks_write::run(&zerus_client_core::default_hgs(), &call)?;
+            decision.receipt(&result, &project, &task)?;
+            return if decision.requeue() {
+                assignment_receipt(&project, &task, &assignment, &machine, &result)
+            } else { Ok(()) };
+        }
         let call = tasks_write::TaskCall::target(&project, &task, &assignment);
         let result = tasks_write::run(&zerus_client_core::default_hgs(), &call)?;
         assignment_receipt(&project, &task, &assignment, &machine, &result)?;

@@ -54,6 +54,11 @@ class TaskExchangeEndToEnd(unittest.IsolatedAsyncioTestCase):
         (self.root / name / "tmux").mkdir(mode=0o700)
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "TMUX_TMPDIR": str(self.root / name / "tmux"),
                "HGS_CONFIG_DIR": str(self.root / name / "config"), "HGS_STATE_DIR": str(self.root / name / "state")}
+        # This fixture supplies its own empty session listing. A task list
+        # can otherwise launch an unrelated, resident Linux session indexer
+        # which keeps writing after the connector and relay have stopped.
+        status = self.hgs(env, "listing-index", "disable", "--json")
+        self.assertFalse(status["enabled"])
         self.hgs(env, "swarm", "initialize", data=CATALOG)
         return env
 

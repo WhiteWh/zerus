@@ -27,7 +27,9 @@ def publisher():
 def receive(raw, root, max_bytes=20*1024**3):
     require(len(raw) <= 8192, 'Oversized publication request')
     request = json.loads(raw)
-    require(isinstance(request, dict) and set(request) == {'runId', 'token'}, 'Invalid publication request')
+    require(isinstance(request, dict) and set(request) == {'runId', 'token', 'platforms'}, 'Invalid publication request')
+    platforms = request['platforms']
+    require(platforms in (['desktop'], ['android'], ['desktop', 'android']), 'Invalid Dev platforms')
     run_id = request['runId']
     credential = request['token']
     require(type(run_id) is int and 0 < run_id < 2**53, 'Invalid CI run identity')
@@ -43,9 +45,7 @@ def receive(raw, root, max_bytes=20*1024**3):
     require(not lock.is_symlink(), 'Symlinked mirror lock')
     with lock.open('a') as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if client.tag_commit('dev') != run['head_sha']:
-            return [{'buildId': run_id, 'mode': 'superseded'}]
-        return publisher().synchronize(client, root, ['desktop', 'android'], True, max_bytes)
+        return publisher().synchronize(client, root, platforms, True, max_bytes, requested_run=run)
 
 
 def main():

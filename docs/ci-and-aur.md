@@ -11,12 +11,23 @@ the control console.
 
 Hosted checks run automatically on pushes to `main` and pull requests targeting
 `main`, including Dependabot proposals. External forks still require maintainer
-approval. Dev main checks shared Rust/protocol contracts, Linux CLI, Arch,
-macOS and Android. Windows and iOS run in the full nightly/stable matrix and on
-PRs affecting their code: desktop changes select Windows, iOS changes select
-iOS, and native/shared/build/workflow or unknown paths select both. An unknown
-PR inventory also selects both; a partial or unavailable diff never removes
-coverage. Android-only and documentation-only changes need no Windows/iOS jobs.
+approval. Main regression covers shared Rust and protocol contracts, Linux CLI,
+Arch, macOS and Android. The public push workflow builds and seals packages
+when Dev publication is enabled. With publication paused it runs Fast checks.
+Both modes wake the independent regression queue.
+
+PRs always run Fast checks. The selector in `scripts/ci/select-coverage.py`
+takes the union of affected components. It can select documentation alone,
+frontend tests and build, native mobile checks, packaging or the relay server.
+Shared protocols, build inputs, unknown paths and ambiguous or unavailable
+change inventories retain full coverage, including Windows and iOS. The
+resolver's job summary lists every selected job family. Nightly and Stable
+always require all platforms.
+
+A UI change that includes either Russian catalog or a recognized Tauri mock
+runs the frontend and client core suites plus native desktop checks on Linux,
+macOS and Windows. This selection also allows documentation. Real Tauri
+bindings, shared fixtures and unrecognized bridge use keep the full matrix.
 
 Manual CI defaults to all platforms, with independent `run_ios` and `run_macos`
 flags. `ci.yml` selects the cache trust boundary and `checks.yml` respects the
@@ -27,21 +38,22 @@ conservative change selection, including both sides of renames.
 | Job | Automatic CI | Checks |
 | --- | --- | --- |
 | Resolve commit | Always | Exact test commit and suite selection for every other job |
-| Quick checks | Always | Privacy, Gitleaks 8.30.1 on the tree and every fetched branch and tag, Python/Bash syntax, version consistency, actionlint, stable/nightly publication contracts, locked Rust 1.100.1 unit tests, the replica crate (format, clippy, tests, golden vectors), Rust license notices |
-| Desktop client core | Always | The unchanged `client-core.sh` format, strict Clippy and test sequence on Ubuntu, in parallel with Quick and bound to the same resolved commit; required by Suite results |
-| Rust relay | Always | Rust 1.100.1 format, clippy, and every storage contract (cross-worker ones included) on its own PostgreSQL database; every `services/mobile/tests` module, with the Rust relay fixtures on per-test PostgreSQL databases and no skips; the speech suites against the Python reference relay; the deployment image and its 256 MiB envelope |
-| Rust mobile connector | Always | Rust 1.100.1 format, clippy, vector, binary and journal handoff tests; the black-box suites against the Python and Rust connectors concurrently with differential traces compared against the reviewed allowlist, and a 300 s soak of the Rust build (`services/mobile/tests/BLACKBOX.md`) |
-| Rust mobile connector on macOS | Always | Cold Rust 1.100.1 build, unit, vector and binary tests, and the black-box modules that need no real `hgs`, journal handoffs with the Python connector included |
+| Fast checks | Always | Privacy, Gitleaks 8.30.1 on the tree and every fetched branch and tag, Python/Bash syntax, version consistency, actionlint, stable/nightly publication contracts |
+| Quick checks | Main regression and affected PRs | Locked Rust 1.100.1 unit tests, the replica crate (format, clippy, tests, golden vectors), Rust license notices |
+| Desktop client core | Main regression and affected PRs | The unchanged `client-core.sh` format, strict Clippy and test sequence on Ubuntu, in parallel with Quick and bound to the same resolved commit; required by Suite results |
+| Rust relay | Main regression and affected PRs | Rust 1.100.1 format, clippy, and every storage contract (cross-worker ones included) on its own PostgreSQL database; every `services/mobile/tests` module, with the Rust relay fixtures on per-test PostgreSQL databases and no skips; the speech suites against the Python reference relay; the deployment image and its 256 MiB envelope |
+| Rust mobile connector | Main regression and affected PRs | Rust 1.100.1 format, clippy, vector, binary and journal handoff tests; the black-box suites against the Python and Rust connectors concurrently with differential traces compared against the reviewed allowlist, and a 300 s soak of the Rust build (`services/mobile/tests/BLACKBOX.md`) |
+| Rust mobile connector on macOS | Main regression and affected PRs | Cold Rust 1.100.1 build, unit, vector and binary tests, and the black-box modules that need no real `hgs`, journal handoffs with the Python connector included |
 | iOS core tests and simulator build | Affected PR; full nightly/stable | The project task replica built with Rust 1.100.1 for the iPhone, the simulator and macOS (`mobile/ios/scripts/build-replica.sh`, without the release profile's LTO in this check), then `swift test` for the ZerusKit core and an unsigned Release build of the app for the iOS simulator, with the newest installed Xcode 26 or later and no signing identity |
-| Android unit tests and lint | Always | `testDebugUnitTest` and `lintRelease` of the Firebase variant that Dev ships, with a synthetic `google-services.json` and no credentials |
-| Linux CLI | Always | Stable Rust unit tests, terminal smoke tests, Python integration modules, release build |
+| Android unit tests and lint | Main regression and affected PRs | `testDebugUnitTest` and `lintRelease` of the Firebase variant that Dev ships, with a synthetic `google-services.json` and no credentials |
+| Linux CLI | Main regression and affected PRs | Stable Rust unit tests, terminal smoke tests, Python integration modules, release build |
 | Native desktop client | Linux with the CLI; macOS/Windows with their desktop jobs | Linux `client/media` audio/video tests, including synthetic GStreamer recordings, and `client/src-tauri` tests under headless Xvfb plus clippy with video; native macOS `client/core` tests, `client/media` video checks and `client/src-tauri` clippy (its test suite runs on the local Mac gate until `zerus-5wmh.78` is fixed); native Windows `client/core` tests, `client/media` video checks and `client/src-tauri` clippy (its test suite stays pending `zerus-5wmh.52`), all on standard runners with Rust 1.100.1 |
-| Arch package | Always | Production package with the recipe's `check()`, namcap, staged and installed bundle checks; the only producer of the `arch-x86_64-<commit>` candidate artifact |
-| macOS CLI | Always | Native CLI integration and the maintained Next core/Tauri checks |
-| macOS CLI Clippy | Always | Rust 1.100.1 Clippy of the root `hgs` for macOS with all targets (`--all-targets -D warnings`), check only on a standard runner; it restores the CLI cache and never saves (zerus-3ldf4, zerus-8evem) |
+| Arch package | Main regression and affected PRs | Production package with the recipe's `check()`, namcap, staged and installed bundle checks; the only producer of the `arch-x86_64-<commit>` candidate artifact |
+| macOS CLI | Main regression and affected PRs | Native CLI integration and the maintained Next core/Tauri checks |
+| macOS CLI Clippy | Main regression and affected PRs | Rust 1.100.1 Clippy of the root `hgs` for macOS with all targets (`--all-targets -D warnings`), check only on a standard runner; it restores the CLI cache and never saves (zerus-3ldf4, zerus-8evem) |
 | Windows client and desktop | Affected PR; full nightly/stable | Rust tests, Rust 1.100.1 clippy for the Windows target, Windows client and session host integration tests, Tauri build with video and frontend notices, and the portable zip checked from an isolated extraction |
 | Windows real agents | Affected PR; full nightly/stable | One latest `win32-x64` Claude Code and Codex release in isolated session hosts of the release build, each against a local fake API; skipped or empty suites fail |
-| CI gate | Always | Requires every selected suite to succeed; fails on unexpected skips, cancellation and errors |
+| CI gate | Main regression and affected PRs | Requires every selected suite to succeed; fails on unexpected skips, cancellation and errors |
 
 Manual checks may pin a source older than the client-core job split. If that
 source's disk helper does not support the job, client-core omits only its disk
@@ -60,20 +72,22 @@ default features do not include media.
 
 Native macOS checks are split into two parallel standard-runner jobs with
 90-minute timeouts: `client-native-macos-core` runs core tests and the
-media/video check, while `client-native-macos-tauri` runs clippy with a
-25-minute step timeout. Hosted src-tauri tests are disabled until
-`zerus-5wmh.78` is fixed; the local Mac gate continues to run them. Every cargo
-command has its own named workflow step and calls
-`scripts/ci/client-native.sh macos` with its stage. Only the Tauri job saves the
+media/video check. In `client-native-macos-tauri`, the Tauri tests step has
+40 minutes to build the candidate CLI, compile the Tauri test targets and run
+the unit and integration suites. Clippy runs in a separate 25-minute step
+even if the tests fail. Each step calls `scripts/ci/client-native.sh macos`
+with its stage. Only the Tauri job saves the
 shared registry cache, so the two jobs cannot race to save one key. Linux keeps
 45 minutes and Windows 60.
 
-Quick, the client-core job and the full suites start together once the commit is
-resolved. Client-core restores the compiler/month Rust cache read-only and adds
-no cache writer or cache family. Suite results requires client-core success for
-every platform selection, so its failure, cancellation or skip reaches the
-calling CI, regression, Nightly and stable-candidate gates. A Quick failure does
-not hold back the other suites. New PR/manual runs cancel
+Fast checks and selected build and test jobs start together after source
+resolution. Fast checks retain the full history scan and the negative control.
+The Rust job uses the pinned compiler with debug information disabled. Linux
+CLI separately covers the stable toolchain and debug profile with the built
+CLI and private terminal fixtures. These profiles exercise different binaries.
+Client-core reads the existing compiler/month Rust cache. The gate requires
+each selected job to succeed, each omitted job to be skipped and each flag to
+be an explicit boolean. New PR/manual runs cancel
 obsolete runs for the same branch/PR and workflow. Every `pull_request` workflow has
 such a per-PR group: a new head cancels that PR's older run, and the other workflows'
 manual runs keep their earlier concurrency. Closing or merging a PR cancels its
@@ -84,26 +98,26 @@ PR's runs stay until they finish, since its token is read-only.
 `tests/test_ci_security.py` keeps every `pull_request` workflow on a per-PR
 cancelling group. Trusted public Dev main pushes
 use separate bounded qualification and signing/sealing queues; each keeps its active
-phase and coalesces pending revisions to the newest one. PR/manual checks and main
-before Dev rollout keep their existing whole-run concurrency. PR jobs have read-only
+phase and coalesces pending revisions to the newest one. PR and manual checks and the fast push path
+retain their whole-run cancellation policy. PR jobs have read-only
 permissions and no publication credentials; fork PRs use `pull_request`, never
 `pull_request_target`. Publishing is confined to trusted upstream `main` and the
 branch-restricted `release` environment. Authenticated model-turn tests remain
 explicit opt-ins.
 
-The Android job runs in every CI run, including PR checks before merge, and needs
-no credential. It builds with `-PzerusFirebase=true`, like the signed Dev APK,
+The Android job runs on affected PRs, in main regression and for release
+candidates without credentials. It builds with `-PzerusFirebase=true`, like the signed Dev APK,
 from a `google-services.json` written in the job with placeholder values (project
 number zero, package `app.zerus.mobile`). The google-services and Crashlytics
 plugins only turn that file into resources; tests and lint never contact
 Firebase, and the mapping upload follows R8, which these tasks do not run.
 
-The macOS CLI unit/debug job finishes before two independent consumers start.
+The macOS CLI debug producer finishes before two independent consumers start.
 Its 90-minute budget includes the same-source native Effort test image. In
 [run 49082203978](https://github.com/ufna/zerus/actions/runs/49082203978/job/150981009158),
 unit tests and debug builds consumed 52 minutes and the one-hour timeout
 interrupted the image build before the debug handoff.
-One continues the original smoke, Python integration and release build; the other
+One consumer continues the original smoke, Python integration and release build. The other
 runs the unchanged latest-agent contracts from that exact debug CLI. A three-file
 handoff contains only `hgs`, `fake_agent` and a manifest bound to the selected
 source, run, producer attempt, actual OS/architecture, producing Rust toolchain
@@ -124,8 +138,8 @@ The native consumer has no cache access. Linux retains the default complete CLI 
 Separate runner setup, dependency restoration and artifact transfer add overhead;
 this split does not establish an observed speedup without hosted evidence.
 
-On upstream `main` pushes with the [Dev channel](public-distribution.md#verified-main-dev-channel)
-enabled, `ci-dev-qualification.yml` builds the Arch package and parallel unsigned
+On upstream `main` pushes with [Desktop Dev](public-distribution.md#verified-main-dev-channel)
+enabled (`DEV_DESKTOP_UPDATES_ENABLED=true`), `ci-dev-qualification.yml` builds the Arch package and parallel unsigned
 Mac bundle. Dev uses explicit build-only modes: no Rust package `check()` or full
 Qt regression run is on this publication path. Package layout, linked libraries,
 source/version identity, installation checks and bundle self-tests still apply.
@@ -144,7 +158,7 @@ them and signing/publication have no cache access.
 
 The existing **Publish Dev** workflow is the third, independently serialized lane.
 It starts after the build/sign/seal CI run succeeds and validates that run's
-immutable candidate. The separate **CI regression** workflow wakes on trusted
+immutable candidate. The **CI regression** workflow always wakes on trusted
 CI completions, including cancelled runs, and at minutes 13 and 43 each hour.
 One running regression keeps its slot while newer wake-ups can replace the one
 pending request. The selector pins the latest upstream main commit when the
@@ -155,15 +169,17 @@ attempt's jobs before reusing it. Cancelled or incomplete suites are eligible on
 the next wake-up. A tick with no work due uses only the read-only selector.
 Regression failures remain visible and become follow-up work. Dev publication
 remains independent. Regression uses read-only caches and has no signing or
-publication credentials. PR/manual, Stable and Nightly retain their existing test
-matrices. Internal same-repository PRs need no extra manual trust step for Dev
+publication credentials. The two Dev switches control delivery
+and the choice of push checks. When Desktop is paused, main runs fast checks.
+With `DEV_ANDROID_UPDATES_ENABLED=true`, those checks admit Android signing
+on their own. When both switches are off, signing and publication are skipped. Internal same-repository PRs need no extra manual trust step for Dev
 integration. Active signing and publication are never cancelled by a
-new main push. All queues retain GitHub's default single pending entry, so newer
+new main push. The Dev queues retain one pending entry each, so newer
 pending work can replace older pending work; every revision is not promised a
 published build. Existing monotonic candidate/catalog checks reject stale delivery.
 
-The short signed `dev-android.yml` build starts after the CI gate alongside Mac
-signing/installation. It builds `assembleRelease`, seals the APK/source and removes
+When enabled, the signed `dev-android.yml` build starts after the CI gate
+alongside any selected Mac signing and installation. It builds `assembleRelease`, seals the APK/source and removes
 private inputs on every outcome, then uploads `zerus-dev-android-a<attempt>`.
 No runner polls the gate and no Actions token reaches this signing job. Its
 credential-free Android unit/lint checks run in the independent regression lane;
@@ -207,11 +223,12 @@ identity, repository, commit, run identity, archive safety and digests, and neve
 execute downloaded AUR recipes. Ordinary PR CI artifacts cannot become releases.
 The `release` environment permits the `main` **branch** only, with no tag allowance.
 
-The current actionlint 1.7.12 release predates `cache-mode`. Source checks validate
-its fixed enum and placement; actionlint suppresses only its unknown-key warning
-for that field. Trust-boundary tests exercise the actual routing conditions and
+The pinned actionlint 1.7.12 release predates `cache-mode` and the
+`queue` field of `concurrency`. Source checks and workflow contracts validate
+their placement and fixed values. Only the two unknown-key diagnostics are
+suppressed. Trust-boundary tests exercise the actual routing conditions and
 failure gate. GitHub validates the cache policy and reusable-workflow limits. Remove
-the narrow exception when a released actionlint supports the key.
+each exception when a released actionlint supports its key.
 
 These boundaries limit credential theft, repository writes and compute abuse.
 Maintainer approval still matters: a PR can change its workflow, and granting a
@@ -220,7 +237,32 @@ See [fork workflow approvals](https://docs.github.com/en/actions/how-tos/manage-
 [Actions security](https://docs.github.com/en/actions/reference/security/secure-use)
 and [cache access limits](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching).
 
+### CI health
+
+The independent read-only **CI health** workflow runs twice daily and on
+manual dispatch from main. Run `python3 scripts/ci/health.py` with an
+authenticated GitHub CLI to get the same Markdown report locally. It examines
+the ten most recent completed runs per workflow and looks back at up to 16
+successful runs per matrix to find a real Suite results job. The regression
+pin identifies the tested source even when the wake-up used an older commit.
+A missing historical pin is shown as unrecorded. The report never admits a
+release or marks an omitted test as passed.
+
+The report counts failed jobs even when another check later caused cancellation.
+It samples up to 24 log prefixes of 4 MiB each, retains test identifiers and
+cache counters in memory, and publishes no raw logs. Hits include fallback
+keys. Unavailable logs and ambiguous cache evidence are excluded from the
+cache sample. A hit rate for that sample does not describe the entire history.
+
 ### Build caches
+
+The independent Quick cache warmer keeps one running and one pending main
+push. It probes the exact compiler, month and lockfile key with
+`lookup-only` before provisioning tmux or downloading a build target. A miss
+restores the previous compatible target, runs the pinned root tests and saves
+only after successful completion. It remains available while Dev is paused.
+The tmux dependency installer uses just the signed Ubuntu package repositories
+on hosted Ubuntu runners.
 
 `ci.yml` passes `save_caches: true` only to the trusted main checks, the one
 caller with a write-capable cache token. `checks.yml` uses explicit
@@ -365,13 +407,16 @@ cache entries of each key family (the key without its last segment, which is a
 run ID or a content hash) and deletes pull-request entries older than a day. It
 logs each deleted key and size and the totals. The job has only `actions: write`
 and `cache-mode: none`, checks out nothing and runs one inline `gh api` script.
-An entry deleted concurrently is not an error, and a failed trim never fails the
-run or holds back Dev. Its first `main` run confirms whether `cache-mode: none`
-permits REST cache deletion; refused deletions appear in its log.
+Concurrent deletions are harmless. A failed trim never fails the run.
+Cancelled runs skip trimming so a superseded push can release its concurrency
+slot without waiting for another runner. The next trusted run applies the
+same retention policy and logs any refused deletions.
 
-The Arch base image is digest-pinned, but `pacman -Syu` intentionally uses current
-Arch packages. This tests rolling-distribution compatibility; it does not promise
-bit-for-bit reproducibility months later. Rust dependencies are locked, fetched
+The Arch base image is digest-pinned. `pacman -Syu` uses current Arch packages
+to test rolling-distribution compatibility. After checkout, packaging jobs
+retry a failed mirror download at most twice when pacman confirms it aborted
+before upgrading any package. Signature failures and other transaction errors
+stop the job immediately. Rust dependencies are locked, fetched
 in `prepare()` and built/tested with `--frozen` inside source packages. The CI
 image, tmux and Windows Qt pins need periodic
 maintainer review.
@@ -448,6 +493,24 @@ reached the old 75-minute limit after passing the Tauri tests.
 The retired Qt desktop jobs and their shard/sampler tools are no longer part of
 CI. Historical Qt artifacts stay immutable; use the maintained `client-native-*`
 jobs and the platform package jobs for new desktop source qualification.
+
+The Linux CLI job also runs the latest Antigravity, Qwen Code and Hermes
+Agent in isolated homes without user credentials. `scripts/ci/agy-native.py`
+verifies Google's release SHA-512 before extracting the binary. It checks the
+disabled preview and compares the read-only first-run Activity card with
+the actual theme or sign-in picker at two window sizes. It records the
+observed step without answering either picker. `scripts/ci/qwen-hermes.py`
+resolves the official releases and exercises native terminals with private
+tmux sockets. Before installing packages, the hosted Linux job resolves the
+latest non-prerelease Hermes tag and its exact commit through the shared
+GitHub metadata reader. Only that step receives the read-only workflow token.
+The keyless step requires its validated tag and commit. Empty or malformed
+output fails the job. A 429 from codeload before the archive starts permits
+one more read of the same commit only after an explicit reset within the
+original timeout. Local runs resolve the same pair inline without a workflow
+credential. Both scripts accept
+`--hgs` and `--output` to select the built CLI and release receipt. Missing
+releases and integrity failures fail the job.
 
 `tests/test_claude_input_native.py` checks exact message acceptance by the real
 Claude TUI with a private home/socket and a localhost fake API; it never reads a
@@ -1482,7 +1545,9 @@ Kimi class. Both run in the **Agent Teams real agents** workflow (`teams-native.
 on pull requests and main pushes that change a component the contract can catch
 drifting (`src/**`, `crates/**`, `client/core/**`, the Cargo files) or a script, test
 or fixture it runs, and on demand, on the public repository only. The workflow is not
-part of the Dev gate or of Nightly: a red run is visible and holds nothing back.
+part of either publication gate. One active main run finishes while subsequent
+pushes replace the pending run. Manual runs keep separate slots, and new PR
+heads only cancel earlier attempts of that PR.
 
 - **Selection.** Each agent gets the same one latest official release as ordinary
   CI, with the same checked fetch. There is no Effort seed and no
@@ -2021,28 +2086,45 @@ validates and uploads the immutable candidate. Optional casks may be skipped onl
 when disabled for this run. Source/package jobs and sealing receive no credentials
 or cache access.
 
-Each required test suite runs once per candidate. Stable unsigned Mac packaging
+Each required test suite runs once per candidate. Stable and its manual rehearsal
+run the ordinary CLI Rust tests on separate Linux and macOS runners.
+A third Linux runner runs the Codex, Claude Code and OpenCode contracts.
+Its existing native script builds the CLI and the Effort test image and
+verifies the source before running the native suites. All three runners use
+the resolved source, read-only caches and disabled fail-fast. The CLI jobs
+retain the isolated real-binary tests and the macOS handoff. Suite results
+requires all three runners and all selected CLI jobs. Other callers keep the
+inline suites.
+
+Stable unsigned Mac packaging
 keeps bundle/self-tests but delegates core/Tauri/frontend regressions to its
-same-SHA verification gate. The verification Arch package uses `--nocheck` only
+same-SHA verification gate. Signing requires successful verification, the
+source recipe and the unsigned bundle. The verification Arch package uses `--nocheck` only
 when this release's source-recipe job supplies `check()` and the seal consumes
 that job's exact digest receipt. Ordinary PR/manual/Nightly Arch checks still run
 `check()`. Windows unit/lint/connector filesystem contracts run in parallel with
 the release CLI, desktop and portable build; both jobs are required by the suite
-gate. Host, client, package and installer-survival checks still test the release
-binaries in the packaging job.
+gate. The Windows unit job allows 120 minutes for a cold build, the disk-heavy
+root suite and the remaining connector checks. Individual operation deadlines
+stay in force. Host, client, package and installer-survival checks still test
+the release binaries in the packaging job.
 
 Do not start a second full matrix, including candidate verification, while
 another full matrix already tests that exact SHA. Before a manual candidate or
 full CI dispatch, check the resolved source (the `Resolve commit` job), wait for
 an existing full run, or select only a missing platform where appropriate.
-An existing PR run is not a substitute for the release's own required gate. Main CI regression also
-observes exact-SHA upstream-main Stable/Nightly candidate verification before
-starting: an active (or already successful) verify in an active candidate run
-suppresses only the duplicate regression scheduling. This observation is read-only
-and is never a test-pass receipt. A failed candidate or unavailable/bounded API
-observation runs regression normally. A race in which a candidate starts after
-that observation still needs the same scheduling rule; never cancel an unrelated
-candidate or substitute another SHA to reduce runner use.
+Each release still needs its own full verification and artifacts. Main
+regression checks exact-source upstream Stable and Nightly attempts before
+starting. An active candidate reserves its source. A completed attempt with
+all required test sections can establish coverage, including a failed result.
+Missing API evidence stops admission until the next wake-up.
+
+For the race after selection, regression, Nightly and Stable use a shared
+`verify-source-<SHA>` concurrency group on their verification calls.
+Regression uses the selected source, which can differ from the event SHA.
+The bounded `queue: max` preserves pending candidates and prevents a later
+caller from displacing an earlier release gate. Signing, packaging and
+publication stay with the original workflow and attempt.
 
 A maintainer may measure the credential-free graph on a reviewed branch without
 calling `release.yml` or changing a release in progress:
@@ -2118,10 +2200,10 @@ the application or AUR repositories.
 
 Once the repository variable `MACOS_CASKS_ENABLED` is `true`, the candidate run
 also builds the unsigned Apple Silicon Zerus Next bundle, without Qt (`--gui tauri`),
-in parallel with full verification. Only after verification and that same run's
-bundle both succeed does it sign and notarize in the main-only `macos-signing` environment and installs the result
-through a local tap alongside final assembly (`macos-cask-install.yml`); sealing
-waits for both. The candidate then uses
+in parallel with full verification. After verification, the source recipe and
+the unsigned bundle all succeed, the main-only `macos-signing` environment
+signs and notarizes the bundle. Installation through a local tap
+(`macos-cask-install.yml`) runs alongside final assembly. Sealing waits for both. The candidate then uses
 release-info schema 2 and contains the `zerus-VERSION-macos-arm64.zip` asset and
 `homebrew/zerus.rb`. Until then, and with `-f macos_cask=false`, the candidate has
 no macOS asset. Details, secrets and retry rules are in
@@ -2486,7 +2568,7 @@ Both anonymous [desktop Dev](https://zerus.dev/updates/v2/desktop/dev.json) and
 size/digest and exact Git source archive were verified. Android **0.1.30-dev.201 /
 code 10201** preserves `app.zerus.mobile` and the original signing certificate.
 
-`DEV_UPDATES_ENABLED=true` now enables successful-main publication. The existing
+At rollout, `DEV_UPDATES_ENABLED=true` enabled successful-main publication. The existing
 protected Android inputs and restricted SSH transport are provisioned; each
 publisher lends only its repository-scoped Actions/Contents-read job token to the
 existing unprivileged mirror. There is no stored personal token or second public

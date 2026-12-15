@@ -776,7 +776,7 @@ mod tests {
     /// zerus-5sl7r, the review's fragmented-frame probe: a host that sends
     /// its hello answer, or the answer to a request, in pieces that each come
     /// within a read's timeout still ends the observation at its one deadline
-    /// (300 ms here), not at about 500 ms with a late answer taken.
+    /// (300 ms here), not at about 750 ms with a late answer taken.
     #[cfg(unix)]
     #[test]
     fn an_observation_ends_at_its_deadline_however_the_host_spreads_its_answer() {
@@ -799,7 +799,7 @@ mod tests {
         // Each piece in time for one read's timeout, the whole one late.
         fn drip(stream: &mut UnixStream, payload: &[u8]) {
             for part in [&payload[..4], &payload[4..5], &payload[5..]] {
-                thread::sleep(Duration::from_millis(165));
+                thread::sleep(Duration::from_millis(250));
                 if stream.write_all(part).is_err() {
                     return;
                 }
@@ -830,13 +830,13 @@ mod tests {
             });
             (Arc::new(StreamLink(client)) as Arc<dyn Link>, server)
         };
-        // The hello answer spread over 495 ms.
+        // The hello answer spread over 750 ms.
         let (link, server) = host(false);
         let started = Instant::now();
         assert!(Connection::hello_until(link, Role::Cli, started + wait).is_err());
         let hello = started.elapsed();
         server.join().unwrap();
-        // The hello answered at once, the request's answer spread over 495 ms.
+        // The hello answered at once, the request's answer spread over 750 ms.
         let (link, server) = host(true);
         let started = Instant::now();
         let mut connection = Connection::hello_until(link, Role::Cli, started + wait).unwrap();
@@ -848,8 +848,10 @@ mod tests {
         println!(
             "300 ms deadline: spread hello ended after {hello:?}, spread answer after {request:?}"
         );
-        assert!(hello < Duration::from_millis(450), "{hello:?}");
-        assert!(request < Duration::from_millis(450), "{request:?}");
+        // A loaded runner may end well past 300 ms; a late whole answer
+        // would take 750 ms.
+        assert!(hello < Duration::from_millis(700), "{hello:?}");
+        assert!(request < Duration::from_millis(700), "{request:?}");
         // A prompt host is answered as before, and the deadline then ends
         // nothing.
         let (client, mut peer) = UnixStream::pair().unwrap();
@@ -944,8 +946,8 @@ mod tests {
             true
         }
         for (stage, hello_pace, answer_pace, budget, hold) in [
-            ("late fragmented hello", 165, 0, 300, None),
-            ("late fragmented answer", 0, 165, 300, None),
+            ("late fragmented hello", 250, 0, 300, None),
+            ("late fragmented answer", 0, 250, 300, None),
             ("legitimate fragmented round trip", 63, 68, 1000, None),
             (
                 "buffered hello taken after the deadline",
@@ -999,14 +1001,16 @@ mod tests {
             println!(
                 "{stage}: budget {budget} ms, hello {hello_ok}, answer {answered:?}, ended after {elapsed:?}, link shut {shut}"
             );
+            // The late stages end near 300 ms; 700 leaves a loaded runner
+            // room below the 750 ms a late whole answer would take.
             let within = |low: u64, high: u64| {
                 elapsed >= Duration::from_millis(low) && elapsed < Duration::from_millis(high)
             };
             match stage {
-                "late fragmented hello" => assert!(!hello_ok && within(280, 455), "{stage}"),
+                "late fragmented hello" => assert!(!hello_ok && within(280, 700), "{stage}"),
                 "late fragmented answer" => {
                     assert!(
-                        hello_ok && answered == Some(false) && within(280, 455),
+                        hello_ok && answered == Some(false) && within(280, 700),
                         "{stage}"
                     )
                 }

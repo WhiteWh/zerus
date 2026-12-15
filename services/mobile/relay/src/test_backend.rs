@@ -81,7 +81,7 @@ impl Backend {
     /// A PostgreSQL database that first holds `sql`, as an older relay left
     /// it; the next `store()` upgrades it in place. None without a server,
     /// which `ZERUS_REQUIRE_RELAY_E2E=1` refuses.
-    pub async fn restored(cfg: Config, sql: &str) -> Option<Self> {
+    pub async fn restored(cfg: Config, sql: &'static str) -> Option<Self> {
         use sqlx::Connection;
         if std::env::var_os(DATABASE_URL).is_none() {
             assert_ne!(
@@ -187,7 +187,10 @@ impl Drop for Postgres {
 async fn admin(server: &str, statement: &str) -> std::result::Result<(), sqlx::Error> {
     use sqlx::Connection;
     let mut connection = sqlx::PgConnection::connect(server).await?;
-    sqlx::query(statement).execute(&mut connection).await?;
+    // CREATE and DROP use a fresh, fixture-generated database name.
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(&mut connection)
+        .await?;
     connection.close().await
 }
 

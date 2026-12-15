@@ -27,7 +27,7 @@ fn executor(machine: &str, who: &str) -> zerus_replica::SessionKey {
 }
 /// An attempt reserved and settled as its native delivery records it: the
 /// attempt with its frozen request, then its own submitted receipt.
-fn deliver(
+pub(super) fn deliver(
     doc: &mut zerus_replica::TaskDoc,
     id: &str,
     origin: Origin,
@@ -143,11 +143,16 @@ fn current_acceptance() -> Current {
     let branch = h.store.team(TEAM).unwrap().unwrap().integration_branch;
     git(&o.root, &o.empty, &["branch", &branch, &base]);
     let lead = h.bind("lead");
-    h.bind("m1");
+    let crate::teams::ops::Actor::Session { session, .. } = h.bind("m1") else {
+        unreachable!()
+    };
     let (node, task) = real_task(&h);
     let state = h.temp.path().to_owned();
     let home = h.store.team(TEAM).unwrap().unwrap().home;
-    let member = executor(&home, "member");
+    let member = zerus_replica::SessionKey {
+        session_id: session.session_id,
+        ..executor(&home, "member")
+    };
     // The team's hand-out and its report.
     let handout = h.intent(node, "m1");
     edit(&state, &task, |doc| {
@@ -171,7 +176,7 @@ fn current_acceptance() -> Current {
                 node,
                 generation,
                 member: "m1".into(),
-                text: "Report".into(),
+                text: "Ready".into(),
                 commit: commit.into(),
                 notes: Vec::new(),
             },
@@ -602,4 +607,20 @@ fn ordinary_accept_and_owner_approved_merge_still_merge() {
         );
         assert_ne!(tip(&o, &plan), plan.base, "{owner}: no merge");
     }
+}
+
+#[test]
+fn observing_changed_scope_cannot_reauthorize_a_previously_accepted_merge() {
+    let (h, o, plan, task) = merge_fixture_task();
+    edit(h.temp.path(), &task, |doc| {
+        doc.set_title("Replace the agreed work", &TaskActor::Person, 99)
+            .unwrap();
+    });
+    observe_task(h.temp.path(), &task).unwrap();
+    let result = native(&h).work_merge(&plan);
+    assert!(
+        matches!(result, ports::MergeResult::Unavailable { .. }),
+        "{result:?}"
+    );
+    assert_eq!(tip(&o, &plan), plan.base);
 }

@@ -60,12 +60,19 @@ jobs:
   verify:
     needs: version
     cache-mode: read
+    # Close the race between source observation and a new candidate. Keep
+    # every admitted release gate, even when three callers arrive together.
+    concurrency:
+      group: verify-source-${{ github.sha }}
+      cancel-in-progress: false
+      queue: max
     uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ github.sha }}
       run_linux: true
       run_arch: true
       arch_check_in_source: true
+      parallel_cli_tests: true
       run_macos: true
       # Stable releases carry the tested portable zip, as nightlies do.
       run_windows: true
@@ -84,9 +91,10 @@ jobs:
     # Homebrew casks start once the macos-signing environment is provisioned; see
     # docs/macos-distribution.md. macos_cask=false skips the cask for one release.
     if: >-
-      !cancelled() && needs.verify.result == 'success' && needs.macos-unsigned.result == 'success' &&
+      !cancelled() && needs.verify.result == 'success' && needs.source.result == 'success' &&
+      needs.macos-unsigned.result == 'success' &&
       inputs.macos_cask && vars.MACOS_CASKS_ENABLED == 'true'
-    needs: [verify, macos-unsigned]
+    needs: [verify, source, macos-unsigned]
     uses: ./.github/workflows/macos-cask.yml
     with:
       channel: stable

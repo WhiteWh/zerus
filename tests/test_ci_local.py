@@ -20,6 +20,57 @@ with patch.object(sys, "path", [str(ROOT / "scripts/ci"), *sys.path]):
 
 
 class WorkflowBodies(unittest.TestCase):
+    def test_explicit_docker_subnet_only_applies_to_new_labelled_networks(self):
+        subnet = CI.docker_subnet("192.168.77.0/28")
+        for invalid in ("192.168.1.1/28", "fd00::/64", "10.0.0.0/8", "192.168.0.0/31",
+                        "127.0.0.0/24", "169.254.0.0/24", "192.0.2.0/24", "host"):
+            with self.subTest(invalid=invalid), self.assertRaises((ValueError, CI.argparse.ArgumentTypeError)):
+                CI.docker_subnet(invalid)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            info = root / ".git/objects/info"
+            info.mkdir(parents=True)
+            (info / "alternates").write_text(str(root / "objects"))
+            runner = SimpleNamespace(output=root, workspace=root)
+            for service in (CI.Postgres(root, "postgres:17@sha256:fixture"),
+                            CI.Container(runner, "archlinux@sha256:fixture")):
+                for value in (None, subnet):
+                    with patch.object(service, "docker", side_effect=RuntimeError("network refused")) as docker:
+                        with self.assertRaisesRegex(RuntimeError, "network refused"):
+                            service.start(value)
+                        args = ["--subnet", value] if value else []
+                        docker.assert_called_once_with("network", "create", *args, "--label",
+                                                       "dev.zerus.local-ci=" + service.token, service.network)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux checkout preparation")
+    def test_candidate_history_excludes_unrelated_local_refs_and_unreachable_objects(self):
+        with tempfile.TemporaryDirectory(prefix="local-ci-history-") as tmp:
+            root = Path(tmp).resolve()
+            source, checkout = root / "source", root / "checkout"
+            source.mkdir()
+
+            def commit(text):
+                (source / "file").write_text(text)
+                CI.git(source, "add", "file")
+                CI.git(source, "-c", "user.name=fixture", "-c", "user.email=ci@example.invalid",
+                       "-c", "commit.gpgSign=false", "commit", "-m", text)
+                return CI.git(source, "rev-parse", "HEAD")
+
+            CI.git(source, "init", "-b", "main")
+            base = commit("base")
+            selected = commit("selected")
+            CI.git(source, "checkout", "-b", "other", base)
+            other = commit("unrelated")
+            CI.git(source, "tag", "local-only")
+            (source / "file").write_text("uncommitted")
+            CI.checkout_candidate(source, selected, checkout, root)
+            self.assertEqual(CI.git(checkout, "rev-parse", "HEAD"), selected)
+            self.assertEqual(set(CI.git(checkout, "rev-list", "--all").splitlines()), {base, selected})
+            self.assertEqual((checkout / "file").read_text(), "selected")
+            objects = (checkout / ".git/objects/info/alternates").read_text().splitlines()
+            self.assertEqual(objects, [str(root / "history.git/objects")])
+            self.assertNotEqual(subprocess.run(["git", "-C", checkout, "cat-file", "-e", other]).returncode, 0)
+
     @unittest.skipUnless(sys.platform == 'linux', 'Arch shared scripts require Linux executables')
     def test_shared_scripts_propagate_client_format_and_replica_feature_off_failures(self):
         with tempfile.TemporaryDirectory(prefix='local-ci-shared-') as temporary:
@@ -47,8 +98,30 @@ class WorkflowBodies(unittest.TestCase):
                         self.assertIn(['+1.100.1', 'test', '--locked', '--manifest-path',
                                        'crates/replica/Cargo.toml', '--target-dir', 'target'], commands)
 
+    def test_fast_job_keeps_the_hosted_source_steps_in_the_local_plan(self):
+        workflow = CI.load_workflow((ROOT / '.github/workflows/checks.yml').read_bytes())
+        plan = CI.plan(workflow, '', selected={'fast'}, online=True)
+        fast, = [job for job in plan if job['id'] == 'fast']
+        expected = {step['name']: step['run'] for step in workflow['jobs']['fast']['steps'] if 'run' in step}
+        self.assertIn('Source and privacy contracts', expected)
+        self.assertIn('Validate GitHub Actions', expected)
+        self.assertEqual({step['name']: step.get('body') for step in fast['steps'] if step['name'] in expected},
+                         expected)
+
     def test_critical_crate_and_native_checks_use_the_workflows_shared_scripts(self):
         workflow = CI.load_workflow((ROOT / '.github/workflows/checks.yml').read_bytes())
+        plan = CI.plan(workflow, (ROOT / 'scripts/ci/cli.sh').read_text(), selected={'cli'}, online=True,
+                       source_commit='a' * 40)
+        cli, = [job for job in plan if job['id'] == 'cli']
+        resolver, = [step for step in cli['steps'] if step['name'] == 'Resolve the latest official Hermes release']
+        self.assertEqual(resolver['status'], 'local')
+        self.assertNotIn('body', resolver)
+        hermes, = [step for step in cli['steps'] if 'qwen-hermes.py --hgs' in step.get('body', '')]
+        self.assertNotIn('ZERUS_CI_HERMES_RELEASE', hermes['env'])
+        self.assertNotIn('GITHUB_TOKEN', hermes['env'])
+        self.assertIn('resolve latest Hermes inline', hermes['local_provisioning'])
+        self.assertEqual([row.get('body') for row in cli['steps'] if 'Codex, Claude Code' in row['name']],
+                         ["bash scripts/ci/native-compatibility.sh '" + 'a' * 40 + "'"])
         expected = {
             'Replica crates (format, lints, tests, golden vectors, the mobile binding surface)':
                 'bash scripts/ci/replica.sh',
@@ -72,10 +145,21 @@ class WorkflowBodies(unittest.TestCase):
                                          '--cache', str(root / 'cache')]), 2)
             report = json.loads((root / 'plan/report.json').read_text())
             job, = [job for job in report['jobs'] if job['id'] == 'cli']
-            native, = [step for step in job['steps'] if step['name'].startswith('Keyless latest')]
-            self.assertIn('body', native, 'the mandatory latest-agent contract was left not run')
-            self.assertIn(sha, native['body'])
-            self.assertNotIn('${{', native['body'])
+            contracts = [step for step in job['steps'] if step['name'].startswith('Keyless latest')]
+            expected = {
+                'Keyless latest Codex, Claude Code and OpenCode compatibility':
+                    f"bash scripts/ci/native-compatibility.sh '{sha}'",
+                'Keyless latest Antigravity terminal compatibility':
+                    'scripts/ci/agy-native.py --hgs "$PWD/target/debug/hgs"',
+                'Keyless latest Qwen Code and Hermes Agent compatibility':
+                    'scripts/ci/qwen-hermes.py --hgs "$PWD/target/debug/hgs"',
+            }
+            self.assertCountEqual([step['name'] for step in contracts], expected.keys())
+            for step in contracts:
+                with self.subTest(contract=step['name']):
+                    self.assertIn('body', step, 'the mandatory latest-agent contract was left not run')
+                    self.assertNotIn('${{', step['body'])
+                    self.assertIn(expected[step['name']], step['body'])
 
     def test_arch_plan_defaults_to_four_workers_and_rejects_more(self):
         with tempfile.TemporaryDirectory(prefix='local-ci-worker-plan-') as temporary:
@@ -92,6 +176,11 @@ class WorkflowBodies(unittest.TestCase):
     def test_cli_continues_after_smoke_and_keeps_exact_python_preparation(self):
         body = (ROOT / "scripts/ci/cli.sh").read_text()
         units = dict(CI.cli_units(body))
+        command = "bash scripts/ci/cli.sh all ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}"
+        workflow = {"jobs": {"cli": {"runs-on": "ubuntu-24.04", "steps": [{"run": command}]}}}
+        steps = CI.plan(workflow, body)[0]["steps"]
+        self.assertIn("bash scripts/ci/cli.sh debug\n", [row.get("body") for row in steps])
+        self.assertFalse(any("parallel_cli_tests" in row.get("body", "") for row in steps))
         self.assertIn("bash tests/test_hgs.sh", units["CLI shell smoke"])
         self.assertNotIn("tests/test_hgs.sh", units["CLI Python integration"])
         self.assertIn('export HGS_TEST_BIN="$PWD/target/debug/hgs"', units["CLI Python integration"])
@@ -102,6 +191,121 @@ class WorkflowBodies(unittest.TestCase):
         changed = body.replace("python3 scripts/ci/python-tests.py", "python3 scripts/ci/replacement.py")
         with self.assertRaises(ValueError):
             CI.cli_units(changed)
+
+    def test_release_slice_keeps_the_callers_phase_in_a_new_shell(self):
+        body = (ROOT / "scripts/ci/cli.sh").read_text()
+        # Exercise the actual shell guard, with no build or live fixture.
+        commands = """cargo() { echo "cargo $*"; }
+python3() { echo "verify $*"; }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'artifacts/test-results').mkdir(parents=True)
+            for phase in ("all", "remaining"):
+                release = dict(CI.cli_units(body, phase=phase))["CLI release build"]
+                output = subprocess.check_output(
+                    ["bash", "-euo", "pipefail", "-c", commands + release],
+                    cwd=tmp, env={"PATH": os.environ["PATH"]}, text=True)
+                self.assertIn("cargo build --release --locked", output)
+                self.assertEqual("verify scripts/ci/check-no-person-fixture.py" in output, phase == "all")
+        with self.assertRaises(ValueError):
+            CI.cli_units(body, phase="unknown")
+
+    def test_cli_checks_the_requested_interpreter_inside_the_job(self):
+        setup = {'uses': 'actions/setup-python@' + 'a' * 40, 'with': {'python-version': '3.14'}}
+        steps = [setup, {**setup, 'uses': 'actions/setup-python@main'},
+                 {**setup, 'with': {'python-version': '3.14', 'cache': 'pip'}},
+                 {**setup, 'with': {'python-version': '3.15'}}]
+        rows = CI.plan({'jobs': {'cli': {'runs-on': 'ubuntu-24.04', 'steps': steps}}}, '')[0]['steps']
+        self.assertIn('sys.exit(sys.version_info[:2] != (3, 14))', rows[0]['body'])
+        self.assertIn('python3 -I -m venv "$RUNNER_TEMP/python-3.14"', rows[0]['body'])
+        self.assertIn('"$RUNNER_TEMP/python-3.14/bin/python" -I -m pip --version', rows[0]['body'])
+        self.assertTrue(rows[0]['body'].endswith('echo "$RUNNER_TEMP/python-3.14/bin" >> "$GITHUB_PATH"\n'))
+        install = {'run': rows[0]['body'] + "python -m pip install example\n"}
+        self.assertEqual(CI.infrastructure(install, online=False)[0], "not run")
+        for row in rows[1:]:
+            self.assertNotIn('body', row)
+            self.assertEqual(row['status'], 'not run')
+
+    def test_native_checks_require_private_python_and_the_current_cli(self):
+        for build, setup, path, expected in (
+            ("fail", "pass", True, []),
+            ("pass", "fail", True, ["agy"]),
+            ("pass", "pass", False, ["agy"]),
+            ("pass", "pass", True, ["agy", "qwen"]),
+        ):
+            with self.subTest(build=build, setup=setup, path=path), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "debug").mkdir()
+                (root / "debug/hgs").write_bytes(b"fixture")
+                runner = SimpleNamespace(target=root, output=root)
+                called = []
+
+                def execute(job, step):
+                    if step["name"] == "Rebuild exact-SHA CLI":
+                        step["status"] = build
+                    elif step["body"] == CI.PYTHON_314_SETUP:
+                        step["status"] = setup
+                        if path:
+                            runner.github_path.append("/home/test/runner-temp/python-3.14/bin")
+                    else:
+                        called.append(step["name"])
+                        step["status"] = "pass"
+
+                runner.run = execute
+                steps = [("Rebuild exact-SHA CLI", "cargo build --locked"),
+                         ("agy", "python3 scripts/ci/agy-native.py"),
+                         ("setup", CI.PYTHON_314_SETUP),
+                         ("qwen", "python scripts/ci/qwen-hermes.py")]
+                job = dict(id="cli", steps=[dict(name=n, body=b, status="not run") for n, b in steps])
+                CI.run_job(runner, SimpleNamespace(plan=False, match=None), {}, job)
+                self.assertEqual(called, expected)
+                self.assertEqual(job["status"] == "pass", "qwen" in expected)
+
+    @unittest.skipUnless(sys.platform == "linux", "Arch container output")
+    def test_arch_ccache_start_requires_one_bounded_regular_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            job = CI.Container(SimpleNamespace(output=root), "archlinux@sha256:fixture")
+            output = job.metadata / "output"
+            self.assertIsNone(job.ccache_start())
+            output.write_bytes(b"month=2026-12\nstarted=1234567890\n")
+            self.assertEqual(job.ccache_start(), "1234567890")
+            for data in (b"started=1\nstarted=2\n", b"started=1+1\n", b"started=1\n" + b"x" * 4096):
+                output.write_bytes(data)
+                self.assertIsNone(job.ccache_start())
+            output.unlink()
+            (root / "other").write_bytes(b"started=1\n")
+            output.symlink_to(root / "other")
+            self.assertIsNone(job.ccache_start())
+            output.unlink()
+            os.mkfifo(output)
+            self.assertIsNone(job.ccache_start())
+
+    def test_arch_ccache_statistics_require_the_original_reset(self):
+        source = CI.load_workflow((ROOT / CI.WORKFLOW).read_bytes())["jobs"]["arch-package"]
+        reset, stats = [s for s in source["steps"] if s.get("id") in ("ccache-start", "ccache")]
+
+        def plan(steps):
+            return CI.plan({"jobs": {"arch-package": dict(source, steps=steps)}}, "", online=True)[0]
+
+        for outcome, match, expected in [
+                ("pass", None, "pass"), ("fail", None, "fail"),
+                ("pass", "^ccache statistics$", "not run")]:
+            with self.subTest(outcome=outcome, match=match), tempfile.TemporaryDirectory() as temp:
+                calls = []
+
+                def execute(job, step):
+                    calls.append(step["body"])
+                    step["status"] = outcome if len(calls) == 1 else "pass"
+
+                job = plan([reset, stats])
+                runner = SimpleNamespace(output=Path(temp), container=object(), run=execute)
+                CI.run_job(runner, SimpleNamespace(plan=False, match=match), {}, job)
+                self.assertEqual(job["status"], expected)
+                self.assertEqual(calls, [] if match else
+                                 [reset["run"]] + ([stats["run"]] if outcome == "pass" else []))
+        for changed in [dict(stats, **{"if": stats["if"] + " || true"}), dict(stats, id="other")]:
+            self.assertNotIn("body", plan([reset, changed])["steps"][-1])
 
     def test_unknown_jobs_and_partial_coverage_cannot_be_green(self):
         workflow = {"jobs": {
@@ -139,6 +343,12 @@ class WorkflowBodies(unittest.TestCase):
         self.assertIsNone(CI.infrastructure(step, online=True))
         self.assertEqual(CI.infrastructure(step, online=False)[0], "not run")
 
+    def test_hosted_tmux_dependency_setup_never_installs_packages_locally(self):
+        for suffix in ('', ' fish'):
+            body = 'bash scripts/ci/install-tmux-deps.sh' + suffix
+            self.assertEqual(CI.infrastructure({'run': body}, online=True)[0], 'local')
+            self.assertEqual(CI.infrastructure({'run': body + ' unknown'}, online=True)[0], 'not run')
+
     def test_only_complete_known_infrastructure_bodies_are_substituted(self):
         known = [
             'python3 scripts/ci/ubuntu-disk.py prepare',
@@ -156,6 +366,46 @@ class WorkflowBodies(unittest.TestCase):
         self.assertIsNone(CI.infrastructure(dict(name='Rust cache identity', run='printf MISSED; exit 19'), online=True))
         mixed = dict(uses='actions/setup-node@123', run='exit 19', with_={})
         self.assertEqual(CI.infrastructure(mixed, online=True)[0], 'not run')
+
+    @unittest.skipUnless(sys.platform == "linux", "Arch container uses GNU coreutils")
+    def test_arch_cargo_wrapper_leaves_a_real_target_in_the_extracted_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / 'workspace/pkg/src/zerus'
+            source.mkdir(parents=True)
+            cache = root / 'cache'
+            (cache / 'release').mkdir(parents=True)
+            (cache / 'release/hgs').touch()
+            wrapper = (CI.Container.cargo_wrapper().replace('/mnt/workspace', str(root / 'workspace'))
+                       .replace('/mnt/build', str(cache)).replace('/usr/bin/cargo', '/usr/bin/printenv'))
+            def invoke(target):
+                return subprocess.run(['bash', '-c', wrapper, 'cargo', 'CARGO_TARGET_DIR'], cwd=source,
+                                      env=dict(PATH=os.defpath, CARGO_TARGET_DIR=str(target)),
+                                      capture_output=True, text=True)
+            target = source / 'target'
+            for _ in range(2):
+                result = invoke(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(cache))
+                self.assertEqual(target.resolve(strict=True), target)
+                self.assertTrue((target / 'release/hgs').samefile(cache / 'release/hgs'))
+            (target / 'release').unlink()
+            (target / 'release').symlink_to(root)
+            self.assertNotEqual(invoke(target).returncode, 0)
+            self.assertNotEqual(invoke(source / '../../../../target').returncode, 0)
+            target.rename(source / 'saved')
+            target.symlink_to(cache)
+            self.assertNotEqual(invoke(target).returncode, 0)
+            with tempfile.TemporaryDirectory(dir='/tmp') as frozen:
+                private = Path(frozen) / 'target'
+                result = invoke(private)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(private))
+                self.assertFalse(private.exists())
+                private.symlink_to(cache)
+                self.assertNotEqual(invoke(private).returncode, 0)
+                self.assertNotEqual(invoke(Path(frozen) / 'missing/target').returncode, 0)
+            self.assertNotEqual(invoke(root / 'outside/target').returncode, 0)
 
     def test_container_does_not_inherit_the_namespace_only_home_paths(self):
         with tempfile.TemporaryDirectory(prefix='container-ci-') as temporary:
@@ -203,6 +453,46 @@ class RealIsolation(unittest.TestCase):
         self.runner.rustup = self.base / "rustup"
         self.runner.rustup.mkdir()
         self.runner.rustup_source = self.runner.rustup
+
+    def test_root_cargo_target_is_a_real_directory_for_no_follow_fixtures(self):
+        self.runner.pristine.mkdir()
+        nested = self.runner.pristine / "crate"
+        nested.mkdir()
+        (nested / "Cargo.toml").write_text("")
+        job = dict(id="quick", steps=[])
+        self.runner.new_checkout(job)
+        self.assertEqual(list((self.runner.workspace / 'crate').iterdir()),
+                         [self.runner.workspace / 'crate/Cargo.toml'])
+        body = """test -d target && test ! -L target
+test "$(realpath "$CARGO_TARGET_DIR")" = "$PWD/target"
+echo mounted > target/receipt
+"""
+        row = dict(name="target identity", index=0, body=body, directory=".", env={}, timeout=10)
+        job["steps"].append(row)
+        self.runner.run(job, row)
+        self.assertEqual(row["status"], "pass", row)
+        self.assertEqual((self.runner.target / "receipt").read_text(), "mounted\n")
+        self.runner.new_checkout(dict(id="cli"))
+        self.assertFalse((self.runner.workspace / "crate/target").is_symlink())
+        self.assertFalse((self.runner.workspace / "target").is_symlink())
+        self.runner.new_checkout(dict(id="arch-package", container_image="archlinux"))
+        self.assertTrue((self.runner.workspace / "target").is_dir())
+        self.assertFalse((self.runner.workspace / "target").is_symlink())
+
+    def test_only_the_requested_mobile_package_has_a_local_target_link(self):
+        packages = ("services/mobile/connector", "services/mobile/relay", "archive/client/core")
+        for path in packages:
+            package = self.runner.pristine / path
+            package.mkdir(parents=True)
+            (package / "Cargo.toml").touch()
+        for job in ("connector", "relay", "client-native-linux"):
+            self.runner.new_checkout(dict(id=job))
+            for path in packages:
+                target = self.runner.workspace / path / "target"
+                if path == f"services/mobile/{job}":
+                    self.assertEqual(os.readlink(target), "/mnt/build")
+                else:
+                    self.assertFalse(os.path.lexists(target))
 
     def test_each_check_holds_the_shared_wrapper_until_its_body_settles(self):
         job = dict(id='quick', steps=[])

@@ -418,88 +418,101 @@ fn copy_prepared(
     let target = &prepared.target;
     let (before, _source_stamp) = fingerprint(source, until)?;
     let held = prepared.directory.open()?;
-    let directory = held.last().unwrap_or_else(|| prepared.directory.anchor());
-    let name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("Invalid conversation filename")?;
-    let mut retained = None;
-    let expected = if let Some(original) = prepared.destination {
-        if regular_at(directory, name, until)?.1 != original
-            || digest_at(directory, name, until)? != (before.clone(), original)
-        {
-            return Err("the preflight destination changed before copying".into());
-        }
-        original
-    } else {
-        // Do not adopt even an identical late arrival. Publication below is
-        // still atomically no-replace if an arrival races this observation.
-        if destination::exists(directory, name)? {
-            return Err("a conversation destination appeared after preflight".into());
-        }
-        let mut staging = destination::Staging::create(directory)?;
-        let copied = read_regular(source, until, |bytes| {
-            staging.file.write_all(bytes).map_err(|e| e.to_string())
-        })?;
-        if copied != before {
-            return Err("the conversation changed while it was copied".into());
-        }
-        staging.file.flush().map_err(|e| e.to_string())?;
-        staging.file.sync_all().map_err(|e| e.to_string())?;
-        let (identity, metadata) = crate::platform::FileIdentity::with_metadata(&staging.file)
-            .map_err(|e| e.to_string())?;
-        let original = Stamp {
-            identity,
-            bytes: metadata.len(),
+    #[cfg(unix)]
+    let mut publishing = false;
+    let copy = (|| -> Result<Copy> {
+        let directory = held.last().unwrap_or_else(|| prepared.directory.anchor());
+        let name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid conversation filename")?;
+        let mut retained = None;
+        let expected = if let Some(original) = prepared.destination {
+            if regular_at(directory, name, until)?.1 != original
+                || digest_at(directory, name, until)? != (before.clone(), original)
+            {
+                return Err("the preflight destination changed before copying".into());
+            }
+            original
+        } else {
+            // Do not adopt even an identical late arrival. Publication below is
+            // still atomically no-replace if an arrival races this observation.
+            if destination::exists(directory, name)? {
+                return Err("a conversation destination appeared after preflight".into());
+            }
+            let mut staging = destination::Staging::create(directory)?;
+            let copied = read_regular(source, until, |bytes| {
+                staging.file.write_all(bytes).map_err(|e| e.to_string())
+            })?;
+            if copied != before {
+                return Err("the conversation changed while it was copied".into());
+            }
+            staging.file.flush().map_err(|e| e.to_string())?;
+            staging.file.sync_all().map_err(|e| e.to_string())?;
+            let (identity, metadata) = crate::platform::FileIdentity::with_metadata(&staging.file)
+                .map_err(|e| e.to_string())?;
+            let original = Stamp {
+                identity,
+                bytes: metadata.len(),
+            };
+            if digest(source, until)? != before {
+                return Err("the conversation changed while it was copied".into());
+            }
+            prepared.directory.verify()?;
+            for directory in &held {
+                directory.verify()?;
+            }
+            before_publish(target)?;
+            time_left(until)?;
+            // Publication can have succeeded even if its final checks fail.
+            // Leave the destination tree intact once publication has started.
+            #[cfg(unix)]
+            { publishing = true; }
+            staging.publish(name)?;
+            retained = Some(staging);
+            original
         };
-        if digest(source, until)? != before {
-            return Err("the conversation changed while it was copied".into());
+        before_verify(target)?;
+        if digest(source, until)? != before || digest_at(directory, name, until)? != (before.clone(), expected)
+        {
+            // Retain both the original and any replacement on uncertainty.
+            return Err(
+                "the conversation changed while it was copied; inspect both accounts before retrying"
+                    .into(),
+            );
         }
+        // The admitted handle or the actual staged writer stays alive through
+        // final name/object verification; same-byte replacements never stand in.
         prepared.directory.verify()?;
         for directory in &held {
             directory.verify()?;
         }
-        before_publish(target)?;
-        time_left(until)?;
-        staging.publish(name)?;
-        retained = Some(staging);
-        original
-    };
-    before_verify(target)?;
-    if digest(source, until)? != before || digest_at(directory, name, until)? != (before.clone(), expected)
-    {
-        // Retain both the original and any replacement on uncertainty.
-        return Err(
-            "the conversation changed while it was copied; inspect both accounts before retrying"
-                .into(),
-        );
-    }
-    // The admitted handle or the actual staged writer stays alive through
-    // final name/object verification; same-byte replacements never stand in.
-    prepared.directory.verify()?;
-    for directory in &held {
-        directory.verify()?;
-    }
-    if regular_at(directory, name, until)?.1 != expected {
-        return Err("The original conversation destination changed at completion".into());
-    }
-    if let Some(staging) = &retained {
-        staging.cleanup()?;
-    }
-    drop(retained);
+        if regular_at(directory, name, until)?.1 != expected {
+            return Err("The original conversation destination changed at completion".into());
+        }
+        if let Some(staging) = &retained {
+            staging.cleanup()?;
+        }
+        drop(retained);
 
-    time_left(until)?;
-    Ok(Copy {
-        path: target.clone(),
-        created: prepared.destination.is_none(),
-        identity: expected,
-        #[cfg(target_os = "linux")]
-        source: Frontier { path: source.clone(), fingerprint: (before, _source_stamp) },
-        #[cfg(windows)]
-        directory: crate::state::repositories::directory::Directory::open(&directory.path)?,
-        #[cfg(windows)]
-        name: name.to_owned(),
-    })
+        time_left(until)?;
+        Ok(Copy {
+            path: target.clone(),
+            created: prepared.destination.is_none(),
+            identity: expected,
+            #[cfg(target_os = "linux")]
+            source: Frontier { path: source.clone(), fingerprint: (before, _source_stamp) },
+            #[cfg(windows)]
+            directory: crate::state::repositories::directory::Directory::open(&directory.path)?,
+            #[cfg(windows)]
+            name: name.to_owned(),
+        })
+    })();
+    #[cfg(unix)]
+    if !publishing {
+        return copy.map_err(|error| prepared.directory.rollback(&held, error));
+    }
+    copy
 }
 
 #[cfg(test)]
@@ -671,6 +684,174 @@ mod tests {
                     .ends_with(".tmp")),
             "a proven late-target refusal must retire only its own staging: {refusal}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_refusal_removes_created_provider_history_directories_deepest_first() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, "original").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let home = root.path().join("next-account");
+        let Admission::Ready(prepared) = check(&record, &home).unwrap() else {
+            panic!("available source")
+        };
+        assert!(!home.exists(), "preflight must not create the target home");
+        let result = copy_prepared(&prepared, |_| Err("late staging refusal".into()), |_| Ok(()));
+        assert!(result.is_err(), "a late staging refusal must refuse");
+        // Deepest-first: only that order can empty the ancestors, so the whole
+        // created provider-history tree disappears. A shallow-first walk would
+        // stop on the non-empty root and leave every directory behind.
+        assert!(
+            !home.exists(),
+            "the late refusal must remove the created provider-history directories"
+        );
+        assert!(root.path().is_dir(), "the pre-existing anchor must stay");
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_refusal_keeps_pre_existing_parents_and_removes_only_the_new_leaf() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, "original").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let home = root.path().join("next-account");
+        // The account folder and its `projects` parent already exist, so the
+        // held list contains only the newly created provider-history leaf.
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        let Admission::Ready(prepared) = check(&record, &home).unwrap() else {
+            panic!("available source")
+        };
+        let result = copy_prepared(&prepared, |_| Err("late staging refusal".into()), |_| Ok(()));
+        assert!(result.is_err(), "a late staging refusal must refuse");
+        assert!(
+            !home.join("projects/-w").exists(),
+            "the created provider-history leaf must be removed"
+        );
+        assert!(
+            home.join("projects").is_dir(),
+            "a pre-existing parent must never be removed"
+        );
+        assert!(home.is_dir(), "a pre-existing parent must never be removed");
+        assert_eq!(
+            std::fs::read_dir(home.join("projects")).unwrap().count(),
+            0,
+            "nothing pre-existing may be removed"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_keeps_a_non_empty_created_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, "original").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let home = root.path().join("next-account");
+        let Admission::Ready(prepared) = check(&record, &home).unwrap() else {
+            panic!("available source")
+        };
+        let result = copy_prepared(
+            &prepared,
+            |path| {
+                // A concurrent writer leaves a file in the freshly created
+                // provider-history directory before the late refusal.
+                std::fs::write(path.parent().unwrap().join("foreign"), "kept").unwrap();
+                Err("late staging refusal".into())
+            },
+            |_| Ok(()),
+        );
+        assert!(result.is_err(), "a late staging refusal must refuse");
+        assert!(
+            home.join("projects/-w").is_dir(),
+            "a non-empty created directory must be kept, never recursed into"
+        );
+        assert_eq!(
+            std::fs::read(home.join("projects/-w/foreign")).unwrap(),
+            b"kept",
+            "no recursion may remove the concurrent writer's file"
+        );
+        assert!(home.is_dir(), "the refusal stops the cleanup walk");
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_reports_a_retained_provider_directory_when_restore_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, "original").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let home = root.path().join("next-account");
+        let Admission::Ready(prepared) = check(&record, &home).unwrap() else {
+            panic!("available source")
+        };
+        crate::state::repositories::directory::fail_remove_restore(true);
+        let result = copy_prepared(
+            &prepared,
+            |path| {
+                // A concurrent write after the empty check still blocks rmdir.
+                let foreign = path.parent().unwrap().join("foreign");
+                crate::state::repositories::directory::set_remove_own_fault(Some(Box::new(move || {
+                    std::fs::write(&foreign, "kept").unwrap();
+                })));
+                Err("late staging refusal".into())
+            },
+            |_| Ok(()),
+        );
+        crate::state::repositories::directory::set_remove_own_fault(None);
+        crate::state::repositories::directory::fail_remove_restore(false);
+        let error = result.expect_err("a late staging refusal must refuse");
+        // Cleanup halted: the non-empty directory is kept under the private
+        // name, and the shallower created parents are not removed.
+        let retained = std::fs::read_dir(home.join("projects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .find(|name| name.to_string_lossy().starts_with(".zerus-retire-"))
+            .expect("a retained private directory must exist");
+        let retained_path = std::fs::canonicalize(home.join("projects").join(&retained)).unwrap();
+        // The error must carry the exact retained path (parent + basename),
+        // not just the random leaf.
+        assert!(
+            error.contains(retained_path.to_string_lossy().as_ref()),
+            "the error must carry the full retained path {retained_path:?}, not just the leaf: {error}"
+        );
+        assert_eq!(
+            std::fs::read(home.join("projects").join(retained).join("foreign")).unwrap(),
+            b"kept"
+        );
+        assert!(home.join("projects").is_dir());
+        assert!(home.is_dir());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_after_publication_never_detaches_a_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, "original").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let home = root.path().join("next-account");
+        let Admission::Ready(prepared) = check(&record, &home).unwrap() else {
+            panic!("available source")
+        };
+        let result = copy_prepared(&prepared, |_| Ok(()), |path| {
+            std::fs::rename(path, root.path().join("retained")).unwrap();
+            Err("publication result uncertain".into())
+        });
+        assert!(result.is_err());
+        assert!(prepared.target.parent().unwrap().is_dir());
+        assert_eq!(std::fs::read(root.path().join("retained")).unwrap(), b"original");
     }
 
     #[cfg(unix)]

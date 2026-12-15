@@ -22,6 +22,9 @@ fn raw(catalog: &Catalog, n: u128, at: f64) -> PathBuf {
 /// runner reaches early.
 fn walker(state: &Path) -> Migration {
     let mut migration = Migration::with_sources(state, vec![Source::Terminal], true).unwrap();
+    // drive() observes attempts only between steps. Count each of these
+    // 149+ originals against the 64-entry batch so even a fully cached
+    // listing yields before it can finish and discard the walk.
     migration.light = 1;
     migration
 }
@@ -172,7 +175,6 @@ fn a_catch_up_retries_after_a_change_and_gives_up_after_its_attempts() {
     // One change during the walk and one during the first catch-up listing:
     // the second listing is quiet and seals.
     let mut migration = walker(temp.path());
-    migration.light = 1;
     let mut next = 2_000;
     let attempts = drive(&mut migration, |migration| {
         let first = migration
@@ -194,7 +196,6 @@ fn a_catch_up_retries_after_a_change_and_gives_up_after_its_attempts() {
     // A change during every listing: the walk ends after its attempts,
     // unknown, instead of listing forever.
     let mut migration = walker(temp.path());
-    migration.light = 1;
     let mut next = 3_000;
     let attempts = drive(&mut migration, |_| {
         raw(&catalog, next, next as f64);
@@ -211,6 +212,16 @@ fn a_catch_up_retries_after_a_change_and_gives_up_after_its_attempts() {
 
 #[test]
 fn a_vanished_original_is_never_sealed_without_its_explicit_gap() {
+    check_vanished_original(false);
+}
+
+#[test]
+fn a_vanished_original_exhausts_all_attempts_even_with_cached_rows() {
+    let _clock = CountOnlySlice::new();
+    check_vanished_original(true);
+}
+
+fn check_vanished_original(cached: bool) {
     let temp = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(temp.path(), true).unwrap();
     let mut paths = Vec::new();
@@ -231,6 +242,15 @@ fn a_vanished_original_is_never_sealed_without_its_explicit_gap() {
     // The original disappears after discovery listed it: the row pass skips
     // it as seen, so only the catch-up's row/original agreement can notice.
     let mut migration = walker(temp.path());
+    if cached {
+        // Model a slow setup where even the newest file is old enough
+        // for the cheaper metadata check during catch-up.
+        let newest = paths
+            .iter()
+            .map(|path| file_state(path).unwrap().1)
+            .fold(0.0, f64::max);
+        migration.reuse_since = Some(newest + COARSE_CLOCK + 1.0);
+    }
     let mut removed = false;
     let attempts = drive(&mut migration, |migration| {
         let listed = migration
@@ -247,7 +267,7 @@ fn a_vanished_original_is_never_sealed_without_its_explicit_gap() {
     assert_eq!(state(&migration), (150, false));
     assert!(!gap(&catalog));
     // The next walk records the explicit gap and seals with it.
-    let migration = finish(temp.path());
+    let mut migration = finish(temp.path());
     assert_eq!(state(&migration), (150, true));
     assert!(gap(&catalog));
     let scope = Scope {
@@ -409,7 +429,6 @@ fn a_recorded_mismatch_never_gets_a_catch_up_even_if_its_token_returns() {
         )
         .unwrap();
     let mut migration = walker(temp.path());
-    migration.light = 1;
     drive(&mut migration, |migration| {
         // Once the walk has counted, any writable open re-witnesses: after
         // the mismatch that restores a token over the repaired counter.
@@ -500,7 +519,6 @@ fn a_catch_up_enumeration_failure_stays_visible_until_a_complete_walk() {
         newest_original = newest_original.max(file_state(&path).unwrap().1);
     }
     let mut migration = walker(temp.path());
-    migration.light = 1;
     let mut appended = false;
     drive(&mut migration, |migration| {
         if !appended {
@@ -514,7 +532,6 @@ fn a_catch_up_enumeration_failure_stays_visible_until_a_complete_walk() {
     assert!(error_for(&catalog, "@enumeration"));
     // An incomplete walk (a change in every listing) keeps it.
     let mut migration = walker(temp.path());
-    migration.light = 1;
     assert!(!migration.step().unwrap());
     let walk = migration.walk.as_mut().unwrap();
     assert!(walk.entries.is_some());

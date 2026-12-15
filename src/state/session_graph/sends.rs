@@ -648,9 +648,12 @@ pub(crate) fn forward_send(route: &str, local: bool, args: &[String], origin: Va
 /// `input` with its text inside the calling agent's sender envelope. A payload
 /// without text, or a caller whose reference cannot be proven, stays as it is.
 fn enveloped(input: Vec<u8>) -> Vec<u8> {
-    let Ok(mut request) = serde_json::from_slice::<Value>(&input) else {
+    let Ok(mut request) = serde_json::from_slice::<Value>(crate::state::without_bom(&input)) else {
+        // Forward malformed input untouched. The child must reject it even
+        // when the original carried more than one BOM.
         return input;
     };
+    let input = crate::state::stdin_json_bytes(input);
     let Some(text) = request.get("text").and_then(Value::as_str) else {
         return input;
     };

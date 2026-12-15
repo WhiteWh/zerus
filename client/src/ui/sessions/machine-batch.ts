@@ -15,6 +15,7 @@ export const MACHINES_WAITING = trNoop("Waiting for machines…");
 export interface MachineRow {
   state: string;
   cmd: string;
+  backend?: string;
   bulkLifecycle: boolean;
   resumable: boolean;
   activity: string;
@@ -30,7 +31,7 @@ export function machineCounts(rows: readonly MachineRow[]): MachineCounts {
   let allIdle = true;
   let nativeControls = false;
   for (const s of rows) {
-    if (s.state === "archived" || s.cmd === "agy") continue;
+    if (s.state === "archived" || s.backend === "agy") continue;
     if (s.cmd === "opencode" || !s.bulkLifecycle) { nativeControls = true; continue; }
     if (s.state === "running") {
       live++;

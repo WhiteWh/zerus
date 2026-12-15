@@ -3,10 +3,10 @@ import { eventKey, inheritedEvent, opencodePromptId } from "../../store/activity
 import type { ActivityItem, InboxItem, LocalItem, MediaMessage, OutboxItem, RouteLine, ToolEvent, TranscriptItem, VoiceState } from "./types";
 import type { RouteActivity } from "../../store/questionRouteActivity";
 import { imageSize } from "./attachment-image";
+import { toolMedia } from "./media";
 import { messageTimeOf } from "../lib/dates";
 import { tr, trNoop } from "../../i18n";
 import { systemNotice } from "./notices";
-import { toolMedia } from "./media";
 import { ownMessageText, ownMessageTruncated, restoreOwnMessages } from "./full-own-text";
 import { CODEX_QUEUE_RECEIPT, CODEX_QUEUE_SOURCE, mergeCodexQueueReceipts, type QueueReceiptEvent } from "./codex-queue-receipts";
 import { earlierInputRefusal } from "./send-error";
@@ -98,11 +98,15 @@ const DETAIL_EVENTS = new Set([
   "SessionStart", "SessionEnd", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop", "TaskStarted",
 ]);
 
-/** WhiteWh fork: Claude's thinking shown in its terminal as the agent's own update. */
-export const isThinkingUpdate = (e: ActivityEvent) => e.type === "AgentThinking" && e.display === "updates";
+/** Claude's thinking that its terminal shows as the agent's own update (`thinkingDisplay: "updates"`). */
+export const isThinkingUpdate = (e: ActivityEvent) => e.type === "AgentThinking"
+  && e.source === "claude_transcript" && e.display === "updates" && !childEvent(e) && !!e.detail?.trim();
 
 export const isDetailedActivityEvent = (e: ActivityEvent) =>
-  (DETAIL_EVENTS.has(e.type ?? "") && !isThinkingUpdate(e)) || (e.type === "Stop" && !messageRole(e));
+  (DETAIL_EVENTS.has(e.type ?? "") && !isThinkingUpdate(e)) || (e.type === "Stop" && !messageRole(e))
+  // Kimi submits an empty hook before the turn that carries the actual input.
+  || (e.type === "UserPromptSubmit" && !e.detail && !e.message_text && !e.tool && !e.attachments?.length
+    && !e.question_replies?.length && !childEvent(e) && !e.origin && !e.source && !e.inherited_from);
 
 const openCodeCompaction = (e: ActivityEvent) => e.source === "opencode_native"
   && (e.type === "PreCompact" || e.type === "PostCompact" || e.type === "CompactFailure" || e.type === "CompactCancelled");
@@ -614,7 +618,7 @@ export function mergeLocal(events: readonly ActivityEvent[], local: readonly Loc
   return merged;
 }
 
-const PROVIDER_SOURCES = new Set(["codex_transcript", "claude_transcript", "kimi_wire", "qwen_transcript"]);
+const PROVIDER_SOURCES = new Set(["codex_transcript", "claude_transcript", "kimi_wire", "qwen_transcript", "agy_transcript"]);
 const MESSAGE_TYPES = new Set(["SessionCleared", "UserPromptSubmit", "UserPromptQueued", "UserMessage", "TurnStarted", "QuestionAnswered", "AgentMessage", "Stop"]);
 
 /** The inspection keeps up to 100 main journal messages independently of its
@@ -666,9 +670,9 @@ const eventAt = (e: ActivityEvent) => {
 };
 
 const NEARBY_STOP_SECONDS = 2;
-// WhiteWh fork: Claude Code 2.1.34x runs its Stop hook up to tens of seconds
-// after it writes the final reply (13 s seen with a background job), which
-// showed the answer twice. The turn checks below keep the match exact.
+// Claude Code can run its Stop hook tens of seconds after it writes the final
+// reply (13 s seen while a background job ran), which showed the answer twice.
+// The turn checks below keep the match exact.
 const DELAYED_CLAUDE_STOP_SECONDS = 60;
 type ClaudeReply = { event: ActivityEvent; insertedAt?: number };
 const CLAUDE_TURN_BOUNDARIES = new Set([
@@ -678,7 +682,36 @@ const CLAUDE_TURN_BOUNDARIES = new Set([
 const ordinaryTurn = (e: ActivityEvent) =>
   !e.inherited_from && !e.origin && (!e.turn_origin || e.turn_origin === "user");
 const completeBody = (e: ActivityEvent) =>
-  !!e.detail?.trim() && !e.detail.endsWith("…") && e.message_text_truncated !== true;
+  !!e.detail?.trim() && !e.detail.trimEnd().endsWith("…") && e.message_text_truncated !== true;
+
+// Only suppress progress, never a reply. The two blocks can share a native
+// row, or the final answer can arrive separately as a journal Stop. In the
+// latter case require adjacent, complete copies in one visible ordinary turn.
+function updateRepeatedByReply(update: ActivityEvent, next: ActivityEvent | undefined, prompt?: ActivityEvent): boolean {
+  if (!next || childEvent(next) || !ordinaryTurn(update) || !ordinaryTurn(next)
+    || !completeBody(update) || !completeBody(next) || update.detail?.trim() !== next.detail?.trim()
+    || (next.message_phase !== undefined && next.message_phase !== "final" && next.message_phase !== "final_answer")
+    || (update.run_id && next.run_id && update.run_id !== next.run_id)
+    || (update.conversation_id && next.conversation_id && update.conversation_id !== next.conversation_id)) return false;
+  if (next.type === "AgentMessage" && next.source === "claude_transcript") {
+    if (next.message_id && update.message_id === next.message_id + ":thinking") return true;
+  } else if (next.type !== "Stop" || !next.run_id || (next.source && next.source !== "claude_transcript")) return false;
+  if (typeof prompt?.run_id !== "string" || !prompt.run_id || (next.run_id !== undefined && prompt.run_id !== next.run_id)
+    || (update.run_id !== undefined && prompt.run_id !== update.run_id)) return false;
+  const start = eventAt(prompt), at = eventAt(update), end = eventAt(next);
+  return start > 0 && start < at && at <= end && end - at <= DELAYED_CLAUDE_STOP_SECONDS;
+}
+
+// Check raw turn boundaries before the view hides or groups tool events.
+function withoutRepeatedUpdates(events: readonly ActivityEvent[]): readonly ActivityEvent[] {
+  if (!events.some(isThinkingUpdate)) return events;
+  let prompt: ActivityEvent | undefined;
+  return events.filter((event, index) => {
+    if (event.type === "UserPromptSubmit") prompt = !childEvent(event) && ordinaryTurn(event) ? event : undefined;
+    else if (event.type === "Stop" || event.type === "LocalMessage" || CLAUDE_TURN_BOUNDARIES.has(event.type ?? "")) prompt = undefined;
+    return !isThinkingUpdate(event) || !updateRepeatedByReply(event, events[index + 1], prompt);
+  });
+}
 
 // A Claude Stop is timed on journal arrival. Allow a brief delay only with a
 // visible same-run prompt and a unique, complete final reply in that turn.
@@ -706,6 +739,9 @@ function delayedClaudeCopies(
       if (from <= 0 || until <= from) continue;
       const inTurn = replies.filter(row => {
         const at = eventAt(row.event);
+        if (row.event.source === "agy_transcript") {
+          return at >= Math.floor(from) && at <= Math.ceil(until);
+        }
         return at > from && at <= until;
       });
       const [reply, other] = inTurn.filter(row => row.event.detail === event.detail);
@@ -717,7 +753,9 @@ function delayedClaudeCopies(
       if (message_phase !== undefined && message_phase !== "final" && message_phase !== "final_answer") continue;
       const when = eventAt(reply.event);
       const delay = until - when;
-      if (delay <= NEARBY_STOP_SECONDS || delay > DELAYED_CLAUDE_STOP_SECONDS
+      const maxDelay = reply.event.source === "agy_transcript" ? 600 : DELAYED_CLAUDE_STOP_SECONDS;
+      const minDelay = reply.event.source === "agy_transcript" ? -1 : NEARBY_STOP_SECONDS;
+      if (delay <= minDelay || delay > maxDelay
         || !ordinaryTurn(reply.event) || !completeBody(reply.event)) continue;
       if (inTurn.some(row => row !== reply && eventAt(row.event) >= when)) continue;
       if (copies.has(reply.insertedAt)) conflicts.add(reply.insertedAt);
@@ -760,10 +798,11 @@ export function mergeProvider(given: readonly ActivityEvent[], summary?: Record<
     const inheritedCodexPrompt = message.type === "UserPromptSubmit" && message.source === "codex_transcript" && !!message.inherited_from;
     if (!PROVIDER_SOURCES.has(message.source ?? "") || childEvent(message)
       || (message.type !== "AgentMessage" && !inheritedCodexPrompt
-        && !(message.type === "AgentThinking" && message.source === "claude_transcript"))) continue;
+        && !(message.type === "AgentThinking" && (message.source === "claude_transcript" || message.source === "agy_transcript")))) continue;
     // Even a provider copy already visible in the journal can be evidence
     // of a later reply. Record it before the display deduplication checks.
-    const claudeReply: ClaudeReply | undefined = message.type === "AgentMessage" && message.source === "claude_transcript"
+    const claudeReply: ClaudeReply | undefined = message.type === "AgentMessage"
+      && (message.source === "claude_transcript" || message.source === "agy_transcript")
       ? { event: message } : undefined;
     if (claudeReply) claudeReplies.push(claudeReply);
     const key = nativeKey(message);
@@ -862,7 +901,8 @@ export function buildTranscript(given: readonly ActivityEvent[], summary?: Recor
   const files = mergeDirectClaudeAttachments(mergeAttachmentMessages(withLocal, summary), directClaude, summary);
   const events = mergeRoutes(files, routes);
   const verified = mergeCodexQueueReceipts(events, summary, local, receiptFiles);
-  return hideProvenClaudeCopies(transcriptItems(verified, summary, !provider.length), verified, summary, local);
+  const items = groupCodexActivity(transcriptItems(verified, summary, !provider.length), verified, summary);
+  return hideProvenClaudeCopies(items, verified, summary, local);
 }
 
 /** The index of the Stop that ends the keep-warm ping at `from`, or -1 while it runs or a person's prompt comes first. */
@@ -878,6 +918,7 @@ function pingStop(events: readonly ActivityEvent[], from: number): number {
 /** Journal identity stays intact in the store; only rendered rows adopt a send's key. */
 function transcriptItems(events: readonly ActivityEvent[], summary?: Record<string, unknown>, context = false, detailed = true): TranscriptItem[] {
   const items: TranscriptItem[] = context ? recordedContext(summary) : [];
+  events = withoutRepeatedUpdates(events);
   // A fork's history from its sources (zerus-b4qk): each source's rows under
   // its own label, then a marker where this session's own activity begins.
   let source: string | undefined, marked = 0;
@@ -938,7 +979,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     }
     if (e.type === "AgentThinking") {
       // The terminal shows an update as the agent's text; Activity does too.
-      if ((e.detail ?? "").trim()) items.push(isThinkingUpdate(e) ? { id, kind: "agent", at, body: e.detail!.trim(), thinkingUpdate: true } : { id, kind: "thinking", at, body: e.detail });
+      if ((e.detail ?? "").trim()) items.push(isThinkingUpdate(e) ? { id, kind: "agent", at, label: tr("Progress"), body: e.detail!.trim(), thinkingUpdate: true } : { id, kind: "thinking", at, body: e.detail });
       i++; continue;
     }
     if (role === "notice") {
@@ -1072,10 +1113,10 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     }
     const last = group[group.length - 1];
     const toolEvents = group.map(toolEvent);
-    const shownTools = tools.slice(0, 3).join(", ") + (tools.length > 3 ? " …" : "");
-    // Task 248: the pictures the group's finished tools worked with (Qt toolMedia).
+    // The pictures the group's finished tools worked with, previewed under it.
     const pictures = toolMedia(group.filter((g) => g.type === "PostToolUse").map((g) => ({ tool: g.tool ?? "", detail: g.detail ?? "" })));
     const shown = pictures.length ? pictures : undefined;
+    const shownTools = tools.slice(0, 3).join(", ") + (tools.length > 3 ? " …" : "");
     if (group.length === 1) {
       items.push({ id, kind: "tool", at: timeText(last.at), title: `${eventTitle(e.type)}${e.tool ? ` / ${e.tool}` : ""}`, body: preview(e.detail), events: toolEvents, warn: attention(e), media: shown, tone: e.type === "PermissionRequest" ? "review" : e.type === "PostToolUseFailure" || e.type === "StopFailure" ? "error" : "quiet" });
     } else {
@@ -1112,10 +1153,21 @@ function codexTerminalReceiptId(event: ActivityEvent): string | undefined {
     && request !== "00000000-0000-0000-0000-000000000000" ? request : undefined;
 }
 
+function agyTerminalReceiptId(event: ActivityEvent): string | undefined {
+  if (event.type !== "UserPromptSubmit" || (event.source && event.source !== "journal")
+    || childEvent(event) || !ordinaryTurn(event)
+    || typeof event.run_id !== "string" || !event.run_id
+    || typeof event.conversation_id !== "string" || !event.conversation_id) return undefined;
+  const request = event.agy_terminal_request_id;
+  return typeof request === "string"
+    && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(request)
+    && request !== "00000000-0000-0000-0000-000000000000" ? request : undefined;
+}
+
 function outboxReceiptId(event: ActivityEvent): string | undefined {
   if (event.inherited_from) return codexTerminalReceiptId(event);
   if (childEvent(event) || !ordinaryTurn(event) || messageRole(event) !== "user" || !PROMPTS.has(event.type ?? "")) return undefined;
-  const id = codexTerminalReceiptId(event) ?? (opencodePromptId(event) ? event.request_id
+  const id = codexTerminalReceiptId(event) ?? agyTerminalReceiptId(event) ?? (opencodePromptId(event) ? event.request_id
     : event.source === "hgs_delivery" ? event.message_id
     : event.type === "TurnStarted" && event.turn_origin === "user" && typeof event.kimi_request_id === "string"
       && Number.isSafeInteger(event.kimi_turn_id) && event.kimi_conversation_id === event.conversation_id
@@ -1129,9 +1181,14 @@ function outboxReceiptId(event: ActivityEvent): string | undefined {
 }
 
 function exactOutboxScope(event: ActivityEvent, target: OutboxIdentity, summary?: Record<string, unknown>): boolean {
-  return !!target.run_id && !!target.conversation_id
-    && (event.run_id ?? summary?.run_id) === target.run_id
-    && (event.conversation_id ?? summary?.conversation_id) === target.conversation_id;
+  if (!target.run_id || (event.run_id ?? summary?.run_id) !== target.run_id) return false;
+  const conversation = event.conversation_id ?? summary?.conversation_id;
+  if (!target.conversation_id) {
+    // A first-turn Antigravity message is sent before native conversation_id exists;
+    // its unique agy_terminal_request_id on the same run_id binds it to that first turn.
+    return !!agyTerminalReceiptId(event) && typeof conversation === "string" && !!conversation;
+  }
+  return conversation === target.conversation_id;
 }
 
 /** Use native evidence over a transport receipt. Two different native claims
@@ -1187,98 +1244,140 @@ const outgoing = (item: TranscriptItem): item is ActivityItem =>
 const TERMINAL_RECEIPT = Symbol("transport-only Activity receipt");
 type TerminalReceiptItem = ActivityItem & { [TERMINAL_RECEIPT]?: true };
 
+const TERMINAL_ECHO_SECONDS = 2;
+
 /** Group presentation only. Every selected native prompt still has one row,
  * and the original's delivery label and actions come from its own record. */
-function groupCodexBusyActivity(items: TranscriptItem[], events: readonly ActivityEvent[],
-  summary: Record<string, unknown> | undefined, scope: OutboxIdentity | undefined,
-  discarded: ReadonlySet<string>): TranscriptItem[] {
-  const matches = summary?.codex_busy_activity_matches;
+function groupCodexActivity(items: TranscriptItem[], events: readonly ActivityEvent[],
+  summary?: Record<string, unknown>, scope?: OutboxIdentity, discarded?: ReadonlySet<string>): TranscriptItem[] {
+  const matches = Array.isArray(summary?.codex_busy_activity_matches) ? summary.codex_busy_activity_matches.slice(0, 64) : [];
   const run = summary?.run_id, conversation = summary?.conversation_id;
-  if (!Array.isArray(matches) || !run || !conversation
+  const hasFiles = Array.isArray(summary?.attachment_messages) && summary.attachment_messages.some(row => row?.codex_terminal === true);
+  if (!run || !conversation || (!matches.length && !hasFiles)
     || (scope && (scope.run_id !== run || scope.conversation_id !== conversation))) return items;
-  const prompts = new Set(events.flatMap(event => event.type === "UserPromptSubmit"
+  const prompts = events.filter(event => event.type === "UserPromptSubmit"
     && (!event.source || event.source === "journal") && event.run_id === run
     && (!event.conversation_id || event.conversation_id === conversation)
     && !event.inherited_from && !childEvent(event) && ordinaryTurn(event)
-    && !codexTerminalReceiptId(event) && !event.activity_display_key ? [eventKey(event)] : []));
+    && !codexTerminalReceiptId(event) && !event.activity_display_key);
+  const promptIds = new Set(prompts.map(eventKey));
   const byId = new Map(items.map(item => [item.id, item]));
   const groups = new Map<string, TranscriptItem>(), consumed = new Set<string>(), requests = new Set<string>();
-  for (const match of matches.slice(0, 64)) {
-    const request = match?.request_id;
-    const submittedAt = match?.submitted_at;
-    if (typeof request !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(request)
-      || discarded.has(request) || requests.has(request)
-      || !Number.isSafeInteger(match.native_seq) || match.native_seq <= 0
-      || typeof submittedAt !== "number" || !Number.isFinite(submittedAt) || submittedAt <= 0
-      || typeof match.has_files !== "boolean") continue;
-    const nativeId = `s${match.native_seq}`;
+  const group = (request: string, nativeId: string, files: boolean, receipt?: ActivityEvent) => {
     const native = byId.get(nativeId);
-    if (!prompts.has(nativeId) || native?.kind !== "user" || consumed.has(nativeId)) continue;
-    const localId = `local-${request}`;
-    const original = byId.get(localId) ?? byId.get(`r${request}`);
-    // A display match cannot stand in for a missing original. Leave the
-    // native prompt's own row and status intact when it is all we have.
-    if (original?.kind !== "user" || (match.has_files && !original.attachments?.length)) continue;
+    if (!promptIds.has(nativeId) || native?.kind !== "user" || consumed.has(nativeId)) return;
+    const original = byId.get(`local-${request}`) ?? byId.get(`r${request}`);
+    // Never use the echo as an original or as authority to read a file.
+    if (original?.kind !== "user" || (files && !original.attachments?.length)) return;
+    if (receipt && (original.body !== receipt.detail || original.outbox || original.local?.uncertain
+      || original.local?.error || original.receiptUnconfirmed || original.attachments?.length !== receipt.attachments?.length
+      || original.attachments?.some((file, i) => file.request_id !== request || file.index !== i))) return;
     groups.set(original.id, { ...original,
       codexBusyMatch: { body: native.body, bodyTruncated: native.bodyTruncated, at: native.at },
     });
     consumed.add(nativeId);
     requests.add(request);
+  };
+  for (const match of matches) {
+    const request = match?.request_id;
+    const submittedAt = match?.submitted_at;
+    if (typeof request !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(request)
+      || discarded?.has(request) || requests.has(request)
+      || !Number.isSafeInteger(match.native_seq) || match.native_seq <= 0
+      || typeof submittedAt !== "number" || !Number.isFinite(submittedAt) || submittedAt <= 0
+      || typeof match.has_files !== "boolean") continue;
+    group(request, `s${match.native_seq}`, match.has_files);
+  }
+
+  // Only a separate, validated receipt can group an unbound echo. A
+  // receipt already joined to an exact hook must leave other inputs alone.
+  const copies = new Map<string, ActivityEvent | undefined>();
+  for (const receipt of hasFiles ? events : []) {
+    const raw = receipt.submitted_text, request = receipt.message_id;
+    if (receipt.source !== "hgs_delivery" || receipt.codex_terminal !== true || receipt.codex_outbox
+      || !request || receipt.attachment_request_id !== request || !ordinaryTurn(receipt) || childEvent(receipt)
+      || receipt.run_id !== run || receipt.conversation_id !== conversation || eventAt(receipt) <= 0
+      || typeof raw !== "string" || !raw || !receiptFiles(request, receipt.attachments)) continue;
+    copies.set(raw, copies.has(raw) ? undefined : receipt);
+  }
+  if (copies.size) {
+    const unique = new Map<ActivityEvent, string | undefined>();
+    for (const event of prompts) {
+      if (!event.codex_activity_turn || !Number.isSafeInteger(event.seq) || event.seq! <= 0 || event.message_text_truncated !== false
+        || event.codex_client_id || event.codex_terminal_request_id || event.attachment_request_id || event.attachments?.length) continue;
+      const receipt = copies.get(ownMessageText(event));
+      if (!receipt || eventAt(event) < eventAt(receipt) || eventAt(event) - eventAt(receipt) > TERMINAL_ECHO_SECONDS) continue;
+      unique.set(receipt, unique.has(receipt) ? undefined : eventKey(event));
+    }
+    for (const [receipt, nativeId] of unique) {
+      const request = receipt.message_id!;
+      if (nativeId && !requests.has(request) && !discarded?.has(request)
+        && echoMatchesFiles(String(receipt.submitted_text), receipt.attachments)) group(request, nativeId, true, receipt);
+    }
   }
   return groups.size ? items.flatMap(item => groups.get(item.id) ?? (consumed.has(item.id) ? [] : [item])) : items;
 }
 
-/** Presentation only. Keep both records and never infer delivery from text.
- * A terminal acknowledgement can fold beside a prompt. For an explicit
- * task queue admission, leave the original in place and fold the adjacent
- * prompt instead. The native queue ID is not a turn or journal identity. */
-function compactCodexTransportCopies(items: TranscriptItem[], events: readonly ActivityEvent[],
-  receipts: readonly TerminalOutboxReceipt[], local: readonly LocalMessage[],
+/** Presentation only. Keep the delivery record unchanged. A Kimi terminal
+ * send may have no request binding on its TurnStarted. Keep the original in
+ * place and expose the independent input in Detailed output. */
+function compactTransportCopies(items: TranscriptItem[], events: readonly ActivityEvent[],
+  receipts: readonly TerminalOutboxReceipt[], local: readonly LocalMessage[], detailed: boolean,
   summary?: Record<string, unknown>, scope?: OutboxIdentity): TranscriptItem[] {
-  if (!scope || scope.run_id !== summary?.run_id || scope.conversation_id !== summary?.conversation_id
-    || (!receipts.length && !local.some(row => row.codex_task_queue_id))) return items;
+  if (!scope?.run_id || !scope.conversation_id || scope.run_id !== summary?.run_id || scope.conversation_id !== summary?.conversation_id
+    || (!receipts.length && !local.length)) return items;
   const pending = new Map(receipts.map(receipt => ["local-" + receipt.request_id, receipt]));
-  const admissions = new Map(local.filter(row => row.codex_task_queue_id && row.status === "sent" && !row.uncertain
-    && (row.source === OUTBOX_SOURCE || row.source === "zerus_terminal_status")
-    && row.message_id === row.id && !row.attachments.length).map(row => [row.id, row]));
-  type Original = { id: string; at: number; queued: boolean; next?: string };
+  const sent = new Map(local.filter(row => row.status === "sent" && !row.uncertain && !!row.id && row.message_id === row.id
+    && !row.attachments.length && !row.claude_native_input && (row.codex_task_queue_id
+      ? row.source === OUTBOX_SOURCE || row.source === "zerus_terminal_status"
+      : (!row.source || row.source === OUTBOX_SOURCE) && (row.submitted_text == null || row.submitted_text === row.text)))
+    .map(row => [row.id, row]));
+  if (!pending.size && !sent.size) return items;
+  type Original = { id: string; at: number; kind: "queue" | "direct" | "terminal"; next?: string };
   const originals = new Map<string, Original[]>();
   const shown = new Set<string>();
   for (const [i, item] of items.entries()) {
     if (item.kind !== "user") continue;
     shown.add(item.id);
     if (!item.body || item.codexBusyMatch || item.attachments?.length) continue;
-    const queue = item.local && admissions.get(item.local.id);
+    const original = item.local && sent.get(item.local.id);
     const receipt = terminalReceipt(item) ? pending.get(item.id) : undefined;
-    const source = queue ?? receipt;
-    const at = queue?.submitted_at ?? receipt?.queued_at;
+    const source = original ?? receipt;
+    const at = original?.submitted_at ?? receipt?.queued_at;
     if (!source || source.run_id !== scope.run_id || source.conversation_id !== scope.conversation_id
       || source.attachments.length || source.text !== item.body || typeof at !== "number" || !Number.isFinite(at) || at <= 0) continue;
-    const entry = { id: item.id, at, queued: !!queue, next: items[i + 1]?.id };
+    const entry: Original = { id: item.id, at, kind: original?.codex_task_queue_id ? "queue" : original ? "direct" : "terminal", next: items[i + 1]?.id };
     const same = originals.get(item.body);
     if (same) same.push(entry); else originals.set(item.body, [entry]);
   }
   if (!originals.size) return items;
-  const unique = new Map<Original, string | null>();
+  const unique = new Map<Original, { id: string; kimi: boolean; at: number } | null>();
   for (const event of events) {
-    if (event.type !== "UserPromptSubmit" || (event.source && event.source !== "journal")
-      || !event.codex_activity_turn || event.run_id !== scope.run_id || !exactOutboxScope(event, scope, summary)
-      || childEvent(event) || !ordinaryTurn(event) || event.inherited_from || event.activity_display_key || outboxReceiptId(event)
+    const kimi = event.type === "TurnStarted" && event.turn_origin === "user" && event.kimi_conversation_id === scope.conversation_id
+      && typeof event.kimi_turn_id === "number" && Number.isSafeInteger(event.kimi_turn_id) && event.kimi_turn_id >= 0
+      && !event.kimi_request_id && !event.request_id && !event.message_id && !event.attachment_request_id
+      && !!event.message_text && !event.question_replies?.length;
+    if (!kimi && (event.type !== "UserPromptSubmit" || !event.codex_activity_turn)) continue;
+    if ((event.source && event.source !== "journal") || event.run_id !== scope.run_id || !exactOutboxScope(event, scope, summary)
+      || childEvent(event) || !ordinaryTurn(event) || event.activity_display_key || outboxReceiptId(event)
       || event.codex_client_id || event.message_text_truncated !== false || event.attachments?.length || !shown.has(eventKey(event))) continue;
     const at = eventAt(event);
-    const matches = originals.get(ownMessageText(event))?.filter(row => at >= row.at && at - row.at <= (row.queued ? NEAREST : 2)) ?? [];
-    for (const row of matches) unique.set(row, matches.length === 1 && !unique.has(row) ? eventKey(event) : null);
+    const matches = originals.get(ownMessageText(event))?.filter(row => row.kind !== (kimi ? "queue" : "direct")
+      && at >= row.at && at - row.at <= (row.kind === "queue" ? NEAREST : TERMINAL_ECHO_SECONDS)) ?? [];
+    for (const row of matches) unique.set(row, matches.length === 1 && !unique.has(row) ? { id: eventKey(event), kimi, at } : null);
   }
-  const compact = new Map<string, "queue" | "terminal">();
+  const compact = new Map<string, Partial<ActivityItem> | null>();
   for (const [row, prompt] of unique) {
     if (!prompt) continue;
-    if (!row.queued) compact.set(row.id, "terminal");
-    else if (row.next === prompt) compact.set(prompt, "queue");
+    if (prompt.kimi) {
+      compact.set(row.id, { kimiInputAt: timeText(prompt.at) });
+      compact.set(prompt.id, detailed ? { compactNativeInput: "kimi" } : null);
+    } else if (row.kind === "terminal") compact.set(row.id, { compactTerminalReceipt: true });
+    else if (row.next === prompt.id) compact.set(prompt.id, { compactNativeInput: "codex" });
   }
-  return compact.size ? items.map(item => {
-    const kind = compact.get(item.id);
-    if (kind === "queue") return { ...item, compactCodexInput: true };
-    return kind === "terminal" ? { ...item, compactTerminalReceipt: true } : item;
+  return compact.size ? items.flatMap(item => {
+    const change = compact.get(item.id);
+    return change === null ? [] : change && item.kind === "user" ? { ...item, ...change } : item;
   }) : items;
 }
 /** Resolve a direct terminal receipt through the typed Claude transcript. */
@@ -1764,7 +1863,7 @@ export function createTranscriptProjection() {
       ]);
       if (!active.size && !positions.size) {
         trimBindings();
-        return groupCodexBusyActivity(items, verified, summary, scope, discarded);
+        return groupCodexActivity(items, verified, summary, scope, discarded);
       }
       // Native transcript rows have occurrence times even without journal
       // sequence numbers. They also anchor outgoing rows inserted around them.
@@ -1796,10 +1895,10 @@ export function createTranscriptProjection() {
         if (at !== undefined) displayTimes.set(display, at);
       }
       const placed = placeOriginals(positions, items, active, discarded, conflicts, displayTimes, separateReceipts);
-      const grouped = groupCodexBusyActivity(placed, verified, summary, scope, discarded);
+      const grouped = groupCodexActivity(placed, verified, summary, scope, discarded);
       const projected = hideProvenClaudeCopies(grouped, verified, summary, originals, scope, remember);
       trimBindings();
-      return compactCodexTransportCopies(projected, verified, terminalOnly, originals, summary, scope);
+      return compactTransportCopies(projected, verified, terminalOnly, originals, detailed, summary, scope);
     },
   };
 }

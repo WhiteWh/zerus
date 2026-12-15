@@ -23,7 +23,7 @@ export function keptItem(items: () => readonly AttachmentView[], reference: stri
 export interface FocusTarget { focus(): void; disabled?: boolean; isConnected?: boolean }
 
 /**
- * Before a focused toolbar chip hides (Mark as read, Latest): the transcript
+ * Before the focused Latest button hides, the transcript
  * takes the focus, as Qt's browser does (SessionsWindow.cpp:1038,
  * ActivityView.cpp:1611). Without a transcript to focus, the message field
  * takes it while it is shown and enabled: the toolbar's focus fallback

@@ -34,6 +34,7 @@ fn probe(case: &str, home: &Path) {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", home)
+        .env("TMPDIR", home)
         .env("HGS_CONFIG_DIR", home.join("config"))
         .env("HGS_STATE_DIR", home.join("state"))
         .env("HGS_TEST_WRITER_GATE_CASE", case);

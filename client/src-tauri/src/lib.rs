@@ -11,6 +11,8 @@ mod action_delay;
 mod test_wait;
 #[cfg(feature = "live")]
 mod actions;
+#[cfg(feature = "live")]
+mod agy_preview;
 #[cfg(all(any(windows, test), feature = "live"))]
 mod active_app;
 #[cfg(feature = "live")]
@@ -166,6 +168,8 @@ async fn sandbox_folder_grant(folder: String, elevated: bool) -> Result<serde_js
 #[cfg(feature = "live")]
 mod mobile;
 #[cfg(feature = "live")]
+mod model_servers;
+#[cfg(feature = "live")]
 mod native_text;
 pub mod native_ui;
 #[cfg(feature = "live")]
@@ -226,6 +230,8 @@ mod task_copy_review;
 #[cfg(feature = "live")]
 mod task_details;
 #[cfg(feature = "live")]
+mod task_recovery;
+#[cfg(feature = "live")]
 mod task_editor;
 #[cfg(feature = "live")]
 mod task_executor;
@@ -269,7 +275,6 @@ mod window_visibility;
 mod wsl_mapping;
 // Task 102: Qt's presets and raised notices, read once at the first start.
 mod private_store_notices;
-mod model_servers;
 mod app_presence;
 mod brokers;
 // G1: the Windows session host that stays for other computers.
@@ -989,7 +994,10 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                 if let Some(responder) = &startup.desktop_responder {
                     app.state::<commands::AppState>().set_desktop_responder(responder.clone());
                 }
-                std::fs::create_dir_all(&dir)?;
+                // Settings and drafts use this directory immediately. A refused
+                // owner, link or ACL must stop setup before any store opens.
+                zerus_client_core::fsx::ensure_private_dir(&dir)
+                    .map_err(|error| format!("Cannot prepare the Zerus data directory: {error}"))?;
                 let replay = std::env::var_os("ZERUS_CLIENT_REPLAY").is_some_and(|list| !list.is_empty());
                 app.manage(settings::open(app.handle(), &dir, replay));
                 if desktop_service::mode() {
@@ -1036,7 +1044,7 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                 app.manage(files::start(zerus_client_core::download_cache::Writer {
                     evidence: app.state::<identity::Identity>().records_evidence(replay),
                 }));
-                app.manage(analytics::start(app.handle()));
+                app.manage(analytics::start(app.handle(), app.state::<identity::Identity>().is_switch() && !replay));
                 app.manage(worktree_policy::start(app.handle()));
                 app.manage(mobile::start(app.handle(), &dir));
                 // A replay never touches the real read or attention marks.
@@ -1071,6 +1079,7 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                 app.manage(native_ui::runtime::NativeUi::default());
                 app.manage(task_details::TaskReads::default());
                 app.manage(composer::changes::GitStatuses::default());
+                app.manage(task_recovery::ArchiveProbe::default());
                 app.manage(task_details::TaskWrites::default());
                 app.manage(task_editor::TaskEditor::default());
                 app.manage(task_forms::TaskForms::default());
@@ -1961,6 +1970,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         system_ui_language,
         sandbox_folder_grant,
         commands::fleet_refresh,
+        commands::dashboard_watch,
         commands::next_batch,
         commands::session_list_preview,
         commands::git_rows,
@@ -1981,6 +1991,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::perf_resize,
         desktop_service::desktop_service_mode,
         desktop_service::desktop_service_retry,
+        desktop_service::desktop_service_repair,
         desktop_service::desktop_service_check_status,
         desktop_service::desktop_service_refresh_status,
         desktop_service::desktop_service_refresh,
@@ -2039,6 +2050,8 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         files::files_usage,
         files::files_apply_limit,
         files::files_open_folder,
+        analytics::token_report,
+        analytics::token_usage,
         analytics::analytics_view,
         analytics::analytics_refresh,
         analytics::analytics_rows,
@@ -2163,6 +2176,8 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         teams::catalog_editor_export,
         teams::catalog_editor_import,
         teams::catalog_route,
+        agy_preview::agy_preview_status,
+        agy_preview::agy_preview_set,
         task_details::task_details,
         task_details::task_reference,
         task_details::task_page,
@@ -2170,6 +2185,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
             task_details::task_quick_review,
         task_details::task_attachment_read,
         task_details::task_assign,
+        task_recovery::task_executor_archive,
         task_details::task_board_action,
         task_details::task_cancel_execution,
         task_details::task_cancel_attempt,
@@ -2371,6 +2387,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         composer::fetch::attachment_open,
         composer::fetch::attachment_open_draft,
         termination_cleanup::termination_cleanup_inspect,
+        termination_cleanup::termination_cleanup_files,
         termination_cleanup::termination_cleanup_view,
         termination_cleanup::termination_cleanup_offer,
         termination_cleanup::termination_cleanup_cancel,
@@ -2487,6 +2504,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         system_ui_language,
         sandbox_folder_grant,
         commands::fleet_refresh,
+        commands::dashboard_watch,
         commands::next_batch,
         commands::git_rows,
         commands::follow,

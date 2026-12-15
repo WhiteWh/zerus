@@ -59,7 +59,7 @@ def child_environment(root,home,platform):
 
 def question_composer(screen,text=''):
  """The complete short draft in Kimi's one boxed composer, with no extra line."""
- if 'Trust this folder?' in screen or 'esc cancel' in screen:return False
+ if 'Trust this folder?' in screen or 'Trust this project?' in screen or 'esc cancel' in screen:return False
  rows=[row.strip() for row in screen.splitlines()]
  prompts=[i for i,row in enumerate(rows) if row.startswith('│ >')]
  if len(prompts)!=1:return False
@@ -401,8 +401,8 @@ class NativeKimiQuestions(NativeKimi):
   self.launch('kimi/question-native')
   def started():
    screen=self.screen()
-   return screen if 'Trust this folder?' in screen or '│ >' in screen else None
-  if 'Trust this folder?' in self.wait_for(started):self.tmux('send-keys','-t',self.pane,'Enter')
+   return screen if 'Trust this folder?' in screen or 'Trust this project?' in screen or '│ >' in screen else None
+  if '│ >' not in self.wait_for(started):self.tmux('send-keys','-t',self.pane,'Enter')
   self.first_prompt()
   def asked():
    for wire in self.kimi_home.glob('sessions/*/*/agents/main/wire.jsonl'):
@@ -561,7 +561,11 @@ class NativeKimiTrust(NativeKimi):
  def setUp(self):
   # A pane a client left at 12 rows: too short for the whole prompt.
   self.launch('kimi/trust-native',rows=12,project=gated_project)
-  self.wait_for(lambda:any(label in self.screen() for labels in TRUST_LABELS for label in labels))
+  def waiting():
+   screen=self.screen()
+   return ('Enlarge terminal to review sources' in screen or
+           any(label in screen for labels in TRUST_LABELS for label in labels))
+  self.wait_for(waiting)
   self.record=dict(version=1,name=self.name,agent='kimi',run_id=self.run_id,run_identity_version=1,supervisor={},
                    conversation_id=None,launch_dir=str(self.work),agent_home=str(self.kimi_home),pane=self.pane,pid=self.pid,
                    process_start=self.start,phase='unknown',activity='unknown',last_event_at=0,created=time.time())

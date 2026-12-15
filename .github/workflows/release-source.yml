@@ -30,7 +30,7 @@ jobs:
           fetch-depth: 0
       - name: Source recipe dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust nodejs npm webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh python namcap desktop-file-utils xorg-server-xvfb
+          bash scripts/ci/install-arch-deps.sh base-devel git rust nodejs npm webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh python namcap desktop-file-utils xorg-server-xvfb
           useradd -m user
           chown -R user:user "$GITHUB_WORKSPACE"
       - name: Build and check the exact source recipe

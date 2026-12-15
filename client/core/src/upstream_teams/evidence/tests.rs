@@ -210,3 +210,32 @@ fn land_receipts_share_one_byte_budget_across_the_bounded_stage_page() {
     let error = project(&value, TEAM, 1).unwrap_err();
     assert!(format!("{error:?}").contains("byte bound"));
 }
+
+#[test]
+fn old_reports_are_unconfirmed_and_stage_links_preserve_exact_ids() {
+    let mut input = reply();
+    let evidence = project(&input, TEAM, 1).unwrap();
+    assert_eq!(
+        evidence.stages[0].task_uuid.as_deref(),
+        Some("00000000-0000-4000-8000-000000000064")
+    );
+    for key in ["attempt", "outcome"] {
+        input["report"].as_object_mut().unwrap().remove(key);
+    }
+    input["stages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("task_uuid");
+    let old = project(&input, TEAM, 1).unwrap();
+    assert_eq!(old.report.unwrap().outcome, "unresolved");
+    assert_eq!(old.stages[0].task_uuid, None);
+    input["report"]["outcome"] = json!("blocked");
+    assert!(project(&input, TEAM, 1).is_err());
+    input["report"]["attempt"] = json!(TEAM);
+    assert_eq!(
+        project(&input, TEAM, 1).unwrap().report.unwrap().outcome,
+        "blocked"
+    );
+    input["stages"][0]["task_uuid"] = json!("untrusted");
+    assert!(project(&input, TEAM, 1).is_err());
+}

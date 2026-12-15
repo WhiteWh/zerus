@@ -23,7 +23,7 @@ vi.mock("../../bridge", async (importOriginal) => ({ ...(await importOriginal<ty
   composerState: fixture.read, clearInput: fixture.clear, acknowledgeInput: fixture.acknowledge }));
 vi.mock("../../store/composer", () => ({ composer: { canAttach: () => true, pasteImage: async () => {}, send: () => {}, view: () => fixture.view,
   // store/session opens the selected session's composer.
-  open: () => undefined, receive: () => {} } }));
+  open: () => undefined, receive: () => {}, setRetired: () => {} } }));
 vi.mock("../../store/ui", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../store/ui")>()),
   selected: () => fixture.session, toast: fixture.toast }));
 vi.mock("../../store/terminal", async (original) => ({

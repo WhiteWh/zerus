@@ -18,3 +18,29 @@ describe("account setup ownership",()=>{
  it("interactive actions dispatch their exact native snapshot once",async()=>{for(const kind of ["login","install","start"] as const){const t=fixture();await t.state.open(kind,origin,"group","studio-profile");expect(t.open).toHaveBeenCalledWith(kind,"group","studio-profile");expect(t.apply).toHaveBeenCalledExactlyOnceWith("setup-1",{});expect(t.state.prompt()).toBeUndefined();}});
  it("keeps a confirmed created profile when its terminal failed",async()=>{const t=fixture();t.apply.mockResolvedValueOnce({notices:[],errors:["Could not open agent sign-in"],profile:"studio\u001fcreated"});await t.state.open("add",origin);await t.state.confirm({host:"studio",provider:"codex",label:"Work"},"setup-1");expect(t.select).toHaveBeenCalledWith("studio\u001fcreated");expect(t.error).toHaveBeenCalledWith("Could not open agent sign-in");expect(t.apply).toHaveBeenCalledTimes(1);});
 });
+
+it("reopens the selected local agent from fresh evidence after enabling it exactly once", async () => {
+  const t = fixture();
+  await t.state.open("add", origin);
+  t.apply.mockResolvedValueOnce({profile:null,errors:[],notices:[]});
+  t.open.mockResolvedValueOnce({handle:"fresh",kind:"add",host:"",provider:"codex",label:"",hosts:[{
+    key:"",machine:"Desk",label:"Desk",online:true,providers:["codex","hermes"],saved:[],listed:["native-hermes"],
+    deepseek_installed:false,agent_setup:{hermes:{enabled:true,installed:true,installable:true}},
+  }]});
+  const enable = () => t.state.confirm({host:"",provider:"hermes",action:"enable_preview"},"setup-1");
+  await Promise.all([enable(), enable()]);
+  expect(t.state.prompt()).toMatchObject({handle:"fresh",preferredHost:"",provider:"hermes"});
+  expect(t.apply).toHaveBeenCalledTimes(1);
+  expect(t.select).not.toHaveBeenCalled();
+});
+
+it("does not reopen or replay a preview whose result is unknown", async () => {
+  const t = fixture();
+  await t.state.open("add", origin);
+  t.apply.mockRejectedValueOnce(Error("Unknown result"));
+  await t.state.confirm({host:"",provider:"agy",action:"enable_preview"},"setup-1");
+  expect(t.state.prompt()).toBeUndefined();
+  expect(t.apply).toHaveBeenCalledTimes(1);
+  expect(t.open).toHaveBeenCalledTimes(1);
+  expect(t.error).toHaveBeenCalledWith("Error: Unknown result");
+});

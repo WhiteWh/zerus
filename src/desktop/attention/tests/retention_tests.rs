@@ -313,12 +313,18 @@ fn protected_prefix_is_indexed_and_quota_wait_resumes_without_losing_the_row() {
         .unwrap();
     let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let measured = steps.clone();
-    f.store.db.progress_handler(
-        1,
-        Some(move || measured.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 15_000),
-    );
+    f.store
+        .db
+        .progress_handler(
+            1,
+            Some(move || measured.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 15_000),
+        )
+        .unwrap();
     f.tick();
-    f.store.db.progress_handler(0, None::<fn() -> bool>);
+    f.store
+        .db
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
     assert!(steps.load(std::sync::atomic::Ordering::Relaxed) < 15_000);
     assert!(f.runtime.capacity_waiting);
     assert!(!f.runtime.failed());

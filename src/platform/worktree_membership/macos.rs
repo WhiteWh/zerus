@@ -5,6 +5,8 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+mod unlinked;
+
 // XNU proc_info_private.h, also used by desktop/ui_authority/macos_ancestry.
 #[repr(C)]
 struct Unique {
@@ -610,7 +612,8 @@ pub(super) fn programs_with_holder(
 pub(in crate::platform) fn sample(deadline: Instant) -> Result<WorktreeProcesses, String> {
     let deadline = deadline.min(Instant::now() + std::time::Duration::from_secs(2));
     let uid = unsafe { libc::getuid() };
-    let error = |detail: &str| format!("Zerus could not finish checking running programs ({detail})");
+    let error =
+        |detail: &str| format!("Zerus could not finish checking running programs ({detail})");
     let mut pids = BTreeSet::new();
     for kind in [4, 5] {
         // Kernel effective-UID and real-UID rosters.
@@ -654,6 +657,8 @@ pub(in crate::platform) fn sample(deadline: Instant) -> Result<WorktreeProcesses
         let cwd = info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO)
             .and_then(|value| vnode_path(&value.pvi_cdir));
         let image = image(pid);
+        let mapped = matches!(&image, Err(e) if e.raw_os_error() == Some(libc::ENOENT))
+            .then(|| unlinked::paths(pid, deadline));
         let files = files(pid, deadline);
         let threads = thread_cwds(pid, deadline);
         let after = match snapshot(pid) {
@@ -667,25 +672,46 @@ pub(in crate::platform) fn sample(deadline: Instant) -> Result<WorktreeProcesses
         if before.identity != after.identity {
             return Err(error("a process changed while being checked"));
         }
-        let mut cwd_denied = false;
-        let mut image_denied = false;
-        for (value, access) in [(cwd, &mut cwd_denied), (image, &mut image_denied)] {
+        let incomplete = |reason: &str| {
+            let name = &before.command;
+            let label = if name.is_empty() || name.chars().any(char::is_control) {
+                format!("process {pid}")
+            } else {
+                format!("{name} (PID {pid})")
+            };
+            format!("For {label}, {reason}. Review again after the program exits. Zerus cannot verify all working folders")
+        };
+        let mut observe = |value: io::Result<PathBuf>| -> Result<bool, String> {
             match value {
-                Ok(path) => budget
-                    .push(&mut rows, pid, path, &before.command)
-                    .map_err(|_| error("process path inventory exceeded its bound"))?,
-                Err(e) if denied(&e) => *access = true,
-                Err(_) => return Err(error(&format!("process {pid} membership is incomplete"))),
+                Ok(path) => {
+                    budget
+                        .push(&mut rows, pid, path, &before.command)
+                        .map_err(|_| error("process path inventory exceeded its bound"))?;
+                    Ok(false)
+                }
+                Err(e) if denied(&e) => Ok(true),
+                Err(_) => Err(error(&format!("process {pid} membership is incomplete"))),
             }
-        }
+        };
+        let mut cwd_denied = observe(cwd)?;
+        let image_denied = if let Some(mapped) = mapped {
+            // A failed fallback (even EPERM) never becomes a permission waiver.
+            for path in mapped.map_err(|_| {
+                incomplete("the executable is missing and its mapped files could not be verified")
+            })? {
+                observe(Ok(path))?;
+            }
+            false
+        } else {
+            observe(image)?
+        };
         let files =
             files.map_err(|_| error(&format!("process {pid} file inspection is incomplete")))?;
-        let (threads, threads_denied) = threads
-            .map_err(|_| error(&format!("process {pid} thread inspection is incomplete")))?;
+        let incomplete_thread = |_| incomplete("thread inspection is incomplete");
+        let (threads, threads_denied) = threads.map_err(incomplete_thread)?;
         cwd_denied |= threads_denied;
         for cwd in &threads {
-            let path = vnode_path(cwd)
-                .map_err(|_| error(&format!("process {pid} thread inspection is incomplete")))?;
+            let path = vnode_path(cwd).map_err(incomplete_thread)?;
             budget
                 .push(&mut rows, pid, path, &before.command)
                 .map_err(|_| error("process path inventory exceeded its bound"))?;
@@ -1053,12 +1079,10 @@ mod tests {
             assert!(rows.iter().any(|row| row.pid == process_cwd.pid()));
             let sampled = sample(soon()).unwrap();
             assert!(sampled.membership_complete);
-            assert!(
-                sampled
-                    .paths
-                    .iter()
-                    .any(|(pid, path, _)| *pid == process_cwd.pid() && path == &root)
-            );
+            assert!(sampled
+                .paths
+                .iter()
+                .any(|(pid, path, _)| *pid == process_cwd.pid() && path == &root));
         }
         clear.finish();
         process_cwd.finish();

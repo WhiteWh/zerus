@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { connectionOf, fleetCards, overviewStats } from "../../store/overview";
 import { toSession } from "../../store/catalog";
 import { NOW, machineMeta, projected, rowOut, usageOf } from "../../store/testing";
-import { accountIdentity, accountTone, accountsNote, bytes, cpuFigure, level, memoryFigure, metricsLoading, sampleNote, sessionsLabel } from "./overview-ui";
+import { accountIdentity, accountsNote, accountTone, bytes, cpuFigure, level, machineFigures, memoryFigure, metricsLoading, sampleNote, sessionsLabel } from "./overview-ui";
 import { emptyAccounts, type Account } from "../../types";
 
 const account = (extra: Partial<Account> = {}): Account => ({
@@ -40,6 +40,9 @@ describe("overview cards", () => {
     expect(memoryFigure(machineMeta("w", { memory_total_bytes: null })).detail).toBe("Memory unavailable");
     expect(sampleNote(meta, live, NOW + 59)).toBe("");
     expect(sampleNote(meta, live, NOW + 60)).toMatch(/^Last sample /);
+    const fast = machineMeta("workstation", { dashboard_interval_ms: 2000, sampled_at: NOW });
+    expect(sampleNote(fast, live, NOW + 9)).toBe("");
+    expect(sampleNote(fast, live, NOW + 10)).toMatch(/^Last sample .*\d\d:\d\d:\d\d$/);
     expect(sampleNote(undefined, connectionOf("unsupported"), NOW)).toBe("No sample yet");
     expect(sessionsLabel(1, 0)).toBe("1 session");
     expect(sessionsLabel(3, 2)).toBe("3 sessions, 2 need attention");
@@ -74,4 +77,12 @@ describe("overview cards", () => {
     expect(accountsNote({ ...emptyAccounts(), snapshot: true })).toBe("Open Manage accounts to view or set up accounts.");
     expect(accountsNote({ ...emptyAccounts(), snapshot: true, overview: [account()] })).toBeUndefined();
   });
+});
+
+it("distinguishes idle, absent, shared and invalid graphics samples", () => {
+  expect(machineFigures(undefined).slice(2).map(f => f.value)).toEqual(["—", "—"]);
+  const graphics = { gpu_percent: 0, vram_total_bytes: 4096, vram_used_bytes: 3072 };
+  expect(machineFigures(machineMeta("desktop", graphics)).slice(2).map(f => f.value)).toEqual(["0%", "75%"]);
+  expect(machineFigures(machineMeta("shared", { ...graphics, gpu_shared_memory: true }))[3].value).toBe("Shared");
+  expect(machineFigures(machineMeta("invalid", { ...graphics, gpu_percent: 101, vram_total_bytes: 1 })).slice(2).map(f => f.value)).toEqual(["—", "—"]);
 });

@@ -87,7 +87,8 @@ fn documented_defaults() {
             answer_members: true,
             confirm_trust: true,
             resume_exited: true,
-            merge_accepted: true
+            merge_accepted: true,
+            autonomy: None,
         }
     );
     assert_eq!(

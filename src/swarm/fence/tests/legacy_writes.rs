@@ -158,7 +158,7 @@ impl Net for G1LegacyTimeouts<'_> {
     ) -> Result<Value> {
         if command == "replica-task" && self.optional.contains(route.nodes.last().unwrap()) {
             if self.wait && input.is_some_and(|v| v["cutover"]["action"] == self.wait_action) {
-                std::thread::sleep(left(deadline));
+                wait_for_probe_timeout(deadline);
             }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -243,7 +243,16 @@ impl Net for G1DeadlineSource<'_> {
             )
             .into());
         }
-        let answer = self.0.call(swarm, route, command, input, deadline)?;
+        let started = Instant::now();
+        let healthy = command == "replica-task"
+            && !self.0.optional.contains(route.nodes.last().unwrap());
+        let answer = self.0.call(swarm, route, command, input, deadline);
+        if healthy {
+            eprintln!("G1 source action={:?} budget={:?} elapsed={:?} ok={}",
+                input.and_then(|v| v["cutover"]["action"].as_str()),
+                deadline.saturating_duration_since(started), started.elapsed(), answer.is_ok());
+        }
+        let answer = answer?;
         if left(deadline).is_zero() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,

@@ -1146,7 +1146,8 @@ class UpdateFlow(Flow):
     def test_symbolic_links_are_never_followed_by_an_update(self):
         # I4 and N5: the installed path (also a dangling link), the rollback folder and its slot.
         elsewhere = self.root / 'elsewhere'
-        elsewhere.mkdir(mode=0o755)
+        elsewhere.mkdir()
+        elsewhere.chmod(0o755)  # Establish the starting mode even under umask 077.
         cases = {
             'installed': lambda: self.installed.symlink_to(self.root / 'gone.app'),
             'rollback folder': lambda: updater.ROLLBACK.symlink_to(elsewhere),

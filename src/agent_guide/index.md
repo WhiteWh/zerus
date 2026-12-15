@@ -29,6 +29,7 @@ on that peer over SSH (hgs machine ls). Names look like provider/project/tag.
   hgs guide designer      roles and templates
   hgs guide advisor       consult your assigned Advisor
   hgs guide launch        start a session
+  hgs guide delegate      another model
   hgs guide stop          interrupt, pause, kill, archive
   hgs guide tasks         the project task list
 

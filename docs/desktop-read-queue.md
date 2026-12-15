@@ -55,7 +55,9 @@ the capture, including its valid prefix. The original file is retained. Read-onl
 same 30-second capture deadline; a timed-out capture retains its original freeze
 handle for Retry without reopening mark writers.
 
-The job waits for the canonical responder, selected configuration and CLI ABI.
+The job waits for the canonical responder and selected configuration. A validated
+empty capture completes after the final source check without a service request.
+For a nonempty capture the job also checks the CLI ABI.
 It submits the closed native `import_pending_reads` request through the existing
 original-child frontend authentication. JS cannot choose its paths or rows, and
 generic desktop requests refuse this operation. Normalized transport pages have
@@ -75,8 +77,9 @@ receipt, including after the current row retires.
 without mutating anything. A lost reply is looked up before the producer advances;
 partial or unknown transfer retains its original source and resource bindings.
 The client exposes bounded progress as `pending_read_import`, independently of
-native service readiness. The service status UI shows a paused transfer and its
-existing Retry action. Transfer completion means durable queued intent, not
+native service readiness. While transfer is pending, the client pauses automatic
+and manual shared read marks. The service status UI shows a paused transfer and
+its existing Retry action. Transfer completion means durable queued intent, not
 host acknowledgement, worker drain, approval consent or a writer handoff.
 
 On Windows the checkpoint retains its original exclusive read/write file handle

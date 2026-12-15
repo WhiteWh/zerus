@@ -64,7 +64,7 @@ pub(super) fn status(name: &str) -> Result<i32> {
     if input.len() > 8192 {
         return Err("OpenCode outbox status request exceeds 8 KiB".into());
     }
-    let request = parse_request(&input)?;
+    let request = parse_request(crate::state::without_bom(&input))?;
     let input_hash = string(&request, "input_sha256");
     if input_hash.len() != 64 || !input_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("OpenCode outbox status requires the original input digest".into());

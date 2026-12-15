@@ -83,14 +83,6 @@ fn issue(
         false,
     )
 }
-fn calls(fake: &Fake, verb: &str) -> Vec<Value> {
-    std::fs::read_to_string(fake.dir.join("log.ndjson"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
-        .filter(|v| v["argv"][1] == verb)
-        .collect()
-}
 fn advance(org: &Organization, cache: &Mutex<Value>, v: Value) {
     *cache.lock().unwrap() = v.clone();
     org.observe(&state_of(&v));

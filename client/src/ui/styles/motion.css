@@ -57,6 +57,7 @@
 :root[data-reduce-motion="1"] .tk-glyph.st-active::after { animation: none !important; }
 :root[data-reduce-motion="1"] .mtile.s-connecting .mtile-dot::after { animation: none; opacity: .6; }
 :root[data-reduce-motion="1"] .zlogo, :root[data-reduce-motion="1"] .zlogo * { animation: none !important; transition: none; }
+:root[data-reduce-motion="1"] .toast-countdown { animation-timing-function: steps(4, end); }
 /* Entrances and a few transitions, as the mockup's media query has them. */
 :root[data-reduce-motion="1"] .menu, :root[data-reduce-motion="1"] dialog.dlg[open],
 :root[data-reduce-motion="1"] .acct-more, :root[data-reduce-motion="1"] .toast, :root[data-reduce-motion="1"] .tab.on::after { animation-duration: 1ms; }

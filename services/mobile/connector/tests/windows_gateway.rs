@@ -421,6 +421,30 @@ impl Encrypted {
                     self.startup_diagnostics()
                 );
             }
+            // Status briefly takes a shared journal lock. During direct
+            // startup that can refuse the child's one exclusive open. Wait
+            // for this child's fresh publication before probing its lock.
+            // Only the real status response below can establish running.
+            if let Some(pid) = child.as_ref().map(|process| process.id()) {
+                let published = std::fs::read(self.state.join("workspace-control.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .is_some_and(|control| {
+                        control["pid"] == pid
+                            && control["generation"]
+                                .as_str()
+                                .is_some_and(|current| Some(current) != previous)
+                    });
+                if !published {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{label}: no fresh control publication; {}",
+                        self.startup_diagnostics()
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            }
             let (code, status) = self.call("status", &json!({}));
             let reading = format!(
                 "exit {code}, state {}, running {}, generation {}, error {}",

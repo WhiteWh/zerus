@@ -1,4 +1,7 @@
 fn main() {
+    // Only the Windows tab fixture example defines the observation sink.
+    // Register the spelling without enabling it for the CLI or tests.
+    println!("cargo:rustc-check-cfg=cfg(zerus_tab_fixture)");
     println!("cargo:rerun-if-changed=src/macos_session.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()

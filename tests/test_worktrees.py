@@ -719,6 +719,103 @@ class Cleanup(Repository,unittest.TestCase):
         self.assertEqual(codes(row['reasons']),['processes_unavailable'])
         self.assertRegex(row['process_fingerprint'],r'^v2:[0-9]+:[a-f0-9]{64}$')
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS unlinked executable review')
+    def test_unlinked_image_protects_its_worktree_without_blocking_unrelated_cleanup(self):
+        import ctypes
+        import errno
+        import select
+
+        origin, working, held, free, gone = [
+            self.linked(name) for name in ('image', 'cwd', 'open-file', 'free', 'gone')
+        ]
+        self.age(free)
+        shutil.rmtree(gone)
+        image = origin / 'temporary program'
+        compiler = os.environ.get('HGS_TEST_WORKTREE_CC') or shutil.which('cc')
+        self.assertIsNotNone(compiler)
+        subprocess.run([compiler, '-x', 'c', '-', '-o', str(image)], input="""
+            #include <fcntl.h>
+            #include <unistd.h>
+            int main(int argc, char **argv) {
+                if (argc != 2 || open(argv[1], O_RDONLY) < 0) return 1;
+                if (write(1, "!", 1) != 1) return 2;
+                sleep(90);
+                return 0;
+            }
+        """, env=self.env, text=True, timeout=30, check=True)
+        child = subprocess.Popen([str(image), str(held / '.gitignore')], cwd=working,
+                                 env=self.env, stdout=subprocess.PIPE)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait, timeout=5)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0])
+        self.assertEqual(child.stdout.read(1), b'!')
+        image.unlink()
+        lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+        buf = ctypes.create_string_buffer(4096)
+        ctypes.set_errno(0)
+        self.assertEqual(lib.proc_pidpath(child.pid, buf, len(buf)), 0)
+        self.assertEqual(ctypes.get_errno(), errno.ENOENT)
+
+        report = self.review()
+        for path in (origin, working, held):
+            row = self.row(path, report)
+            self.assertIn('processes', codes(row['reasons']))
+            self.assertIn(child.pid, [p['pid'] for p in row['processes']])
+            self.assertNotIn('process_fingerprint', row)
+        self.assertEqual(self.row(free, report)['verdict'], 'ready')
+        missing = self.row(gone, report)
+        self.assertEqual(missing['verdict'], 'missing')
+        result = self.remove(gone, missing['fingerprint'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'forgotten')
+        self.assertFalse((self.repo / '.git/worktrees/gone').exists())
+        self.assertTrue(self.git('-C', str(self.repo), 'show-ref', 'refs/heads/feature/gone'))
+        self.assertIsNone(child.poll())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux protected-process review')
+    def test_guarded_forget_missing_only_after_consent_and_fresh_absence_check(self):
+        child=subprocess.Popen([sys.executable,'-I','-c',
+            'import ctypes,time; assert ctypes.CDLL(None).prctl(4,0,0,0,0)==0; print("ready",flush=True); time.sleep(90)'],
+            cwd=self.root,stdout=subprocess.PIPE,text=True)
+        self.addCleanup(child.stdout.close);self.addCleanup(child.wait);self.addCleanup(lambda: child.poll() is None and child.kill())
+        self.assertEqual(child.stdout.readline().strip(),'ready')
+        identity=json.loads(subprocess.check_output([str(HGS),'dirs','--creation',str(self.repo)],env=self.env,timeout=10))['computer_id']
+        def guarded(*args):
+            return subprocess.run([str(HGS),'--expect-machine',identity,'worktrees',*args,'--json'],
+                                  env=self.env,text=True,capture_output=True,timeout=30)
+        def review(path):
+            result=guarded('review','--path',str(self.repo),'--worktree',str(path))
+            self.assertEqual(result.returncode,0,result.stderr)
+            return self.row(path,json.loads(result.stdout))
+        def forget(row,*args):
+            return guarded('remove','--path',row['path'],'--common-dir',str(self.repo/'.git'),
+                           '--request-id',str(uuid.uuid4()),'--fingerprint',row['fingerprint'],*args)
+
+        gone=self.linked('gone')
+        shutil.rmtree(gone)
+        registration=self.repo/'.git/worktrees/gone'
+        row=review(gone)
+        self.assertEqual(row['verdict'],'blocked')
+        self.assertEqual(codes(row['reasons']),['processes_unavailable'])
+        self.assertNotEqual(forget(row).returncode,0)
+        self.assertNotEqual(forget(row,'--process-fingerprint','invalid').returncode,0)
+        self.assertTrue(registration.exists())
+        gone.mkdir()
+        (gone/'notes').write_text('keep')
+        self.assertNotEqual(forget(row,'--process-fingerprint',row['process_fingerprint']).returncode,0)
+        self.assertEqual((gone/'notes').read_text(),'keep')
+        self.assertTrue(registration.exists())
+        (gone/'notes').unlink()
+        gone.rmdir()
+        row=review(gone)
+        result=forget(row,'--process-fingerprint',row['process_fingerprint'])
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'],'forgotten')
+        self.assertFalse(registration.exists())
+        self.assertTrue(self.git('-C',str(self.repo),'show-ref','refs/heads/feature/gone'))
+        self.assertIsNone(child.poll())
+
     @unittest.skipUnless(sys.platform == 'linux', 'Linux protected-process review')
     def test_automatic_cleanup_still_blocks_on_denied_processes(self):
         child=subprocess.Popen([sys.executable,'-I','-c',
@@ -1454,6 +1551,63 @@ class Cleanup(Repository,unittest.TestCase):
         (self.repo/'other.txt').write_text('base change');self.commit(self.repo,'unrelated',add=True)
         self.git('-C',str(self.repo),'-c','user.name=Fixture','-c','user.email=fixture@example.test','cherry-pick',commit);self.age(tree)
         row=self.row(tree);self.assertFalse(row['merged']);self.assertEqual(row['integration']['kind'],'equivalent_patches');self.assertEqual(row['verdict'],'ready')
+    def file_page(self, tree, extra=(), **query):
+        params = dict(folder='', search='', kind='all', sort='name', flat=False, offset=0)
+        params.update(query)
+        result = subprocess.run([str(HGS), 'worktrees', 'inspect', '--path', str(tree), '--common-dir',
+            str(self.repo/'.git'), '--local-data', json.dumps(params), *extra, '--json'],
+            env=self.env, text=True, capture_output=True, timeout=30)
+        if extra or 'invalid' in params:
+            self.assertNotEqual(result.returncode, 0)
+            return
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)['local_data']
+
+    def test_local_data_paging_and_folders(self):
+        tree = self.linked('inspect-pages')
+        (tree/'tracked').write_text('before')
+        self.commit(tree, 'tracked file', add=True)
+        (tree/'tracked').write_text('after')
+        (tree/'new.txt').write_text('new')
+        folder = tree/'artifacts'/'cache'
+        folder.mkdir(parents=True)
+        for i in range(1205):
+            (folder/f'{i:04}.dat').write_bytes(b'A' * (i+1))
+        root = self.file_page(tree)
+        self.assertEqual(root['total'], 3)
+        self.assertEqual(root['items'][0], dict(path='artifacts', kind='ignored', folder=True,
+            files=1205, bytes=1205*1206//2))
+        self.assertEqual(self.file_page(tree, folder='artifacts')['items'][0]['path'], 'artifacts/cache')
+        first = self.file_page(tree, folder='artifacts/cache', sort='largest')
+        self.assertEqual((len(first['items']), first['total']), (100, 1205))
+        self.assertEqual(first['items'][0]['bytes'], 1205)
+        last = self.file_page(tree, folder='artifacts/cache', sort='largest', stamp=first['stamp'], offset=1200)
+        self.assertEqual([row['bytes'] for row in last['items']], [5,4,3,2,1])
+        self.assertEqual(self.file_page(tree, flat=True, kind='ignored', sort='smallest')['items'][0]['bytes'], 1)
+        self.assertEqual(self.file_page(tree, kind='changed')['items'][0]['path'], 'tracked')
+        self.assertEqual(self.file_page(tree, kind='untracked')['items'][0]['path'], 'new.txt')
+        self.assertEqual(self.file_page(tree, search='CACHE/1111.DAT')['items'][0]['path'], 'artifacts/cache/1111.dat')
+        self.assertEqual(self.file_page(tree, search='absent')['total'], 0)
+        (folder/'1111.dat').write_bytes(b'changed')
+        self.assertEqual(self.file_page(tree, folder='artifacts/cache', sort='largest', stamp=first['stamp'], offset=100), {'changed':True})
+        self.assertEqual((tree/'tracked').read_text(), 'after')
+
+    def test_local_data_never_accepts_another_checkout_or_file_request(self):
+        tree = self.linked('inspect-bound')
+        self.file_page(tree, extra=['--file','tracked'])
+        self.file_page(tree, extra=['--blockers-only'])
+        self.file_page(tree, invalid='extra')
+        self.assertEqual(self.file_page(tree, folder='../other')['items'], [])
+        (tree/'outside').symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(self.file_page(tree, folder='outside')['items'], [])
+        other = self.root/'other-repo'
+        self.git('init','-q',str(other))
+        result = subprocess.run([str(HGS),'worktrees','inspect','--path',str(other),
+            '--common-dir',str(self.repo/'.git'),'--local-data',
+            json.dumps(dict(folder='',search='',kind='all',sort='name',flat=False,offset=0)), '--json'],
+            env=self.env, text=True, capture_output=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+
     def test_inspection_reads_actual_changes_commits_and_local_files(self):
         tree=self.linked('inspect');(tree/'committed.txt').write_text('useful feature');self.commit(tree,'valuable work',add=True)
         (tree/'committed.txt').write_text('unsaved change');(tree/'new.txt').write_text('untracked notes');(tree/'artifacts').mkdir();(tree/'artifacts'/'notes.txt').write_text('ignored research')

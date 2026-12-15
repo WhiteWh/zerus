@@ -334,6 +334,14 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.hgdev.hgs-swarm.pl
 
 Use `com.hgdev.hgs-recovery` the same way.
 
+If the session list stays on **Background service unavailable** after switching
+Homebrew channels, choose **Restore service** when offered. You can also run
+`zerus-setup` again from Terminal as the same user, without sudo. Zerus checks
+the existing desktop registration, process and local connection before starting
+a stopped service. It keeps the selected background mode and leaves running
+agents and tmux alone. **Retry now** only checks the connection. If background
+work was paused, choose **Resume background work** separately.
+
 To uninstall, remove the per-user integration first:
 
 ```sh
@@ -518,10 +526,9 @@ Node.js directly; other batch files are refused.
   Windows CI suite yet.
 - **Run PowerShell** in New session (`hgs sh`) opens an untracked PowerShell 7
   (`pwsh`), or Windows PowerShell when PowerShell 7 is missing.
-- **DeepSeek Harness** runs on this computer in the WhiteWh fork (official
-  `@deepseek-ai/dsh@0.2.0-rc.2` from npm): its resident host starts outside the
-  CLI's job, as the OpenCode host does on other systems, and the Zerus bridge
-  listens on a named pipe instead of a Unix socket. OpenCode is not offered.
+- **DeepSeek Harness** runs in its own local web host. Install the
+  [reviewed npm package and overrides](#agents) with a compatible Node.js.
+  Choose DeepSeek in New session, or run `hgs dsh FOLDER --new`.
 
 Start Zerus and `hgs.exe` without elevation: a session host started from an
 elevated terminal refuses every client that is not elevated, Zerus included, with
@@ -549,11 +556,12 @@ stops an idle session host without disabling anything.
   accounts or hooks, and `hgs.exe` exits with code 2 for local session commands.
   Commands for another machine (`hgs.exe '@build-01' …`) work as on Linux.
 - OpenCode sessions run on the Windows computer once OpenCode 2 is installed
-  there (`npm install -g @opencode/cli`); see [OpenCode](opencode.md). Its own DeepSeek Native UI opens
-  in the default browser; another machine's needs SSH connection sharing, which
-  Windows OpenSSH lacks, so a remote DeepSeek session cannot be opened externally
-  from Windows. Its Activity still works; DeepSeek sessions have no Terminal tab
-  on any platform.
+  there (`npm install -g @opencode/cli`); see [OpenCode](opencode.md).
+- Windows can open the local DeepSeek Native UI. A remote DeepSeek UI
+  requires SSH connection sharing, which Windows OpenSSH lacks. Use Activity
+  for remote sessions. DeepSeek sessions have no Terminal tab.
+- Windows DeepSeek tool calls cannot prove which session issued a command.
+  Operations that require a verified caller stay unavailable to those tools.
 - Voice messages cannot be sent to sessions on the Windows computer.
 - Mobile connection runs the bundled Rust connector on this PC. Configure its
   HTTPS relay and computer credential, choose Start connector, then refresh
@@ -566,9 +574,10 @@ stops an idle session host without disabling anything.
   voice/speech are unavailable. Stop drains the current request and keeps
   the independent session host and native agents running. It's refused for a
   connector Zerus can't prove it started.
-- Other machines cannot connect to the Windows computer as a peer: its local
-  sessions appear only in Zerus on that computer, and its folders in Projects are
-  not shared with other machines.
+- Other computers reach this one over Windows OpenSSH once local sessions are
+  enabled (`hgs session-host install`) and its alias is added to their
+  computers. PowerShell 5.1 and cmd work as login shells; see
+  [Windows as a remote computer](reference.md#windows).
 - No installer, code signing or self-update. **Settings → Updates**
   starts on the Stable channel; choose Nightly to hear about nightly builds too.
   It reports a release with a newer product version than the running zip, with
@@ -581,7 +590,7 @@ stops an idle session host without disabling anything.
   `--background` at the end of its **Target** field, so Zerus starts in the
   notification area without opening its window.
   Zerus Next also has an explicit per-user login registration: turn on
-  **Settings → About → Start Zerus at login**, or use
+  **Settings → Background service → Start Zerus at login**, or use
   `hgs-tray.exe --install-login-item` and `hgs-tray.exe --remove-login-item`
   (pass the same `--hgs` selector when registering a custom CLI). It is never
   enabled automatically. The setting reads and writes only its own value under
@@ -754,7 +763,7 @@ npm config set prefix "$HOME/.local"
 ```
 
 Keep an existing working npm prefix if you already manage native agents there.
-The current official DeepSeek Harness adapter is pinned to
+The Accounts installer for DeepSeek Harness selects
 `@deepseek-ai/dsh@0.2.2-rc.5`. That release still pins
 `@modelcontextprotocol/client` 2.2.0 and a nested fflate 0.8.2, so apply the
 reviewed security overrides in DSH's own package root:

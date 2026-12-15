@@ -662,8 +662,60 @@ fn public_user(text: &str) -> bool {
     .any(|prefix| text.starts_with(prefix))
 }
 
+fn extract_agy_user_request(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after.find("</USER_REQUEST>") {
+            return after[..end].trim().to_owned();
+        }
+    }
+    // Strip trailing metadata tags if present without <USER_REQUEST>.
+    let trimmed = raw
+        .split("<ADDITIONAL_METADATA>")
+        .next()
+        .unwrap_or(raw)
+        .split("<USER_SETTINGS_CHANGE>")
+        .next()
+        .unwrap_or(raw);
+    trimmed.trim().to_owned()
+}
+
 pub(super) fn provider_event(agent: &str, event: &Value) -> Option<(Value, &'static str)> {
+    let agy_step_id = if agent == "agy" {
+        event["step_index"]
+            .as_u64()
+            .map(|n| format!("agy-step-{n}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let (role, text, id, at, source) = match agent {
+        "agy" => {
+            let at = timestamp(&event["created_at"]);
+            match (string(event, "source"), string(event, "type")) {
+                ("USER_EXPLICIT", "USER_INPUT") => (
+                    "user",
+                    extract_agy_user_request(string(event, "content")),
+                    agy_step_id.as_str(),
+                    at,
+                    "agy_transcript",
+                ),
+                ("MODEL", "PLANNER_RESPONSE") => (
+                    "assistant",
+                    string(event, "content").trim().to_owned(),
+                    agy_step_id.as_str(),
+                    // `agy` stamps `created_at` at whole-second turn start; bump
+                    // same-second replies past UserPromptSubmit hooks.
+                    if at > 0.0 && at.fract() == 0.0 {
+                        at + 0.95
+                    } else {
+                        at
+                    },
+                    "agy_transcript",
+                ),
+                _ => return None,
+            }
+        }
         "kimi" => {
             if string(event, "type") != "agent.message.appended"
                 || !["", "main"].contains(&string(event, "agentId"))
@@ -684,7 +736,7 @@ pub(super) fn provider_event(agent: &str, event: &Value) -> Option<(Value, &'sta
                 "kimi_wire",
             )
         }
-        // WhiteWh fork: hgs writes a Hermes session's turns in Claude's format.
+        // Hgs writes a Hermes session's turns in Claude's format.
         "claude" | "hermes" => {
             // A compaction summary is Claude's own context, written as a user turn.
             if event["isMeta"] == true || event["isSidechain"] == true || event["isCompactSummary"] == true {
@@ -1198,5 +1250,37 @@ mod tests {
         assert_eq!(timestamp(&json!("2026-02-29T00:00:00Z")), 0.0);
         assert_eq!(timestamp(&json!("2024-02-29T00:00:00Z")), 1709164800.0);
         assert_eq!(timestamp(&json!("2026-01-01T00:00:00+99:99")), 0.0);
+    }
+
+    #[test]
+    fn agy_transcript_extracts_user_request_and_planner_response() {
+        let user_row = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-06-01T12:00:00Z",
+            "content": "<USER_REQUEST>\nFix the build\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"
+        });
+        let (msg, role) = provider_event("agy", &user_row).unwrap();
+        assert_eq!(role, "user");
+        assert_eq!(msg["type"], "UserPromptSubmit");
+        assert_eq!(msg["source"], "agy_transcript");
+        assert_eq!(msg["detail"], "Fix the build");
+        assert_eq!(msg["message_id"], "agy-step-0");
+
+        let reply_row = json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-06-01T12:00:05Z",
+            "content": "Done!",
+            "thinking": "Checked build"
+        });
+        let (msg, role) = provider_event("agy", &reply_row).unwrap();
+        assert_eq!(role, "assistant");
+        assert_eq!(msg["type"], "AgentMessage");
+        assert_eq!(msg["source"], "agy_transcript");
+        assert_eq!(msg["detail"], "Done!");
+        assert_eq!(msg["message_id"], "agy-step-1");
     }
 }

@@ -185,7 +185,7 @@ fn writer_fence_precedes_original_native_receipt_replay_after_lock_wait() {
         WRITER_GATE.with(|slot| *slot.borrow_mut() = Some((blocked_tx, resume_rx)));
         h.store
             .db
-            .as_ref()
+            .as_mut()
             .unwrap()
             .busy_handler(Some(wait_for_current_writer))
             .unwrap();

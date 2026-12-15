@@ -218,6 +218,71 @@ fn record() -> Value {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn certified_census_borrows_only_settled_current_writer_seeds() {
+    for case in ["current", "replaced", "checksum", "old", "damaged", "pending", "issue", "tombstone"] {
+        let root = fixture();
+        let source = path(root.path());
+        let mut value = record();
+        write_at(root.path(), &source, &value, |publication| {
+            storage::atomic_observed(&source, &value.to_string(), publication)
+        })
+        .unwrap();
+        await_writer_release(root.path());
+        {
+            let mut store = Store::open(root.path()).unwrap();
+            match case {
+                "current" => {}
+                "replaced" => {
+                    value["phase"] = json!("working");
+                    storage::atomic(&source, &value.to_string()).unwrap();
+                }
+                "checksum" => {
+                    store.db.execute("UPDATE sources SET seed=replace(seed,'interrupted','working')", []).unwrap();
+                }
+                "old" => {
+                    store.db.execute("UPDATE sources SET seed=json_set(seed,'$.version',1)", []).unwrap();
+                }
+                "damaged" => {
+                    let key = Key::at(root.path(), &source).unwrap();
+                    store.db.execute("UPDATE sources SET seed=?1", [damage::encode(&key).unwrap()]).unwrap();
+                }
+                "pending" => {
+                    let key = Key::at(root.path(), &source).unwrap();
+                    store.reserve(&key, None).unwrap();
+                }
+                "issue" => {
+                    store.db.execute("UPDATE sources SET issue='unknown'", []).unwrap();
+                }
+                "tombstone" => {
+                    store.db.execute("UPDATE sources SET tombstone=1", []).unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut work = None;
+        let mut bytes = 0;
+        for _ in 0..64 {
+            let step = repair::background_for(root.path(), store::Index::Certified, &mut work).unwrap();
+            bytes += step.bytes;
+            if step.done {
+                assert_eq!(step.complete, case != "pending", "{case}");
+                break;
+            }
+        }
+        assert_eq!(bytes == 0, case == "current", "{case}");
+        let reader = Store::read_index(root.path(), store::Index::Certified).unwrap();
+        if case == "pending" {
+            assert!(reader.active_cut().unwrap().is_none());
+            continue;
+        }
+        let page = reader.page(None).unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].1["record"]["phase"], value["phase"], "{case}");
+    }
+}
+
+#[test]
 #[cfg(unix)]
 fn overlapping_writes_never_pair_an_old_seed_with_a_later_file_stamp() {
     for writer in ["instrumented", "legacy-atomic", "legacy-in-place"] {
@@ -752,6 +817,69 @@ fn repair_to_end(root: &Path) -> repair::Stats {
 
 #[test]
 #[cfg(unix)]
+fn cold_decoding_resumes_in_key_order_across_seed_limits_and_damaged_records() {
+    let root = fixture();
+    let mut expected = std::collections::BTreeMap::new();
+    for n in 0..15 {
+        let name = format!("codex/example/large-{n}");
+        let file = format!("{}.json", storage::label_key(&name));
+        let mut input = record();
+        input["name"] = json!(name);
+        input["recovery_user_text"] = json!("s".repeat(110_000));
+        let mut raw = input.to_string();
+        let broken = n % 7 == 1;
+        if broken {
+            raw.pop();
+        }
+        storage::atomic(&root.path().join(&file), &raw).unwrap();
+        expected.insert(file, (name, broken));
+    }
+    let mut background = None;
+    let mut committed = 0;
+    let mut complete = false;
+    for _ in 0..128 {
+        let step = background_at(root.path(), &mut background).unwrap();
+        assert!(step.bytes <= 16 << 20 && step.seed_bytes <= 512 << 10);
+        assert!(step.entries <= 256 && step.rows <= 128);
+        committed += step.rows;
+        if step.done {
+            complete = step.complete;
+            break;
+        }
+    }
+    assert!(complete);
+    assert_eq!(committed, expected.len());
+    let store = Store::open(root.path()).unwrap();
+    let mut stmt = store
+        .db
+        .prepare("SELECT source,seed FROM sources ORDER BY revision")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(rows.len(), expected.len());
+    for ((source, seed), (file, (name, broken))) in rows.into_iter().zip(expected) {
+        assert_eq!(source, file);
+        let value = model::display_decode(&Key(source), &seed).unwrap();
+        assert_eq!(value.get("damaged").is_some(), broken);
+        if !broken {
+            assert_eq!(value["record"]["name"], name);
+            assert_eq!(
+                value["record"]["recovery_user_text"]
+                    .as_str()
+                    .unwrap()
+                    .len(),
+                110_000
+            );
+            assert!(value["record"].get("shell_jobs").is_none());
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn background_repair_reads_legacy_sources_once_and_never_rewrites_them() {
     let root = fixture();
     let mut originals = Vec::new();
@@ -872,6 +1000,13 @@ fn cached_after_drop(store: Store, root: &Path) -> Value {
 #[cfg(unix)]
 fn paged_generation_is_stable_while_new_canonical_records_arrive() {
     let root = fixture();
+    // Each step intentionally opens its own store. A parallel fork can keep
+    // the previous writer's lock alive until exec even after this test drops it.
+    let reopen = || {
+        #[cfg(target_os = "linux")]
+        await_writer_release(root.path());
+        Store::open(root.path()).unwrap()
+    };
     for n in 0..150 {
         let mut value = record();
         value["name"] = json!(format!("codex/example/s-{n}"));
@@ -882,7 +1017,7 @@ fn paged_generation_is_stable_while_new_canonical_records_arrive() {
         storage::atomic(&path, &value.to_string()).unwrap();
     }
     assert!(repair_to_end(root.path()).complete);
-    let first = Store::open(root.path()).unwrap().page(None).unwrap();
+    let first = reopen().page(None).unwrap();
     assert_eq!(first.rows.len(), 128);
     let cursor = first.next.unwrap();
     let mut value = record();
@@ -891,15 +1026,14 @@ fn paged_generation_is_stable_while_new_canonical_records_arrive() {
         "{}.json",
         storage::label_key(string(&value, "name"))
     ));
+    #[cfg(target_os = "linux")]
+    await_writer_release(root.path());
     write_at(root.path(), &path, &value, |publication| {
         storage::atomic_observed(&path, &value.to_string(), publication)
     })
     .unwrap();
     assert!(repair_to_end(root.path()).complete);
-    let old = Store::open(root.path())
-        .unwrap()
-        .page(Some(&cursor))
-        .unwrap();
+    let old = reopen().page(Some(&cursor)).unwrap();
     assert_eq!(old.rows.len(), 22);
     assert!(old.next.is_none());
     assert!(!old.fresh);
@@ -911,10 +1045,7 @@ fn paged_generation_is_stable_while_new_canonical_records_arrive() {
     let mut got = 0;
     let mut next = None;
     loop {
-        let page = Store::open(root.path())
-            .unwrap()
-            .page(next.as_ref())
-            .unwrap();
+        let page = reopen().page(next.as_ref()).unwrap();
         assert!(page.fresh);
         got += page.rows.len();
         next = page.next;
@@ -1335,6 +1466,23 @@ fn unsupported_display_inputs_still_reserve_an_unknown_change_before_canonical_i
     );
     drop(store);
     assert!(!repair_to_end(root.path()).complete);
+}
+
+#[test]
+#[cfg(unix)]
+fn fresh_and_cached_rename_shadows_stay_out_of_repaired_pages() {
+    let root = fixture();
+    let mut value = record();
+    let source = path(root.path());
+    for (shadow, expected) in [(true, 0), (false, 1), (true, 0)] {
+        value["rename_shadow"] = json!(shadow);
+        storage::atomic(&source, &value.to_string()).unwrap();
+        for _ in 0..2 {
+            assert!(repair_to_end(root.path()).complete);
+            let page = Store::open(root.path()).unwrap().page(None).unwrap();
+            assert_eq!(page.rows.len(), expected);
+        }
+    }
 }
 
 #[test]

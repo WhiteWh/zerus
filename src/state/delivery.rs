@@ -26,19 +26,20 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if bytes.len() > 8192 {
         return Err("Delivery receipt query exceeds 8 KiB".into());
     }
+    let bytes = crate::state::without_bom(&bytes);
     if operation == "outbox-status" {
         let state = root();
         let status = if name.starts_with("claude/") {
-            receipt_index::claude_outbox_status(&state, name, &bytes)
-                .or_else(|_| receipt_index::terminal_outbox_status(&state, name, &bytes))?
+            receipt_index::claude_outbox_status(&state, name, bytes)
+                .or_else(|_| receipt_index::terminal_outbox_status(&state, name, bytes))?
         } else {
-            receipt_index::terminal_outbox_status(&state, name, &bytes)?
+            receipt_index::terminal_outbox_status(&state, name, bytes)?
         };
         println!("{status}");
         return Ok(0);
     }
     let query: receipt_index::DeliveryQuery =
-        serde_json::from_slice(&bytes).map_err(|_| "Invalid delivery receipt query")?;
+        serde_json::from_slice(bytes).map_err(|_| "Invalid delivery receipt query")?;
     query.validate(name)?;
     let config =
         crate::config::Config::load().map_err(|_| "Delivery receipt computer is unavailable")?;
@@ -70,7 +71,7 @@ pub(crate) fn scoped_claude_outbox_status(args: &[String]) -> Result<i32> {
         return Err("Claude outbox status query exceeds 8 KiB".into());
     }
     let config = crate::config::Config::load().map_err(|_| "Claude outbox computer is unavailable")?;
-    println!("{}", read_claude_outbox_status(&config, name, &bytes)?);
+    println!("{}", read_claude_outbox_status(&config, name, crate::state::without_bom(&bytes))?);
     Ok(0)
 }
 

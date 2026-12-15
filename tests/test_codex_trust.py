@@ -10,7 +10,7 @@ import unittest
 import uuid
 
 import test_input as fixtures
-from test_questions import Questions, terminal_only
+from test_questions import Questions, native_choice
 
 FAKE = fixtures.SIGNAL_SAFE_READ + r'''
 import os,pathlib,signal,sys,termios,tty
@@ -208,13 +208,13 @@ class FolderTrust(unittest.TestCase):
     def test_changed_folder_and_run_reject_without_input(self):
         self.answer(self.payload(expected_run_id='other'),success=False)
         self.redraw('folder','/other/folder','/other/folder')
-        self.assertIn('/other/folder',terminal_only(self,'Folder access')['questions'][0]['body'])
+        self.assertIn('/other/folder',native_choice(self,'Folder access')['questions'][0]['body'])
         self.answer(self.payload(),success=False)
         self.assertEqual(self.received(),b'')
 
-    def test_unrecognized_choice_is_visible_but_answered_in_terminal(self):
+    def test_reworded_choice_is_answerable_only_with_its_current_card(self):
         self.redraw('labels','Trust and start\nQuit','Trust and start')
-        card=terminal_only(self,'Folder access')
+        card=native_choice(self,'Folder access')
         self.assertEqual([o['label'] for o in card['questions'][0]['options']],['Trust and start','Quit'])
         self.assertIn('Folder settings can run code automatically',card['questions'][0]['body'])
         p=fixtures.InputTransport.payload(self)
@@ -228,7 +228,16 @@ class FolderTrust(unittest.TestCase):
             state=self.inspect()
             self.assertEqual(state['pending_questions'],[])
             self.assertNotIn('waiting for a choice',state.get('status_detail',''))
-        terminal_only(self,'Folder access')
+        self.assertEqual(native_choice(self,'Folder access'),card)
+        self.answer(self.payload(),success=False)
+        self.assertEqual(self.received(), b'')
+        self.card = card
+        payload = self.payload(answers=[dict(question_id='prompt', selected_option_ids=['2'], text='')])
+        receipt = self.answer(payload)
+        self.assertEqual(receipt['status'], 'answered')
+        self.assertEqual((self.root/'submitted').read_text(), 'Quit')
+        self.assertEqual(self.answer(payload), receipt)
+        self.assertEqual(self.received().count(b'\r'), 1)
 
     def test_missing_acknowledgement_is_not_retried(self):
         (self.root/'hold-dialog').touch();p=self.payload()

@@ -8,6 +8,11 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::time::Duration;
 
 fn codex_goal(path: &Path, conversation: &str) -> rusqlite::Result<Option<Value>> {
+    // Older accounts may have no goal DB. Avoid setting up SQLite for
+    // every row in that case, preserving the unavailable outcome.
+    if matches!(path.try_exists(), Ok(false)) {
+        return Err(rusqlite::Error::InvalidPath(path.to_owned()));
+    }
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

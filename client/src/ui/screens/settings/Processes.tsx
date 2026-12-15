@@ -21,6 +21,8 @@ export function ProcessesSection() {
       <SectionHead title={trNoop("Processes")} />
       <Group>
         <ToggleRow label={trNoop("Enable Processes tab")} checked={enabled()} onChange={(on) => void setSetting("processes/enabled", on)} />
+      </Group>
+      <Group anchor="timings" title={trNoop("Refresh intervals")}>
         {TIMINGS.map((t) => {
           const id = `processes-${t.key.slice("processes/".length)}`;
           return (
@@ -31,7 +33,7 @@ export function ProcessesSection() {
           );
         })}
       </Group>
-      <p class="set-foot">{tr("Off by default. When disabled, the tab is hidden and processes are not polled. Enable it to inspect running shells and background commands, read recorded output and stop selected processes. Only the selected session is inspected; opening Processes refreshes immediately. Output is read only while the tab is visible. Timings apply to this Zerus. Background refresh also controls session inspection while Terminal or Native UI is open; session overview and account limits refresh separately.")}</p>
+      <p class="set-foot">{tr("Off by default. Enabling this tab lets you inspect and stop processes in the selected session. Opening it refreshes the list immediately. Output is read only while the tab is visible. Background timing also applies to Terminal and Native UI on this device.")}</p>
     </>
   );
 }

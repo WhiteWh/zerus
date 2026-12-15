@@ -1237,8 +1237,17 @@ mod guarded_chain_tests {
     use super::*;
 
     fn icacls(path: &Path, args: &[&str]) {
-        let status = std::process::Command::new("icacls").arg(path).args(args).output().unwrap();
-        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stdout));
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
     }
 
     /// WhiteWh fork: Codex grants its sandbox group read access on `~/.local`.
@@ -1250,8 +1259,12 @@ mod guarded_chain_tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("ancestor");
         std::fs::create_dir(&folder).unwrap();
-        let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap(), std::env::var("USERNAME").unwrap());
-        icacls(&folder, &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")]);
+        let user = format!("*{}", crate::host::token::user_sid().unwrap());
+        icacls(
+            &folder,
+            &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")],
+        );
+        icacls(&folder, &["/setowner", &user]);
         assert!(chain_directory(&folder, true).is_ok());
         // BUILTIN\Users may read and traverse: guarded, no longer private.
         icacls(&folder, &["/grant", "*S-1-5-32-545:(OI)(CI)RX"]);
@@ -1271,12 +1284,19 @@ mod guarded_chain_tests {
         let home = dir.path().join("home");
         let local = home.join(".local");
         std::fs::create_dir_all(&local).unwrap();
-        let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap(), std::env::var("USERNAME").unwrap());
-        icacls(&home, &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")]);
+        let user = format!("*{}", crate::host::token::user_sid().unwrap());
+        icacls(
+            &home,
+            &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")],
+        );
         icacls(&local, &["/grant", "*S-1-5-32-545:(OI)(CI)RX"]);
         let layout = Layout::new(&home.to_string_lossy(), &home.join("config"));
         std::fs::create_dir_all(&layout.images).unwrap();
-        assert!(private_chain(&layout.images).is_err(), "the images folder inherited the read grant");
+        icacls(&layout.images, &["/setowner", &user]);
+        assert!(
+            private_chain(&layout.images).is_err(),
+            "the images folder inherited the read grant"
+        );
         let _ = platform::repair_private(&layout.images, platform::Private::Directory);
         assert!(private_chain(&layout.images).is_ok());
     }
@@ -1306,11 +1326,7 @@ mod guarded_chain_tests {
         let home = dir.path().join("home");
         let local = home.join(".local");
         std::fs::create_dir_all(&local).unwrap();
-        let user = format!(
-            "{}\\{}",
-            std::env::var("USERDOMAIN").unwrap(),
-            std::env::var("USERNAME").unwrap()
-        );
+        let user = format!("*{}", crate::host::token::user_sid().unwrap());
         icacls(
             &home,
             &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")],
@@ -1318,6 +1334,7 @@ mod guarded_chain_tests {
         icacls(&local, &["/grant", "*S-1-5-11:(OI)(CI)RX"]);
         let layout = Layout::new(&home.to_string_lossy(), &home.join("config"));
         std::fs::create_dir_all(&layout.images).unwrap();
+        icacls(&layout.images, &["/setowner", &user]);
         icacls(&layout.images, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
         assert!(
             private_chain(&layout.images).is_err(),
@@ -1336,11 +1353,7 @@ mod guarded_chain_tests {
         let home = dir.path().join("home");
         let local = home.join(".local");
         std::fs::create_dir_all(&local).unwrap();
-        let user = format!(
-            "{}\\{}",
-            std::env::var("USERDOMAIN").unwrap(),
-            std::env::var("USERNAME").unwrap()
-        );
+        let user = format!("*{}", crate::host::token::user_sid().unwrap());
         icacls(
             &home,
             &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")],
@@ -1348,10 +1361,65 @@ mod guarded_chain_tests {
         icacls(&local, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
         let layout = Layout::new(&home.to_string_lossy(), &home.join("config"));
         std::fs::create_dir_all(&layout.images).unwrap();
+        icacls(&layout.images, &["/setowner", &user]);
         assert!(matches!(
             platform::repair_private(&layout.images, platform::Private::Directory),
             Ok(platform::PrivateRepair::Refused(_))
         ));
+    }
+
+    /// Elevated tools on Windows leave folders such as `~/.local` owned by
+    /// BUILTIN\Administrators (and profile roots are owned by SYSTEM). Those
+    /// ancestors remain guarded when their DACL allows no foreign writer,
+    /// while non-admin foreign owners and writable DACLs are still refused and
+    /// the private leaf itself still requires current-user ownership.
+    #[test]
+    fn an_ancestor_owned_by_administrators_or_system_is_guarded_only_with_a_guarded_dacl() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ancestor");
+        std::fs::create_dir(&folder).unwrap();
+        let user = format!("*{}", crate::host::token::user_sid().unwrap());
+        icacls(
+            &folder,
+            &[
+                "/inheritance:r",
+                "/grant:r",
+                &format!("{user}:(OI)(CI)F"),
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+            ],
+        );
+        let set_owner = |sid: &str| {
+            std::process::Command::new("icacls")
+                .arg(&folder)
+                .args(["/setowner", sid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        if !set_owner("*S-1-5-32-544") {
+            eprintln!("skipping: icacls could not change ancestor ownership");
+            return;
+        }
+        // The ACL itself is private, so only the owner can disqualify the leaf.
+        assert!(chain_directory(&folder, false).is_ok());
+        assert!(chain_directory(&folder, true).is_err());
+
+        assert!(set_owner("*S-1-5-18"));
+        assert!(chain_directory(&folder, false).is_ok());
+        assert!(chain_directory(&folder, true).is_err());
+
+        // Granting Users only read access is safe until they own the folder.
+        icacls(&folder, &["/grant", "*S-1-5-32-545:(OI)(CI)RX"]);
+        assert!(chain_directory(&folder, false).is_ok());
+        assert!(set_owner("*S-1-5-32-545"));
+        assert!(chain_directory(&folder, false).is_err());
+
+        // Administrators ownership with a foreign Modify grant stays refused.
+        assert!(set_owner("*S-1-5-32-544"));
+        icacls(&folder, &["/grant", "*S-1-5-32-545:(OI)(CI)M"]);
+        assert!(chain_directory(&folder, false).is_err());
     }
 }
 

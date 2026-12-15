@@ -327,6 +327,9 @@ dependencies {
     implementation("org.commonmark:commonmark-ext-task-list-items:0.30.0")
     implementation("org.commonmark:commonmark-ext-autolink:0.30.0")
     constraints {
+        implementation("com.google.guava:guava:33.7.2-android") {
+            because("Require the Android fix for GHSA-xxph-c9ww-hj94.")
+        }
         implementation("org.nibor.autolink:autolink") {
             version { strictly("0.12.0") }
             because("Use the reviewed upstream version with bundled license notices.")
@@ -337,7 +340,7 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.17.0@aar")
     testImplementation("net.java.dev.jna:jna:5.17.0")
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20250517")
+    testImplementation("org.json:json:20260719")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     if (firebaseEnabled) {
         implementation(platform("com.google.firebase:firebase-bom:34.0.0"))

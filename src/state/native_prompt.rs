@@ -8,33 +8,62 @@ use sha2::{Digest, Sha256};
 
 pub(super) const SOURCE: &str = "native_prompt";
 
+/// Use the same layout and exclusions for display and each subsequent key.
+/// Windows sandbox setup has a dedicated person-only answer path. Even a
+/// partial or changed setup panel must stay on that path or in Terminal.
+fn read(record: &Value, screen: &str) -> Option<Frame> {
+    let agent = string(record, "agent");
+    let frame = native_frame::parse(agent, screen)?;
+    if agent == "codex" && (frame.options.iter().any(|option| option.label.to_ascii_lowercase().contains("sandbox"))
+        || frame.title.to_ascii_lowercase().contains("agent sandbox")
+        || frame.body.join(" ").to_ascii_lowercase().contains("agent sandbox"))
+    {
+        return None;
+    }
+    Some(frame)
+}
+
 /// The card for what the pane shows, or `None` when it shows no prompt. It is
 /// answerable only when the agent owns its terminal in the drivable state.
 pub(super) fn at(record: &Value, screen: &str) -> Option<Value> {
-    let frame = native_frame::parse("claude", screen)?;
+    let frame = read(record, screen)?;
     card(record, &frame, input::checked_terminal(record, false).is_ok())
 }
 
 /// What the session is waiting for.
-pub(super) fn detail(question: &Value) -> &'static str {
+pub(super) fn detail(record: &Value, question: &Value) -> String {
+    let name = startup_choice::agent_name(record);
     if question["questions"][0]["options"].as_array().is_some_and(|options| options.len() > 1) {
-        "Claude is waiting for your choice"
+        format!("{name} is waiting for your choice")
     } else {
-        "Claude is waiting for you to continue"
+        format!("{name} is waiting for you to continue")
     }
 }
 
-/// The card of one frame. It exists for a session Claude has not begun a
-/// conversation in; it can be answered when the frame takes one Enter, the
-/// terminal is drivable and the session waits for its first message. The same
-/// words in another run are another card: the hash covers the run's binding.
+fn transport(record: &Value) -> Option<&'static str> {
+    match string(record, "agent") {
+        "claude" => Some("claude_tui"),
+        "codex" => Some("codex_tui"),
+        "kimi" => Some("kimi_tui"),
+        _ => None,
+    }
+}
+
+/// Only startup panels can become cards. An answer also requires one Enter,
+/// a drivable terminal and a session still waiting for its first message.
+/// The hash binds the same words to a particular run.
 fn card(record: &Value, frame: &Frame, drivable: bool) -> Option<Value> {
-    if string(record, "agent") != "claude" || !startup_choice::eligible(record) {
+    let transport = transport(record)?;
+    if !startup_choice::eligible(record) {
         return None;
     }
     let answerable = frame.answerable() && drivable && input::first_message_candidate(record);
     let hash = hash(record, &frame.fingerprint);
-    let question = if frame.title.is_empty() { "Claude is waiting for a choice" } else { &frame.title };
+    let question = if frame.title.is_empty() {
+        format!("{} is waiting for a choice", startup_choice::agent_name(record))
+    } else {
+        frame.title.clone()
+    };
     let mut body = frame.body.clone();
     // A notice's body ends with its hint row, as the security-notice card does.
     if frame.kind == Kind::Notice {
@@ -60,7 +89,7 @@ fn card(record: &Value, frame: &Frame, drivable: bool) -> Option<Value> {
         "tool_call_id":"native_prompt","agent_id":"main","run_id":record["run_id"],
         "conversation_id":record["conversation_id"],"created_at":0,"source":SOURCE,
         "can_answer":answerable,
-        "answer_transport":if answerable { "claude_tui" } else { "" },
+        "answer_transport":if answerable { transport } else { "" },
         "answer_unavailable_reason":if answerable { "" } else { "Answer this in Terminal." },
         "questions":[{"id":"prompt","header":"Terminal","question":question,"body":body.join("\n"),
             "multi_select":false,"allow_other":false,"options":options}]}))
@@ -77,10 +106,11 @@ pub(super) fn available(record: &Value, question: &Value) -> Result<()> {
 /// The rule itself, over one screen: the frame must have the card's hash and
 /// take one Enter, and the card must be one that may be answered.
 fn shown(record: &Value, question: &Value, screen: &str) -> Result<()> {
-    let frame = native_frame::parse("claude", screen)
+    let frame = read(record, screen)
         .filter(|frame| hash(record, &frame.fingerprint) == string(question, "question_hash"))
         .ok_or("The agent's prompt changed; nothing was sent")?;
-    if question["can_answer"] != true || !frame.answerable() {
+    if question["can_answer"] != true || !frame.answerable()
+        || transport(record) != question["answer_transport"].as_str() {
         return Err("This prompt is read-only; answer it in Terminal".into());
     }
     Ok(())
@@ -102,7 +132,7 @@ pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Resul
 /// What the pane shows, for the native choice engine: the card's hash and
 /// the marked option of a frame that takes one Enter (`0` for a notice).
 fn snapshot(record: &Value, screen: &str) -> Option<(Value, usize)> {
-    let frame = native_frame::parse("claude", screen)?;
+    let frame = read(record, screen)?;
     frame.answerable().then(|| (json!(hash(record, &frame.fingerprint)), frame.selected.unwrap_or(0)))
 }
 
@@ -159,7 +189,7 @@ mod tests {
             assert_eq!(item["options"], json!([{"id":"continue","label":"Continue"}]));
             assert_eq!((item["multi_select"].clone(), item["allow_other"].clone()), (json!(false), json!(false)));
             assert_eq!(string(item, "body"), format!("{expected_body}\n\n{hint_row}"));
-            assert_eq!(detail(&card), "Claude is waiting for you to continue");
+            assert_eq!(detail(&record(), &card), "Claude is waiting for you to continue");
             fingerprints.push(string(&card, "question_hash").to_owned());
         }
         // The same words are one prompt across the three releases.
@@ -174,7 +204,7 @@ mod tests {
         assert_eq!(string(item, "body"), "ANTHROPIC_API_KEY: sk-ant-...ture-unapproved-0000\n\nDo you want to use this API key?");
         assert_eq!(item["options"], json!([{"id":"1","label":"Yes"},{"id":"2","label":"No (recommended)"}]));
         assert_eq!(facts(&card), (json!(SOURCE), json!(true), json!("claude_tui"), json!(""), json!("native_prompt"), json!("main")));
-        assert_eq!(detail(&card), "Claude is waiting for your choice");
+        assert_eq!(detail(&record(), &card), "Claude is waiting for your choice");
     }
     #[test]
     fn an_option_keeps_its_description_rows() {
@@ -242,11 +272,28 @@ mod tests {
         assert_eq!(shown(&record(), &read_only, PICKER).unwrap_err().to_string(), "This prompt is read-only; answer it in Terminal");
     }
     #[test]
-    fn only_claude_before_a_conversation_gets_the_card() {
-        let notice = frame(NOTICE);
+    fn sandbox_setup_cannot_fall_through_to_an_ordinary_choice() {
         let mut codex = record();
         codex["agent"] = json!("codex");
-        assert!(card(&codex, &notice, true).is_none());
+        for screen in [
+            include_str!("../../tests/fixtures/codex-sandbox-setup-windows.txt"),
+            include_str!("../../tests/fixtures/codex-sandbox-setup-normal-80.txt"),
+            include_str!("../../tests/fixtures/codex-sandbox-setup-48.txt"),
+        ] {
+            assert!(read(&codex, screen).is_none());
+            assert!(read(&codex, &screen.replace("control network access", "control access")).is_none());
+        }
+        // The hooks disclosure also uses the word sandbox.
+        let hooks = include_str!("../../tests/fixtures/codex-hooks-trust.txt");
+        assert!(read(&codex, &hooks.replace("Review hooks", "Inspect hooks")).unwrap().answerable());
+    }
+
+    #[test]
+    fn only_supported_terminals_before_a_conversation_get_the_card() {
+        let notice = frame(NOTICE);
+        let mut api = record();
+        api["agent"] = json!("opencode");
+        assert!(card(&api, &notice, true).is_none());
         for (field, value) in [("conversation_id", json!("c1")), ("last_event_at", json!(1.)), ("error", json!("failed"))] {
             let mut other = record();
             other[field] = value;

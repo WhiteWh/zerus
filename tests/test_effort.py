@@ -7,6 +7,7 @@ import subprocess
 import time
 import unittest
 
+import helper_custody
 import test_input
 
 AGENT = test_input.SIGNAL_SAFE_READ + r'''
@@ -68,13 +69,25 @@ class EffortTransport(unittest.TestCase):
     tmux = test_input.InputTransport.tmux
     wait_for = test_input.InputTransport.wait_for
     received = test_input.InputTransport.received
-    tearDown = test_input.InputTransport.tearDown
+
+    def tearDown(self):
+        # inspect can also launch a receipt-index worker. Wait for inherited
+        # descriptors to close before InputTransport removes this state.
+        if self.inspections is not None:
+            try:
+                self.inspections.wait_until(time.monotonic() + 30)
+            finally:
+                self.inspections.close()
+        test_input.InputTransport.tearDown(self)
 
     def setUp(self, *, agent_name="agent.py"):
         original = test_input.FAKE_AGENT
         test_input.FAKE_AGENT = AGENT
         try: test_input.InputTransport.setUp(self, agent_name=agent_name)
         finally: test_input.FAKE_AGENT = original
+        self.inspections = helper_custody.HelperCustody() if os.name == 'posix' else None
+        if self.inspections is not None:
+            self.addCleanup(self.inspections.close)
         self.record['model']='gpt-6-astra'
         self.write_record()
         (self.root/'.codex').mkdir()
@@ -86,9 +99,9 @@ class EffortTransport(unittest.TestCase):
         return dict(request_id=str(uuid.uuid4()),expected_run_id=self.run_id,
                     expected_conversation_id=self.conversation_id,effort=effort)
 
-    def change(self,payload=None,success=True):
+    def change(self,payload=None,success=True, *, bom=False):
         r=subprocess.run([str(test_input.HGS),'effort',self.name,'--json'],env=self.env,
-                         input=json.dumps(payload or self.payload()),text=True,capture_output=True,timeout=15)
+                         input=("\ufeff" if bom else "") + json.dumps(payload or self.payload()),text=True,capture_output=True,timeout=15)
         if success:
             self.assertEqual(r.returncode,0,r.stderr)
             return json.loads(r.stdout)
@@ -96,7 +109,8 @@ class EffortTransport(unittest.TestCase):
         return r.stderr
 
     def inspect(self):
-        r=subprocess.run([str(test_input.HGS),'inspect',self.name],env=self.env,text=True,capture_output=True,timeout=5)
+        run = self.inspections.run if self.inspections is not None else subprocess.run
+        r=run([str(test_input.HGS),'inspect',self.name],env=self.env,text=True,capture_output=True,timeout=5)
         self.assertEqual(r.returncode,0,r.stderr)
         return json.loads(r.stdout)
 
@@ -140,7 +154,10 @@ class EffortTransport(unittest.TestCase):
         self.assertEqual(r['scope'],'session')
         self.assertEqual(self.received(),b'\x1b,'*3)
         self.assertEqual(self.inspect()['effort'],'low')
-        before=self.received();self.change(p);self.assertEqual(self.received(),before)
+        before = self.received()
+        self.change(p)
+        self.change(p, bom=True)
+        self.assertEqual(self.received(), before)
         p['effort']='high';self.assertIn('already used',self.change(p,False))
         self.assertEqual(self.received(),before)
         self.assertNotIn('ultra',self.inspect()['effort_options'])

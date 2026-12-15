@@ -120,7 +120,7 @@ class Host:
 
 class Scenario:
     def __enter__(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='zdl-', dir='/tmp')
+        self.temp = tempfile.TemporaryDirectory(prefix='zdl-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp'))
         self.root = Path(self.temp.name)
         self.state = self.root / 'state'
         self.children = []

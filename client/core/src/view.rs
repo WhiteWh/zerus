@@ -28,8 +28,11 @@ pub struct ViewRow {
     /// projected before the original tag and project fields are lost.
     #[serde(default)]
     pub display_title: String,
-    /// `claude`, `codex`, `kimi`, `deepseek`, `opencode`, `sh` or what `hgs` reports.
+    /// `claude`, `codex`, `kimi`, `deepseek`, `opencode`, `agy`, `sh` or what `hgs` reports.
     pub agent: String,
+    /// Native backend identifier (`"agy"` for legacy retired ACP records; empty for PTY sessions).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backend: String,
     /// Recorded account binding from the listing, never the host's current default.
     pub account_provider: String,
     pub account_id: String,
@@ -1452,13 +1455,19 @@ pub fn row(value: &Value) -> ViewRow {
         cmd => cmd,
     };
     let flag = |field: &str| value.get(field).and_then(Value::as_bool);
-    let retired = agent == "agy" || session.name.starts_with("agy/");
+    let backend = text(value, "backend");
+    let retired = backend == "agy";
     ViewRow {
         catalog_source: None,
         name: session.name.to_owned(),
         title: session.title(),
         display_title: session.display_title(),
         agent: if agent == "dsh" { "deepseek" } else { agent }.to_owned(),
+        backend: if retired {
+            "agy".to_owned()
+        } else {
+            String::new()
+        },
         account_provider: cmd.to_owned(),
         account_id: text(value, "account_id").to_owned(),
         account_home: text(value, "account_home").to_owned(),

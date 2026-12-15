@@ -137,6 +137,12 @@ pub struct LogEntry {
     /// report. This never means the newest attempt at the time of reading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_attempt: Option<String>,
+    /// Older reports did not distinguish a blocked result from success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_outcome: Option<crate::execution::ReportKind>,
+    /// A retry on a finished attempt is history only, even at the same time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_applied: Option<bool>,
     /// The history entry a person's review of an unexplained execution entry
     /// names (`Execution::unexplained`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +341,7 @@ impl TaskView {
             .skip(opened)
             .filter(|(_, entry)| {
                 entry.kind == "report"
+                    && entry.report_applied != Some(false)
                     && entry.stale.is_none()
                     && (entry.reported_attempt.as_deref() == attempt
                         || (entry.reported_attempt.is_none() && entry.actor == Actor::Person))

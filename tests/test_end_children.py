@@ -23,7 +23,7 @@ def sid(n):
 @unittest.skipIf(os.name == 'nt', 'POSIX fixture records')
 class EndChildren(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='zec-', dir='/tmp')
+        self.temp = tempfile.TemporaryDirectory(prefix='zec-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp'))
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.state = self.root / 'state'; self.state.mkdir()

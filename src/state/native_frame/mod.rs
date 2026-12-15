@@ -3,6 +3,7 @@
 //! here.
 
 mod claude;
+mod startup;
 #[cfg(test)]
 mod tests;
 
@@ -78,6 +79,7 @@ impl Frame {
 pub(super) fn parse(agent: &str, screen: &str) -> Option<Frame> {
     let frame = match agent {
         "claude" => claude::parse(screen)?,
+        "codex" | "kimi" => startup::parse(agent, screen)?,
         _ => return None,
     };
     Some(Frame { fingerprint: fingerprint(agent, &frame), ..frame })

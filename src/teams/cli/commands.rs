@@ -59,6 +59,9 @@ pub(super) fn variant(command: &str) -> Option<&'static str> {
         "reply-to-person" => "reply_to_person",
         "acknowledge-note" => "acknowledge_lead_note",
         "ask" => "ask",
+        "ask-owner" => "ask_owner",
+        "ask-routine" => "ask_routine",
+        "review-verdict" => "review_verdict",
         "verdict" => "verdict",
         "record-land" => "record_land",
         "land-verdict" => "land_verdict",
@@ -90,7 +93,16 @@ pub(super) fn run(
     if command == "advance-base" {
         actor::person_only(&identity, command)?;
     }
-    if matches!(command, "ask" | "verdict" | "record-land" | "land-verdict") {
+    if matches!(
+        command,
+        "ask"
+            | "ask-owner"
+            | "ask-routine"
+            | "review-verdict"
+            | "verdict"
+            | "record-land"
+            | "land-verdict"
+    ) {
         actor::member_session(&identity, command)?;
     }
     let request = build(variant, &request_input(provided)?)?;
@@ -120,6 +132,23 @@ pub(super) fn apply(
 pub(super) fn build(variant: &str, text: &str) -> Result<Request, Problem> {
     let mut fields = input::object(text)?;
     refuse_operation_word(&fields)?;
+    if variant == "change_settings" {
+        if let Some(value) = fields
+            .get("settings")
+            .filter(|s| s["delegations"].get("autonomy").is_some())
+        {
+            // The old schema permits sparse catalog defaults. An autonomy
+            // edit must carry the person's other settings unchanged unless
+            // they explicitly submitted different values.
+            let settings: zerus_team_plan::model::Settings = serde_json::from_value(value.clone())
+                .map_err(|error| input::serde_problem(error.to_string()))?;
+            if serde_json::to_value(settings).map_err(storage)? != *value {
+                return Err(input::invalid(
+                    "Include all current team settings when changing autonomy.",
+                ));
+            }
+        }
+    }
     fields.insert("op".into(), json!(variant));
     serde_json::from_value(Value::Object(fields))
         .map_err(|error| input::serde_problem(error.to_string()))

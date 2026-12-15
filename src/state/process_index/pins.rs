@@ -72,7 +72,7 @@ impl Pin {
             "Launch run changed"
         );
         ensure!(
-            ["claude", "codex", "kimi"].contains(&self.agent.as_str())
+            ["claude", "codex", "kimi", "agy"].contains(&self.agent.as_str())
                 && string(record, "agent") == self.agent,
             "Launch provider changed"
         );

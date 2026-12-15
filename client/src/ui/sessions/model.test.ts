@@ -171,7 +171,9 @@ describe("grouped rows", () => {
     createComputed(() => { membersByGroup(); runs++; });
     runs = 0;
     applyBatch(batchOf({ upserts: [rowOut("", 1, { status: "working", phase: "tool" })] }));
+    applyGrouping(batchOf({ groups: [{ computer: "", key: "run:1", group: "alpha", rank: 2 }] }));
     expect(runs).toBe(0);
+    expect(membersByGroup().get("alpha")?.[1].status).toBe("working");
     expect(membersByGroup().get("alpha")?.map((s) => s.key)).toEqual(["\nrun:2", "\nrun:1"]);
     // A new assignment does regroup.
     applyGrouping(batchOf({ groups: [{ computer: "", key: "run:1", group: "alpha", rank: 0 }] }));

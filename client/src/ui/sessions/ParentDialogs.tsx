@@ -1,5 +1,7 @@
-import { TextInput } from "../lib/TextField";
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { SessionPicker } from "./SessionPicker";
+import { sessionPickerOrder } from "./session-picker-order";
+import { parentKeyOf } from "./model";
+import { Show, createEffect, createMemo, createSignal } from "solid-js";
 import { Icon } from "../lib/icons";
 import { chooseParent, detachParent, parentCandidates, parentChangeBusy, parentDialog, parentProjects, setParentDialog, type ParentProjectChoice } from "../../store/parentLinks";
 import type { Session } from "./types";
@@ -32,7 +34,6 @@ function DetachDialog(props: { child: Session }) {
 }
 
 function SetDialog(props: { child: Session; parent?: Session }) {
-  const [query, setQuery] = createSignal("");
   const [chosen, setChosen] = createSignal<Session | undefined>(props.parent);
   const [placement, setPlacement] = createSignal<ParentProjectChoice>();
   const projects = createMemo(() => {
@@ -50,11 +51,6 @@ function SetDialog(props: { child: Session; parent?: Session }) {
   const projectsChanged = () => !!placement() && !choice();
   const canSubmit = () => !parentChangeBusy() && !!chosen() && projectReady() && !projectsChanged()
     && (!crossProject() || !!choice());
-  const all = createMemo(() => parentCandidates(props.child));
-  const shown = createMemo(() => {
-    const q = query().trim().toLowerCase();
-    return all().filter((s) => !q || s.name.toLowerCase().includes(q) || s.title.toLowerCase().includes(q)).slice(0, 200);
-  });
   const current = () => props.child.parent?.name;
   const run = async () => {
     const parent = chosen(), pair = projects();
@@ -68,16 +64,11 @@ function SetDialog(props: { child: Session; parent?: Session }) {
       </h2></div>
       <div class="dlg-body col" id="parent-dlg-body" style={{ gap: "6px" }}>
         <Show when={!props.parent}>
-          <TextInput class="dlg-input" data-initial type="search" placeholder={tr("Search sessions on this computer")} value={query()}
-            aria-label={tr("Search sessions on this computer")} onInput={(e) => setQuery(e.currentTarget.value)} />
-          <div class="parent-choices" role="listbox" aria-label={tr("Sessions")}>
-            <For each={shown()} fallback={<p class="dim">{tr("No other session on this computer can be its parent.")}</p>}>{(s) => (
-              <button type="button" class="menu-item" role="option" aria-selected={chosen()?.key === s.key} classList={{ on: chosen()?.key === s.key }}
-                onClick={() => { setChosen(s); setPlacement(undefined); }}>
-                <span class="ell">{s.title}</span><span class="grow" /><span class="dim ell">{s.name}</span>
-              </button>
-            )}</For>
-          </div>
+          <SessionPicker sessions={parentCandidates(props.child, sessionPickerOrder())}
+            marker={row => row.key === parentKeyOf()(props.child) ? tr("Current") : undefined}
+            label={tr("Sessions")} placeholder={tr("Search sessions on this computer")}
+            empty={tr("No other session on this computer can be its parent.")} disabled={parentChangeBusy()}
+            onSelection={row => { setChosen(row); setPlacement(undefined); }} />
         </Show>
         <Show when={crossProject()}>{(pair) => (
           <fieldset class="parent-project-choices" disabled={!projectReady() || parentChangeBusy()}>
@@ -93,7 +84,12 @@ function SetDialog(props: { child: Session; parent?: Session }) {
         <p>{tr("Its replies, questions and errors go quietly to the parent while the parent runs. Approvals and sign-in still draw your attention.")}</p>
         <Show when={current()}>{(old) => <p class="warn-text">{tr("It is now a child of %1; this replaces that parent.", old())}</p>}</Show>
       </div>
-      <div class="dlg-foot"><span class="spacer" />
+      <div class="dlg-foot">
+        <Show when={!props.parent && props.child.parent}>
+          <button type="button" class="btn" disabled={parentChangeBusy()}
+            onClick={() => setParentDialog({ kind: "detach", child: props.child })}>{tr("Detach")}</button>
+        </Show>
+        <span class="spacer" />
         <button type="button" class="btn" data-initial={props.parent ? true : undefined} disabled={parentChangeBusy()} onClick={close}>{tr("Cancel")}</button>
         <button type="submit" class="btn primary" disabled={!canSubmit()}>{props.parent ? tr("Make child") : tr("Set parent")}</button>
       </div>
@@ -110,8 +106,13 @@ export function ParentDialogs() {
     if (!el.open) el.showModal();
     queueMicrotask(() => el?.querySelector<HTMLElement>("[data-initial]")?.focus());
   });
+  const picking = () => {
+    const d = parentDialog();
+    return d?.kind === "set" && !d.parent;
+  };
   return (
-    <dialog class="dlg" ref={el} role="alertdialog" aria-labelledby="parent-dlg-title" aria-describedby="parent-dlg-body" style={{ width: "460px" }} onCancel={(e) => { if (parentChangeBusy()) e.preventDefault(); }} onClose={close}>
+    <dialog class="dlg parent-dialog" classList={{ "session-picker-dialog": picking() }}
+      ref={el} role="alertdialog" aria-labelledby="parent-dlg-title" aria-describedby="parent-dlg-body" onCancel={(e) => { if (parentChangeBusy()) e.preventDefault(); }} onClose={close}>
       <Show when={parentDialog()} keyed>
         {(d) => d.kind === "detach" ? <DetachDialog child={d.child} /> : <SetDialog child={d.child} parent={d.parent} />}
       </Show>

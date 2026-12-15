@@ -123,7 +123,7 @@ pub(super) fn reconciled_question(state: &Path, at: f64) {
         QUESTIONS.with(|value| *value.borrow_mut() = Some((state.to_owned(), at)));
     }
 }
-pub(super) fn install(db: &Connection) -> Result<()> {
+pub(super) fn install(db: &mut Connection) -> Result<()> {
     if BUDGET.with(Cell::get).is_some() {
         sql(db.busy_handler(Some(busy)))?;
     }
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(timeout(&ordinary.db), 20);
         let reader = Catalog::open(temp.path(), false).unwrap();
         assert_eq!(timeout(&reader.db), 20);
-        assert!(reader.db.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        assert!(reader.db.is_readonly(rusqlite::MAIN_DB).unwrap());
     }
 }
 

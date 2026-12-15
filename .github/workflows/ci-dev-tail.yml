@@ -43,7 +43,7 @@ jobs:
     # checks, without occupying a runner polling the gate.
     if: >-
       !cancelled() &&
-      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true'
+      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_ANDROID_UPDATES_ENABLED == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/dev-android.yml
@@ -57,7 +57,7 @@ jobs:
     name: Signed macOS dev candidate
     if: >-
       !cancelled() &&
-      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' && vars.MACOS_CASKS_ENABLED == 'true'
+      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' && vars.MACOS_CASKS_ENABLED == 'true'
     uses: ./.github/workflows/macos-cask.yml
     with:
       channel: dev
@@ -72,14 +72,14 @@ jobs:
   dev:
     name: Verified main dev candidates
     needs: [dev-android, dev-macos]
-    # The optional Mac call is deliberately skipped when casks are disabled.
-    # Check its exact result instead of inheriting a transitive success().
+    # Require success for each selected signer and an explicit skip otherwise.
     if: >-
-      !cancelled() && needs.dev-android.result == 'success' &&
-      (needs.dev-macos.result == 'success' || vars.MACOS_CASKS_ENABLED != 'true' && needs.dev-macos.result == 'skipped') &&
-      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true'
+      !cancelled() &&
+      needs.dev-android.result == (vars.DEV_ANDROID_UPDATES_ENABLED == 'true' && 'success' || 'skipped') &&
+      needs.dev-macos.result == (vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' && vars.MACOS_CASKS_ENABLED == 'true' && 'success' || 'skipped') &&
+      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && (vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' || vars.DEV_ANDROID_UPDATES_ENABLED == 'true')
     permissions:
       contents: write
     uses: ./.github/workflows/dev.yml
     with:
-      macos: ${{ vars.MACOS_CASKS_ENABLED == 'true' }}
+      macos: ${{ vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' && vars.MACOS_CASKS_ENABLED == 'true' }}

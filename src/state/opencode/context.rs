@@ -12,7 +12,7 @@ fn sum(values: &[Option<u64>]) -> Option<u64> {
         .filter(|&n| n <= 9_007_199_254_740_991)
 }
 
-fn tokens(native: &Value) -> Value {
+pub(super) fn tokens(native: &Value) -> Value {
     let uncached = number(&native["input"]);
     let read = number(&native["cache"]["read"]);
     let write = number(&native["cache"]["write"]);

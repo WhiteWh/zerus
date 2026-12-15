@@ -140,7 +140,7 @@ impl Store {
             Err(error) => return Err(error.into()),
         }
         let directory = checked(self.root.child(DIRECTORY))?;
-        let Some(file) = checked(directory.read_private_optional(self.witness_name(cut)?))? else {
+        let Some(file) = checked(directory.read_publication(self.witness_name(cut)?))? else {
             return Ok(None);
         };
         let age_ms = profile.as_ref().and_then(|_| {

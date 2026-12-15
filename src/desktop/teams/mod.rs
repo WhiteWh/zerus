@@ -7,6 +7,8 @@ mod child;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use child::adopt_custody;
 mod actor;
+#[cfg(all(test, unix))]
+pub(crate) use actor::tick_for_test;
 mod confirmation_labels;
 pub(crate) mod person_actions;
 pub(crate) mod person_gesture;

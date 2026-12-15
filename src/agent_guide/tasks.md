@@ -18,13 +18,14 @@ REF: T-xxxxxx or PROJECT/T-xxxxxx. Text on stdin.
   hgs task handoff REF --session SESSION [--host ALIAS]
   hgs task cancel-attempt REF --attempt UUID [--reason TEXT]
 
-Add queues. --start/start works without resending. Only accept on person request.
+Add queues. Start never resends. Accept only on person request.
+For reviewed work with a missing local executor, only on person request:
+  hgs task recover-execution REF --json (done, docs/reference.md)
 add-reviewed requires personal review.
 hgs task add-technical --start --criterion 'Acceptance check' for technical review.
 ACK once as prompted. Managed: begin-attempt then pinned report UUID.
 Legacy start prints report command. History-only: saved, never retry.
-Successful reports close ordinary tasks unless review is required.
---blocked leaves unfinished work in review. --progress updates.
+Success closes unless review is required. --blocked requests review. --progress updates.
 Cancel/abandon only if asked. Never replay unknown delivery.
 Submission transfers ownership. Plans launch none. Bind live ID to receipt.
 Children never report as parent. No Pause.
@@ -37,10 +38,10 @@ hgs task message REF --request-id UUID --mode queue|send|reopen|note
   --expect-dispatch ID --content-json
 Get dispatch_id/executor. Queue waits for Start. Reopen leaves
 Review/Done on submission. Same UUID/mode/anchor/content: receipt lookup only.
-Coordinator receipts prove no child ownership.
-Submitted means transported, not read; unknown stays unknown.
+Coordinator receipts never prove child ownership.
+Submitted means transport only. Unknown stays unknown.
 
-Reviewers check the notified scope, report, criterion.
+Reviewers check scope, report and criterion.
 hgs task quick-review REF --json with op verify,
 history_revision, report_id, observation and evidence_reference records an
 independent verdict and Done together. Ready alone cannot pass technical review.

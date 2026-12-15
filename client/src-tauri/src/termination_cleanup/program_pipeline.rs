@@ -278,8 +278,19 @@ pub(super) fn publish<A: PipelineApp>(
     inner: Arc<Inner>,
     app: A,
     id: String,
-    stopped: Result<programs::Stopped, Unconfirmed>,
+    mut stopped: Result<programs::Stopped, Unconfirmed>,
 ) {
+    // Outside the model lock and strictly before the first removal. If the
+    // original cannot continue, retire its holder promptly so a fresh folder
+    // check never counts Zerus's own checkout descriptor as another program.
+    match &mut stopped {
+        Ok(stop) => stop.reconcile(),
+        Err(unconfirmed) => match &unconfirmed.held {
+            Some(ProgramJob::Original(original)) => original.abandon_after_join(),
+            Some(ProgramJob::Stopped(stop)) => stop.abandon_after_drain(),
+            _ => {}
+        },
+    }
     let stopped = match stopped {
         Ok(stopped)
             if stopped
@@ -322,6 +333,7 @@ pub(super) fn record_stop(job: &mut Job, stopped: Result<programs::Stopped, Unco
                 Ok(report) if report.state == StopState::Incomplete => zerus_client_core::source!("Some programs are still running. Review them before choosing Force stop."),
                 Ok(report) if report.state == StopState::Refused => "The program list changed or could not be checked. Review the working folder again.",
                 _ => {
+                    job.program_retirement = Some(ProgramRetirement::StopUnconfirmed);
                     job.lookup_only = true;
                     job.unconfirmed_stop = Some(super::stop_check::Unconfirmed {
                         original: Some(Box::new(stopped.stop_input().clone())),
@@ -446,12 +458,15 @@ pub(super) fn watch_once(inner: &Inner, id: &str, emit: impl Fn(&mut Model)) -> 
             job.programs = Some(program);
             job.busy = false;
             job.program_review_pending = true;
+            if job.unconfirmed_stop.is_some() {
+                job.program_retirement = Some(ProgramRetirement::HolderUnavailable);
+            }
             emit(&mut m);
             Watch::Stop
         }
         run::Retirement::Retired if release => {
-            // The resources are released; the unrefused result stays a
-            // lookup-only row. No Check again, Force, review or consent.
+            // The original stays lookup-only. Only a separate, fresh manual
+            // offer can handle a retained folder after an unconfirmed stop.
             job.lookup_only = true;
             job.physically_released = true;
             job.busy = false;

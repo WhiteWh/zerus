@@ -278,6 +278,37 @@ branch is merged or pushed. Move any report an open task still cites to a
 durable place before `git worktree remove`, and keep the branch. Never retire
 a session you did not start, one still working, or one the owner uses.
 
+## Delegation to another model
+
+When the person asks, an agent can hand a task to an agent from another
+provider working in the same folder, so the worker reads uncommitted drafts in
+place, and receive the result through the ordinary acknowledge, send and
+finish steps above. `hgs delegate [--agent A] [--to NAME] [--file PATH]...
+[--edit PATH]... -- TASK` runs the launch, declaration and assignment steps by
+invoking the same public `hgs` commands; `hgs review [--focus TEXT] PATH...`
+is its read-only variant that asks for findings with severity, location,
+problem and suggested fix. `hgs guide delegate` describes both and the manual
+recipe. Neither adds a protocol.
+
+The commands pick a worker from another provider unless `--agent` or `--to`
+says otherwise; `--to` reuses an idle worker for another round with its
+context. They report a startup trust, hook or update screen that only the
+person may answer and never answer it. A worker in another folder or on
+another computer is refused before the wait is declared, its reference is
+pinned to the inspected run and conversation, and a claimed caller passes its
+own reference as `waiter_reference`.
+
+The worker is read-only unless `--edit` names the only files it may change.
+Both rules are instructions in the assignment, not a sandbox: a native
+read-only sandbox would also block the worker's own `hgs` writes. Because the
+two agents share one folder, the delegating agent leaves the named files alone
+until the result arrives, then compares `git status` and `git diff` with its
+state before delegating and reports any change outside them to the person. It judges the result itself, tells the person what
+it accepted and rejected, and retires a worker it launched once it is idle (a reused session it did not
+start stays); a settled
+wait alone does not prove that. A task is one round unless the person asks for
+another.
+
 ## Child questions from the desktop service
 
 A message starting `[Zerus child question]` comes from the desktop service of

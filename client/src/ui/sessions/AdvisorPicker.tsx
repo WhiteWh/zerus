@@ -3,6 +3,7 @@ import { Portal } from "solid-js/web";
 import { clearAdvisor, replaceAdvisor, selectAdvisor, type AdvisorUsage } from "../../bridge";
 import { tr } from "../../i18n";
 import { Icon } from "../lib/icons";
+import { sessionPickerOrder } from "./session-picker-order";
 import { SessionPicker } from "./SessionPicker";
 
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -46,7 +47,7 @@ export function AdvisorPicker(props: {
 
   return (
     <Portal ref={() => dialog.showModal()}>
-      <dialog ref={dialog} class="dlg advisor-picker" aria-labelledby="advisor-picker-title"
+      <dialog ref={dialog} class="dlg session-picker-dialog advisor-picker" aria-labelledby="advisor-picker-title"
         onCancel={(event) => { if (busy()) event.preventDefault(); }} onClose={props.onClose}>
         <form onSubmit={event => {
           event.preventDefault();
@@ -71,7 +72,9 @@ export function AdvisorPicker(props: {
                 <p>{tr("Future consultations from these sessions will go to the new advisor. Requests already sent stay with the original advisor.")}</p>
               </div>
             }>
-              <SessionPicker computer={props.computer} exclude={props.requester} current={props.current}
+              <SessionPicker sessions={sessionPickerOrder()} savedOn={props.computer} exclude={props.requester}
+                marker={row => row.sessionId === props.current ? tr("Current") : undefined}
+                empty={tr("No other saved session on this computer.")}
                 disabled={busy()} label={tr("Advisor sessions")} placeholder={tr("Find an advisor by session name or ID")}
                 onSelection={(row, text) => {
                   setError("");

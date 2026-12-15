@@ -395,7 +395,7 @@ fn exact_input_identity(row: &ViewRow, target: (&str, &str), details: &Value) ->
 
 /// The native first message creates its own conversation on this exact run.
 pub(super) fn first_input_details(row: &ViewRow, details: &Value) -> bool {
-    row.agent == "codex"
+    matches!(row.agent.as_str(), "codex" | "agy")
         && row.conversation_id.as_deref().unwrap_or_default().is_empty()
         && row.session_id.as_deref().filter(|id| !id.is_empty())
             .is_none_or(|id| text(details, "session_id") == id)
@@ -1036,6 +1036,7 @@ pub(crate) fn session_view(composers: &Composers, hub: &Hub, composer: &Composer
     // A stopped main session that Send can start stays available; a child never starts its parent.
     let can_start = Composers::can_offer_start(hub, &ctx);
     let (available, unavailable_reason) = match &reason {
+        Some(_) if can_start && !composer.outbox.is_empty() => (true, super::outbox::STOPPED_QUEUE.to_owned()),
         Some(_) if can_start => (true, CONTINUE.to_owned()),
         Some(reason) => (false, reason.clone()),
         None => (true, String::new()),
@@ -1684,6 +1685,9 @@ impl Composers {
     /// so an older question never resends a draft whose delivery is unknown.
     pub fn answer(&self, token: u64, answer: Answer) -> SendReply {
         let mut hub = self.lock();
+        if hub.queue_prompt.as_ref().is_some_and(|(id, _)| *id == token) {
+            return self.answer_queue(&mut hub, token, answer);
+        }
         let Some(prompt) = hub.prompts.remove(&token) else {
             return SendReply::Busy;
         };
@@ -2579,7 +2583,14 @@ impl Composers {
             .rows(&ctx.key)
             .iter()
             .find(|row| row.id == id && row.status == Status::Error)?;
-        if ctx.facts.cmd == "agy" {
+        if ctx.row.backend == "agy"
+            || ctx
+                .details
+                .as_deref()
+                .and_then(|d| d.get("backend"))
+                .and_then(Value::as_str)
+                == Some("agy")
+        {
             let (run, conversation) = ctx.action_identity();
             return (ctx.online
                 && !run.is_empty()
@@ -2913,7 +2924,7 @@ impl Composers {
     }
 
     /// The catalog's view of the open session for S3.
-    fn rules_session(ctx: &Context) -> Session {
+    pub(super) fn rules_session(ctx: &Context) -> Session {
         rules_of_row(
             &ctx.key,
             &ctx.session,

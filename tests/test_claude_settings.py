@@ -9,7 +9,6 @@ ClaudeSettings327 repeats every case with the picker text of Claude Code 2.1.327
 import json
 import os
 import signal
-import subprocess
 import unittest
 import uuid
 
@@ -72,6 +71,14 @@ def receipt(message):
     conversation = (root / 'conversation').read_text().strip()
     row = dict(type='user', sessionId=conversation, isSidechain=False, message=dict(role='user', content='<local-command-stdout>' + message + '</local-command-stdout>'))
     with (root / (conversation + '.jsonl')).open('a') as f: f.write(json.dumps(row) + '\n')
+def submit(message):
+    # Claude records each typed message as a user row of its transcript.
+    import datetime, uuid
+    conversation = (root / 'conversation').read_text().strip()
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    row = dict(type='user', sessionId=conversation, isSidechain=False, timestamp=stamp, promptId=str(uuid.uuid4()),
+               uuid=str(uuid.uuid4()), message=dict(role='user', content=message))
+    with (root / (conversation + '.jsonl')).open('a') as f: f.write(json.dumps(row) + '\n')
 def commit():
     global current, effort, stage
     changed = LEVELS[level] != effort
@@ -99,7 +106,10 @@ def key(value):
             ROWS.insert(2, ('Fable 5.2', 'For your toughest challenges', 'Fable 5.2'))
             effort = 'xhigh'
         stage = 'picker'; text = ''; selected = current; level = LEVELS.index(effort)
-    elif value[:1] != b'\x1b' and value != b'\r':
+    elif value == b'\r':
+        if text: submit(text)
+        text = ''
+    elif value[:1] != b'\x1b':
         text += value.decode('utf8', 'replace')
         if text == '/model' and (root / 'replacement-picker').exists():
             stage = 'picker'; text = ''; selected = current; level = LEVELS.index(effort)
@@ -119,9 +129,11 @@ try:
         pending += value
         while pending:
             if pending[:1] == b'\x1b':
-                n = 3 if pending[1:2] == b'[' else 1
+                # Bracketed paste markers carry no key of their own.
+                n = 6 if pending[1:4] == b'[20' else 3 if pending[1:2] == b'[' else 1
                 if len(pending) < n: break
                 current_key, pending = pending[:n], pending[n:]
+                if n == 6: continue
             else:
                 current_key, pending = pending[:1], pending[1:]
             key(current_key)
@@ -174,8 +186,9 @@ class ClaudeSettings(unittest.TestCase):
                     expected_conversation_id=self.conversation_id, model=model, effort=effort)
 
     def settings(self, payload, success=True):
-        result = subprocess.run([str(test_input.HGS), 'settings', self.name, '--json'], env=self.env,
-                                input=json.dumps(payload), text=True, capture_output=True, timeout=30)
+        result = test_input.run_with_helpers(
+            self, [str(test_input.HGS), 'settings', self.name, '--json'], env=self.env,
+            input=json.dumps(payload), text=True, capture_output=True, timeout=30)
         if success:
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -183,8 +196,9 @@ class ClaudeSettings(unittest.TestCase):
         return result.stderr
 
     def inspect(self):
-        result = subprocess.run([str(test_input.HGS), 'inspect', self.name], env=self.env, text=True,
-                                capture_output=True, timeout=10)
+        result = test_input.run_with_helpers(
+            self, [str(test_input.HGS), 'inspect', self.name], env=self.env, text=True,
+            capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -286,8 +300,9 @@ class ClaudeSettings(unittest.TestCase):
         self.assertIn('has not shown the last model', self.settings(self.payload('claude-haiku-5-5', 'high'), success=False))
         message = dict(request_id=str(uuid.uuid4()), text='hello', attachments=[], expected_run_id=self.run_id,
                        expected_conversation_id=self.conversation_id)
-        result = subprocess.run([str(test_input.HGS), 'send', self.name, '--json'], env=self.env,
-                                input=json.dumps(message), text=True, capture_output=True, timeout=10)
+        result = test_input.run_with_helpers(
+            self, [str(test_input.HGS), 'send', self.name, '--json'], env=self.env,
+            input=json.dumps(message), text=True, capture_output=True, timeout=10)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('has not shown the last model', result.stderr)
         self.assertEqual(self.received(), b'/model')
@@ -467,13 +482,67 @@ class ClaudeSettings(unittest.TestCase):
         self.wait_for(lambda: self.tmux('capture-pane', '-p', '-t', self.pane).rstrip('\n').split('\n')[-1].strip() == '❯')
         message = dict(request_id=str(uuid.uuid4()), expected_run_id=self.run_id,
                        expected_conversation_id=self.conversation_id, text='continue')
-        result = subprocess.run([str(test_input.HGS), 'send', self.name, '--json'], env=self.env,
-                                input=json.dumps(message), text=True, capture_output=True, timeout=30)
+        result = test_input.run_with_helpers(
+            self, [str(test_input.HGS), 'send', self.name, '--json'], env=self.env,
+            input=json.dumps(message), text=True, capture_output=True, timeout=30)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("Claude's pane is too short to show its whole composer; nothing was sent", result.stderr)
         self.assertEqual(self.received(), b'')
         info = self.inspect()
         self.assertEqual((info['pending_model'], info['pending_effort']), ('claude-haiku-5-5', 'xhigh'))
+        self.assertDefaultsUntouched()
+
+    def test_send_retires_a_spent_pending_choice_at_a_ready_composer(self):
+        # A pending choice whose application started but was never confirmed
+        # keeps its receipt in_progress. Once a native event settled the keys
+        # and the composer is empty, a new message retires that attempt and is
+        # delivered; the spent receipt is kept verbatim and never replayed.
+        self.record.update(activity='busy', phase='working'); self.write_record()
+        pending = self.payload('claude-haiku-5-5', 'xhigh')
+        self.assertEqual(self.settings(pending)['apply_when'], 'ready')
+        receipt = self.state / 'settings_receipts' / f"{pending['request_id']}.json"
+        spent = json.loads(receipt.read_text()) | {'status': 'in_progress'}
+        self.record = json.loads(self.record_path.read_text())
+        self.record.update(activity='idle', phase='idle', settings_unconfirmed_at=1, last_event_at=2)
+        self.write_record()
+
+        def send(text):
+            message = dict(request_id=str(uuid.uuid4()), expected_run_id=self.run_id,
+                           expected_conversation_id=self.conversation_id, text=text)
+            return test_input.run_with_helpers(
+                self, [str(test_input.HGS), 'send', self.name, '--json'], env=self.env,
+                input=json.dumps(message), text=True, capture_output=True, timeout=30)
+
+        for mismatch in ({'model': 'claude-sonnet-5-5'}, {'effort': 'high'}, {'scope': 'global'},
+                         {'request_id': str(uuid.uuid4())}, {'run_id': str(uuid.uuid4())},
+                         {'conversation_id': str(uuid.uuid4())}):
+            receipt.write_text(json.dumps(spent | mismatch))
+            result = send('refused')
+            self.assertNotEqual(result.returncode, 0, mismatch)
+            self.assertIn('not safe to retry', result.stderr)
+            self.assertEqual(self.received(), b'')
+            self.assertEqual(self.inspect()['pending_settings_id'], pending['request_id'])
+        receipt.write_text(json.dumps(spent))
+        before = receipt.read_bytes()
+        # A ready-looking composer alone cannot retire unread settings keys.
+        self.record['settings_unconfirmed_at'] = 3
+        self.write_record()
+        result = send('refused')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('did not react', result.stderr)
+        self.assertEqual(self.received(), b'')
+        self.assertEqual(self.inspect()['pending_settings_id'], pending['request_id'])
+        self.assertEqual(receipt.read_bytes(), before)
+        self.record['last_event_at'] = 4
+        self.write_record()
+        result = send('continue')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for(lambda: self.received().endswith(b'\r'))
+        self.assertEqual(self.received(), b'\x1b[200~continue\x1b[201~\r')
+        info = self.inspect()
+        self.assertFalse(info['pending_settings_id'])
+        self.assertEqual((info['model'], info['effort']), ('claude-opus-5-5', 'medium'))
+        self.assertEqual(receipt.read_bytes(), before)
         self.assertDefaultsUntouched()
 
 

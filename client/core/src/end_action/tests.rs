@@ -28,6 +28,29 @@ fn shell_identity() -> crate::untracked_shell::Identity {
 }
 
 #[test]
+fn folder_choice_binds_once_to_a_guarded_terminate_and_never_grants_deletion() {
+    let c = capture(Action::Terminate);
+    let id = "11111111-1111-4111-8111-111111111111";
+    let mut inv = c.invocation(id).unwrap();
+    assert!(FolderChoice::Keep.bind(&inv).is_err());
+    crate::worktrees::guard(&mut inv.args, id);
+    for (choice, wire) in [
+        (FolderChoice::Keep, "keep"),
+        (FolderChoice::Review, "review"),
+    ] {
+        let bound = choice.bind(&inv).unwrap();
+        let body: Value = serde_json::from_slice(bound.stdin.as_deref().unwrap()).unwrap();
+        assert_eq!(body["request_id"], id);
+        assert_eq!(body["folder_choice"], wire);
+        assert!(choice.bind(&bound).is_err());
+    }
+    let mut archive = capture(Action::Archive).invocation(id).unwrap();
+    crate::worktrees::guard(&mut archive.args, id);
+    assert!(FolderChoice::Review.bind(&archive).is_err());
+    assert!(serde_json::from_str::<FolderChoice>(r#""remove""#).is_err());
+}
+
+#[test]
 fn saved_stop_uses_only_its_scoped_route_and_preserves_an_uncertain_result() {
     let captured = capture(Action::StopSaved);
     let mut current = record(&captured);

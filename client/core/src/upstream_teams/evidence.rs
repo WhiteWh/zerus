@@ -6,6 +6,10 @@ use super::read::{valid_team, TeamError};
 use super::view::{self, ServiceNote, NAME_CHARS, TEXT_CHARS};
 use serde::Serialize;
 use serde_json::Value;
+use zerus_team_plan::choice::{ActiveAttempt, View as ChoiceView, RECENT};
+
+mod task_review;
+pub use task_review::TaskReview;
 
 /// The CLI's own stage bound for one read.
 pub const MAX_STAGES: usize = 24;
@@ -15,6 +19,17 @@ pub struct TaskEvidence {
     pub team: String,
     pub node: u64,
     pub revision: u64,
+    /// The node can be on a newer generation than the latest recorded report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_attempt: Option<ActiveAttempt>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<ChoiceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more_choices: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_review: Option<TaskReview>,
     pub report: Option<ReportEvidence>,
     /// Newest first, as the store returns them.
     pub stages: Vec<StageEvidence>,
@@ -23,6 +38,8 @@ pub struct TaskEvidence {
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ReportEvidence {
+    pub outcome: String,
+    pub attempt: Option<String>,
     pub generation: u64,
     /// The task's implementer; absent when the store names none.
     pub member: Option<String>,
@@ -34,6 +51,7 @@ pub struct ReportEvidence {
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct StageEvidence {
+    pub task_uuid: Option<String>,
     pub node: u64,
     /// `review`, `test`, `land`, or absent when the pinned bundle has no such stage.
     pub kind: Option<String>,
@@ -96,6 +114,14 @@ fn optional_name(value: &Value, what: &str) -> Result<Option<String>, TeamError>
         _ => Err(invalid(&format!("The evidence names an invalid {what}."))),
     }
 }
+fn optional_uuid(value: &Value) -> Result<Option<String>, TeamError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(id) if valid_team(id) => Ok(Some(id.clone())),
+        _ => Err(invalid("The evidence gives an invalid task or attempt ID.")),
+    }
+}
+
 fn text(value: &Value, what: &str) -> Result<(String, bool), TeamError> {
     let text = value
         .as_str()
@@ -126,7 +152,25 @@ pub fn project(reply: &Value, team: &str, node: u64) -> Result<TaskEvidence, Tea
             if !report["notes"].is_array() {
                 return Err(invalid("The report gives no notes."));
             }
+            let outcome = match report.get("outcome") {
+                None => "unresolved",
+                Some(Value::String(s))
+                    if matches!(
+                        s.as_str(),
+                        "ready" | "blocked" | "review_required" | "unresolved"
+                    ) =>
+                {
+                    s
+                }
+                _ => return Err(invalid("The evidence gives an invalid report outcome.")),
+            };
+            let attempt = optional_uuid(&report["attempt"])?;
+            if outcome != "unresolved" && attempt.is_none() {
+                return Err(invalid("A report outcome needs its attempt ID."));
+            }
             Some(ReportEvidence {
+                outcome: outcome.to_owned(),
+                attempt,
                 generation: count(&report["generation"], "report generation")?,
                 member: optional_name(&report["member"], "member")?,
                 commit: report["commit"]
@@ -213,6 +257,7 @@ pub fn project(reply: &Value, team: &str, node: u64) -> Result<TaskEvidence, Tea
                 ));
             }
             Ok(StageEvidence {
+                task_uuid: optional_uuid(&stage["task_uuid"])?,
                 node: stage_node,
                 kind: optional_name(&stage["kind"], "stage kind")?,
                 round: count(&stage["round"], "round")?,
@@ -226,10 +271,57 @@ pub fn project(reply: &Value, team: &str, node: u64) -> Result<TaskEvidence, Tea
             })
         })
         .collect::<Result<Vec<_>, TeamError>>()?;
+    let active_attempt = reply
+        .get("active_attempt")
+        .map(|value| {
+            let active: ActiveAttempt = serde_json::from_value(value.clone())
+                .map_err(|_| invalid("Invalid active attempt."))?;
+            if !valid_team(&active.attempt)
+                || active.generation == 0
+                || active.member.is_empty()
+                || active.member.len() > NAME_CHARS
+                || zerus_team_plan::forbidden_char(&active.member).is_some()
+            {
+                return Err(invalid("Invalid active task holder."));
+            }
+            Ok(active)
+        })
+        .transpose()?;
+    let (choices, more_choices) = match (reply.get("choices"), reply.get("more_choices")) {
+        (None, None) => (Vec::new(), None),
+        (Some(Value::Array(rows)), Some(Value::Bool(more))) if rows.len() <= RECENT => {
+            let mut choices = Vec::new();
+            for row in rows {
+                let choice: ChoiceView = serde_json::from_value(row.clone())
+                    .map_err(|_| invalid("Invalid team choice."))?;
+                if u64::from(choice.node) != node
+                    || !valid_team(&choice.task_uuid)
+                    || !valid_team(&choice.attempt)
+                    || !choice.consistent()
+                    || choices
+                        .last()
+                        .is_some_and(|last: &ChoiceView| last.card <= choice.card)
+                {
+                    return Err(invalid("Invalid team choice evidence."));
+                }
+                choices.push(choice);
+            }
+            (choices, Some(*more))
+        }
+        _ => return Err(invalid("Invalid team choice page.")),
+    };
     Ok(TaskEvidence {
         team: team.to_owned(),
         node,
         revision,
+        generation: reply
+            .get("generation")
+            .map(|v| count(v, "generation"))
+            .transpose()?,
+        active_attempt,
+        choices,
+        more_choices,
+        task_review: task_review::project_review(reply, report.as_ref())?,
         report,
         stages,
         more_stages: reply["more_stages"]

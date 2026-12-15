@@ -83,6 +83,23 @@ fn parse(screen: &str) -> Option<Panel> {
     })
 }
 
+fn input_settled(record: &Value) -> bool {
+    if input::input_typing(record).is_some() {
+        return false;
+    }
+    // The send timestamp survives acceptance. Require both acceptance and a
+    // subsequent turn: a queued prompt can be seen during the previous turn.
+    let sent = record["input_pending_at"].as_f64().unwrap_or(0.);
+    sent == 0.
+        || sent > 0.
+            && record["input_seen_at"]
+                .as_f64()
+                .is_some_and(|seen| seen > sent)
+            && record["turn_started"]
+                .as_f64()
+                .is_some_and(|turn| turn > sent)
+}
+
 fn eligible(record: &Value) -> bool {
     string(record, "agent") == "claude"
         && record["run_identity_version"] == 1
@@ -92,7 +109,7 @@ fn eligible(record: &Value) -> bool {
         && !pause_active(record)
         && record.get("exited_at").is_none()
         && record.get("session_end").is_none()
-        && record["input_pending_at"].as_f64().unwrap_or(0.) == 0.
+        && input_settled(record)
         && record["active_tools"]
             .as_object()
             .is_none_or(|tools| tools.is_empty())
@@ -451,6 +468,30 @@ mod tests {
             r.as_object_mut().unwrap().extend(busy.as_object().unwrap().clone());
             assert!(card(&r, &panel).is_none(), "{busy}");
         }
+    }
+    #[test]
+    fn offer_after_a_confirmed_send_requires_its_turn_and_no_new_input() {
+        let panel = parse(AFTER_REPLY).unwrap();
+        let mut r = replied();
+        r["input_pending_at"] = json!(200.25);
+        r["input_seen_at"] = json!(200.65);
+        assert!(card(&r, &panel).is_some());
+
+        let mut typing = r.clone();
+        typing["input_typing"] = json!({"request_id":"send", "until":now() + 2.});
+        assert!(card(&typing, &panel).is_none());
+
+        // Even a confirmed send cannot belong to startup or an older turn.
+        for turn in [0., 200., 200.25] {
+            let mut older = r.clone();
+            older["turn_started"] = json!(turn);
+            assert!(card(&older, &parse(SCREEN).unwrap()).is_none());
+        }
+        r["input_seen_at"] = json!(200.25);
+        r["last_event_at"] = json!(250.);
+        assert!(card(&r, &panel).is_none());
+        r.as_object_mut().unwrap().remove("input_seen_at");
+        assert!(card(&r, &panel).is_none());
     }
     #[test]
     fn quoted_offer_above_the_composer_is_not_a_panel() {

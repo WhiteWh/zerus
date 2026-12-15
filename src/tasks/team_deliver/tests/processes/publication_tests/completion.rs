@@ -25,10 +25,12 @@ pub(super) fn reported_stage() -> (
         crate::teams::tasks::observe(&f.config.state, &r.task).unwrap();
     }
     let target = requests[0].node.id;
-    // Native report/attempt observations are supplied to the real operation
-    // writers; this test runs no native agent.
-    f.h.submit(target, "m2");
-    f.h.report(target, "m2");
+    // Record a real attempt and its exact report on the published document.
+    f.task = requests[0].task.clone();
+    f.body.node = target;
+    f.body.member = "m2".into();
+    f.body.id = f.h.intent(target, "m2");
+    completion_tests::reported(&mut f);
     let stage = f.h.store.stage_tasks(TEAM, 1, None).unwrap().rows[0].node;
     (f, p, requests, stage)
 }

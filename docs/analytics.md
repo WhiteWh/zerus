@@ -5,9 +5,11 @@ implemented in source. Independent acceptance and maintained rollout remain
 outstanding. A source build does not establish that an installed computer or
 gateway supports analytics; clients check capabilities before sending requests.
 
-Each computer owns its statistics. **Agent analytics collection is off by
-default**, including on first read. Desktop and Android request summaries over
-existing authorized connections. The relay transports bounded requests and
+Each computer owns its statistics. **Installed Zerus desktop apps enable local
+agent analytics and token detail by default** during startup. Explicit choices
+on that computer survive upgrades and restarts. CLI-only computers still
+require configuration. A read never starts collection. Desktop and Android
+request summaries over existing authorized connections. The relay transports bounded requests and
 results through its request journal; it has no independent analytics collector.
 Speech statistics use their existing, separate store and collection setting.
 
@@ -17,12 +19,12 @@ Speech statistics use their existing, separate store and collection setting.
 measurements and exact native metadata identities. The private ledger stores
 hashed deduplication/correlation identities; it never stores prompts, replies,
 code, command arguments, paths, account labels, email addresses, raw errors or
-transcript text. Identities are not derived from content. Aggregate replies expose
+transcript text. Identities are not derived from content. Schema-1 summaries expose
 the stable computer UUID but no session, run, conversation, request or account
 identity. Diagnostics additionally remove computer UUIDs and configured names.
 
-Collection runs from native event, terminal delivery and recovery producers,
-never from dashboard reads or UI polling. The Codex/Claude adapter incrementally
+Collection runs from native events, existing provider snapshots, terminal delivery
+and recovery producers. Analytics reads never poll sessions. The file adapter incrementally
 extracts reviewed metadata from bounded native JSON records. Such files can
 contain text, but the adapter neither retains that text nor uses it for identity,
 classification or diagnostics. It validates conversation identity and file
@@ -38,7 +40,7 @@ Analytics failures do not change the outcome of input delivery or native work.
 ## Local controls and retention
 
 The private ledger is `$HGS_STATE_DIR/analytics/analytics.sqlite3`, under the
-existing HGS state directory. Desktop **Settings > Private analytics** exposes
+existing HGS state directory. Desktop **Settings > Storage > Analytics** exposes
 local collection enablement, retention from 1 through 90 UTC days, and explicit
 purge. Shortening retention requires confirmation. Purge performs a fresh local
 read, asks for confirmation and requires the same source epoch. Desktop controls
@@ -56,12 +58,12 @@ outside analytics.
 
 | Bound | Implemented limit |
 | --- | --- |
-| Event/dedup metadata admission and retention | 14 days; at most 200,000 events |
+| Event/dedup metadata admission and retention | 14 days, up to the greater of 200,000 or twice the enabled detail row allowance |
 | Daily aggregates | Default 90 UTC days; configurable 1–90 |
-| Pending intervals, usage epochs and native cursors | At most 10,000 rows in each table |
+| Pending intervals, usage epochs and native cursors | 10,000 each. Usage epochs can grow to the enabled detail row allowance when larger |
 | Pending interval lifetime | At most 24 hours before expiry |
-| SQLite database pages | 32,768 pages of 4 KiB, or 128 MiB; rollback journal space is additional and bounded by the transaction |
-| Native extraction per invocation | At most 68 KiB plus one boundary byte, 64 records, and a 50 ms processing deadline |
+| SQLite database pages | Up to 294,912 pages of 4 KiB (1,152 MiB) including shared metadata and detail. No preallocation. Rollback journals need separate transaction space |
+| Native extraction per invocation | Up to 64 KiB for the Codex header, 64 KiB of observations plus one boundary byte, 64 records and a 50 ms processing deadline |
 | Summary request | 4 KiB JSON, inclusive range of 1–90 UTC days |
 | Summary response | Fewer than 1 MiB, at most 1,080 daily buckets |
 
@@ -84,6 +86,140 @@ limit. A single read transaction pins metadata and buckets to one source
 revision. UI pagination is over that bounded snapshot, so incoming events do
 not reorder an already displayed page; refreshing replaces the snapshot.
 
+## Desktop token usage
+
+Open **Analytics** in the sidebar (Ctrl+6 or ⌘6). **Tokens** starts with
+the last 24 hours across all observed profiles on this computer. Choose a
+configured machine or **All configured computers** to include SSH peers.
+**Accounts > Token usage** selects the profile and its computer for one
+visit. Changing the computer resets the token filters. Missing labels use
+the selected catalogs without launching quota checks.
+
+**Activity**, **Reliability** and **Voice** use the same computer selector
+and daily UTC reports. The date popup supports 7, 30 and 90 days or a custom
+range. The provider selector narrows the daily rows. The headline totals
+remain scoped to the computers and dates. Select a daily row for grouped
+metrics and sampled durations. Voice shows one card per processing computer
+with requests, timing and any reported errors. Cards omit missing counters
+and retain reported zeros. Open **Coverage** (**Agent coverage** on Voice)
+for gaps, sample counts and last-known agent results. The voice and agent
+reads can have different freshness. Use the document icon to review the
+aggregate diagnostic export before saving.
+
+Analytics centers the report at 1,200 px by default and fits narrower windows.
+Drag either edge to resize it, or double-click the edge to reset it.
+**Settings > Appearance > Analytics width** controls the saved width (720–2,400 px)
+and full-width mode independently of Overview.
+
+On first installed desktop startup a background task enables daily counters
+and detail together. An existing daily-only installation with collection on
+keeps its retention and gains token detail. An explicit daily opt-out or
+any saved detail policy takes precedence. Development bundles, replays,
+remote requests and mobile clients never set these defaults. Collection
+starts at the new boundary. Old transcripts and daily totals are not imported.
+
+Use **Settings > Storage > Collect token usage by profile and session** for
+detail and **Settings > Storage > Analytics > Collect content-free agent
+analytics** for the master switch. Turning the master switch off disables
+both. To resume detail after that, enable the master switch first.
+
+The detailed view measures observed usage and can differ from provider billing.
+A Codex
+cumulative counter starts with a baseline. Each valid increase belongs to
+the later timestamp. Missing or inconsistent cache splits go to Unclassified.
+Claude message updates contribute only increments for their request. Input
+excludes cache reads and writes. Reasoning is included in Output. A dash
+means unavailable. Partial coverage is always visible. The info panel shows
+the first and last retained observations, known reasoning coverage and the
+unassigned amount. A skipped line, large attachment, interrupted baseline,
+unsupported provider or missed hook can leave gaps.
+
+| Additional source | Token observation |
+| --- | --- |
+| Kimi | Main wire usage records only. Mirrored step and message metadata are ignored. |
+| Antigravity | Model planner responses with a step index and timestamp. Cache writes are unavailable. |
+| Qwen Code | Matching assistant UUID and session, with native usage metadata. Prompt includes cached tokens. Only a consistent split identifies reasoning. |
+| DeepSeek | Session token projections already received in a listing or inspection. |
+| OpenCode | Session counters, with disjoint output and reasoning added once. |
+| Hermes | The exact hook-bound session's input, output and cache counters in a compatible local SQLite session table. |
+
+DeepSeek, OpenCode and Hermes start with a cumulative baseline. Increases
+belong to the later observation. Missing or decreasing totals cannot start
+a charge. DeepSeek and OpenCode reuse recent snapshots (within five minutes)
+through a nonblocking 128-item queue. Overload, short-lived processes and
+incompatible native versions can leave gaps. No extra provider calls are
+made to complete the report. Shell sessions have no native token counter.
+Activity, quota percentages and context size do not imply spend.
+The daily schema retains its existing provider vocabulary. Antigravity,
+Qwen Code and Hermes report under `other` there and separately in Tokens.
+
+Use local time (the system zone) or UTC. Interface captions follow the Zerus
+language. Native date inputs use the web view's locale. Select a day for
+its hours, or an hour to filter totals. Select an account for its sessions
+and a session for its account split. The category ring keeps the unfiltered
+denominator for category percentages. A filter includes any checked value
+within one dimension and must match all constrained dimensions. Table search
+and paging affect only the visible rows. Back restores the previous scope.
+
+Attribution identifies a recorded local profile ID. It cannot verify a
+billing identity. A delta across a detected profile switch is unassigned.
+Reusing one profile for another login does not separate those logins. Current
+profile, session and project labels come from the already loaded catalogs.
+Unresolved references keep distinct pseudonyms. Model IDs retain the reported
+version when an eligible native record supplies it. Unknown versions stay
+unknown. Detail uses per-installation salted hashes with separate domains for
+profiles and conversations. Clearing detail rotates the salt. Schema 1,
+mobile, SSH summaries and exported diagnostics never include these links.
+
+The optional extension shares the local ledger's transaction and hard page
+limit. It uses no additional session watcher. Native hooks record incremental
+facts and their cursor together. A backlog over 256 KiB with detail enabled
+restarts at the tail with a coverage gap and a new detail baseline. The
+detail budget accepts whole numbers from 1 to 1,024 MiB (default 64).
+Each observation costs 1 KiB against this logical allowance, including an
+index reserve. This gives 1,024 through 1,048,576 rows subject to the
+separate ledger and admission limits above.
+Database size includes daily data, indexes, metadata and reusable SQLite
+pages. Expiry is 1–30 days, initially 14 or the shorter daily retention.
+A shortened policy discards older detail on confirmation. Clearing detail
+preserves daily counters. Purging private analytics removes both. Turning
+collection off stops detail and preserves retained history until expiry.
+The separate downloaded-files policy in Storage keeps its existing protections.
+
+Only the desktop's local CLI channel uses `hgs analytics --json --token-usage`.
+Check for that exact help marker first. The UI can request `status`, `read`,
+`configure` and `clear`. Changes need the reviewed epoch and confirmation.
+The native startup task additionally requires the `usage-defaults-v1`
+marker for its idempotent `initialize` action. A single write transaction
+checks for prior choices and sets defaults only when eligible.
+Read windows use inclusive `from` and exclusive `until` Unix milliseconds.
+The CLI reads the time index in pages of 1,024 observations under 1 MiB.
+A cursor pins an insertion ceiling, policy epoch, retention floor and
+eviction counter for up to one minute. New observations wait for refresh.
+An eviction or a policy change invalidates the cursor.
+
+The desktop reads token charts via `hgs [@host] analytics --json --token-report`
+after probing for `token-report-v1`. Remote forwarding enforces `--read-only`
+and requires the owner's stable machine UUID. Only `action: read` is allowed.
+Supply 2–33 increasing Unix millisecond boundaries in `bins` including both
+endpoints. Each owner scans at most 8,192 facts per page plus lookahead and
+returns at most 1,024 groups under 1 MiB. The cursor expires after five
+minutes. Group keys are bin start, provider, hashed session and profile, and
+model. Counts are Input, Output, Cache read, Cache write, reasoning,
+unclassified input and Output with known reasoning. This dedicated read
+includes the installation salt to match catalog labels. Treat these
+pseudonyms as linkable on that machine. No raw session or profile identifiers,
+transcripts or labels are part of the report.
+
+The open report reads up to 32 routes sequentially with a one-minute
+scheduling budget and one in-flight request per local or remote lane.
+A Web Worker admits only complete sources, deduplicates by computer UUID
+and scopes session and profile keys to their computer. Unavailable, duplicate
+and oversized sources are marked in Coverage. A view keeps at most 131,072
+group rows across all machines. Narrow the period or select one computer
+if it exceeds that bound. The worker returns 20 table rows and eight picker
+options at a time and releases the snapshot on close.
+
 ## CLI and mobile read contracts
 
 First probe the selected executable's help for `hgs [@host] analytics --json`.
@@ -97,8 +233,8 @@ JSON
 ```
 
 `hgs @configured-peer analytics --json` uses the same summary request over the
-existing authorized SSH route. Remote forwarding enforces summary-only access;
-configure/purge requests are rejected before accessing analytics state. Dates
+existing authorized SSH route. This schema-1 route only returns summaries.
+Configure and purge requests are rejected before accessing analytics state. Dates
 must be canonical `YYYY-MM-DD`, from year 0001 onward. `through` is inclusive.
 Reversed or over-90-day ranges, unknown fields, unknown actions and unsupported
 schemas are rejected. There is no raw event-list endpoint or arbitrary grouping
@@ -207,7 +343,7 @@ can retain supported counts without manufacturing duration.
 | Claude native records | Partial main-producer assistant end-turn counts and per-request usage. No complete native start/interruption or work-duration coverage is claimed. Request identity deduplicates repeated usage observations. |
 | Native children | Codex/Claude native extraction does not collect child turns or usage. The schema can represent `child`, but its presence is not evidence of complete child coverage. |
 | Kimi and hook waits | Only reviewed hooks with exact event/turn/tool identity and durable source timestamp qualify. Kimi queued `UserPromptSubmit` is not a turn start. Approval/input waits are largely unsupported in current native hooks when IDs or timestamps are absent. `QuestionAnswered` can use its durable numeric receipt time; a matching request is still required. |
-| Other provider lifecycle | DeepSeek, OpenCode and unknown-provider hooks do not establish lifecycle/usage support. Independently supported delivery/recovery observations remain distinguishable. |
+| Other provider lifecycle | Token evidence from provider snapshots does not establish lifecycle or duration support. Independently supported delivery/recovery observations remain distinguishable. |
 | Delivery | Current integration records terminal input receipt outcomes. It is not a count of every native or mobile protocol submission; schema support for `delivery_failed` does not establish a wired producer for every failure path. |
 | Recovery | Durable recovery-worker transition identity, attempt number and timestamp establish attempts/success/exhaustion. Reason text is ignored. |
 
@@ -222,7 +358,7 @@ matching in prose. `cost` and `background_jobs` remain explicitly unsupported.
 
 ## Fleet views and diagnostics
 
-Desktop **Settings > Private analytics** reads the local computer and configured
+Desktop **Analytics** reads the local computer and configured
 SSH peers. It offers UTC dates, computer/provider selection, daily rows in
 50-row pages, known durations, typed failures and supported token values. Android
 **Settings > Computer analytics**, before About, offers 7/30/90-day UTC ranges,

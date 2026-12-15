@@ -29,6 +29,7 @@ import helper_custody
 
 REPO = Path(__file__).resolve().parents[1]
 DSH = shutil.which('dsh')
+REVIEWED_03 = ('0.3.0-rc.1', '0.3.0-rc.2')
 HGS = Path(os.environ.get('HGS_TEST_BIN', REPO / 'target/debug/hgs'))
 _fixture_spec = importlib.util.spec_from_file_location('ci_dsh_fixture', REPO / 'scripts/ci/dsh_fixture.py')
 fixture = importlib.util.module_from_spec(_fixture_spec)
@@ -82,7 +83,7 @@ def stop_private_host(cls):
 class NativeHarness(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        fixture.admit_fixture(DSH, HGS)
+        cls.harness_version = fixture.admit_fixture(DSH, HGS)
         cls.temp = tempfile.TemporaryDirectory(prefix='hgs-dsh-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp'))
         cls.root = Path(cls.temp.name)
         cls.home = cls.root / 'native'
@@ -856,7 +857,12 @@ class NativeHarness(unittest.TestCase):
         try:
             # The list can show the child before its Agent is live; a send to it
             # then needs a resume rather than reaching the subagent refusal.
-            child=self.wait(lambda: r if (r:=child_row()) and r.get('agentAvailable') else None)['sessionId']
+            before=self.wait(lambda: r if (self.root/'holds'/(hold+'.waiting')).exists()
+                             and (r:=child_row()) and r.get('agentAvailable') and r.get('running') else None)
+            child=before['sessionId']
+            # In 0.3 the inherited route is projected before the first step.
+            selection=before['projections']['values'].get('modelSelection',{})
+            self.assertEqual(selection.get('next'), chosen if self.harness_version in REVIEWED_03 else None)
             with self.assertRaisesRegex(RuntimeError,'^Use the parent to manage a subagent$'):
                 self.rpc('send',{'sessionId':child,'requestId':str(uuid.uuid4()),'mode':'steer',
                                  'content':[{'type':'text','text':'Direct child send'}]})
@@ -866,7 +872,7 @@ class NativeHarness(unittest.TestCase):
                 self.rpc('settings',{'sessionId':child,'provider':'hgs-test','model':'test-a','reasoningEffort':'high'})
             row=child_row()
             self.assertEqual(row['selection'],chosen)
-            self.assertIsNone(row['projections']['values'].get('modelSelection',{}).get('next'))
+            self.assertEqual(row['projections']['values'].get('modelSelection',{}),selection)
             native=self.rpc('inspect',{'sessionId':parent['conversation_id'],'agentId':child})
             self.assertTrue(native['live']);self.assertEqual(native['selection'],chosen)
             parent_row=next(r for r in self.rpc('list')['items'] if r['sessionId']==parent['conversation_id'])
@@ -2269,14 +2275,32 @@ class NativeInputWitness(unittest.TestCase):
         self.assertEqual(session['status'], 'ok', session)
         return session['events']
 
-    def assert_dropped(self, facts):
-        """A claim of the message, then turn/end in error, and no user/message for it."""
+    def failed_claim(self, sid, rid, errors=1):
+        """The bad session mention fails before step/start on each reviewed host."""
+        def settled():
+            facts = self.witness(sid, rid, 100)
+            ends = [e for e in facts.get('events', []) if e['type'] == 'turn/end']
+            return facts if facts.get('idle') and len(ends) >= errors else None
+
+        facts = self.wait(settled)
         self.assertEqual((facts['state'], facts['complete']), ('tracked', True), facts)
         claims = [e for e in facts['events'] if e['type'] == 'agent/inbox/spliced' and e['seq'] > facts['spliceSeq']
                   and e['removedCount'] > 0 and e['outcome'] is None]
         ends = [e for e in facts['events'] if e['type'] == 'turn/end' and claims and e['seq'] > claims[0]['seq']]
-        self.assertTrue(claims and ends and ends[0]['reason'] == 'error', facts)
+        self.assertEqual([e['reason'] for e in ends], ['error'] * errors, facts)
         self.assertEqual(self.delivered(facts), [], facts)
+        self.assertTrue(facts['durable'], facts)
+        returned = self.harness_version in REVIEWED_03
+        self.assertIs(facts['pending'], returned, facts)
+        reinserts = [e for e in facts['events'] if e['type'] == 'agent/inbox/spliced'
+                     and e['seq'] > facts['spliceSeq']
+                     and any(m['id'] == facts['messageId'] for m in e['inserted'])]
+        self.assertEqual(len(reinserts), errors if returned else 0, facts)
+        for event, end in zip(reinserts, ends):
+            self.assertEqual((event['target'], event['start']), ('next-turn', 0))
+            self.assertLess(event['seq'], end['seq'])
+            self.assertIn({'id': facts['messageId'], 'rpcId': rid}, event['inserted'])
+        return facts
 
     def test_witness_facts_for_received_pending_disposed_and_dropped(self):
         self.assertIs(self.rpc('ping').get('inputWitness'), True)
@@ -2323,13 +2347,12 @@ class NativeInputWitness(unittest.TestCase):
         self.assertEqual([e['seq'] for e in paged['events']], [e['seq'] for e in facts['events'] if e['seq'] >= canceled[-1]['seq']])
         self.assertNotIn(facts['spliceSeq'], [e['seq'] for e in paged['events']])
         captured['host_disposed'] = (facts, rid, digest)
-        # Claimed by a turn that fails on a bare session mention: dropped.
+        # A failed claim is returned to the next turn by 0.3, dropped on older hosts.
         sid = self.create()['conversation_id']
         rid, digest = self.offer(sid, f'WITNESS {BAD_MENTION}')
-        facts = self.witness(sid, rid)
-        self.assert_dropped(facts)
-        captured['dropped_after_claim'] = (facts, rid, digest)
-        host = json.loads((fixture.package_root(DSH) / 'package.json').read_text())['version']
+        facts = self.failed_claim(sid, rid)
+        captured['returned_after_claim' if facts['pending'] else 'dropped_after_claim'] = (facts, rid, digest)
+        host = self.harness_version
         if os.environ.get(REGENERATE_WITNESS_FACTS) == '1':
             self.assertEqual(host, WITNESS_FACTS_HOST, 'Regenerate the witness facts on the pinned reviewed host only')
             WITNESS_FACTS.write_text(json.dumps({
@@ -2364,13 +2387,11 @@ class NativeInputWitness(unittest.TestCase):
                 event['id'], event['rpcId'] = name(event['id']), request(event['rpcId'])
         return facts
 
-    def test_claimed_message_dropped_by_turn_error_is_never_queued_again(self):
+    def test_failed_claim_tracks_the_native_queue_across_disposal_and_restart(self):
         sid = self.create()['conversation_id']
         token = 'WITNESS-DROPPED-' + uuid.uuid4().hex
         rid, _ = self.offer(sid, f'{token} {BAD_MENTION}')
-        # Precondition: the harness still drops this claim. It fails here, never skips.
-        facts = self.witness(sid, rid)
-        self.assert_dropped(facts)
+        facts = self.failed_claim(sid, rid)
         message = facts['messageId']
 
         def never_again(facts):
@@ -2383,13 +2404,30 @@ class NativeInputWitness(unittest.TestCase):
             self.assertTrue(self.delivered(self.witness(sid, later)))
             self.assertEqual(self.searched(sid, token), [])
 
-        # a) A second turn on the same live agent.
-        turn_completes()
-        never_again(self.witness(sid, rid, 0))
-        # b) Forget, then resume.
+        # a) A second turn on the same live agent. A returned bad mention
+        # fails the batch again, with the original id and no second offer.
+        if facts['pending']:
+            other, _ = self.offer(sid, 'WITNESS behind a returned claim')
+            again = self.failed_claim(sid, rid, errors=2)
+            self.assertEqual((again['messageId'], again['spliceSeq']), (message, facts['spliceSeq']))
+            queued = self.witness(sid, other, 0)
+            self.assertTrue(queued['pending'])
+            self.assertEqual(self.delivered(queued), [])
+        else:
+            turn_completes()
+            never_again(self.witness(sid, rid, 0))
+        # b) Forget cancels any returned input before resume.
         for action in ('forget', 'resume'):
             answer = self.rpc('session-action', {'sessionId': sid, 'action': action, 'generation': self.generation()})
             self.assertEqual(answer['status'], 'completed', answer)
+            if action == 'forget' and facts['pending']:
+                frozen = self.witness(sid, rid, 0)
+                self.assertTrue(frozen['frozen'] and frozen['complete'] and not frozen['pending'], frozen)
+                self.assertEqual(self.delivered(frozen), [])
+                canceled = frozen['events'][-1]
+                self.assertEqual((canceled['outcome'], canceled['target'], canceled['removedCount']),
+                                 ('canceled', 'next-turn', 2))
+                self.assertTrue(any(start <= canceled['seq'] < end for start, end in frozen['disposals']))
         turn_completes()
         # c) kill -9, a fresh host on the same home, then resume.
         self.restart()

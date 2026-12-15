@@ -25,7 +25,7 @@ export default function WorktreeReviewDialog() {
         <p class="hint">{tr("Removal uses git worktree remove without force. Ignored files in a removed folder, such as build output, are deleted with it. Blocked worktrees explain what to finish first.")}</p>
         <table class="su-table wc-table"><thead><tr><th /><th>{tr("Worktree")}</th><th>{tr("State")}</th><th>{tr("Details")}</th></tr></thead><tbody>
           <Show when={!reading()} fallback={<tr><td colspan="4" class="hint">{tr("Reviewing worktrees on %1…", view()?.machine ?? worktreeReviewDialog()?.machine ?? "")}</td></tr>}><For each={view()?.rows}>{(row) =>
-            <tr classList={{ blocked: !row.selectable }} title={row.path}><td><input type="checkbox" aria-label={`Select ${row.path}`} checked={!!checked()[row.id]} disabled={!row.selectable || busy() || reading()} onChange={(e) => setChecked({ ...checked(), [row.id]: e.currentTarget.checked })} /></td><td><div class="ell"><b>{leaf(row.path)}</b></div><div class="mono dim ell">{row.branch || "—"}</div></td><td><span class="wc-verdict" data-v={row.state}>{row.state}</span></td><td class="hint" title={row.details}>{row.brief}</td></tr>
+            <tr classList={{ blocked: !row.selectable }} title={row.path}><td><input type="checkbox" aria-label={`Select ${row.path}`} checked={!!checked()[row.id]} disabled={!row.selectable || busy() || reading()} onChange={(e) => setChecked({ ...checked(), [row.id]: e.currentTarget.checked })} /></td><td><div class="ell"><b>{leaf(row.path)}</b></div><div class="mono dim ell">{row.branch || "—"}</div></td><td><span class="wc-verdict" data-v={row.state}>{row.state === "Forgotten" ? tr("Record forgotten") : row.state === "Check running programs" ? tr("Check running programs") : row.state}</span></td><td class="hint" title={row.details}>{row.brief}</td></tr>
           }</For></Show>
         </tbody></table>
         <label class="check" title={tr("Uses git branch -d after the worktree is removed. Branches with commits that are not merged are always kept.")}><input type="checkbox" checked={branches()} disabled={reading() || busy()} onChange={(e) => setBranches(e.currentTarget.checked)} />{tr("Also delete merged branches")}</label>
@@ -37,22 +37,29 @@ export default function WorktreeReviewDialog() {
         <button type="button" class="btn primary" autofocus disabled={busy()} onClick={closeWorktreeReview}>{tr("Close")}</button>
       </div>
     </dialog>
-    <Show when={confirmation()}>{(c) => <WorktreeConfirm value={c().value} title={title()} origin={c().origin} cancel={() => { setConfirmation(undefined); void cancelWorktreeConfirmation().catch(() => {}); }} confirm={async (consent) => { const id = c().value.id; setConfirmation(undefined); await confirmWorktreeRemoval(id, consent); }} />}</Show>
+    <Show keyed when={confirmation()}>{(c) => <WorktreeConfirm value={c.value} title={title()} origin={c.origin}
+      cancel={() => { setConfirmation(undefined); void cancelWorktreeConfirmation().catch(() => {}); }}
+      confirm={async (consent) => { setConfirmation(undefined); await confirmWorktreeRemoval(c.value.id, consent); }}
+    />}</Show>
   </>;
 }
 function WorktreeConfirm(props: { value: WorktreeConfirmation; title: string; origin: HTMLElement; cancel: () => void; confirm: (consent: boolean) => Promise<void> }) {
   let dialog!: HTMLDialogElement;
   const [consent, setConsent] = createSignal(false);
   const c = props.value;
+  const forget = c.missing && c.paths.length === 1 && !c.ignored.length && !c.branches.length;
+  const question = forget ? tr("Forget the Git record on %1?", c.machine)
+    : c.paths.length === 1 ? tr("Remove 1 worktree on %1?", c.machine) : tr("Remove %1 worktrees on %2?", c.paths.length, c.machine);
+  const reviewPrograms = forget && c.process_warning && c.consent;
   onMount(() => { dialog.showModal(); queueMicrotask(() => dialog.querySelector<HTMLButtonElement>("[autofocus]")?.focus()); });
   onCleanup(() => { dialog.close(); queueMicrotask(() => { if (props.origin.isConnected) props.origin.focus(); }); });
   return <dialog ref={dialog} class="dlg su-dlg" style={{ width: "520px" }} aria-labelledby="worktree-confirm-title" onCancel={(e) => { e.preventDefault(); props.cancel(); }}>
-    <div class="dlg-head"><Icon name="triangle-alert" size={18} class="accent" /><h2 id="worktree-confirm-title">{props.title}</h2><span class="grow" /><button class="icon-btn" aria-label={tr("Close")} onClick={props.cancel}><Icon name="x" size={16} /></button></div>
-    <div class="dlg-body"><div class="notice warn"><Icon name="triangle-alert" size={16} /><b>{c.paths.length === 1 ? tr("Remove 1 worktree on %1?", c.machine) : tr("Remove %1 worktrees on %2?", c.paths.length, c.machine)}</b></div>
+    <div class="dlg-head"><Icon name="triangle-alert" size={18} class="accent" /><h2 id="worktree-confirm-title">{forget ? tr("Forget missing worktree") : props.title}</h2><span class="grow" /><button class="icon-btn" aria-label={tr("Close")} onClick={props.cancel}><Icon name="x" size={16} /></button></div>
+    <div class="dlg-body"><div class="notice warn"><Icon name="triangle-alert" size={16} /><b>{question}</b></div>
       <ul class="cc-list mono"><For each={c.paths}>{(path) => <li>{path}</li>}</For></ul><ul class="cc-facts">
         <Show when={c.ignored.length}><li style={{ "white-space": "pre-line" }}>{tr("Ignored files deleted with them:")} {c.ignored.join("\n") }.</li></Show><Show when={c.missing}><li>{tr("Missing folders: only Git's record is removed.")}</li></Show>
-        <li>{c.branches.length ? tr("Merged branches deleted: %1.", c.branches.join(", ")) : tr("All branches are kept.")}</li><Show when={c.process_warning}><li>{c.process_warning}</li></Show><li>{tr("Each worktree is checked again before removal. This cannot be undone.")}</li>
-      </ul><Show when={c.consent}><label class="check"><input type="checkbox" checked={consent()} onChange={(e) => setConsent(e.currentTarget.checked)} />{c.consent}</label></Show>
-    </div><div class="dlg-foot"><span class="grow" /><button type="button" class="btn solid-danger" disabled={!!c.consent && !consent()} onClick={() => void props.confirm(consent())}>{c.button}</button><button type="button" class="btn primary" autofocus onClick={props.cancel}>{tr("Cancel")}</button></div>
+        <li>{c.branches.length ? tr("Merged branches deleted: %1.", c.branches.join(", ")) : tr("All branches are kept.")}</li><Show when={c.process_warning}><li>{reviewPrograms ? tr("The operating system hides some program paths. Check that the worktree is no longer in use before continuing.") : c.process_warning}</li></Show><li>{tr("Each worktree is checked again before removal. This cannot be undone.")}</li>
+      </ul><Show when={c.consent}><label class="check"><input type="checkbox" checked={consent()} onChange={(e) => setConsent(e.currentTarget.checked)} />{reviewPrograms ? tr("I checked that this worktree is no longer in use.") : c.consent}</label></Show>
+    </div><div class="dlg-foot"><span class="grow" /><button type="button" class="btn solid-danger" disabled={!!c.consent && !consent()} onClick={() => void props.confirm(consent())}>{forget ? tr("Forget Git record") : c.button}</button><button type="button" class="btn primary" autofocus onClick={props.cancel}>{tr("Cancel")}</button></div>
   </dialog>;
 }

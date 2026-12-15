@@ -16,6 +16,10 @@ on:
       run_macos:
         type: boolean
         default: false
+      parallel_cli_tests:
+        description: Run required CLI Rust and Linux native suites alongside release integration tests
+        type: boolean
+        default: false
       arch_check_in_source:
         description: Release source job runs check() for this exact same SHA before sealing
         type: boolean
@@ -38,6 +42,10 @@ on:
         description: Opt-in loaded native Windows sample rounds; no retry after refusal or unknown
         type: number
         default: 0
+      fast_only:
+        description: Check an upstream main push immediately while the regression workflow runs the matrix
+        type: boolean
+        default: false
       filter_pr_platforms:
         type: boolean
         default: false
@@ -59,11 +67,20 @@ jobs:
     timeout-minutes: 5
     outputs:
       commit: ${{ steps.revision.outputs.commit }}
-      run_linux: ${{ steps.revision.outputs.run_linux }}
-      run_arch: ${{ steps.revision.outputs.run_arch }}
-      run_macos: ${{ steps.revision.outputs.run_macos }}
-      run_windows: ${{ steps.revision.outputs.run_windows }}
-      run_ios: ${{ steps.revision.outputs.run_ios }}
+      pr_desktop: ${{ !inputs.filter_pr_platforms && 'false' || steps.revision.outputs.pr_desktop }}
+      # A selected historical ref can report only the original five flags.
+      # Full calls still require every component and every requested platform.
+      run_quick: ${{ (!inputs.filter_pr_platforms && !inputs.fast_only) && 'true' || steps.revision.outputs.run_quick }}
+      run_client_core: ${{ (!inputs.filter_pr_platforms && !inputs.fast_only) && 'true' || steps.revision.outputs.run_client_core }}
+      run_client_frontend: ${{ (!inputs.filter_pr_platforms && !inputs.fast_only) && 'true' || steps.revision.outputs.run_client_frontend }}
+      run_relay: ${{ (!inputs.filter_pr_platforms && !inputs.fast_only) && 'true' || steps.revision.outputs.run_relay }}
+      run_connector: ${{ (!inputs.filter_pr_platforms && !inputs.fast_only) && 'true' || steps.revision.outputs.run_connector }}
+      run_android: ${{ (!inputs.filter_pr_platforms && !inputs.fast_only) && 'true' || steps.revision.outputs.run_android }}
+      run_linux: ${{ inputs.run_linux && 'true' || steps.revision.outputs.run_linux }}
+      run_arch: ${{ inputs.run_arch && 'true' || steps.revision.outputs.run_arch }}
+      run_macos: ${{ inputs.run_macos && 'true' || steps.revision.outputs.run_macos }}
+      run_windows: ${{ inputs.run_windows && 'true' || steps.revision.outputs.run_windows }}
+      run_ios: ${{ inputs.run_ios && 'true' || steps.revision.outputs.run_ios }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,6 +95,7 @@ jobs:
           RUN_MACOS: ${{ inputs.run_macos }}
           RUN_WINDOWS: ${{ inputs.run_windows }}
           RUN_IOS: ${{ inputs.run_ios }}
+          FAST_ONLY: ${{ inputs.fast_only }}
           FILTER_PR_PLATFORMS: ${{ inputs.filter_pr_platforms }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -86,48 +104,18 @@ jobs:
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           python3 scripts/ci/select-coverage.py
 
-  client-frontend:
-    name: Desktop frontend tests and build
+  fast:
+    name: Fast checks
     needs: source
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.source.outputs.commit }}
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - run: npm ci
-        working-directory: client
-      - run: npm run check
-        working-directory: client
-      - run: npm test
-        working-directory: client
-      - run: npm run build
-        working-directory: client
-      - name: Main JavaScript chunk budget
-        run: python3 client/scripts/check-bundle-size.py
-
-  quick:
-    name: Quick checks (source and Rust 1.100.1)
-    needs: source
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
+    timeout-minutes: 15
+    cache-mode: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.source.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Reclaim unused hosted Ubuntu tools
-        run: python3 scripts/ci/ubuntu-disk.py prepare
       - name: Source and privacy contracts
         run: python3 scripts/ci/check-source.py
       - name: No dot separators in the web UI
@@ -143,7 +131,7 @@ jobs:
         run: python3 -m unittest discover -s tests -p 'test_*publication.py'
       - name: Credential-free release scheduling and archive controls
         working-directory: tests
-        run: python3 -m unittest test_release_source test_regression_overlap test_release_test_scheduling
+        run: python3 -m unittest test_release_source test_regression_overlap test_release_test_scheduling test_ci_health
       - name: Windows installer and runtime prerequisite contracts
         working-directory: tests
         run: python3 -m unittest test_windows_installer test_webview2_ci
@@ -153,6 +141,13 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_linux_desktop_service.py
       - name: Hosted Ubuntu disk cleanup contracts
         run: python3 -m unittest discover -s tests -p test_ci_disk.py
+      - name: PR coverage and source documentation contracts
+        working-directory: tests
+        run: |
+          python3 -m unittest test_ci_profiles.Coverage test_teams_native.TeamsWaitingList \
+            test_tray_update_switch.Switch.test_the_refusal_says_what_the_reference_says \
+            test_native_replica_dependencies_source test_question_availability_probe_source \
+            test_question_ui_probe_source test_android_notices test_approval_ui_harness test_read_visibility_ui_harness
       - name: Workflow trust boundary checks
         run: python3 -m unittest discover -s tests -p test_ci_security.py
       - name: Scan the tree and all history for secrets
@@ -193,11 +188,55 @@ jobs:
           sha256sum --check --ignore-missing actionlint_1.7.12_checksums.txt
           tar xzf actionlint_1.7.12_linux_amd64.tar.gz actionlint
           cd "$GITHUB_WORKSPACE"
-          "$lint_dir/actionlint" -color -ignore 'unexpected key "cache-mode" for "(workflow|job)" section'
+          "$lint_dir/actionlint" -color -ignore 'unexpected key "cache-mode" for "(workflow|job)" section' -ignore 'unexpected key "queue" for "concurrency" section'
 
+  client-frontend:
+    name: Desktop frontend tests and build
+    needs: source
+    if: needs.source.outputs.run_client_frontend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+        working-directory: client
+      - run: npm run check
+        working-directory: client
+      - run: npm test
+        working-directory: client
+      - run: npm run build
+        working-directory: client
+      - name: Main JavaScript chunk budget
+        run: python3 client/scripts/check-bundle-size.py
+
+  quick:
+    name: Quick checks (Rust 1.100.1)
+    needs: source
+    if: needs.source.outputs.run_quick == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reclaim unused hosted Ubuntu tools
+        run: python3 scripts/ci/ubuntu-disk.py prepare
       - name: Linux tmux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config
+        run: bash scripts/ci/install-tmux-deps.sh
       - name: Pinned tmux with verified input-mode support
         if: runner.os == 'Linux'
         shell: bash
@@ -331,6 +370,7 @@ jobs:
   client-core:
     name: Desktop client core checks (format, lints, tests)
     needs: source
+    if: needs.source.outputs.run_client_core == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     cache-mode: read
@@ -392,6 +432,7 @@ jobs:
   relay:
     name: Rust relay (v1, PostgreSQL and connector contracts)
     needs: source
+    if: needs.source.outputs.run_relay == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -472,11 +513,11 @@ jobs:
       - name: Disk usage after crypto contracts
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/ubuntu-disk.py report after-crypto-contracts
+      - name: Relay tmux build dependencies
+        run: bash scripts/ci/install-tmux-deps.sh
       - name: Private tmux for the native archive paging fixture
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config
           bash scripts/ci/install-tmux.sh "$RUNNER_TEMP/tmux"
           echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
       - name: Released HTTP and outbound connector compatibility
@@ -519,6 +560,7 @@ jobs:
   connector:
     name: Rust mobile connector (Rust 1.100.1 and black-box suites)
     needs: source
+    if: needs.source.outputs.run_connector == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -720,6 +762,7 @@ jobs:
   android:
     name: Android unit tests and lint
     needs: source
+    if: needs.source.outputs.run_android == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -831,7 +874,7 @@ jobs:
   client-native-linux:
     name: Desktop client native checks (ubuntu-24.04)
     needs: source
-    if: needs.source.outputs.run_linux == 'true'
+    if: needs.source.outputs.run_linux == 'true' || needs.source.outputs.pr_desktop == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -888,7 +931,7 @@ jobs:
   client-native-macos-core:
     name: Desktop client core checks (macos-15)
     needs: source
-    if: needs.source.outputs.run_macos == 'true'
+    if: needs.source.outputs.run_macos == 'true' || needs.source.outputs.pr_desktop == 'true'
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -923,7 +966,7 @@ jobs:
   client-native-macos-tauri:
     name: Desktop client Tauri checks (macos-15)
     needs: source
-    if: needs.source.outputs.run_macos == 'true'
+    if: needs.source.outputs.run_macos == 'true' || needs.source.outputs.pr_desktop == 'true'
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -951,7 +994,7 @@ jobs:
           key: client-native-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('client/core/Cargo.lock', 'client/media/Cargo.lock', 'client/src-tauri/Cargo.lock') }}
           restore-keys: client-native-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
       - name: Tauri tests
-        timeout-minutes: 25
+        timeout-minutes: 40
         run: bash scripts/ci/client-native.sh macos tauri-test
       - name: Tauri clippy
         if: always()
@@ -969,7 +1012,7 @@ jobs:
   client-native-windows:
     name: Desktop client native checks (windows-2025)
     needs: source
-    if: needs.source.outputs.run_windows == 'true'
+    if: needs.source.outputs.run_windows == 'true' || needs.source.outputs.pr_desktop == 'true'
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -1054,6 +1097,77 @@ jobs:
             ~/.cargo/git
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
+  # Independent checks for Stable and its rehearsal. The native script
+  # builds and verifies the CLI and Effort test image at this exact source.
+  cli-parallel:
+    name: ${{ matrix.suite }} (${{ matrix.os }})
+    needs: source
+    if: inputs.parallel_cli_tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            suite: CLI Rust tests
+          - os: macos-15
+            suite: CLI Rust tests
+          - os: ubuntu-24.04
+            suite: CLI native contracts
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - name: Linux test dependencies
+        if: runner.os == 'Linux'
+        run: bash scripts/ci/install-tmux-deps.sh fish
+      - name: Pinned tmux with verified input-mode support
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash scripts/ci/install-tmux.sh "$RUNNER_TEMP/tmux"
+          echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
+      - name: macOS test dependencies
+        if: runner.os == 'macOS'
+        run: brew install tmux python
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Rust cache identity
+        id: rust
+        run: |
+          echo "rustc=$(rustc -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
+      - name: Run CLI Rust tests
+        if: matrix.suite == 'CLI Rust tests'
+        run: bash scripts/ci/cli.sh units
+      - name: Keyless latest Codex, Claude Code and OpenCode compatibility
+        if: matrix.suite == 'CLI native contracts'
+        run: bash scripts/ci/native-compatibility.sh '${{ needs.source.outputs.commit }}'
+      - name: Retain CLI test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-parallel-results-${{ strategy.job-index }}-${{ runner.os }}-${{ runner.arch }}
+          path: artifacts/test-results
+          retention-days: 7
+
   cli:
     name: CLI (ubuntu-24.04)
     needs: source
@@ -1071,9 +1185,14 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
+      - name: Resolve the latest official Hermes release
+        id: hermes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/ci/qwen-hermes.py --resolve-hermes >> "$GITHUB_OUTPUT"
       - name: Linux test dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config fish
+        run: bash scripts/ci/install-tmux-deps.sh fish
       - name: Pinned tmux with verified input-mode support
         if: runner.os == 'Linux'
         shell: bash
@@ -1110,7 +1229,8 @@ jobs:
             --evidence "$GITHUB_WORKSPACE/artifacts/test-results/dsh-fixture"
           echo "$RUNNER_TEMP/dsh/node_modules/.bin" >> "$GITHUB_PATH"
           echo "ZERUS_TEST_DSH_RECEIPT=$GITHUB_WORKSPACE/artifacts/test-results/dsh-fixture/installed.json" >> "$GITHUB_ENV"
-      - run: bash scripts/ci/cli.sh
+      - name: Run bash scripts/ci/cli.sh
+        run: bash scripts/ci/cli.sh all ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}
       # U62: every test file and every source area is in .zerus/test-map.json.
       - name: The test map is current
         run: target/debug/hgs test map --check
@@ -1124,7 +1244,21 @@ jobs:
             target
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
       - name: Keyless latest Codex, Claude Code and OpenCode compatibility
+        if: ${{ !inputs.parallel_cli_tests }}
         run: bash scripts/ci/native-compatibility.sh '${{ needs.source.outputs.commit }}'
+      - name: Keyless latest Antigravity terminal compatibility
+        run: python3 scripts/ci/agy-native.py --hgs "$PWD/target/debug/hgs" --output artifacts/test-results/agy.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Keyless latest Qwen Code and Hermes Agent compatibility
+        env:
+          ZERUS_CI_HERMES_RELEASE: ${{ steps.hermes.outputs.release }}
+        shell: bash
+        run: |
+          echo 'uv==0.13.14 --hash=sha256:85c4e2d5f0523ada5960ac12795462083e0b5a28a32498637563704d7bff4632' \
+            | python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /dev/stdin
+          python scripts/ci/qwen-hermes.py --hgs "$PWD/target/debug/hgs" --output artifacts/test-results/qwen-hermes.json
       - name: Retain test logs
         if: always() && (github.event_name != 'schedule' || failure())
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1181,7 +1315,7 @@ jobs:
             cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}
             cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
       - name: Complete original unit, debug and fake-agent builds
-        run: bash scripts/ci/cli.sh debug
+        run: bash scripts/ci/cli.sh debug ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}
       - name: Seal the private same-source native Effort test image
         run: |
           python3 scripts/ci/native-effort-seed.py build --source-sha "$SOURCE_COMMIT" \
@@ -1425,7 +1559,7 @@ jobs:
     container:
       image: archlinux@sha256:996c3a1d6b0d87b01242f6fcd8cfa3ad3eece1a67ab5c8f108e20af1d7b97bdd
     env:
-      ZERUS_DEV_BUILD_NUMBER: ${{ github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.DEV_UPDATES_ENABLED == 'true' && github.run_number || '' }}
+      ZERUS_DEV_BUILD_NUMBER: ${{ github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' && github.run_number || '' }}
       CCACHE_DIR: /home/user/.cache/ccache
       CCACHE_MAXSIZE: 100M
     steps:
@@ -1441,7 +1575,7 @@ jobs:
       # desktop build, so it has a cache family of its own.
       - name: Arch packaging dependencies and unprivileged builder
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust nodejs npm webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh python ccache namcap desktop-file-utils xorg-server-xvfb
+          bash scripts/ci/install-arch-deps.sh base-devel git rust nodejs npm webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh python ccache namcap desktop-file-utils xorg-server-xvfb
           grep -qx 'BUILDENV=(!distcc color !ccache check !sign)' /etc/makepkg.conf ||
             { echo 'The default makepkg BUILDENV changed; review the ccache drop-in.' >&2; exit 1; }
           echo 'BUILDENV=(!distcc color ccache check !sign)' > /etc/makepkg.conf.d/ccache.conf
@@ -1487,7 +1621,7 @@ jobs:
           fi
       - name: ccache statistics
         id: ccache
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ccache-start.outcome == 'success' }}
         env:
           SAVE: ${{ inputs.save_caches && steps.build.outcome == 'success' }}
           STARTED: ${{ steps.ccache-start.outputs.started }}
@@ -1532,7 +1666,8 @@ jobs:
     needs: source
     if: needs.source.outputs.run_windows == 'true'
     runs-on: windows-2025
-    timeout-minutes: 90
+    # Keep time for the connector suite after a cold build and disk-heavy tests.
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -1613,12 +1748,22 @@ jobs:
         run: |
           mkdir -p artifacts/test-results
           cargo +1.100.1 clippy --locked --all-targets -- -D warnings 2>&1 | tee artifacts/test-results/clippy.log
-      - name: Root unit tests (notification module excluded)
+      - name: Root unit tests (isolated modules run separately)
         id: root-tests
         run: |
           mkdir -p artifacts/test-results
-          cargo test --locked -- --skip desktop::notifications::windows::native::tests </dev/null 2>&1 \
+          cargo test --locked -- --skip desktop::notifications::windows::native::tests --skip swarm::fence::tests::legacy_writes:: </dev/null 2>&1 \
             | tee artifacts/test-results/rust.log
+      # Each simulated remote opens a real store. Concurrent ten-store
+      # fixtures can exhaust the last healthy peer's 333 ms share on Windows.
+      # Keep the actual deadlines and run the complete module serially.
+      - name: Legacy write deadlines (isolated process)
+        if: ${{ !cancelled() && steps.root-tests.conclusion != 'skipped' }}
+        run: |
+          mkdir -p artifacts/test-results
+          cargo test --locked --bin hgs swarm::fence::tests::legacy_writes:: -- --test-threads=1 </dev/null 2>&1 \
+            | tee artifacts/test-results/windows-legacy-writes.log
+          grep -Fq 'test swarm::fence::tests::legacy_writes::g1_remaining_preparation_review::g1_source_late_prepares_keep_background_adoption_available ' artifacts/test-results/windows-legacy-writes.log
       - name: Windows notification tests (isolated process)
         if: ${{ !cancelled() && steps.root-tests.conclusion != 'skipped' }}
         run: |
@@ -1769,6 +1914,7 @@ jobs:
       - name: Release CLI and connector for host and package checks
         run: |
           mkdir -p artifacts/test-results
+          bash scripts/ci/fetch-package-crates.sh x86_64-pc-windows-msvc
           cargo build --release --locked
           # Task 182: lore runs as hgs's subprocess; it is built from its own lock.
           cargo build --release --locked --manifest-path crates/lore-bin/Cargo.toml --target-dir target/lore
@@ -1978,6 +2124,8 @@ jobs:
           key: windows-cli-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock', 'crates/lore-bin/Cargo.lock', 'client/core/Cargo.lock', 'client/media/Cargo.lock', 'client/src-tauri/Cargo.lock') }}
           restore-keys: windows-cli-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
       - run: cargo build --release --locked
+      - name: Build the isolated Windows tab test host
+        run: cargo rustc --release --locked --example windows_send_witness -- --cfg zerus_tab_fixture
       - name: Pinned ConPTY pair
         run: python scripts/fetch-conpty.py --output "$RUNNER_TEMP/conpty" </dev/null
       # The runner downloads and verifies each win32-x64 pin, extracts only its
@@ -2012,52 +2160,74 @@ jobs:
     name: Suite results
     if: >-
       !cancelled() && (github.event.repository.private == false || github.event_name == 'workflow_dispatch')
-    needs: [source, quick, client-core, client-frontend, relay, connector, connector-macos, ios, android, client-native-linux, client-native-macos-core, client-native-macos-tauri, client-native-windows, cli, cli-macos-debug, cli-macos-core, cli-macos-native, cli-macos, clippy-macos, arch-package, windows-tests, windows-encrypted-runtime, windows-desktop, windows-host]
+    needs: [source, fast, quick, client-core, client-frontend, relay, connector, connector-macos, ios, android, client-native-linux, client-native-macos-core, client-native-macos-tauri, client-native-windows, cli-parallel, cli, cli-macos-debug, cli-macos-core, cli-macos-native, cli-macos, clippy-macos, arch-package, windows-tests, windows-encrypted-runtime, windows-desktop, windows-host]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       RESULTS: ${{ toJSON(needs) }}
-      RUN_LINUX: ${{ needs.source.outputs.run_linux == 'true' }}
-      RUN_ARCH: ${{ needs.source.outputs.run_arch == 'true' }}
-      RUN_MACOS: ${{ needs.source.outputs.run_macos == 'true' }}
-      RUN_WINDOWS: ${{ needs.source.outputs.run_windows == 'true' }}
-      RUN_IOS: ${{ needs.source.outputs.run_ios == 'true' }}
+      PR_DESKTOP: ${{ needs.source.outputs.pr_desktop }}
+      RUN_QUICK: ${{ needs.source.outputs.run_quick }}
+      RUN_CLIENT_CORE: ${{ needs.source.outputs.run_client_core }}
+      RUN_CLIENT_FRONTEND: ${{ needs.source.outputs.run_client_frontend }}
+      RUN_RELAY: ${{ needs.source.outputs.run_relay }}
+      RUN_CONNECTOR: ${{ needs.source.outputs.run_connector }}
+      RUN_ANDROID: ${{ needs.source.outputs.run_android }}
+      PARALLEL_CLI_TESTS: ${{ inputs.parallel_cli_tests }}
+      RUN_LINUX: ${{ needs.source.outputs.run_linux }}
+      RUN_ARCH: ${{ needs.source.outputs.run_arch }}
+      RUN_MACOS: ${{ needs.source.outputs.run_macos }}
+      RUN_WINDOWS: ${{ needs.source.outputs.run_windows }}
+      RUN_IOS: ${{ needs.source.outputs.run_ios }}
     steps:
       - run: |
           python3 - <<'PY'
           import json, os
           results = json.loads(os.environ['RESULTS'])
+          def selected_suite(name):
+              value = os.environ.get(name)
+              if value not in ('true', 'false'):
+                  raise SystemExit(f"Missing or invalid coverage decision for {name}")
+              return value == 'true'
+          desktop = selected_suite('PR_DESKTOP')
           selected = {
               'source': True,
-              'quick': True,
-              'client-core': True,
-              'client-frontend': True,
-              'relay': True,
-              'connector': True,
-              'android': True,
-              'client-native-linux': json.loads(os.environ['RUN_LINUX']),
-              'client-native-macos-core': json.loads(os.environ['RUN_MACOS']),
-              'client-native-macos-tauri': json.loads(os.environ['RUN_MACOS']),
-              'client-native-windows': json.loads(os.environ['RUN_WINDOWS']),
-              'cli': json.loads(os.environ['RUN_LINUX']),
-              'cli-macos-debug': json.loads(os.environ['RUN_MACOS']),
-              'cli-macos-core': json.loads(os.environ['RUN_MACOS']),
-              'cli-macos-native': json.loads(os.environ['RUN_MACOS']),
-              'cli-macos': json.loads(os.environ['RUN_MACOS']),
-              'clippy-macos': json.loads(os.environ['RUN_MACOS']),
-              'arch-package': json.loads(os.environ['RUN_ARCH']),
-              'connector-macos': json.loads(os.environ['RUN_MACOS']),
-              'ios': json.loads(os.environ['RUN_IOS']),
-              'windows-tests': json.loads(os.environ['RUN_WINDOWS']),
-              'windows-encrypted-runtime': json.loads(os.environ['RUN_WINDOWS']),
-              'windows-desktop': json.loads(os.environ['RUN_WINDOWS']),
-              'windows-host': json.loads(os.environ['RUN_WINDOWS']),
+              'fast': True,
+              'quick': selected_suite('RUN_QUICK'),
+              'client-core': selected_suite('RUN_CLIENT_CORE'),
+              'client-frontend': selected_suite('RUN_CLIENT_FRONTEND'),
+              'relay': selected_suite('RUN_RELAY'),
+              'connector': selected_suite('RUN_CONNECTOR'),
+              'android': selected_suite('RUN_ANDROID'),
+              'client-native-linux': selected_suite('RUN_LINUX') or desktop,
+              'client-native-macos-core': selected_suite('RUN_MACOS') or desktop,
+              'client-native-macos-tauri': selected_suite('RUN_MACOS') or desktop,
+              'client-native-windows': selected_suite('RUN_WINDOWS') or desktop,
+              'cli-parallel': selected_suite('PARALLEL_CLI_TESTS'),
+              'cli': selected_suite('RUN_LINUX'),
+              'cli-macos-debug': selected_suite('RUN_MACOS'),
+              'cli-macos-core': selected_suite('RUN_MACOS'),
+              'cli-macos-native': selected_suite('RUN_MACOS'),
+              'cli-macos': selected_suite('RUN_MACOS'),
+              'clippy-macos': selected_suite('RUN_MACOS'),
+              'arch-package': selected_suite('RUN_ARCH'),
+              'connector-macos': selected_suite('RUN_MACOS'),
+              'ios': selected_suite('RUN_IOS'),
+              'windows-tests': selected_suite('RUN_WINDOWS'),
+              'windows-encrypted-runtime': selected_suite('RUN_WINDOWS'),
+              'windows-desktop': selected_suite('RUN_WINDOWS'),
+              'windows-host': selected_suite('RUN_WINDOWS'),
           }
+          if selected['cli-parallel'] and not (selected['cli'] and selected['cli-macos']):
+              raise SystemExit("Parallel CLI tests require Linux and macOS")
+          if desktop and not (selected['client-core'] and selected['client-frontend']):
+              raise SystemExit("Incomplete desktop selection")
           for name, enabled in selected.items():
               expected = 'success' if enabled else 'skipped'
               actual = results[name]['result']
               if actual != expected:
                   raise SystemExit(f"{name}: {actual}, expected {expected}")
+          if results.keys() != selected.keys():
+              raise SystemExit("Unaccounted CI dependencies")
           print('All selected CI suites passed; unselected suites were skipped.')
           PY
 

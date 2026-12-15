@@ -30,8 +30,19 @@ const hosts = [
   host("workstation", ["codex", "opencode", "claude", "dsh", "kimi"], [saved("codex-a", "codex"), saved("codex-b", "codex"), saved("claude-a", "claude")]),
   host("other", ["opencode", "claude"], [saved("native-opencode", "opencode"), saved("claude-other", "claude")]),
   host("unavailable", ["opencode"]), host("fallback", ["opencode", "kimi"]),
+  {
+    ...host("catalog", ["codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes"], [saved("codex-a", "codex")]),
+    listed: ["native-opencode"],
+    agent_setup: {
+      agy: { installed: true, installable: true, enabled: false },
+      qwen: { installed: true, installable: true, enabled: false },
+      hermes: { installed: false, installable: true, enabled: false },
+    },
+  },
 ];
 async function run() {
+  const { applySkin, skin } = await import("../skin/runtime");
+  applySkin(skin());
   const { default: AccountSetupDialog } = await import("../ui/screens/AccountSetupDialog");
   const prompt: SetupPrompt = { handle: "synthetic-account-setup", kind: "add", hosts, host: "workstation", preferredHost: "workstation", provider: "codex", label: "Example", origin: document.getElementById("origin")! };
   const submitted: { values: AccountSetupValues; handle: string }[] = [];
@@ -78,10 +89,23 @@ async function run() {
     changeHost("fallback"); check(option("OpenCode").disabled && option("Kimi").tabIndex === 0, "unavailable retained selection leaves an enabled Tab entry");
     option("Kimi").focus(); key("End", "Kimi", "");
     changeHost("other"); state("OpenCode", "native-opencode", false);
+    changeHost("catalog");
+    check(options().length === 8, "all setup agents shown");
+    check(option("Codex").offsetTop === option("Claude").offsetTop, "two columns");
+    const top = () => option("Codex").getBoundingClientRect().top;
+    const start = top();
+    for (const agent of options()) {
+      agent.click();
+      check(Math.abs(top() - start) < 1, `${agent.querySelector("b")?.textContent}: grid moved from ${start} to ${top()}`);
+    }
+    option("Qwen Code").focus();
+    option("Qwen Code").dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowDown",bubbles:true,cancelable:true}));
+    check(document.activeElement === option("Hermes Agent"), "Down follows the grid column");
+    changeHost("other");
     check(submitted.length === 0, "navigation must not submit account setup");
     check(closed.length === 0, "navigation must not close account setup");
     document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
-    check(JSON.stringify(submitted) === JSON.stringify([{ values: { host: "other", provider: "opencode", saved: "native-opencode", label: "Synthetic account", api_key: "" }, handle: prompt.handle }]), "one explicit submit keeps exact host/provider/profile/handle");
+    check(JSON.stringify(submitted) === JSON.stringify([{ values: { host: "other", provider: "opencode", saved: "native-opencode", label: "", api_key: "" }, handle: prompt.handle }]), "one explicit submit keeps exact host/provider/profile/handle");
     setBusy(true); document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     check(submitted.length === 1, "busy submit remains refused");
     check(calls.every((command) => startupReads.has(command)), `unexpected IPC: ${calls.filter((command) => !startupReads.has(command)).join(", ")}`);

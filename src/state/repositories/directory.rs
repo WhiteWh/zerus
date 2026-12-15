@@ -35,6 +35,30 @@ pub(in crate::state) fn fail_publication_sync(path: Option<PathBuf>) {
     SYNC_FAILURE.with(|slot| *slot.borrow_mut() = path);
 }
 
+// Per-thread fault injection for the remove_own rename-back, so a test can
+// prove the retained private-name path reaches the Switch caller and cleanup
+// halts. It cannot affect a concurrent test or any production build.
+#[cfg(all(test, unix))]
+thread_local! { static FAIL_REMOVE_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(all(test, unix))]
+pub(in crate::state) fn fail_remove_restore(fail: bool) {
+    FAIL_REMOVE_RESTORE.with(|slot| slot.set(fail));
+}
+
+// Per-thread fault injection that runs between remove_own's ownership proof
+// and its detach, so a test can swap the published name and prove the swapped
+// entry is never removed. It cannot affect a concurrent test or any production
+// build.
+#[cfg(all(test, unix))]
+thread_local! {
+    static REMOVE_OWN_FAULT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(all(test, unix))]
+pub(in crate::state) fn set_remove_own_fault(fault: Option<Box<dyn FnMut()>>) {
+    REMOVE_OWN_FAULT.with(|slot| *slot.borrow_mut() = fault);
+}
+
 #[cfg(all(test, windows))]
 pub(in crate::state) type FaultMove<'a> = windows_publication::fault_move::Moved<'a>;
 
@@ -191,8 +215,25 @@ impl Directory {
             unsafe { File::from_raw_fd(fd) }
         };
         #[cfg(windows)]
-        let file = crate::platform::no_follow(OpenOptions::new().read(true).write(true).create(true).truncate(false))
-            .open(self.path.join(name)).map_err(|e|e.to_string())?;
+        let file = {
+            let open = || crate::platform::no_follow(OpenOptions::new().read(true).write(true))
+                .open(self.path.join(name));
+            match open() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // A Windows token can default ownership to Administrators.
+                    // Create privately under the original pinned directory.
+                    // Reopen for concurrent lock holders after the exclusive
+                    // create handle closes. A racing creator is checked too.
+                    match crate::platform::create_private_file_at(&self.file, name.as_ref()) {
+                        Ok(created) => drop(created),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e.to_string()),
+                    }
+                    open()
+                }
+                result => result,
+            }.map_err(|e| e.to_string())?
+        };
         if !crate::platform::verify_private_file(&file).map_err(|e|e.to_string())? {
             return Err("The exclusion file must be private, regular and singly linked".into());
         }
@@ -228,6 +269,37 @@ impl Directory {
     /// Absence is observed relative to this SAME pinned directory. The caller
     /// decides whether absence has any meaning; it never establishes history.
     pub(crate) fn read_private_optional(&self, name: &str) -> Result<Option<File>> {
+        let Some(file) = self.open_existing_optional(name)? else {
+            return Ok(None);
+        };
+        if !crate::platform::verify_private_file(&file).map_err(|e| e.to_string())? {
+            return Err("The existing file must be private and regular".into());
+        }
+        Ok(Some(file))
+    }
+
+    /// A coverage witness is atomically republished. Losing its name
+    /// between openat and fstat means the cut still needs certification.
+    pub(in crate::state) fn read_publication(&self, name: &str) -> Result<Option<File>> {
+        #[cfg(windows)]
+        return self.read_private_optional(name);
+        #[cfg(unix)]
+        Self::linked_publication(|| self.open_existing_optional(name))
+    }
+
+    #[cfg(unix)]
+    fn linked_publication(mut open: impl FnMut() -> Result<Option<File>>) -> Result<Option<File>> {
+        for _ in 0..2 {
+            let Some(file) = open()? else { return Ok(None) };
+            if crate::platform::published_file_linked(&file).map_err(|e| e.to_string())? {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
+    }
+
+    // The calling reader must check the descriptor before returning it.
+    fn open_existing_optional(&self, name: &str) -> Result<Option<File>> {
         if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
             return Err("Invalid existing file name".into());
         }
@@ -265,9 +337,6 @@ impl Directory {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        if !crate::platform::verify_private_file(&file).map_err(|e| e.to_string())? {
-            return Err("The existing file must be private and regular".into());
-        }
         Ok(Some(file))
     }
 
@@ -287,14 +356,46 @@ impl Directory {
         }
     }
 
+    /// Listing scans pin and recheck the same parent for every binding.
+    /// Let Linux walk the entire absolute path without following *any*
+    /// symlink in one syscall. Keep the original component walk for other
+    /// platforms, unsupported kernels and any unsuccessful fast lookup.
+    pub(in crate::state) fn open_listing(path: &Path) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if path.is_absolute() && path.components().all(|part|
+            matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_)))
+        {
+            use std::os::fd::FromRawFd;
+            let name = c_name(path.as_os_str())?;
+            // SAFETY: open_how is plain integer data, including its zero mode.
+            let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+            how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+            how.resolve = libc::RESOLVE_NO_SYMLINKS;
+            // SAFETY: the absolute name and initialized open_how outlive this
+            // call, which retains neither pointer.
+            let fd = unsafe {
+                libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, name.as_ptr(),
+                    &how as *const libc::open_how, std::mem::size_of::<libc::open_how>())
+            };
+            if fd >= 0 {
+                // SAFETY: this is the sole owner of the newly opened descriptor.
+                let file = unsafe { File::from_raw_fd(fd as libc::c_int) };
+                return Ok(Self { path: path.into(), file });
+            }
+        }
+        Self::open(path)
+    }
+
+    pub(in crate::state) fn verify_listing(&self) -> Result<()> {
+        self.verify_against(Self::open_listing(&self.path)?)
+    }
+
     pub fn verify(&self) -> Result<()> {
-        let current = Self::open(&self.path)?;
-        let identity = |file: &File| {
-            crate::platform::FileIdentity::of(file)
-                .map(|id| (id.device, id.inode))
-                .map_err(|e| e.to_string())
-        };
-        if identity(&self.file)? != identity(&current.file)? {
+        self.verify_against(Self::open(&self.path)?)
+    }
+
+    fn verify_against(&self, current: Self) -> Result<()> {
+        if self.object()? != current.object()? {
             return Err("Clone directory identity changed; inspect the retained folders".into());
         }
         Ok(())
@@ -325,6 +426,16 @@ impl Directory {
     }
 
     pub fn create(&self, name: &str, staging: &str) -> Result<Self> {
+        self.create_inner(name, staging, false)
+    }
+
+    /// Switch owns its private, empty staging directory until publication.
+    /// Clone operations keep their existing retained-staging policy.
+    pub(in crate::state) fn create_history(&self, name: &str, staging: &str) -> Result<Self> {
+        self.create_inner(name, staging, true)
+    }
+
+    fn create_inner(&self, name: &str, staging: &str, history: bool) -> Result<Self> {
         use std::os::fd::AsRawFd;
         self.verify()?;
         let from = c_name(std::ffi::OsStr::new(staging))?;
@@ -369,10 +480,18 @@ impl Directory {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let rc = -1; // Refuse publication without an atomic no-replace primitive.
         if rc != 0 {
-            return Err(format!(
-                "Cannot reserve destination; staging folder retained: {}",
-                std::io::Error::last_os_error()
-            ));
+            let error = std::io::Error::last_os_error();
+            if history {
+                let staged = Self {
+                    path: self.path.join(staging),
+                    file,
+                };
+                return Err(match staged.remove_own(self) {
+                    Ok(()) => format!("Cannot reserve conversation destination: {error}"),
+                    Err(retained) => format!("Cannot reserve conversation destination: {error}; {retained}"),
+                });
+            }
+            return Err(format!("Cannot reserve destination; staging folder retained: {error}"));
         }
         let directory = Self {
             path: self.path.join(name),
@@ -381,6 +500,104 @@ impl Directory {
         self.verify()?;
         directory.verify()?;
         Ok(directory)
+    }
+
+    /// Removes this directory, created earlier under `parent`, only when it is
+    /// still the same empty directory. Ownership is proven on the original
+    /// published name first (openat no-follow + object compare against the
+    /// identity recorded at creation); only then is the name atomically
+    /// detached to a private name, re-verified, and the empty directory
+    /// unlinked with `AT_REMOVEDIR`. If ownership cannot be proven the
+    /// published entry is left untouched (no rename). A changed or non-empty
+    /// directory is renamed back and kept; a failed rename-back leaves the
+    /// entry under the reported private path and never deletes it.
+    pub(in crate::state) fn remove_own(&self, parent: &Directory) -> Result<()> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Created directory has no name")?;
+        if parent.path.join(name) != self.path {
+            return Err("Created directory is not under its expected parent".into());
+        }
+        // Avoid even a temporary rename of a known non-empty directory.
+        // This is a conservative veto only. The descriptor checks and rmdir
+        // below are still required if a writer races this observation.
+        parent.verify()?;
+        self.verify()?;
+        if std::fs::read_dir(&self.path).map_err(|e| e.to_string())?.next().is_some() {
+            return Err("Created directory is no longer empty".into());
+        }
+        // The held descriptor records the created directory's identity even if
+        // the published name was later renamed by a concurrent writer.
+        let created = self.object()?;
+        // Prove ownership on the original published name before detaching it.
+        // An unowned name is never renamed.
+        let opened = match open_at(&parent.file, std::ffi::OsStr::new(name)) {
+            Ok(opened) => opened,
+            Err(error) => return Err(format!("Created directory could not be opened: {error}")),
+        };
+        let object = crate::platform::FileIdentity::of(&opened)
+            .map(|id| (id.device, id.inode))
+            .map_err(|e| e.to_string())?;
+        if object != created {
+            return Err("Created directory changed before removal".into());
+        }
+        #[cfg(test)]
+        REMOVE_OWN_FAULT.with(|slot| {
+            if let Some(fault) = slot.borrow_mut().as_mut() {
+                fault();
+            }
+        });
+        // Ownership proven: atomically detach the name and re-verify the
+        // detached entry is still the created object before removing it.
+        let private = format!(".zerus-retire-{}", uuid::Uuid::new_v4());
+        rename_noreplace(parent, name, &private)?;
+        let detached = match open_at(&parent.file, std::ffi::OsStr::new(&private)) {
+            Ok(detached) => detached,
+            Err(error) => {
+                return Err(restore_or_report(
+                    parent,
+                    &private,
+                    name,
+                    &format!("Created directory could not be reopened: {error}"),
+                ));
+            }
+        };
+        let detached_object = match crate::platform::FileIdentity::of(&detached) {
+            Ok(identity) => (identity.device, identity.inode),
+            Err(error) => {
+                return Err(restore_or_report(
+                    parent,
+                    &private,
+                    name,
+                    &format!("Created directory identity could not be read: {error}"),
+                ));
+            }
+        };
+        if detached_object != created {
+            return Err(restore_or_report(
+                parent,
+                &private,
+                name,
+                "Created directory changed during removal",
+            ));
+        }
+        let private_c = c_name(std::ffi::OsStr::new(&private))?;
+        // SAFETY: the parent is pinned and `private` is one NUL-free component.
+        // AT_REMOVEDIR removes only an empty directory and never follows a link.
+        if unsafe { libc::unlinkat(parent.descriptor(), private_c.as_ptr(), libc::AT_REMOVEDIR) }
+            != 0
+        {
+            let error = std::io::Error::last_os_error();
+            return Err(restore_or_report(
+                parent,
+                &private,
+                name,
+                &format!("Created directory could not be removed: {error}"),
+            ));
+        }
+        Ok(())
     }
 
     /// An existing child directory, opened relative to this pinned one
@@ -606,6 +823,54 @@ fn open_at(parent: &File, name: &std::ffi::OsStr) -> Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
+fn rename_noreplace(parent: &Directory, from: &str, to: &str) -> Result<()> {
+    let from = c_name(std::ffi::OsStr::new(from))?;
+    let to = c_name(std::ffi::OsStr::new(to))?;
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::renameat2(
+            parent.descriptor(),
+            from.as_ptr(),
+            parent.descriptor(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::renameatx_np(
+            parent.descriptor(),
+            from.as_ptr(),
+            parent.descriptor(),
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let rc = -1; // Refuse the removal without an atomic no-replace primitive.
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restore_or_report(parent: &Directory, private: &str, name: &str, message: &str) -> String {
+    let retained = parent.path.join(private);
+    #[cfg(test)]
+    if FAIL_REMOVE_RESTORE.with(|slot| slot.get()) {
+        return format!(
+            "{message}; retained under {}: simulated restore failure",
+            retained.display()
+        );
+    }
+    match rename_noreplace(parent, private, name) {
+        Ok(()) => message.to_string(),
+        Err(error) => format!("{message}; retained under {}: {error}", retained.display()),
+    }
+}
+
 #[cfg(windows)]
 impl Directory {
     pub fn child(&self, name: &str) -> Result<Self> {
@@ -739,6 +1004,82 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn retired_witness_requires_a_new_private_descriptor_or_fresh_certification() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Directory::open(&crate::platform::canonical(temp.path()).unwrap()).unwrap();
+        let name = "cut";
+        let path = dir.path.join(name);
+        dir.write_new_file(name, b"old").unwrap();
+        let mut calls = 0;
+        let mut result = Directory::linked_publication(|| {
+            calls += 1;
+            let file = dir.open_existing_optional(name)?;
+            if calls == 1 {
+                dir.replace_file(name, b"new")?;
+            }
+            Ok(file)
+        })
+        .unwrap()
+        .unwrap();
+        let mut value = String::new();
+        result.read_to_string(&mut value).unwrap();
+        assert_eq!(value, "new");
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        let lost = Directory::linked_publication(|| {
+            calls += 1;
+            assert!(calls <= 2);
+            let file = dir.open_existing_optional(name)?;
+            dir.replace_file(name, b"later")?;
+            Ok(file)
+        })
+        .unwrap();
+        assert!(lost.is_none());
+        assert_eq!(calls, 2);
+
+        let second = dir.path.join("second");
+        std::fs::hard_link(&path, &second).unwrap();
+        assert!(dir.read_publication(name).is_err());
+        std::fs::remove_file(second).unwrap();
+        assert!(
+            Directory::linked_publication(|| {
+                let file = dir.open_existing_optional(name)?;
+                dir.replace_file(name, b"unsafe")?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                Ok(file)
+            })
+            .is_err()
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("missing", path).unwrap();
+        assert!(dir.read_publication(name).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_walk_rejects_redirects_and_replaced_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonical(temp.path()).unwrap();
+        let path = root.join("original/child");
+        std::fs::create_dir_all(&path).unwrap();
+        let held = Directory::open_listing(&path).unwrap();
+        held.verify_listing().unwrap();
+        std::os::unix::fs::symlink(root.join("original"), root.join("alias")).unwrap();
+        assert!(Directory::open_listing(&root.join("alias/child")).is_err());
+        assert!(Directory::open_listing(&path.join("..")).is_err());
+        std::fs::rename(root.join("original"), root.join("old")).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(held.verify_listing().is_err());
+        std::fs::remove_dir_all(root.join("original")).unwrap();
+        std::os::unix::fs::symlink(root.join("old"), root.join("original")).unwrap();
+        assert!(held.verify_listing().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn publication_sync_fault_matches_a_private_directory_alias() {
         let temp = tempfile::tempdir().unwrap();
         let path = crate::platform::canonical(temp.path()).unwrap();
@@ -795,6 +1136,95 @@ mod tests {
         // Causal control: the former pathname-based mkdir accepts this replacement.
         std::fs::create_dir(path.join("parent/checkout")).unwrap();
         assert!(path.join("parent/checkout").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_own_keeps_a_foreign_directory_at_the_pinned_parents_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::platform::canonical(temp.path()).unwrap();
+        let parent_path = path.join("parent");
+        std::fs::create_dir(&parent_path).unwrap();
+        let parent = Directory::open(&parent_path).unwrap();
+        let created = parent.create("leaf", ".staging").unwrap();
+        let created_object = created.object().unwrap();
+
+        // Replace the pinned parent with a new directory at the same path, move
+        // the created leaf into the replacement so `created.path` still resolves
+        // to the original object, and leave a FOREIGN empty directory at "leaf"
+        // inside the pinned (now detached) parent. A removal that trusts only
+        // the pathname would delete the foreign directory, not the created one.
+        let detached = path.join("detached");
+        std::fs::rename(&parent_path, &detached).unwrap();
+        std::fs::create_dir(&parent_path).unwrap();
+        std::fs::rename(detached.join("leaf"), parent_path.join("leaf")).unwrap();
+        std::fs::create_dir(detached.join("leaf")).unwrap();
+
+        assert!(created.remove_own(&parent).is_err());
+        assert!(
+            detached.join("leaf").is_dir(),
+            "the foreign directory must survive the removal attempt"
+        );
+        assert_eq!(
+            std::fs::read_dir(detached.join("leaf")).unwrap().count(),
+            0,
+            "the foreign directory must be left intact"
+        );
+        // Ownership could not be proven on the original name, so no private
+        // rename may have occurred: the published name is left untouched.
+        assert!(
+            std::fs::read_dir(&detached).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zerus-retire-")),
+            "an unowned name must never be renamed to a private name"
+        );
+        // The created directory, now under the replacement parent, is untouched.
+        assert!(parent_path.join("leaf").is_dir());
+        assert_eq!(created.object().unwrap(), created_object);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_own_restores_a_directory_swapped_in_between_check_and_detach() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::platform::canonical(temp.path()).unwrap();
+        let parent = Directory::open(&path).unwrap();
+        let created = parent.create("leaf", ".staging").unwrap();
+        let created_object = created.object().unwrap();
+
+        // Swap the published name after the ownership check but before the
+        // detach: the created leaf is moved aside and a FOREIGN empty directory
+        // takes its name. The removal must not delete the swapped-in entry.
+        let fault_path = path.clone();
+        set_remove_own_fault(Some(Box::new(move || {
+            std::fs::rename(fault_path.join("leaf"), fault_path.join("original-leaf")).unwrap();
+            std::fs::create_dir(fault_path.join("leaf")).unwrap();
+        })));
+        let result = created.remove_own(&parent);
+        set_remove_own_fault(None);
+
+        assert!(result.is_err(), "a swapped-in entry must never be removed");
+        // The swapped-in (foreign) directory is restored to the published name.
+        assert!(path.join("leaf").is_dir(), "the published name must stay intact");
+        assert_eq!(
+            std::fs::read_dir(path.join("leaf")).unwrap().count(),
+            0,
+            "the foreign directory must be left intact"
+        );
+        // The created directory moved aside by the fault survives untouched.
+        assert!(path.join("original-leaf").is_dir());
+        assert_eq!(created.object().unwrap(), created_object);
+        // No private retire name is left behind.
+        assert!(
+            std::fs::read_dir(&path).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zerus-retire-")),
+            "no private retire name may remain after a restoration"
+        );
     }
 
     #[cfg(windows)]

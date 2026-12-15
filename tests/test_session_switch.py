@@ -24,9 +24,13 @@ class SwitchFixture(test_fork.Base, test_fork.ProjectFixture):
         self.wait(lambda: not json.loads(self.hgs('inspect', name)).get('process_work', {}).get('count'))
         return name
 
+    def run_cli(self, *args, timeout=20):
+        run = self.custody.run if self.custody is not None else subprocess.run
+        return run([str(test_pause.HGS), *args], env=self.env,
+                   text=True, capture_output=True, timeout=timeout)
+
     def switch(self, name, *args, rc=0):
-        result = subprocess.run([str(test_pause.HGS), 'switch', name, *args], env=self.env,
-                                text=True, capture_output=True, timeout=90)
+        result = self.run_cli('switch', name, *args, timeout=90)
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
         return result
 
@@ -194,8 +198,7 @@ class Switch(SwitchFixture):
             for args in [('pause', name), ('switch', name, '--agent', 'claude', '--keep'),
                          ('fork', name, '-n', 'branch', '-d')]:
                 with self.subTest(args=args):
-                    result = subprocess.run([str(test_pause.HGS), *args], env=self.env,
-                                            text=True, capture_output=True, timeout=20)
+                    result = self.run_cli(*args)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn('background work', result.stderr)
             self.assertEqual(self.binding(name)['run_id'], source['run_id'])
@@ -207,6 +210,10 @@ class Switch(SwitchFixture):
         self.hgs('fork', name, '-n', 'branch', '-d', '--dry-run')
         self.hgs('pause', name, '--dry-run')
         self.switch(name, '--agent', 'claude', '--keep')
+        # Switch returns before the target's SessionStart hook writes its
+        # binding. Let the fixture observe that launch before removing it.
+        self.wait(lambda: self.binding('claude/p/background').get('conversation_id'))
+        self.assertEqual(self.binding(name)['run_id'], source['run_id'])
 
     def test_synchronous_tracking_hook_shell_does_not_block_pause(self):
         # Keep the exact shell command alive after its real hook has confirmed
@@ -275,8 +282,7 @@ exec {cli} "$@"
             self.assertEqual(jobs()['live_count'], 0)
             self.assertEqual(jobs()['active_count'], 1)
             self.assertFalse(self.binding(name).get('shell_jobs'))
-            result = subprocess.run([str(test_pause.HGS), 'pause', name], env=self.env,
-                                    text=True, capture_output=True, timeout=20)
+            result = self.run_cli('pause', name)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn('background work', result.stderr)
         finally:

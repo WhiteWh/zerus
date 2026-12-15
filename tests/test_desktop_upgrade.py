@@ -58,14 +58,25 @@ class Upgrade(unittest.TestCase):
         child = subprocess.Popen(args, env=self.env,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.stop, child)
+        return child, self.wait_ready(child)
+
+    def wait_ready(self, child):
         until = time.monotonic() + 10
         while time.monotonic() < until:
             self.assertIsNone(child.poll(), 'private service exited during startup')
             status = self.status()
-            if status.get('running'):
-                return child, status
+            if status.get('running') and status['lifecycle']['pid'] == child.pid:
+                return status
             time.sleep(.02)
         self.fail('private desktop did not become ready')
+
+    def registered(self):
+        args = [str(self.selected), 'desktop', 'serve', '--config-dir', str(self.root / 'config'),
+                '--state-dir', str(self.root / 'state'), '--launchd']
+        child = subprocess.Popen(args, env=self.env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.stop, child)
+        return child
 
     def replace(self, executable=True):
         replacement = self.root / 'bin/new-hgs'
@@ -96,11 +107,30 @@ class Upgrade(unittest.TestCase):
         self.assertIn(b'hgs_replaced', error)
         self.assertNotEqual(child.returncode, 78, 'replacement is not a permanent startup refusal')
         self.no_operations()
-        replacement, current = self.serve(self.selected)
+        # A Homebrew channel switch keeps the CLI path and the previous database.
+        # Race the new registered image with an offline ownership observation.
+        import fcntl
+        with (self.root / 'state/desktop/owner.lock').open('rb') as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            replacement = self.registered()
+            time.sleep(.35)
+            self.assertIsNone(replacement.poll(), 'temporary contention must not pause launchd')
+            self.assertFalse(self.status()['running'])
+        current = self.wait_ready(replacement)
         self.assertNotEqual(current['epoch'], original['epoch'])
         self.assertFalse(current['writers_enabled'])
         self.no_operations()
         self.assertIsNone(replacement.poll())
+
+    def test_registered_start_never_displaces_a_live_owner(self):
+        original, status = self.serve(self.selected)
+        other = self.registered()
+        _, error = other.communicate(timeout=8)
+        self.assertEqual(other.returncode, 0, error)
+        self.assertIn(b'automatic restart paused', error)
+        self.assertIn(b'acquire desktop owner lock', error)
+        self.assertIsNone(original.poll())
+        self.assertEqual(self.status()['epoch'], status['epoch'])
 
     def test_background_runtime_drains_original_readers_before_replacement_exit(self):
         import fcntl

@@ -1,3 +1,4 @@
+import { interrupted } from "./task-continuity";
 import { continueList } from "../lib/list-edit";
 import { TextArea } from "../lib/TextField";
 import { textComposing } from "../lib/text-edit";
@@ -31,7 +32,7 @@ export function TaskInput(props: { project: string; task: Task; describing: bool
   const locked = () => !props.task.writable || !view() || taskEditor.locked();
   const text = () => view()?.text ?? "";
   const files = () => view()?.files ?? [];
-  const reviewNoteOnly = () => reportReviewOnly(props.task) || !!props.task.teamRouted;
+  const reviewNoteOnly = () => interrupted(props.task.continuity) || reportReviewOnly(props.task) || !!props.task.teamRouted;
   const notes = () => reviewNoteOnly() || noteOnly();
   const label = () => props.describing ? tr("Save description") : notes() || queuedTask(props.task) ? tr("Add to task") : tr("Send feedback");
   const save = async (recover = false) => { if (locked()) return; const delivery = !recover && !props.describing ? messageDelivery(props.task, notes()) : undefined; if (await taskEditor.submit(recover, delivery) && alive) { props.saved(); queueMicrotask(() => editor.focus()); } };

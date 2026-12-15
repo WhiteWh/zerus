@@ -69,6 +69,9 @@ const NODE: [&str; 8] = [
 
 const NODE_RUN: &str =
     r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\"#;
+// npm 12's cmd-shim moved PATHEXT from the fallback branch to the
+// invocation line. Accept only the complete matching template.
+const NODE_RUN_PATHEXT: &str = r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\"#;
 const NODE_ARGUMENTS: &str = r#"" %*"#;
 const PROGRAM_RUN: &str = r#""%dp0%\"#;
 const PROGRAM_ARGUMENTS: &str = r#""   %*"#;
@@ -98,8 +101,15 @@ pub fn npm_shim(text: &str) -> Option<NpmShim> {
                 .strip_suffix(PROGRAM_ARGUMENTS)?;
             relative(path).map(|path| NpmShim::Program { path })
         }
-        [middle @ .., run] if middle == NODE => {
-            let script = run.strip_prefix(NODE_RUN)?.strip_suffix(NODE_ARGUMENTS)?;
+        [middle @ .., run] => {
+            let prefix = if middle == NODE {
+                NODE_RUN
+            } else if middle.len() == 7 && middle[..5] == NODE[..5] && middle[5..] == NODE[6..] {
+                NODE_RUN_PATHEXT
+            } else {
+                return None;
+            };
+            let script = run.strip_prefix(prefix)?.strip_suffix(NODE_ARGUMENTS)?;
             relative(script).map(|script| NpmShim::Node { script })
         }
         _ => None,
@@ -157,6 +167,26 @@ mod tests {
             Some(NpmShim::Program {
                 path: program.into()
             })
+        );
+    }
+
+    #[test]
+    fn new_cmd_shim_uses_only_the_paired_pathext_template() {
+        let target = r"node_modules\@deepseek-ai\dsh\lib\bin.js";
+        let old = node_shim(target);
+        let shorter = old.replace("  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n", "");
+        let new = shorter.replace(NODE_RUN, NODE_RUN_PATHEXT);
+        assert_eq!(
+            npm_shim(&new),
+            Some(NpmShim::Node {
+                script: target.into()
+            })
+        );
+        assert_eq!(npm_shim(&shorter), None);
+        assert_eq!(npm_shim(&old.replace(NODE_RUN, NODE_RUN_PATHEXT)), None);
+        assert_eq!(
+            npm_shim(&new.replace("set PATHEXT", "echo extra & set PATHEXT")),
+            None
         );
     }
 

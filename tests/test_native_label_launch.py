@@ -23,7 +23,7 @@ OPENAPI = json.loads((REPO / "tests/fixtures/opencode2/openapi-2.0.32.json").rea
 @unittest.skipIf(sys.platform == "win32", "native providers are supported on Linux/macOS")
 class NativeLabelLaunch(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="native-labels-", dir="/tmp")
+        self.temp = tempfile.TemporaryDirectory(prefix="native-labels-", dir=os.environ.get("ZERUS_TEST_SHORT_TMPDIR", "/tmp"))
         self.root = Path(self.temp.name)
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()

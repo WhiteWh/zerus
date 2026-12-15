@@ -393,3 +393,22 @@ mod names74;
 mod editing;
 
 mod cutover_delivery;
+
+/// Store-only fixtures supply synthetic observation tokens without a task
+/// document. Real replica revisions always take the full custody path.
+pub(super) fn modeled_task(ctx: &Context<'_>, node: &Node) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    let synthetic =
+        rows::observation(ctx.db, &ctx.team.id, node.id)?.is_some_and(|o| o.revision.len() != 64);
+    Ok(synthetic
+        && ctx.review.as_ref().is_err()
+        && node.task.as_ref().is_none_or(|task| {
+            let project = format!("{:x}", Sha256::digest(task.project.as_bytes()));
+            !ctx.state
+                .join("replica")
+                .join(project)
+                .join("tasks")
+                .join(format!("{}.loro", task.uuid))
+                .exists()
+        }))
+}

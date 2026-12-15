@@ -38,7 +38,8 @@
     cursor: pointer; box-shadow: inset 0 0 0 1px #0001;
   }
   .color-picker .cd-swatch[aria-checked=true] { outline: 1px solid var(--z-color-text); outline-offset: 2px; }
-  .color-picker .cd-swatch:hover:not(:disabled), .color-picker :is(.cd-swatch, .color-plane, .color-hue):focus-visible {
+  .color-picker .cd-swatch:hover:not(:disabled),
+  :where(:root:not([data-pointer-focus])) .color-picker :is(.cd-swatch, .color-plane, .color-hue):focus-visible {
     outline: 2px solid var(--z-color-accent); outline-offset: 2px;
   }
   .color-controls { display: flex; align-items: center; gap: 8px; }

@@ -48,6 +48,7 @@ fn probe(case: &str) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", temp.path())
+        .env("TMPDIR", temp.path())
         .env("HGS_STATE_DIR", temp.path().join("state"))
         .env("HGS_CONFIG_DIR", temp.path().join("config"))
         .env("HGS_TEST_APPEARANCE_PRODUCER", case)

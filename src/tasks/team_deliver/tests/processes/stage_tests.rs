@@ -379,7 +379,7 @@ fn the_creation_guard_ignores_a_released_or_terminal_stage() {
 
 #[test]
 fn a_real_holder_acknowledges_reports_and_finishes_only_after_its_verdict() {
-    for route in ["submitted", "running", "review"] {
+    for route in ["submitted", "running", "review", "blocked"] {
         let mut f = fixture();
         let parent = f.h.node(f.body.node).stage_of.unwrap();
         let task = created(&mut f);
@@ -419,8 +419,8 @@ fn a_real_holder_acknowledges_reports_and_finishes_only_after_its_verdict() {
             assert_eq!(out["ok"], true, "{out}");
             assert_eq!(out["reply"]["report_attempt"], f.body.id, "{out}");
         }
-        if route == "review" {
-            let args = vec![
+        if matches!(route, "review" | "blocked") {
+            let mut args = vec![
                 "report-attempt".into(),
                 f.task.uuid.clone(),
                 "--attempt".into(),
@@ -429,6 +429,9 @@ fn a_real_holder_acknowledges_reports_and_finishes_only_after_its_verdict() {
                 f.task.project.clone(),
                 "--json".into(),
             ];
+            if route == "blocked" {
+                args.push("--blocked".into());
+            }
             let (child, path) = f.spawn("holder", &args, "Plain report before the verdict", false);
             let out = f.finish(child, path);
             assert_eq!(out["reply"]["outcome"], "applied", "{out}");
@@ -458,6 +461,12 @@ fn a_real_holder_acknowledges_reports_and_finishes_only_after_its_verdict() {
         );
         let output = child.wait_with_output().unwrap();
         let result: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        if route == "blocked" {
+            assert_eq!(result["reply"]["exit"], 1, "{result}");
+            assert_eq!(f.h.accept_decision(f.body.node), 0);
+            assert_eq!(f.document().stage().unwrap(), Stage::Review);
+            continue;
+        }
         assert_eq!(
             result["reply"]["exit"],
             0,

@@ -244,7 +244,7 @@ until Windows PC acceptance.
 calls it with `stable` when `macos_cask=true` (the default; it then requires
 `run_macos=true`) and `MACOS_CASKS_ENABLED` is `true`; `nightly.yml` calls it with
 `nightly` whenever the variable is `true`. Trusted main CI calls it with `dev`
-after the full gate succeeds, when both `DEV_UPDATES_ENABLED` and
+after the package gate succeeds, when both `DEV_DESKTOP_UPDATES_ENABLED` and
 `MACOS_CASKS_ENABLED` are enabled. All callers explicitly forward only
 the five Apple secret names declared by the reusable workflow. GitHub requires
 this forwarding even for environment secrets; without it their values are empty.

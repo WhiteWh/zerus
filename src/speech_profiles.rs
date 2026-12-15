@@ -230,7 +230,7 @@ mod host {
         pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey},
         SecretKey,
     };
-    use rand_core::OsRng;
+    use p256::elliptic_curve::Generate;
     use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -388,7 +388,7 @@ mod host {
                         params![p["id"].as_str(), p.to_string()],
                     )?;
                 }
-                let key = SecretKey::random(&mut OsRng).to_pkcs8_der()?;
+                let key = SecretKey::try_generate()?.to_pkcs8_der()?;
                 tx.execute("INSERT INTO metadata VALUES('revision','1')", [])?;
                 tx.execute(
                     "INSERT INTO metadata VALUES('credential_key',?)",
@@ -787,10 +787,10 @@ mod host {
         }
         #[test]
         fn sealed_credential_authenticates_profile_and_request() {
-            let host = SecretKey::random(&mut OsRng);
+            let host = SecretKey::generate();
             let host_der = host.to_pkcs8_der().unwrap();
             let public = key_public(host_der.as_bytes()).unwrap();
-            let ephemeral = SecretKey::random(&mut OsRng);
+            let ephemeral = SecretKey::generate();
             let peer = ephemeral.public_key().to_public_key_der().unwrap();
             let mut v = json!({"action":"profile_upsert","request_id":"11111111-1111-4111-8111-111111111111","expected_machine_id":"22222222-2222-4222-8222-222222222222","expected_revision":1,"profile":{"id":"remote","name":"Remote","adapter":"openai_http","model":"gigaam","language":"ru","base_url":"https://asr.example/v1","allow_insecure_http":false}});
             let shared = p256::ecdh::diffie_hellman(
@@ -830,7 +830,7 @@ mod host {
             let mut changed = v.clone();
             changed["profile"]["base_url"] = json!("https://other.example/v1");
             assert!(unseal(host_der.as_bytes(), &changed).is_err());
-            let other_host = SecretKey::random(&mut OsRng).to_pkcs8_der().unwrap();
+            let other_host = SecretKey::generate().to_pkcs8_der().unwrap();
             assert!(unseal(other_host.as_bytes(), &v).is_err());
             let mut changed = v.clone();
             changed["credential"]["sealed_value"]["nonce"] = json!(STANDARD.encode([8u8; 12]));

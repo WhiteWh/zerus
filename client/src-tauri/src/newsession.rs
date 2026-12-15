@@ -1113,14 +1113,14 @@ mod tests {
     }
 
     #[test]
-    fn an_old_antigravity_form_cannot_start_a_session_or_create_a_worktree() {
+    fn an_antigravity_form_can_start_a_session() {
         let form = Form {
             online: true, agent: "agy".into(), account_selected: true, account_count: 1,
             name: "fixture".into(), path: "/srv/example".into(), folder_online: true,
             ..Form::default()
         };
-        assert_eq!(launch::start(&form, true, false), launch::Start::Nothing);
-        assert_eq!(launch::shown(&form).notice.unwrap().english(), launch::ANTIGRAVITY_RETIRED);
+        assert_eq!(launch::start(&form, true, false), launch::Start::Background);
+        assert!(launch::shown(&form).notice.is_none());
     }
 
     fn catalog() -> Value {

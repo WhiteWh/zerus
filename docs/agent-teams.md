@@ -76,7 +76,27 @@ when you switch tabs of the same selected session.
 
 ### Queue views
 
-The lead's Team tab offers **Board**, **Graph**, **Lanes** and **Layers**. Lanes shows
+The Team tab opens **Graph** for planning or a page with planned tasks.
+A queue starts on **Board**. The window remembers your selection separately
+for up to 64 teams. On a narrow workspace, open **Members** to see the roster.
+The task inspector uses the same side panel. Close it to return to the board.
+
+- **Graph** draws one section per phase and a column for each dependency
+  layer. Hover to preview a task's predecessors and successors. Select the
+  task to keep that path highlighted. The inspector links to dependencies
+  and to the tasks they block on this page. Use **Fit** for a large graph.
+- **Board** shows the task number, title, role and worker. Pending tasks also
+  show prerequisite numbers. Search the loaded page by title, number, role
+  or worker. Use **Problems** for held tasks and unresolved stop outcomes.
+  **Group by phase** is available when more than one phase is present.
+- **Layers** groups parallel tasks by dependency layer. It also opens
+  phase drafts, their review actions and recorded timing.
+- **Profile** shows assignments and counts for each member on this page.
+  **Checks** lists test and landing stages and integrated results. Open a
+  task to read the verdicts or a landing receipt when available. External
+  build jobs are outside the desktop projection.
+
+**Lanes** groups work by pipeline or by member. The member view shows
 one section for each member, including empty sections, and **Unassigned** last.
 A task with a verified current pipeline holder appears in that member's lane;
 otherwise its explicit stage assignment or task assignment/implementer is used.
@@ -127,6 +147,25 @@ shows everything the template brings, for you to confirm:
 | **Resume exited members** | "Zerus resumes a member whose agent exited by itself." |
 | **Merge accepted work** | "An accepted result is merged into the integration branch without your approval." |
 
+**Save draft** keeps one draft in the current window. **Resume draft** loads
+the name, goal, branch, project, start mode and template choice. The form
+checks the project's current folder again and displays the latest permissions.
+Closing the window clears the draft.
+
+**Team autonomy** gives new teams two options, on by default unless their
+template specifies otherwise. Existing teams keep their saved grants.
+
+- **Lead can accept own work** requires an explicit assignment and an
+  eligible pipeline without stages that ends in lead acceptance. The shipped
+  templates include stages. Use Catalog to choose a suitable pipeline for
+  your template. The same phase, integration and required review checks apply.
+- **Use recommended answers** covers routine formatting after 10 minutes
+  and eligible layout questions after the selected delay. **Wait for me**
+  leaves layout decisions manual where no delay has been committed.
+  Cards name the recommendation and the time it becomes eligible. The
+  service rechecks the question and policy before applying it. Permissions,
+  native prompts and required reviews always keep their separate rules.
+
 Under **Project folder**, press **Check folder**: Create team stays blocked
 until the folder is a Git folder ("A Git folder at %1, base commit %2."). That
 commit is the team's base. **Integration branch** proposes `zerus/team/`
@@ -136,7 +175,7 @@ followed by the team's name; you can change it.
 exactly what the dialog showed you:
 
 - **Create team** sends the template you saw, identified by a digest of
-  everything a team takes from it, and the five permissions as you set them.
+  everything a team takes from it, the five permissions and the autonomy choices.
   The team gets those permissions in place of the template's.
 - When the template changed after the dialog showed it, nothing is created:
   "The template changed since you saw it, and nothing was created: review it
@@ -339,8 +378,12 @@ who gave it, whether it passed or returned the work, and the findings. The
 details read it once for the task they show and again when the team changes;
 a stage shows its own facts. While the evidence on screen is of another team
 revision than the decisions, it stays readable, is marked as being read again,
-and Accept and Return wait for the matching evidence. A read that fails says
-why and leaves the decisions as they are.
+and Accept and Return wait for the matching evidence. A failed read offers
+**Read again**. Acceptance requires a ready report with a verified attempt
+and any required review. Return remains available for blocked or unresolved
+reports whenever the task allows it. **Open review card** takes you to the
+separate personal decision. **View answers** locates the selected question
+in Cards. Both lookups examine at most four pages and 200 rows.
 
 A card's decisions are **Admit** for a task that waits for admission,
 **Accept** and **Return** for reported work, **Hold** or **Release**, and
@@ -374,6 +417,13 @@ session on the list. The form offers the team’s **Role** and **Pipeline** from
 either workspace. **Template default** leaves the choice to the team’s template.
 The native confirmation names any selected role and pipeline. An older desktop
 service is asked to update before a role or pipeline is sent.
+
+For a description or attachments, use **Template default**. Create the
+ordinary project card first. **Send to team** then offers a separate write
+against that exact card. Dismissing the offer leaves the card in Tasks.
+Route it after sending. A card with a required personal or technical review
+needs the bound lead's retained-review intake. See the
+[team task contract](team-task-contract.md) for the review and evidence rules.
 
 A task's **Dependencies** can be added as soft: a soft dependency orders the
 work without blocking its start.
@@ -604,6 +654,18 @@ does not become a service note.
 
 A lead can accept only work its pipeline handed over, and cannot accept or
 cancel a stage: a stage ends by its holder's verdict or by you.
+
+A blocked report waits for the lead to resolve the blocker and Return or
+Reassign the task. An explicit personal or technical reviewer keeps the
+task in Tasks. Existing teams retain their settings. For the two optional
+autonomy choices, stage links and report evidence, see the
+[Teams and Tasks contract](team-task-contract.md).
+
+**A lead's design question.** On an active task a lead can ask you about
+a reversible presentation choice with `hgs team ask-owner`. See
+`hgs guide team-choices`. The team can continue other work. Only a
+specifically delegated recommendation can receive a timed Team policy
+answer. A choice grants no permission or approval.
 
 **A member's question.** A member whose task is blocked asks with
 `hgs team ask`, and the question waits in the lead's inbox. With Answer
@@ -896,7 +958,7 @@ tool approvals.
   shell; run it from the Zerus window." Commands that a lead or a member runs
   are not affected.
 - A team lives on one computer: its lead, its members and its Team tab.
-- Queue execution has Board, Graph and Lanes views; planned phases use Layers.
+- Queue and plan views share Board, Graph, Layers, Lanes, Profile and Checks.
   A lead can prepare drafts from a goal. The person can approve, reject and
   accept phases; send-back rework and phase controls follow in later slices.
 - DeepSeek can be a lead or member with a host that proves each tool call

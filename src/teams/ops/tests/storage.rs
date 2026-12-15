@@ -66,16 +66,16 @@ fn commit_failure_leaves_no_receipt_and_the_same_request_is_processed_after_repa
     let journal = h.store.journal(TEAM, 200, None).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
-    h.store.db.as_ref().unwrap().commit_hook(Some(move || {
+    h.store.db.as_mut().unwrap().commit_hook(Some(move || {
         observed.fetch_add(1, Ordering::SeqCst);
         true
-    }));
+    })).unwrap();
     let problem = super::apply_fixture(&mut h.store, &person(), &request, 1234).unwrap_err();
     h.store
         .db
-        .as_ref()
+        .as_mut()
         .unwrap()
-        .commit_hook(None::<fn() -> bool>);
+        .commit_hook(None::<fn() -> bool>).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(problem.code, "storage_failed");
     assert_eq!(saved(&h, &request.request_id), 0);

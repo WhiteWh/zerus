@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createComputed, createRoot } from "solid-js";
 import { createCatalog } from "./catalog";
+import { bus } from "./notices";
 import { CAP, attentionKey, byCodePoint, createMarks, fallbackKey, replyKey, type AttentionSnapshot, type Mark, type MarksPort, type MigratedStorage, type RowsPort } from "./marks";
 import { snapshotOf } from "../ui/sessions/actions-ui";
 import { emptyBatch, type Batch, type ReadMark, type RowOut, type ViewRow } from "../types";
@@ -415,9 +416,28 @@ describe("unreadReplies and markAllRead", () => {
 
   it("lists every unread reply not marked for review", async () => {
     const a = await setup(rows(), review());
+    expect(a.marks.unreadReplyCount()).toBe(3);
     expect(a.marks.unreadReplies()).toEqual(new Map([
       [REPLY, "r1"], [replyKey("mac", "codex", "conv-4"), "rd"], [replyKey("", "claude", "conv-5"), "re"],
     ]));
+  });
+
+  it("counts a conversation once across overlapping runs and tracks replacements and review marks", async () => {
+    const a = await setup(rows(), review());
+    const check = () => expect(a.marks.unreadReplyCount()).toBe(a.marks.unreadReplies().size);
+    const duplicate = rowOut({ name: NAME + "2", run_id: "run-6" }, "run:f");
+    a.receive(batchOf({ upserts: [duplicate] }));
+    expect(a.marks.unreadReplyCount()).toBe(3);
+    a.receive(batchOf({ removes: [{ key: "run:a", computer: "" }] }));
+    check();
+    a.receive(batchOf({ upserts: [rowOut({ conversation_id: "other" }, "run:f")] }));
+    check();
+    a.marks.markNeedsAttention(snapshotOf(a.row("run:f")));
+    check();
+    a.receive(batchOf({ replaces: [{ computer: "", rows: [duplicate] }] }));
+    check();
+    a.receive(batchOf({ replaces: [{ computer: "", rows: [] }] }));
+    check();
   });
 
   it("marks them, skips review rows, queues the shared hosts' reply marks and counts", async () => {
@@ -449,7 +469,7 @@ describe("unreadReplies and markAllRead", () => {
     await createRoot(async (dispose) => {
       const a = await setup([rowOut({}, "run:a")]);
       const seen: number[] = [];
-      createComputed(() => { seen.push(a.marks.unreadReplies().size); });
+      createComputed(() => { seen.push(a.marks.unreadReplyCount()); });
       expect(seen).toEqual([1]);
       a.receive(batchOf({ upserts: [rowOut({ name: "claude/sample-project/b", run_id: "run-2", conversation_id: "conv-2", reply_id: "rb" }, "run:b")] }));
       expect(seen.at(-1)).toBe(2);
@@ -786,6 +806,43 @@ describe("legacy read marks", () => {
 // These reads belong to the service actor. A GUI may only overlay a committed
 // exact identity; IPC availability, a local queue or a superseded row is not it.
 describe("service read intents", () => {
+  const pending = { required: true, complete: false, running: true, code: "pending_read_import_waiting", through: 0, superseded: 0, delivered: false as const };
+  it("finds the renamed reply and overlays the exact computer without enumerating the catalog", async () => {
+    const { createDesktopService } = await import("./desktopService");
+    const service = createDesktopService();
+    service.apply({ connected: true, epoch: "epoch", generation: 1,
+      background: { reads: { ready: true, code: "ready" } },
+      attention_counts: null, automatic_approvals: null, details_available: false, code: "ready" });
+    const port = fakePort();
+    const store = createMarks(port, memoryStorage(), service);
+    const attach = store.attach, patched: string[] = [];
+    let enumerations = 0;
+    store.attach = rows => attach({
+      ...rows,
+      rows: () => new Proxy(rows.rows(), { ownKeys: obj => { enumerations++; return Reflect.ownKeys(obj); } }),
+      patch: (key, fields) => { patched.push(key); rows.patch(key, fields); },
+    });
+    const data = createCatalog(store);
+    data.applyBatch(batchOf({ upserts: [
+      rowOut(), rowOut({}, "run:b", "peer"),
+      rowOut({ name: "claude/sample/other", conversation_id: "unrelated" }, "run:c"),
+    ] }));
+    await store.load(); await flush();
+    const renamed = "claude/sample-project/renamed";
+    data.applyBatch(batchOf({ upserts: [rowOut({ name: renamed })] }));
+    patched.length = enumerations = 0;
+    expect(store.markReplyRead("", NAME, "conv-1", "r1")).toBe(false);
+    expect(store.markReplyRead("", renamed, "conv-1", "r1")).toBe(true);
+    await flush();
+    expect(data.catalog.rows[id()].unreadReply).toBe(false);
+    expect(data.catalog.rows[id("run:b", "peer")].unreadReply).toBe(true);
+    expect(patched).toEqual([id()]);
+    expect(store.unreadReplyCount()).toBe(2);
+    expect(enumerations).toBe(0);
+    data.applyBatch(batchOf({ removes: [{ key: "run:a", computer: "" }] }));
+    expect(store.markReplyRead("", renamed, "conv-1", "r1")).toBe(false);
+  });
+
   async function fixture(ready: boolean, extra: Partial<ViewRow> = {}) {
     const { createDesktopService } = await import("./desktopService");
     const service = createDesktopService();
@@ -796,8 +853,48 @@ describe("service read intents", () => {
     const store = createMarks(port, memoryStorage(), service), data = createCatalog(store);
     data.applyBatch(batchOf({ upserts: [rowOut(extra)] }));
     await store.load(); await flush();
-    return { port, store, ...data, row: () => data.catalog.rows[id()] };
+    return { port, store, service, ...data, row: () => data.catalog.rows[id()] };
   }
+  it("pauses repeated dwell, manual and bulk reads until the frozen transfer completes", async () => {
+    const f = await fixture(true);
+    const state = f.service.state()!;
+    for (const running of [true, false]) {
+      f.service.apply({ ...state, pending_read_import: { ...pending, running } });
+      expect(f.store.markReadUnavailable(snapshotOf(f.row()))).toContain(running ? "Transferring saved read marks" : "Retry to continue");
+      for (let i = 0; i < 3; i++) {
+        expect(f.store.markReplyRead("", NAME, "conv-1", "r1")).toBe(false);
+        await flush();
+      }
+      expect(f.store.markRead(snapshotOf(f.row()))).toBe(false);
+      expect(f.store.markAllRead()).toBe(0);
+      expect(f.port.queueReadMarks).not.toHaveBeenCalled();
+      expect(f.row().unreadReply).toBe(true);
+    }
+    f.service.apply({ ...state, pending_read_import: { ...pending, running: false, complete: true, code: "complete" } });
+    expect(f.store.markReadUnavailable(snapshotOf(f.row()))).toBeUndefined();
+    expect(f.store.markReplyRead("", NAME, "conv-1", "r1")).toBe(true);
+    expect(f.row().unreadReply).toBe(true);
+    await flush();
+    expect(f.port.queueReadMarks).toHaveBeenCalledOnce();
+    expect(f.row().unreadReply).toBe(false);
+  });
+  it("rechecks the transfer before dispatching queued reads without raising another toast", async () => {
+    const f = await fixture(true);
+    f.applyBatch(batchOf({ upserts: [rowOut({}, "run:b", "peer-b"), rowOut({}, "run:c", "peer-c")] }));
+    const state = f.service.state()!;
+    const notices = bus.notices();
+    expect(f.store.markAllRead()).toBe(3);
+    expect(f.port.queueReadMarks).toHaveBeenCalledTimes(2);
+    f.service.apply({ ...state, pending_read_import: pending });
+    await flush();
+    expect(f.port.queueReadMarks).toHaveBeenCalledTimes(2);
+    expect(f.store.unreadReplyCount()).toBe(1);
+    expect(bus.notices()).toEqual(notices);
+    f.service.apply({ ...state, pending_read_import: { ...pending, running: false, complete: true, code: "complete" } });
+    expect(f.store.markAllRead()).toBe(1);
+    await flush();
+    expect(f.store.unreadReplyCount()).toBe(0);
+  });
   it("shows retained exact local read overlays without claiming host acknowledgement or starting a writer", async () => {
     const f = await fixture(false, { local_read_reply: true, local_read_attention: true, attention_signature: "s1" });
     expect(f.row().unread).toBe(false);

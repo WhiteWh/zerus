@@ -1,5 +1,6 @@
 // Real Activity and Composer components with a local synthetic conversation.
-// Use ?skin=zerus-light for light mode, ?stress for wide Markdown and ?tools for disclosure.
+// Use ?skin=zerus-light for light mode, ?stress for wide Markdown, ?working for
+// the live status and timer, and ?tools for disclosure.
 import { render } from "solid-js/web";
 import { batch, createSignal } from "solid-js";
 import { applyBatch, toSession } from "../store/catalog";
@@ -16,11 +17,15 @@ import "../ui/styles/motion.css";
 const params = new URLSearchParams(location.search);
 const cards = params.has("cards");
 const stress = params.has("stress");
+const working = params.has("working");
 const tools = params.has("tools");
 const touchTools = params.get("tools") === "touch";
 const sendTransition = params.has("send-transition");
+const attachments = params.has("attachments");
+let projections = 0;
 const row: ViewRow = {
   name: "claude/example/release-review", agent: "claude", state: "running", status: "ready", caption: "Ready",
+  ...(working ? { status: "working", caption: "Working", turn_started: Math.floor(Date.now() / 1000) - 65 } : {}),
   run_id: "preview-run", conversation_id: "preview-conversation", cwd: "/example/release-review",
 };
 const key = "run:preview-run";
@@ -60,7 +65,8 @@ const [previewEvents, setPreviewEvents] = createSignal(events);
 const source: ActivitySource = {
   target: () => ({ id: toSession("", key, row).key }), events: previewEvents, summary: () => ({ conversation_id: row.conversation_id }),
   loaded: () => true, loadingOlder: () => false, olderDone: () => true,
-  ended: () => false, error: () => undefined, loadOlder: () => {}, readOnly: !sendTransition,
+  ended: () => false, error: () => undefined, loadOlder: () => {}, readOnly: !sendTransition && !attachments,
+  transcriptSummary: () => { projections++; return { conversation_id: row.conversation_id }; },
 };
 const view: ComposerView = {
   handle: 1, key: "\nclaude/example/release-review", loaded: true, rev: 1, text_epoch: 1, text: "", position: 0, anchor: 0,
@@ -75,10 +81,13 @@ const view: ComposerView = {
     cache_enabled: false, running: false, reason: "", cache_reason: "" },
 };
 let copiedText: string | undefined;
+let draftCommand: ((name: string) => Promise<void>) | undefined;
 Object.assign(window, { __TAURI_INTERNALS__: {
   transformCallback: () => 1,
+  convertFileSrc: () => "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12'/%3E",
   invoke: async (name: string, args?: { text?: string }) => {
     if (name === "copy_verbatim") copiedText = args?.text;
+    if (draftCommand && name.startsWith("composer_") && name !== "composer_open") return draftCommand(name);
     return name === "composer_open" ? view
       : name === "voice_support" || name === "voice_video" ? { available: false, reason: "" } : null;
   },
@@ -90,7 +99,7 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function run() {
   applySkin(skin());
-  if (!sendTransition) document.documentElement.dataset.reduceMotion = "1";
+  if (!sendTransition && !attachments) document.documentElement.dataset.reduceMotion = "1";
   applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }], upserts: [{ computer: "", key, row },
     { computer: "", key: "run:check", row: { ...row, name: "claude/example/release-check", session_id: "11111111-2222-4333-8444-555555555555", conversation_id: "peer", run_id: "check" } }] });
   setSelectedKey(toSession("", key, row).key);
@@ -100,6 +109,12 @@ async function run() {
   const { ActivityView, following } = await import("../ui/sessions/Activity");
   const { Composer } = await import("../ui/sessions/Composer");
   const { composer } = await import("../store/composer");
+  if (attachments) {
+    view.waiting_in_zerus = [{ request_id: "00000000-0000-4000-8000-000000000001", run_id: row.run_id!,
+      conversation_id: row.conversation_id!, queued_at: 1793010000, state: "waiting", preview: "Queued before paste", attachments: [] }];
+    setPreviewEvents(Array.from({ length: 96 }, (_, i) =>
+      event(i + 1, i % 2 ? "AgentMessage" : "UserMessage", `Message ${i} ` + "A **draft** stays in the editor. ".repeat(i % 6 + 1))));
+  }
   composer.apply(view);
   const root = document.getElementById("root")!;
   if (params.has("narrow")) root.style.width = "318px";
@@ -115,11 +130,35 @@ async function run() {
   const end = performance.now() + 5000;
   while (root.querySelector(".act-scroll")?.getAttribute("aria-busy") !== "false" && performance.now() < end) await sleep(20);
   await sleep(120);
+  if (attachments) {
+    const smoke = await import("./activityAttachmentSmoke");
+    draftCommand = smoke.draftPort(view);
+    report(await smoke.checkAttachments(() => projections));
+    return;
+  }
   const column = root.querySelector(".act-scroll .act-col")!.getBoundingClientRect();
   const scroller = root.querySelector(".act-scroll")!;
   const users = [...scroller.querySelectorAll(".act-msg.k-user")];
   const user = users[0], agent = root.querySelector(".act-msg.k-agent")!;
   const failures: string[] = [];
+  // Synthetic pointer events cannot start a native selection. Check the actual
+  // text nodes' parents, including controls embedded in a message.
+  const checkSelection = (selector: string, expected: "none" | "text") => {
+    const node = root.querySelector(selector);
+    const style = node && getComputedStyle(node);
+    if (!style || (style.userSelect || style.getPropertyValue("-webkit-user-select")) !== expected)
+      failures.push(`Expected user-select: ${expected} on ${selector}`);
+  };
+  for (const selector of [".preview-tabs strong", ".act-message-head b", ".act-time", ".act-copy",
+    ".cmp-live-label", ".cmp-attachments", ".cmp-queue b", ".rec-label", ".cmp-send span"])
+    checkSelection(selector, "none");
+  for (const selector of [".k-user .act-body p", ".k-agent .act-body b", ".cmp-editor"])
+    checkSelection(selector, "text");
+  if (working) {
+    checkSelection(".cmp-working-flower", "none");
+    checkSelection(".cmp-elapsed", "none");
+  }
+  if (stress) checkSelection(".act-body .act-code", "text");
   const near = (a: number, b: number) => Math.abs(a - b) <= 1;
   const paintFrame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
   const timeRight = column.right - 12;
@@ -335,9 +374,31 @@ async function run() {
       || Math.abs(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) > 1)
       failures.push("Reduced motion failed to settle the live append immediately");
     restoreSettings();
+    const buttons = () => [...root.querySelectorAll<HTMLButtonElement>(".cmp-activity-controls button")];
+    const controls = buttons();
+    const latest = controls[3];
+    const bounds = controls.map(button => button.getBoundingClientRect());
+    const lastRow = scroller.querySelector(".act-virtual-row:last-child")!.getBoundingClientRect();
+    const boundary = scroller.getBoundingClientRect().bottom;
+    const grip = root.querySelector(".cmp-grip")!.getBoundingClientRect();
+    const bar = root.querySelector(".cmp-status-row")!.getBoundingClientRect();
+    const field = root.querySelector(".cmp-editor")!.getBoundingClientRect();
+    if (!near(boundary - lastRow.bottom, 18)) failures.push("Missing space after the latest Activity row");
+    if (!near(grip.top + grip.height / 2, boundary) || !near(bar.top - boundary, 2))
+      failures.push("The resize grip must sit on the Activity boundary without adding a row");
+    if (!near(field.top - bar.bottom, 4)) failures.push("Unexpected gap between status and editor");
+    const checkNavigation = (disabled: boolean) => {
+      const current = buttons();
+      if (current.length !== 4 || latest.disabled !== disabled || controls.some((button, i) => {
+        const rect = button.getBoundingClientRect();
+        return button !== current[i] || rect.x !== bounds[i].x || rect.y !== bounds[i].y || !rect.width;
+      })) failures.push("Scrolling must only change Latest availability, keeping all four Activity buttons in place");
+    };
+    checkNavigation(true);
     scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -180 }));
     scroller.scrollBy({ top: -180, behavior: "instant" });
     await sleep(350);
+    checkNavigation(false);
     const visible = [...scroller.querySelectorAll<HTMLElement>(".act-virtual-row")];
     const edge = scroller.getBoundingClientRect().top;
     const anchor = visible.find(item => item.getBoundingClientRect().bottom > edge);
@@ -361,6 +422,11 @@ async function run() {
         break;
       }
     }
+    checkNavigation(false);
+    latest.click();
+    await paintFrame(); await paintFrame();
+    checkNavigation(true);
+    if (!following()) failures.push("Latest did not resume following Activity");
   }
   if (tools) {
     const header = root.querySelector<HTMLButtonElement>(".act-tools-head")!;
@@ -376,6 +442,8 @@ async function run() {
     if (header.getAttribute("aria-expanded") !== "true" || !output || output.top < after.bottom || Math.abs(after.top - before.top) > 1 || following())
       failures.push(`Tools did not expand below a stable heading (${before.top} → ${after.top})`);
     if (otherTimes().some(el => !timeFollowsLabel(el))) failures.push("Expanded tools keep time beside the label");
+    checkSelection(".act-tools-head", "none");
+    checkSelection(".act-tool-detail", "text");
     header.scrollIntoView({ block: "start", behavior: "instant" });
     await sleep(100);
   }

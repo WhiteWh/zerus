@@ -128,7 +128,7 @@ fn codex_history_input(
     let original = crate::platform::file_identity(&path)?;
     #[cfg(unix)]
     let identity = crate::sqlite_file::existing(&path).ok()?;
-    let db = Connection::open_with_flags(
+    let mut db = Connection::open_with_flags(
         &path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
@@ -142,7 +142,7 @@ fn codex_history_input(
         rusqlite::ffi::sqlite3_limit(db.handle(), rusqlite::ffi::SQLITE_LIMIT_LENGTH, 384 * 1024);
     }
     let deadline = Instant::now() + Duration::from_millis(75);
-    db.progress_handler(250, Some(move || Instant::now() >= deadline));
+    db.progress_handler(250, Some(move || Instant::now() >= deadline)).ok()?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
         .ok()?;
     let input = db.query_row(

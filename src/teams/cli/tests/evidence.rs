@@ -58,6 +58,17 @@ fn evidence_names_the_report_and_the_reviewers_verdict_beside_the_decision() {
         "Reviewed every acceptance criterion. One nit: rename the helper.",
         0x8100,
     );
+    let (status, exit) = h.cli(&Caller::Person, &format!("status --team {TEAM}"), "");
+    assert_eq!(exit, 0, "{status}");
+    let total = |key: &str| {
+        status["counts"][key]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(total("nodes"), total("tasks") + 1);
     for caller in [lead(), Caller::Person] {
         let (reply, exit) = evidence(&h, &caller, 1);
         assert_eq!(exit, 0, "{reply}");
@@ -319,6 +330,8 @@ mod rounds {
         report_round(&h, 2, "m2", "The new report from m2.".into());
         let (newer, exit) = evidence(&h, &lead(), 1);
         assert_eq!(exit, 0, "{newer}");
+        assert_eq!(older["generation"], 2);
+        assert_eq!(newer["generation"], 2);
         assert_eq!(older["report"]["generation"], 1);
         assert_eq!(
             older["report"]["text"],

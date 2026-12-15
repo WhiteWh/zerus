@@ -173,14 +173,16 @@ impl Land {
             unreachable!()
         };
         managed(&mut target_doc, &target_attempt, &implementer, true);
-        h.observe(target, TaskStage::InReview);
+        tasks.save(&mut target_doc).unwrap();
+        drop(tasks);
+        crate::teams::tasks::observe(h.temp.path(), &target_task).unwrap();
         h.run(
             &service(),
             Operation::RecordReport {
                 node: target,
                 generation: 1,
                 member: "m1".into(),
-                text: "Implemented and reported".into(),
+                text: "Implemented source".into(),
                 commit: git.source.reported_commit.clone(),
                 notes: vec![],
             },
@@ -195,6 +197,7 @@ impl Land {
             .find(|n| n.kind == NodeKind::Stage && n.stage_of == Some(target))
             .unwrap()
             .id;
+        let tasks = ProjectStore::open(&h.temp.path().join("replica"), &project).unwrap();
         let mut stage_doc = document(&project, "T-land00");
         tasks.save(&mut stage_doc).unwrap();
         let stage_task = TaskRef {
@@ -228,7 +231,6 @@ impl Land {
             git.member.session.as_ref().unwrap(),
             false,
         );
-        tasks.save(&mut target_doc).unwrap();
         tasks.save(&mut stage_doc).unwrap();
         drop(tasks);
         let q = Qualification {

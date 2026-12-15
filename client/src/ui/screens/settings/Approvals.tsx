@@ -88,7 +88,7 @@ export function ApprovalsSection() {
       </Group>
       <Show when={optIn.origin()} keyed>{(origin) => <ApprovalsConfirm origin={origin} actions={optIn} />}</Show>
 
-      <Group title={trNoop("Categories")} hint={CATEGORIES_HINT} class="appr-categories">
+      <Group anchor="approval-categories" title={trNoop("Categories")} hint={CATEGORIES_HINT} class="appr-categories">
         <For each={APPROVAL_CATEGORIES}>{(category) => (
           <ToggleRow label={category.label} hint={category.hint} checked={categoryOn(category)}
             disabled={categoriesLocked()} onChange={(on) => changeCategory(category, on)} />
@@ -96,7 +96,7 @@ export function ApprovalsSection() {
         <Show when={desktopService.enabled() && !serviceCategories()}><p class="set-group-hint">{tr(SERVICE_CATEGORIES_UNKNOWN)}</p></Show>
       </Group>
 
-      <Group title={trNoop("Approval journal")}>
+      <Group anchor="approval-journal" title={trNoop("Approval journal")}>
         <Actions>
           <TextInput class="field grow" placeholder={tr("Exact computer name (optional)")} aria-label={tr("Exact computer name (optional)")}
             value={host()} onInput={(e) => { setHost(e.currentTarget.value); edited(); }} />

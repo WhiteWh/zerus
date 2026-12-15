@@ -1933,6 +1933,38 @@ mod tests {
         _tree: std::sync::RwLockReadGuard<'static, ()>,
     }
 
+    fn calls(fake: &Fake, verb: &str) -> Vec<Value> {
+        let log = std::fs::read_to_string(fake.dir.join("log.ndjson")).unwrap_or_default();
+        matching_calls(&log, verb)
+    }
+
+    // A drive-folder poll also contains "get". Match the command pair even
+    // when the legacy importer prefixes it with a peer and --expect-machine.
+    fn matching_calls(log: &str, verb: &str) -> Vec<Value> {
+        let (command, action) = match verb {
+            "machine" | "ls" => ("machine", "ls"),
+            "project" => ("project", "ls"),
+            _ => ("swarm", verb),
+        };
+        log.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|value| {
+                value["argv"].as_array().is_some_and(|args| {
+                    args.windows(2)
+                        .any(|pair| pair[0] == command && pair[1] == action)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn catalog_reads_exclude_independent_drive_folder_polls() {
+        let log = r#"{"argv":["swarm","get"]}
+{"argv":["swarm","drive-folders","get","--json"]}
+{"argv":["--expect-machine","local","swarm","get"]}"#;
+        assert_eq!(matching_calls(log, "get").len(), 2);
+    }
+
     impl Fake {
         fn new(apply: Value) -> Self {
             let tree = crate::PROCESS_TREE

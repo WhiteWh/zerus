@@ -12,6 +12,7 @@ vi.mock("../../bridge", () => ({ composerCheckDelivery: vi.fn() }));
 vi.mock("../../i18n", () => ({ tr: (source: string, ...values: unknown[]) => values.reduce<string>((text, value, index) =>
   text.replace(`%${index + 1}`, String(value)), source) }));
 vi.mock("../../store/composer", () => ({ composer: {
+  view: () => undefined, reviewColdQueue: vi.fn(),
   operationLocked: () => false, waitingMessages: () => [], removeWaiting: vi.fn(), skipWaitingBinding: vi.fn(),
   clearedWaitingBinding: vi.fn(),
 } }));

@@ -124,7 +124,7 @@ describe("confirmed end action grace", () => {
     await f.app.schedule([capture("refused")], vi.fn());
     expect(pendingEnd("test", "refused")).toBe(false); expect(f.bus.notices()[0].text).toBe("Too much session data selected at once. Select fewer sessions.");
   });
-  it("keeps execution visible after Undo ends without replaying or clearing its result", async () => {
+  it("times out slow progress after Undo without replaying the action or clearing its result", async () => {
     const f = fixture(); let settle!: (value: string) => void;
     const effect = vi.fn(() => new Promise<string>((resolve) => { settle = resolve; }));
     const job = f.app.schedule([capture("slow-terminate", "terminate")], effect, { remove: true }); await tick();
@@ -134,8 +134,10 @@ describe("confirmed end action grace", () => {
     const progress = f.bus.notices()[0];
     expect(progress).toMatchObject({ title: "Terminating session", sticky: true, busy: true, dismissible: false });
     expect(progress.actions ?? []).toEqual([]); expect(progress.text).toContain("slow-terminate");
-    vi.advanceTimersByTime(NOTICE_MS * 3); await undo.run(); await tick();
-    expect(f.bus.notices()).toContain(progress); expect(effect).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(NOTICE_MS - 1);
+    expect(f.bus.notices()).toContain(progress);
+    vi.advanceTimersByTime(1); await undo.run(); await tick();
+    expect(f.bus.notices()).toEqual([]); expect(effect).toHaveBeenCalledTimes(1);
     const result = f.bus.notify("warn", "Working folder kept for review.", false, progress.key, "Session archived");
     settle("unconfirmed"); expect(await job).toBe("unconfirmed");
     expect(f.bus.notices().map((n) => n.id)).toEqual([result]);

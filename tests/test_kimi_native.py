@@ -711,18 +711,10 @@ class NativeKimi(lifecycle.Harness):
             state = self.inspect(name)
             cards = [card for card in state.get('pending_questions', []) if card.get('can_answer')]
             if cards and not answered:
-                self.assertIn('Trust this folder?', self.screen(name))
+                self.assertRegex(self.screen(name), r'Trust this (?:folder|project)\?')
                 answered.append(self.answer(name, cards[0], 0))
                 self.assertEqual(answered[0]['status'], 'answered')
                 return None
-            if self._testMethodName == 'test_hint_reaches_model_through_real_hgs_hook' and not answered:
-                # This test exercises hooks. Confirm the new native project
-                # trust dialog in its own fixture terminal when Zerus presents it read-only.
-                screen = self.screen(name)
-                if ('Trust this project?' in screen and '❯ Trust and continue' in screen
-                        and str(self.project) in screen):
-                    self.t('send-keys', '-t', '=' + name + ':', 'Enter')
-                    answered.append({'status': 'native'})
             return state if state.get('first_message_can_send') else None
         self.until(ready, name)
         self.assertEqual(len(answered), 1)
@@ -1090,7 +1082,7 @@ class NativeKimi(lifecycle.Harness):
         state = self.until(lambda: (s if any(q.get('can_answer') for q in s.get('pending_questions', [])) else None)
                            if (s := self.inspect(name)) else None, name)
         self.assertEqual(self.binding(name)['launch_id'], launch)
-        self.assertIn('Trust this folder?', self.screen(name))
+        self.assertRegex(self.screen(name), r'Trust this (?:folder|project)\?')
         self.assertFalse(self.requests, 'the launch message bypassed folder trust')
         self.assertNotIn(text, self.binding(name)['base'], 'resume recipe contains the launch prompt')
         card = next(q for q in state['pending_questions'] if q.get('can_answer'))

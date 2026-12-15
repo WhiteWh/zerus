@@ -616,3 +616,88 @@ fn same_named_teams_keep_their_reviewed_identity_in_all_confirmation_paths() {
         }
     }
 }
+
+#[test]
+fn explicit_autonomy_is_shown_and_bound_for_creation_planning_and_settings() {
+    let policy = zerus_team_plan::model::Autonomy::NEW_TEAM;
+    let mut settings = zerus_team_plan::Settings::default();
+    settings.delegations.autonomy = Some(policy);
+    for kind in ["create", "start_planning", "settings"] {
+        let data = if kind == "settings" {
+            json!({"kind":kind,"settings":settings})
+        } else {
+            json!({"kind":kind,"template":"small","project":ID,"name":"New team","goal":"Improve parser",
+                "home":HOME,"integration_branch":"integration","base_commit":"a".repeat(40),
+                "expected_template":"b".repeat(64),"delegations":settings.delegations})
+        };
+        let build =
+            |data: Value| wire::Plan::from_call(&call(serde_json::from_value(data).unwrap()));
+        let mut data = data;
+        let old = build(data.clone()).unwrap();
+        assert!(old.requires_autonomy_review());
+        let shown = rendered(&action(&old, &review(&old), &labels()).unwrap());
+        assert!(shown.contains("their own work on eligible tasks is permitted"));
+        assert!(shown.contains("routine design questions after 10 minutes is permitted"));
+        let path = if kind == "settings" {
+            "/settings/delegations/autonomy"
+        } else {
+            "/delegations/autonomy"
+        };
+        let update = |v: &mut Value, minutes: u8| {
+            let p = v.pointer_mut(path).unwrap();
+            p["lead_self_accept"] = json!(false);
+            p["choice_minutes"] = json!(minutes);
+        };
+        update(&mut data, 15);
+        let changed = build(data.clone()).unwrap();
+        assert!(action(&changed, &review(&old), &labels()).is_none());
+        let shown = rendered(&action(&changed, &review(&changed), &labels()).unwrap());
+        assert!(shown.contains("their own work on eligible tasks is forbidden"));
+        assert!(shown.contains("after 15 minutes"));
+        update(&mut data, 7);
+        assert!(build(data).is_none());
+    }
+}
+
+#[test]
+fn a_design_question_requires_an_exact_open_option_and_never_uses_an_approval() {
+    let mut labels = labels();
+    let review = card_review("implementation_choice", "tab");
+    assert!(card(&review, &labels).is_none());
+    labels.choice = Some(serde_json::from_value(json!({
+        "card":987654,"node":7,"generation":1,"task_uuid":ID,"attempt":HOME,"holder":"m1",
+        "kind":"placement","mode":"manual","prompt":"Where should saved cards appear?",
+        "options":[{"id":"tab","label":"In a separate tab"},{"id":"above_form","label":"Above the new card form"}],
+        "recommended":"above_form","opened_ms":24,"state":"manual"
+    })).unwrap());
+    let displayed = rendered(&card(&review, &labels).unwrap());
+    assert!(displayed.contains("Where should saved cards appear?"));
+    assert!(displayed.contains("In a separate tab” (tab)"));
+    assert!(!displayed.contains("above_form"));
+    for id in ["approve", "acknowledged", "other", "TAB"] {
+        assert!(card(&card_review("implementation_choice", id), &labels).is_none());
+    }
+    labels.choice.as_mut().unwrap().card += 1;
+    assert!(card(&review, &labels).is_none());
+}
+
+#[test]
+fn only_the_exact_pending_personal_packet_can_review_and_accept_or_return() {
+    let mut labels = labels();
+    let approve = card_review("task_review", "approve");
+    assert!(card(&approve, &labels).is_none());
+    labels.task_review = Some(serde_json::from_value(json!({
+        "card":987654, "task":{"project":"project","uuid":ID}, "generation":1,
+        "owner":"person","criterion":"Check proof","state":"awaiting_review",
+        "digest":"e".repeat(64),"attempt":HOME,"report_id":"report","commit":"a".repeat(40),"opened_ms":24
+    })).unwrap());
+    let yes = card(&approve, &labels).unwrap();
+    assert_eq!(yes.title.english(), "Approve and accept");
+    assert!(rendered(&yes).contains("Check proof"));
+    assert!(rendered(&yes).contains(&"a".repeat(40)));
+    let no = card(&card_review("task_review", "reject"), &labels).unwrap();
+    assert_eq!(no.title.english(), "Return for rework");
+    assert!(card(&card_review("task_review", "acknowledged"), &labels).is_none());
+    labels.task_review.as_mut().unwrap().owner = "technical".into();
+    assert!(card(&approve, &labels).is_none());
+}

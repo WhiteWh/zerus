@@ -102,3 +102,17 @@ describe("exact folder and combined scopes", () => {
     expect(visible.map((r) => r.id)).toEqual([rows[0].key]);
   });
 });
+
+it("shares only the account key while counting repeated profiles", () => {
+  const base = row("", "a");
+  const sessions = [base, { ...base, accountReported: false }, base,
+    { ...base, computer: "other" }, { ...base, cmd: "deepseek", accountProvider: undefined },
+    { ...base, accountProvider: "custom" }, { ...base, accountId: "b" },
+    { ...base, accountId: "", accountHome: "/one" }, { ...base, accountId: "", accountHome: "/two" }];
+  const counted = scopeCounts(sessions, () => "p", { ...empty, accounts: [rowBinding(base)] }, () => true);
+  expect(counted.project.get("p")).toBe(2);
+  expect(counted.machine.get("")).toBe(2);
+  const expected = new Map<string, number>();
+  for (const s of sessions) expected.set(rowBinding(s), (expected.get(rowBinding(s)) ?? 0) + 1);
+  expect(counted.account).toEqual(expected);
+});

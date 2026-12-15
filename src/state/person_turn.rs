@@ -23,7 +23,7 @@
 use super::*;
 
 /// The agents whose prompt hook binds a person turn.
-const AGENTS: [&str; 3] = ["claude", "codex", "kimi"];
+const AGENTS: [&str; 4] = ["claude", "codex", "kimi", "agy"];
 /// The session record field that holds the live person turn.
 pub(crate) const FIELD: &str = "person_turn";
 /// The last request that started (or could no longer start) a person turn:

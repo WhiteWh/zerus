@@ -21,8 +21,9 @@ class Postgres:
     def docker(self, *args):
         return subprocess.check_output(["docker", *args], env=self.environment, text=True, timeout=180).strip()
 
-    def start(self):
-        self.docker("network", "create", "--label", "dev.zerus.local-ci=" + self.token, self.network)
+    def start(self, subnet=None):
+        options = ["--subnet", subnet] if subnet else []
+        self.docker("network", "create", *options, "--label", "dev.zerus.local-ci=" + self.token, self.network)
         try:
             self.container = self.docker("run", "--detach", "--rm", "--network", self.network,
                                          "--label", "dev.zerus.local-ci=" + self.token,

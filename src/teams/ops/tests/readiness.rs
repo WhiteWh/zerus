@@ -137,3 +137,123 @@ fn seed_nodes(h: &mut Harness, count: u32, text_bytes: usize) {
     }
     tx.commit().unwrap();
 }
+
+#[test]
+fn only_an_explicit_lead_assignment_without_a_higher_gate_can_be_scheduled() {
+    use zerus_team_plan::ready::{self, MemberView, PlanView};
+    let mut h = Harness::new();
+    let lead = h.bind("lead");
+    let node = h.add(&person(), 1);
+    let mut op = route(node);
+    if let Operation::Route { assignee, .. } = &mut op {
+        *assignee = Some("lead".into());
+    }
+    assert!(h.run(&lead, op.clone()).is_err());
+    h.settings(|s| s.delegations.autonomy = Some(Autonomy::NEW_TEAM));
+    h.run(&lead, op).unwrap();
+    let team = h.store.team(TEAM).unwrap().unwrap();
+    let r = super::super::readiness(&h.store, TEAM).unwrap();
+    let members = [MemberView {
+        id: "lead".into(),
+        role: "lead".into(),
+        state: MemberState::Active,
+        free: true,
+    }];
+    let view = PlanView {
+        phases: &r.phases,
+        nodes: &r.nodes,
+        members: &members,
+        lead: &team.lead,
+        integration: team.settings.integration,
+    };
+    assert!(ready::handouts(&view).is_empty());
+    let scheduled = ready::team_handouts(&view, Some(&team));
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].member, "lead");
+    for gate in 0..10 {
+        let mut t = team.clone();
+        let mut nodes = r.nodes.clone();
+        match gate {
+            0 => t.settings.delegations.autonomy = None,
+            1 => t.settings.delegations.accept_results = false,
+            2 => t.settings.delegations.merge_accepted = false,
+            3 => t.bundle.pipelines[0].stages = fixture().team.bundle.pipelines[0].stages.clone(),
+            4 => t.bundle.pipelines[0].accept = Acceptance::Person,
+            5 => t.settings.phase_acceptance = Acceptance::Person,
+            6 => nodes[0].kind = NodeKind::Stage,
+            7 => nodes[0].source = NodeSource::Planned,
+            8 => nodes[0].assignee = None,
+            _ => t.status = TeamStatus::Paused,
+        }
+        assert!(
+            ready::team_handouts(
+                &PlanView {
+                    nodes: &nodes,
+                    ..view
+                },
+                Some(&t)
+            )
+            .is_empty(),
+            "gate {gate}"
+        );
+    }
+    let mut old = team.settings;
+    old.delegations.autonomy = None;
+    old.delegations.answer_members = false;
+    assert!(h
+        .run(&person(), Operation::ChangeSettings { settings: old })
+        .is_err());
+}
+
+#[test]
+fn template_or_partial_settings_cannot_grant_new_authority() {
+    let mut h = Harness::empty();
+    let mut create = create();
+    if let Operation::Create { bundle, .. } = &mut create {
+        bundle.template.settings.delegations.autonomy = Some(Autonomy::NEW_TEAM);
+    }
+    h.run(&person(), create).unwrap();
+    assert_eq!(
+        h.store
+            .team(TEAM)
+            .unwrap()
+            .unwrap()
+            .settings
+            .delegations
+            .autonomy,
+        None
+    );
+    assert!(serde_json::from_str::<Autonomy>(r#"{"lead_self_accept":true}"#).is_err());
+}
+
+#[test]
+fn the_lead_cannot_remove_a_required_review_before_self_assignment() {
+    let mut h = Harness::empty();
+    let mut create = create();
+    if let Operation::Create {
+        bundle,
+        delegations,
+        ..
+    } = &mut create
+    {
+        let mut direct = bundle.pipelines[0].clone();
+        direct.id = "direct".into();
+        direct.name = "Direct".into();
+        direct.stages.clear();
+        bundle.pipelines.push(direct);
+        *delegations = Some(Delegations {
+            autonomy: Some(Autonomy::NEW_TEAM),
+            ..Default::default()
+        });
+    }
+    h.run(&person(), create).unwrap();
+    let lead = h.bind("lead");
+    let node = h.add(&person(), 1);
+    h.run(&person(), route(node)).unwrap();
+    let mut direct = route(node);
+    if let Operation::Route { pipeline, .. } = &mut direct {
+        *pipeline = "direct".into();
+    }
+    assert!(h.run(&lead, direct.clone()).is_err());
+    h.run(&person(), direct).unwrap();
+}

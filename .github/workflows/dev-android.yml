@@ -23,7 +23,8 @@ jobs:
   # The trusted caller starts this short signed build only after its CI gate.
   android:
     if: >-
-      !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+      !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' &&
+      github.event.repository.private == false && vars.DEV_ANDROID_UPDATES_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     environment: release

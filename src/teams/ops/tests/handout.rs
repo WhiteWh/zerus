@@ -699,6 +699,7 @@ fn readiness_view_contains_only_live_nodes_and_their_archived_direct_leaves() {
         request_id: TEAM,
         provider_stop: None,
         closed_confirmation_card: None,
+        review: Ok(None),
         task_custody: None,
         land_prepared: None,
         now: 1234,

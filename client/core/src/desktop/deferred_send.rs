@@ -279,13 +279,13 @@ fn local_name(value: &str) -> bool {
     super::creation_launch::session_name(value) && !value.contains('@')
 }
 /// Whether the session's agent is a terminal agent
-/// ([`super::creation_launch::AGENTS`]: Codex, Claude, Kimi), whose `hgs send`
+/// (Codex, Claude, Kimi), whose `hgs send`
 /// types into the terminal and writes `input_receipts`.
 fn terminal_agent(value: &str) -> bool {
     value
         .split('/')
         .next()
-        .is_some_and(|agent| super::creation_launch::AGENTS.contains(&agent))
+        .is_some_and(|agent| matches!(agent, "codex" | "claude" | "kimi"))
 }
 /// A local terminal agent's session: the only target of v1.
 fn local_session(value: &str) -> bool {
@@ -678,7 +678,8 @@ impl Phase {
 }
 
 /// The closed outcome a matching `submitted` CLI receipt proves: its request
-/// ID, status and stdin digest; no text, files or terminal data.
+/// ID, status and stdin digest, plus optional Activity attribution. No text,
+/// files or terminal contents.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Outcome {
@@ -687,6 +688,47 @@ pub struct Outcome {
     /// The CLI receipt's `digest`: the SHA-256 of the exact stdin it
     /// submitted.
     pub input_sha256: String,
+    /// Omit this on older records to preserve their serialized CAS identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_native_input: Option<crate::local_messages::ClaudeNativeInput>,
+}
+
+/// Read only the optional presentation evidence from the very same bytes
+/// that settled the send. Missing or malformed evidence must never change
+/// delivery status. Typed decoding rejects duplicate identity fields.
+fn claude_input(plan: &Plan, bytes: &[u8]) -> Option<crate::local_messages::ClaudeNativeInput> {
+    if !plan.session.starts_with("claude/") || plan.conversation_id.is_empty() {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Provider {
+        provider: String,
+    }
+    #[derive(Deserialize)]
+    struct Witness {
+        delivery_binding: Provider,
+        native: String,
+        native_input: crate::local_messages::ClaudeNativeInput,
+        // Require an explicit empty array without retaining file data.
+        #[serde(rename = "attachments")]
+        _attachments: [serde::de::IgnoredAny; 0],
+        #[serde(default)]
+        first_message: bool,
+        #[serde(default)]
+        claude_outbox: bool,
+        origin: Option<String>,
+        agent_id: Option<String>,
+    }
+    let w: Witness = serde_json::from_slice(bytes).ok()?;
+    (w.delivery_binding.provider == "claude"
+        && w.native == "transcript"
+        && !w.first_message
+        && !w.claude_outbox
+        && w.origin.as_deref().unwrap_or("").is_empty()
+        && w.agent_id.as_deref().unwrap_or("").is_empty()
+        && uuid(&w.native_input.uuid)
+        && uuid(&w.native_input.prompt_id))
+    .then_some(w.native_input)
 }
 /// The fields of the CLI's `input_receipts/<request_id>.json` record this rule
 /// reads; others are kept by the CLI and ignored here. A duplicate of any of
@@ -706,10 +748,20 @@ struct CliReceipt {
     refusal_schema: Option<u32>,
 }
 impl Outcome {
+    pub(super) fn valid_attribution(&self, session: &str, conversation: &str) -> bool {
+        self.claude_native_input.as_ref().is_none_or(|input| {
+            session.starts_with("claude/")
+                && !conversation.is_empty()
+                && uuid(&input.uuid)
+                && uuid(&input.prompt_id)
+        })
+    }
+
     pub fn matches(&self, plan: &Plan) -> bool {
         self.request_id == plan.request_id
             && self.status == SUBMITTED
             && self.input_sha256 == plan.input_sha256
+            && self.valid_attribution(&plan.session, &plan.conversation_id)
     }
     /// The one rule for a matching CLI receipt. The CLI keys its receipt by
     /// request ID alone and keeps an earlier `submitted` record when a later
@@ -742,6 +794,11 @@ impl Outcome {
                 request_id: receipt.request_id,
                 status: receipt.status,
                 input_sha256: receipt.digest,
+                claude_native_input: if receipt.transport == "terminal" {
+                    claude_input(plan, bytes)
+                } else {
+                    None
+                },
             }),
             "in_progress" => Err(RECEIPT_IN_PROGRESS),
             _ => Err(RECEIPT_MISMATCH),
@@ -806,7 +863,15 @@ impl Receipt {
                 self.phase == Phase::Unknown && self.drained && refusal.agrees(&self.binding)
             })
             && match self.phase {
-                Phase::Recorded => self.drained && self.outcome.is_some(),
+                Phase::Recorded => {
+                    self.drained
+                        && self.outcome.as_ref().is_some_and(|o| {
+                            o.valid_attribution(
+                                &self.binding.session,
+                                &self.binding.conversation_id,
+                            )
+                        })
+                }
                 // Only the closed no-spawn boundary fails.
                 Phase::Failed => self.outcome.is_none() && self.code == NOT_STARTED,
                 _ => self.outcome.is_none(),

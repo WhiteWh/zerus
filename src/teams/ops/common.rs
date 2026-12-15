@@ -10,6 +10,7 @@ pub(super) struct Context<'a> {
     pub request_id: &'a str,
     pub provider_stop: Option<ProviderStopProof<'a>>,
     pub closed_confirmation_card: Option<u64>,
+    pub review: Result<Option<review::Prepared>>,
     pub task_custody: Option<&'a Result<store::phase_controls::task_custody::TaskCustody>>,
     pub land_prepared: Option<&'a Result<land::Prepared>>,
     pub now: i64,

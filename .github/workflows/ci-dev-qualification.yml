@@ -17,7 +17,7 @@ jobs:
   checks:
     name: Arch Dev package
     if: >-
-      !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true'
+      !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true'
     cache-mode: write
     uses: ./.github/workflows/dev-arch.yml
     with:
@@ -26,7 +26,7 @@ jobs:
     name: Unsigned macOS Dev bundle
     if: >-
       !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' &&
-      github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' && vars.MACOS_CASKS_ENABLED == 'true'
+      github.event.repository.private == false && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' && vars.MACOS_CASKS_ENABLED == 'true'
     uses: ./.github/workflows/macos-bundle.yml
     with:
       channel: dev

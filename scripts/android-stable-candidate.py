@@ -42,18 +42,20 @@ def context(env):
             env.get('GITHUB_REF') == 'refs/heads/main' and
             env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Trusted upstream main dispatch required.')
     sha = env.get('REQUESTED_SOURCE_COMMIT', '')
-    require(re.fullmatch('[0-9a-f]{40}', sha) and sha == env.get('GITHUB_SHA'), 'Exact workflow source SHA required.')
+    workflow = env.get('GITHUB_SHA', '')
+    require(all(re.fullmatch('[0-9a-f]{40}', value) for value in (sha, workflow)),
+            'Exact source and trusted workflow commit SHAs required.')
     version = env.get('REQUESTED_VERSION', '')
     require(re.fullmatch(SEMVER, version), 'Stable semantic version required.')
     numbers = [env.get(name, '') for name in ('REQUESTED_VERSION_CODE', 'REQUESTED_CI_RUN_ID',
-                                             'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')]
+                                             'REQUESTED_CI_ATTEMPT', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')]
     require(all(re.fullmatch('[1-9][0-9]{0,19}', n) for n in numbers), 'Positive exact IDs/code required.')
-    code, ci_run, run, attempt = map(int, numbers)
+    code, ci_run, ci_attempt, run, attempt = map(int, numbers)
     require(code <= 2_100_000_000, 'Android code exceeds platform limit.')
     signer = env.get('REQUESTED_SIGNING_CERT_SHA256', '')
     require(re.fullmatch('[0-9a-f]{64}', signer), 'Explicit reviewed existing signer SHA-256 required.')
-    return dict(source_commit=sha, version=version, version_code=code, ci_run_id=ci_run,
-                run_id=run, run_attempt=attempt, signing_cert_sha256=signer)
+    return dict(source_commit=sha, workflow_commit=workflow, version=version, version_code=code, ci_run_id=ci_run,
+                ci_attempt=ci_attempt, run_id=run, run_attempt=attempt, signing_cert_sha256=signer)
 
 
 def stable_identity(text, code_text, request):
@@ -63,7 +65,26 @@ def stable_identity(text, code_text, request):
     require(code_text.strip() == str(request['version_code']), 'Requested code must equal committed VERSION_CODE.')
 
 
-def validate_ci(run, workflow, jobs, request):
+# Only select a historical combined gate from that source's reviewed workflow.
+# The list of returned jobs cannot choose a less demanding layout.
+RUST_GATES = (
+    ('Fast checks', 'Quick checks (Rust 1.100.1)',
+     'Rust mobile connector (Rust 1.100.1 and black-box suites)'),
+    ('Quick checks (source and Rust 1.100.1)',
+     'Rust mobile connector (Rust 1.100.1 and black-box suites)'),
+    ('Quick checks (source and Rust 1.99)',
+     'Rust mobile connector (Rust 1.99 and black-box suites)'),
+)
+
+
+def reviewed_gates(names):
+    observed = [name for name in names if name.startswith(('Fast checks', 'Quick checks', 'Rust mobile connector (Rust '))]
+    matches = [group for group in RUST_GATES if sorted(observed) == sorted(group)]
+    require(len(matches) == 1, 'Expected one complete reviewed fast and Rust gate layout.')
+    return matches[0]
+
+
+def validate_ci(run, workflow, jobs, request, gates, *, release_checks=()):
     require(type(run.get('id')) is int and run['id'] == request['ci_run_id'], 'Wrong qualification run.')
     callers = {'.github/workflows/ci.yml': ('push', 'Trusted main checks'),
                '.github/workflows/nightly.yml': (('schedule', 'workflow_dispatch'), 'verify'),
@@ -83,29 +104,24 @@ def validate_ci(run, workflow, jobs, request):
             'PR/fork/other-source runs cannot admit signing.')
     require(run.get('status') == 'completed' and run.get('conclusion') == 'success', 'Full qualification must finish successfully.')
     require(workflow.get('path') == run['path'] and type(workflow.get('id')) is int and
+            type(run.get('workflow_id')) is int and
             workflow['id'] == run.get('workflow_id'), 'Wrong qualification workflow identity.')
     attempt = run.get('run_attempt')
-    require(type(attempt) is int and attempt > 0, 'Unknown qualification attempt.')
-    # Keep retries of already-qualified older sources usable. A run must
-    # name exactly one complete reviewed Rust gate pair, never a mixture.
-    rust_pairs = {
-        version: [prefix + ' / Quick checks (source and Rust ' + version + ')',
-                  prefix + ' / Rust mobile connector (Rust ' + version + ' and black-box suites)']
-        for version in ('1.99', '1.100.1')
-    }
-    known = [name for pair in rust_pairs.values() for name in pair]
-    observed = [j.get('name') for j in jobs if j.get('name') in known]
-    versions = [version for version, pair in rust_pairs.items() if sorted(observed) == sorted(pair)]
-    require(len(versions) == 1, 'Full qualification must name one complete reviewed Rust gate pair.')
-    rust = versions[0]
-    names = ['Resolve commit', 'Quick checks (source and Rust ' + rust + ')',
+    require(type(attempt) is int and attempt == request['ci_attempt'], 'Wrong qualification attempt.')
+    require(all(isinstance(job, dict) and isinstance(job.get('name'), str) for job in jobs),
+            'Invalid job inventory.')
+    nested = prefix + ' / '
+    run_gates = reviewed_gates(j['name'][len(nested):] for j in jobs if j['name'].startswith(nested))
+    require(run_gates == gates, 'Qualification gates must match the pinned workflow.')
+    names = ['Resolve commit', *gates,
              'Rust relay (v1, PostgreSQL and connector contracts)',
-             'Rust mobile connector (Rust ' + rust + ' and black-box suites)',
              'Rust mobile connector on macOS (smoke)', 'iOS core tests and simulator build',
              'Android unit tests and lint', 'CLI (ubuntu-24.04)', 'CLI (macos-15)',
              'Arch package',
              'Windows client, desktop and portable zip', 'Windows real agents through the session host',
              'Suite results']
+    if run['path'] == '.github/workflows/release.yml':
+        names.extend(release_checks)
     required = [prefix + ' / ' + name for name in names]
     if run['path'] == '.github/workflows/ci.yml':
         required.append('CI gate')
@@ -113,7 +129,8 @@ def validate_ci(run, workflow, jobs, request):
     for name in required:
         found = [j for j in jobs if j.get('name') == name]
         require(len(found) == 1 and found[0].get('status') == 'completed' and
-                found[0].get('conclusion') == 'success' and found[0].get('run_attempt') == attempt,
+                found[0].get('conclusion') == 'success' and type(found[0].get('run_attempt')) is int and
+                found[0]['run_attempt'] == attempt,
                 'Every exact full-matrix suite must succeed in the selected attempt: ' + name)
     return dict(run_id=run['id'], run_attempt=attempt, workflow_id=workflow['id'])
 
@@ -134,20 +151,26 @@ def json_api(endpoint, end):
     return json.loads(raw)
 
 
-def main_ci(request, end):
+def main_ci(request, end, source_policy):
+    gates, release_checks = source_policy
     run = json_api('actions/runs/' + str(request['ci_run_id']), end)
     require(run.get('path') in ('.github/workflows/ci.yml', '.github/workflows/nightly.yml',
                                 '.github/workflows/release.yml'), 'Wrong full qualification workflow.')
+    require(run.get('status') == 'completed' and run.get('conclusion') == 'success',
+            'Dispatch the candidate only after full qualification succeeds.')
+    require(type(run.get('run_attempt')) is int and run['run_attempt'] == request['ci_attempt'],
+            'The selected qualification attempt changed.')
     workflow = json_api('actions/workflows/' + run['path'].rsplit('/', 1)[1], end)
     jobs = []
     for page in range(1, 11):
-        data = json_api(f"actions/runs/{request['ci_run_id']}/jobs?filter=latest&per_page=100&page={page}", end)
+        data = json_api(f"actions/runs/{request['ci_run_id']}/attempts/{request['ci_attempt']}/jobs"
+                        f"?per_page=100&page={page}", end)
         require(type(data.get('total_count')) is int and 0 < data['total_count'] <= 1000 and
                 isinstance(data.get('jobs'), list), 'Invalid bounded main CI job inventory.')
         jobs += data['jobs']
         if len(jobs) >= data['total_count']:
             require(len(jobs) == data['total_count'], 'Main CI job inventory changed.')
-            return validate_ci(run, workflow, jobs, request)
+            return validate_ci(run, workflow, jobs, request, gates, release_checks=release_checks)
         require(len(data['jobs']) == 100, 'Incomplete main CI job inventory.')
     raise ValueError('Main CI inventory exceeded bounds.')
 
@@ -174,46 +197,58 @@ def run_root(env, request):
     return parent / f"zerus-stable-android-{request['run_id']}-{request['run_attempt']}"
 
 
+def release_cli_checks(checks):
+    # The first split kept native contracts in the original Linux CLI job.
+    units = ('CLI Rust tests (ubuntu-24.04)', 'CLI Rust tests (macos-15)')
+    if '  cli-parallel:' in checks.splitlines():
+        return (*units, 'CLI native contracts (ubuntu-24.04)')
+    if '  cli-units:' in checks.splitlines():
+        return units
+    return ()
+
+
 def source_check(request):
-    sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    require(sha == request['source_commit'], 'Checked-out source differs from workflow source.')
-    require(not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=ROOT),
+    """Run the trusted workflow revision and archive only its qualified main ancestor."""
+    def git(*args):
+        env = dict(PATH=os.environ['PATH'], GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0')
+        return subprocess.check_output(['git', *args], cwd=ROOT, env=env, text=True, timeout=30)
+
+    source = request['source_commit']
+    require(git('rev-parse', 'HEAD').strip() == request['workflow_commit'],
+            'Checked-out controls differ from the trusted main dispatch.')
+    require(not git('status', '--porcelain', '--untracked-files=all'),
             'Exact clean source required before signing.')
-    stable_identity((ROOT / 'mobile/android/app/build.gradle.kts').read_text(),
-                    (ROOT / 'mobile/android/VERSION_CODE').read_text(), request)
+    require(git('cat-file', '-t', source).strip() == 'commit', 'The pinned source must be a commit.')
+    # A merged side branch is reachable too. The selected commit must have
+    # occupied a first-parent slot on the trusted main line.
+    distance = int(git('rev-list', '--first-parent', '--count', source + '..HEAD'))
+    require(git('rev-parse', '--verify', f'HEAD~{distance}').strip() == source,
+            'The selected source must be on the first-parent history of upstream main.')
+
+    def blob(path):
+        return git('cat-file', 'blob', source + ':' + path)
+
+    stable_identity(blob('mobile/android/app/build.gradle.kts'), blob('mobile/android/VERSION_CODE'), request)
+    checks = blob('.github/workflows/checks.yml')
+    # Historical candidates ran these suites inline. Bind the required layout
+    # to the selected source, never to the jobs returned by a partial rerun.
+    return (reviewed_gates(re.findall(r'^    name: (.+)$', checks, re.M)),
+            release_cli_checks(checks))
 
 
-def wait_for_qualification(env):
-    """Pin main on dispatch. This read-only job has no release environment."""
+def qualify(env):
+    """One bounded read after completion, outside the release environment."""
     request = context(env)
-    source_check(request)
-    deadline = time.monotonic() + 180 * 60
-    while True:
-        before(deadline, time.monotonic)
-        run = json_api('actions/runs/' + str(request['ci_run_id']), deadline)
-        require(run.get('id') == request['ci_run_id'] and run.get('head_sha') == request['source_commit']
-                and run.get('head_branch') == 'main'
-                and run.get('head_repository', {}).get('full_name') == REPOSITORY
-                and run.get('repository', {}).get('full_name') == REPOSITORY
-                and run.get('path') in ('.github/workflows/ci.yml', '.github/workflows/nightly.yml',
-                                        '.github/workflows/release.yml'),
-                'A full upstream main run for this exact commit is required.')
-        if run.get('status') == 'completed':
-            require(run.get('conclusion') == 'success', 'Qualification did not succeed.')
-            # Validate the suite inventory here and independently in the signing job.
-            main_ci(request, min(deadline, time.monotonic() + 120))
-            print('Full qualification succeeded. Protected admission can start.')
-            return
-        require(run.get('status') in ('queued', 'requested', 'waiting', 'pending', 'in_progress'),
-                'Unknown qualification state.')
-        time.sleep(min(60, max(0, deadline - time.monotonic())))
+    source_policy = source_check(request)
+    main_ci(request, time.monotonic() + 120, source_policy)
+    print('Full qualification succeeded. Protected admission can start.')
 
 
 def admit(env):
     request = context(env)
     end = time.monotonic() + WHOLE_SECONDS
-    source_check(request)
-    ci = main_ci(request, min(end - CLEANUP_SECONDS, time.monotonic() + 120))
+    source_policy = source_check(request)
+    ci = main_ci(request, min(end - CLEANUP_SECONDS, time.monotonic() + 120), source_policy)
     before(end - CLEANUP_SECONDS)
     root = run_root(env, request)
     root.mkdir(mode=0o700)  # exclusive, after trust/full CI; no old admission reuse
@@ -506,6 +541,21 @@ def cleanup_private(root, data):
     before(data['end'])
 
 
+def prepare_toolchain(private, env, end):
+    """Provision the three replica ABIs before writing any signing material."""
+    sdk = Path(env['ANDROID_HOME'])
+    env.update(RUSTUP_HOME=str(private / 'rustup'), CARGO_HOME=str(private / 'cargo'),
+               RUSTUP_TOOLCHAIN='1.100.1', CARGO_BUILD_JOBS='4')
+    env['PATH'] = str(private / 'cargo/bin') + os.pathsep + env['PATH']
+    command([str(sdk / 'cmdline-tools/latest/bin/sdkmanager'), 'platforms;android-36',
+             'build-tools;36.0.0', 'ndk;28.2.13676358'], private, env, private / 'sdk.log', end)
+    command(['rustup', 'toolchain', 'install', '1.100.1', '--profile', 'minimal', '--target',
+             'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android', '--no-self-update'],
+            private, env, private / 'rustup.log', end)
+    command(['cargo', '+1.100.1', 'install', 'cargo-ndk', '--version', '4.1.2', '--locked'],
+            private, env, private / 'cargo-ndk.log', end)
+
+
 def build(env):
     root, data = admission(env)
     request, end = data['request'], data['end']
@@ -520,7 +570,6 @@ def build(env):
         base_env = {name: env[name] for name in ('PATH', 'LANG', 'ANDROID_HOME', 'JAVA_HOME_17_X64') if name in env}
         base_env.update(HOME=str(private / 'home'), JAVA_HOME=env['JAVA_HOME_17_X64'],
                         TMPDIR=str(private / 'tmp'), GRADLE_USER_HOME=str(private / 'gradle'),
-                        ZERUS_ANDROID_SIGNING_PROPERTIES=str(private / 'signing.properties'),
                         PYTHONDONTWRITEBYTECODE='1')
         base_env['PATH'] = str(Path(base_env['JAVA_HOME']) / 'bin') + os.pathsep + base_env['PATH']
         for name in ('home', 'tmp', 'gradle'):
@@ -528,11 +577,11 @@ def build(env):
         command(['git', 'archive', '--format=tar.gz', f"--prefix=zerus-{request['version']}/",
                  '--output=' + str(archive), request['source_commit']], ROOT, base_env, private / 'archive.log', end - CLEANUP_SECONDS)
         source = extract_source(archive, private, request['version'])
+        prepare_toolchain(private, base_env, end - CLEANUP_SECONDS)
         before(end - CLEANUP_SECONDS)
         signing_inputs(private, source, env)
+        base_env['ZERUS_ANDROID_SIGNING_PROPERTIES'] = str(private / 'signing.properties')
         sdk = Path(env['ANDROID_HOME'])
-        command([str(sdk / 'cmdline-tools/latest/bin/sdkmanager'), 'platforms;android-36', 'build-tools;36.0.0'],
-                source, base_env, private / 'sdk.log', end - CLEANUP_SECONDS)
         command(['./gradlew', '--no-daemon', '--console=plain', '--max-workers=2', '--no-parallel',
                  '--no-build-cache', 'assembleRelease', 'lintRelease', '-PzerusFirebase=true',
                  '-Pkotlin.compiler.execution.strategy=in-process'],
@@ -559,6 +608,7 @@ def build(env):
         validate_apk(info, request)
         frozen = frozen_mapping(sealer, candidate / apk.name, mapping, private / 'frozen-mapping.txt', end - CLEANUP_SECONDS)
         provenance = dict(schema=1, source_commit=request['source_commit'], channel='stable',
+                          workflow_commit=request['workflow_commit'],
                           ci=data['ci'], candidate_run_id=request['run_id'], candidate_attempt=request['run_attempt'],
                           version=request['version'], version_code=request['version_code'],
                           signing_cert_sha256=request['signing_cert_sha256'], artifacts=info['artifacts'],
@@ -598,11 +648,11 @@ def cleanup(env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=('wait', 'admit', 'build', 'cleanup'))
+    parser.add_argument('phase', choices=('qualify', 'admit', 'build', 'cleanup'))
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit('Candidate interrupted.'))
     try:
-        {'wait': wait_for_qualification, 'admit': admit, 'build': build, 'cleanup': cleanup}[args.phase](os.environ)
+        {'qualify': qualify, 'admit': admit, 'build': build, 'cleanup': cleanup}[args.phase](os.environ)
     except (ValueError, OSError, KeyError, json.JSONDecodeError, subprocess.SubprocessError, tarfile.TarError):
         print('Stable Android candidate refused or failed; no artifact/publication admitted.', file=sys.stderr)
         return 1

@@ -34,6 +34,7 @@ export CARGO_TARGET_DIR="$PWD/target"
 command -v tmux > /dev/null || { echo 'Install tmux before bundle self-tests.' >&2; exit 1; }
 export MACOSX_DEPLOYMENT_TARGET=14.0
 mkdir -p artifacts/test-results
+bash scripts/ci/fetch-package-crates.sh aarch64-apple-darwin
 cargo build --locked --release
 # Task 182: lore runs as hgs's subprocess from the same MacOS folder.
 cargo build --locked --release --manifest-path crates/lore-bin/Cargo.toml --target-dir target/lore

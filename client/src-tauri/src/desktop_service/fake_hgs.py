@@ -339,11 +339,15 @@ def desktop_request():
         if config.get('peer_choices') and value['computer'] == 'offline':
             page['start_revision'] = None
         if config.get('dirty_walk'):
-            page.update(start_revision='0', revision='2', stale=True, complete=False)
             if number == 1:
                 (root / 'page-started').touch()
                 wait(root / 'hinted')
-                page.update(next_cursor=cursor, items=[row('first')])
+                previous = row('old-run')
+                previous['row']['name'] = row('covered')['row']['name']
+                page.update(next_cursor=cursor, items=[row('first'), previous])
+            else:
+                # The second page already reflects revision 2 for "covered".
+                page.update(revision='2', stale=True, complete=False, items=[row('covered'), row('row')])
         if config.get('replace_projection') == 'early' and number == 1:
             (root / 'page-started').touch()
             wait(root / 'release-old-page')
@@ -420,15 +424,24 @@ def desktop_request():
             if number == 1:
                 (root / 'delta-started').touch()
                 wait(root / 'delta-hinted')
-                page.update(through_revision='2', revision='3', stale=True, items=[change('inserted', '1'), change('first', '2', True)], next_cursor=cursor)
+                wait(root / 'drain-baseline')
+                older = [change(key, '1') for key in ['covered', 'first']]
+                for item in older:
+                    item['row'].update(state='paused')
+                page.update(through_revision='2', revision='3', stale=True,
+                            items=older + [change('inserted', '1'), change('old-run', '1', True),
+                                           change('covered', '2')], next_cursor=cursor)
             elif number == 2:
                 (root / 'delta-page-two').touch()
                 wait(root / 'finish-delta')
-                page.update(through_revision='2', revision='3', stale=True, items=[change('first', '2', True)])
+                page.update(through_revision='2', revision='3', stale=True,
+                            items=[change('covered', '2'), change('first', '2', True)])
             else:
                 (root / 'refresh-started').touch()
                 wait(root / 'finish-refresh')
-                page.update(through_revision='3', revision='3', items=[change('fresh', '3')])
+                latest = change('covered', '3')
+                latest['row'].update(state='paused')
+                page.update(through_revision='3', revision='3', items=[latest, change('fresh', '3')])
         if config.get('delta_live') and number == 2:
             (root / 'live-delta-started').touch()
             wait(root / 'live-delta-hinted')

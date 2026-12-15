@@ -36,6 +36,12 @@ pub(super) fn describe(
             effective = policy.to_owned();
             detail = json!(text);
         }
+    } else if provider == "agy" && mode == "provider" {
+        // Antigravity's own settings.json: read, never changed.
+        if let Some((policy, text)) = agy_native(&home) {
+            effective = policy.to_owned();
+            detail = json!(text);
+        }
     } else if mode == "bypass" && row["permission_mode_source"] == "default" {
         // The Zerus default (T-6hcfnu), not a choice the person made.
         detail = json!("Zerus default");
@@ -46,6 +52,43 @@ pub(super) fn describe(
     row["permission_mode"] = json!(mode);
     row["effective_permission_mode"] = json!(effective);
     row["permission_detail"] = detail;
+}
+fn text(path: &Path) -> Option<String> {
+    let mut value = String::new();
+    match fs::File::open(path) {
+        Ok(file) => { file.take(1024 * 1024 + 1).read_to_string(&mut value).ok()?; }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(String::new()),
+        Err(_) => return None,
+    }
+    (value.len() <= 1024 * 1024).then_some(value)
+}
+/// Antigravity's launch default from its `settings.json`.
+fn agy_native(home: &Path) -> Option<(&'static str, String)> {
+    let raw = text(&home.join("settings.json"))?;
+    let data: Value = if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&raw).ok()?
+    };
+    let tool_perm = data["toolPermission"].as_str().unwrap_or("");
+    if tool_perm == "always-proceed" {
+        return Some(("bypass", "Always-proceed tool permission".into()));
+    }
+    if tool_perm == "strict" {
+        return Some(("default", "Strict review for every tool".into()));
+    }
+    let agent_mode = match data.get("agentMode") {
+        Some(Value::String(s)) => s.as_str(),
+        None => "auto",
+        _ => return None,
+    };
+    Some(match agent_mode {
+        "auto" => ("auto", "Auto mode: edits and safe commands auto-approved".into()),
+        "accept-edits" => ("default", "Accept-edits mode: workspace edits auto-approved".into()),
+        "plan" => ("plan", "Plan mode".into()),
+        "" => ("default", "Default mode: prompts for edits and commands".into()),
+        other => ("unknown", other.into()),
+    })
 }
 fn string_field<'a>(v: &'a Value, key: &str) -> &'a str { v[key].as_str().unwrap_or("") }
 
@@ -87,6 +130,23 @@ mod tests {
         assert_eq!(row["permission_current"]["values"]["mode"], "yolo");
         assert_eq!(row["effective_permission_mode"], "default");
         assert!(!row.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn antigravity_settings_map_to_launch_defaults() {
+        let agy_home = tempfile::tempdir().unwrap();
+        let agy_settings = agy_home.path().join("settings.json");
+        assert_eq!(agy_native(agy_home.path()).unwrap().0, "auto");
+        fs::write(&agy_settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        assert_eq!(agy_native(agy_home.path()).unwrap().0, "bypass");
+        fs::write(&agy_settings, r#"{"toolPermission":"strict"}"#).unwrap();
+        assert_eq!(agy_native(agy_home.path()).unwrap().0, "default");
+        fs::write(&agy_settings, r#"{"agentMode":"accept-edits"}"#).unwrap();
+        assert_eq!(agy_native(agy_home.path()).unwrap().0, "default");
+        fs::write(&agy_settings, r#"{"agentMode":"plan"}"#).unwrap();
+        assert_eq!(agy_native(agy_home.path()).unwrap().0, "plan");
+        fs::write(&agy_settings, r#"{"agentMode":""}"#).unwrap();
+        assert_eq!(agy_native(agy_home.path()).unwrap().0, "default");
     }
 
     #[test]

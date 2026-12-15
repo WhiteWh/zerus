@@ -16,7 +16,20 @@ const LINE_BYTES: usize = 1024 * 1024;
 fn transcript(record: &Value) -> Option<(&str, &str, PathBuf)> {
     let agent = string(record, "agent");
     let id = string(record, "conversation_id");
-    if !["codex", "claude", "qwen", "hermes"].contains(&agent) || uuid::Uuid::parse_str(id).is_err() {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return None;
+    }
+    if agent == "agy" {
+        let path = agy_statusline::normalize_transcript_path(string(record, "transcript"), id)?;
+        let matches_id = path
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy() == id)
+            || path
+                .file_name()
+                .is_some_and(|v| v.to_string_lossy().contains(id));
+        return (path.is_absolute() && matches_id && path.is_file()).then_some((agent, id, path));
+    }
+    if !["codex", "claude", "qwen", "hermes"].contains(&agent) {
         return None;
     }
     let path = PathBuf::from(string(record, "transcript"));
@@ -71,6 +84,8 @@ fn event_messages(agent: &str, id: &str, event: &Value) -> Vec<Value> {
     let mut messages = Vec::new();
     if agent == "claude" {
         messages.extend(claude_thinking(&event));
+    } else if agent == "agy" {
+        messages.extend(agy_thinking(&event));
     }
     if let Some((message, role)) = search::provider_event(agent, &event) {
         if role == "user" {
@@ -567,6 +582,8 @@ fn claude_thinking(event: &Value) -> Option<Value> {
         || event["message"]["role"] != "assistant"
         || event["isMeta"] == true
         || event["isSidechain"] == true
+        || event["isCompactSummary"] == true
+        || matches!(string(&event["origin"], "kind"), "task-notification" | "peer")
     {
         return None;
     }
@@ -577,21 +594,42 @@ fn claude_thinking(event: &Value) -> Option<Value> {
         .filter_map(|part| part["thinking"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    if text.trim().is_empty() {
+    let detail = journal::clipped(&Value::String(text), 32_000);
+    if detail.trim().is_empty() {
         return None;
     }
     let mut message = json!({"type":"AgentThinking","source":"claude_transcript",
         "at":search::timestamp(&event["timestamp"]),
         "message_id":format!("{}:thinking",string(event,"uuid")),"agent_id":"",
-        "detail":journal::clipped(&json!(text),32_000)});
-    // WhiteWh fork: with `thinkingDisplay: "updates"` Claude Code shows these
-    // blocks in the terminal as the agent's own lines (`· summary`), and the
-    // model may answer a mid-turn question there. Activity shows them as the
-    // agent's text; they stay thinking events, so they are never replies.
+        "detail":detail});
+    // Expose only the native display hint. Progress never creates a reply.
     if event["thinkingDisplay"] == "updates" {
         message["display"] = json!("updates");
     }
     Some(message)
+}
+
+fn agy_thinking(event: &Value) -> Option<Value> {
+    if string(event, "source") != "MODEL" || string(event, "type") != "PLANNER_RESPONSE" {
+        return None;
+    }
+    let text = string(event, "thinking").trim();
+    if text.is_empty() {
+        return None;
+    }
+    let step = event["step_index"]
+        .as_u64()
+        .map(|n| format!("agy-step-{n}:thinking"))
+        .unwrap_or_default();
+    let at = search::timestamp(&event["created_at"]);
+    Some(json!({
+        "type": "AgentThinking",
+        "source": "agy_transcript",
+        "at": if at > 0.0 && at.fract() == 0.0 { at + 0.90 } else { at },
+        "message_id": step,
+        "agent_id": "",
+        "detail": journal::clipped(&json!(text), 32_000),
+    }))
 }
 
 #[cfg(test)]
@@ -722,7 +760,7 @@ mod tests {
         assert!(!serde_json::to_string(&messages)
             .unwrap()
             .contains("REDACTED"));
-        // WhiteWh fork: a block Claude Code shows in its terminal as an update.
+        // A block Claude Code shows in its terminal as an update.
         let mut shown = claude.clone();
         shown["thinkingDisplay"] = json!("updates");
         fs::write(&path, shown.to_string() + "\n").unwrap();
@@ -732,12 +770,20 @@ mod tests {
         assert_eq!(messages[0]["display"], "updates");
         assert_eq!(messages[1]["type"], "AgentMessage");
         assert!(messages[1].get("display").is_none());
-        fs::write(&path, claude.to_string() + "\n" + &other.to_string() + "\n").unwrap();
-        for flag in ["isMeta", "isSidechain"] {
-            let mut hidden = claude.clone();
+        assert_eq!(messages[0]["detail"], "Read all 24 pages.");
+        assert_eq!(messages[0]["message_id"], "msg-one:thinking");
+        for flag in ["isMeta", "isSidechain", "isCompactSummary"] {
+            let mut hidden = shown.clone();
             hidden[flag] = json!(true);
             assert!(claude_thinking(&hidden).is_none());
         }
+        for kind in ["task-notification", "peer"] {
+            let mut hidden = shown.clone();
+            hidden["origin"] = json!({"kind":kind});
+            assert!(claude_thinking(&hidden).is_none());
+        }
+        shown["message"]["content"][1]["thinking"] = json!(" \n\x1b[0m");
+        assert!(claude_thinking(&shown).is_none());
     }
 
     fn append(path: &Path, text: &str) {

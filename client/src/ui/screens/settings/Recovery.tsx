@@ -112,6 +112,7 @@ export function RecoverySection() {
 
   onMount(() => {
     if (!inTauri()) return;
+    refreshRecovery();
     let stop: (() => void) | undefined;
     let gone = false;
     const read = () => void invoke<RecoveryView>("recovery_view").then(apply, () => {});

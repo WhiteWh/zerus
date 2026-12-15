@@ -114,6 +114,7 @@ impl Prepared {
         if let TeamAction::Route {
             node,
             role,
+            pipeline,
             keep_task_fields: true,
             ..
         } = change.as_ref()
@@ -122,24 +123,26 @@ impl Prepared {
             // covers this ordinary Route, and commit rechecks its revision
             // and the native review's facts while holding the writer.
             let store = store::Store::person_evidence(&config.state)?;
-            let task = store.node(&plan.team, *node)?.ok_or_else(|| {
+            let mut task = store.node(&plan.team, *node)?.ok_or_else(|| {
                 Problem::new(code::INVALID_STATE, "The task is no longer on this team.")
             })?;
             fields.remove("keep_task_fields");
             fields.insert("deps".into(), json!(task.deps));
             fields.insert("writes".into(), json!(task.writes));
-            // The stored assignee is kept only for the same role and only
-            // while that member can take it: not the lead and not removed,
-            // as the Route writer requires (zerus-3u5yu). Otherwise the
-            // Route clears it, and the review says so.
-            let lead = store.team(&plan.team)?.map(|team| team.lead);
+            // Keep an explicit lead assignment only if the new route also
+            // allows it. The writer checks the exact task and review again.
+            let team = store.team(&plan.team)?.ok_or_else(required)?;
+            task.pipeline.clone_from(pipeline);
             let bound = match &task.assignee {
                 Some(id) if task.role == *role => store
                     .member(&plan.team, id)?
                     .filter(|member| {
-                        member.role == *role
-                            && Some(&member.id) != lead.as_ref()
-                            && member.state != zerus_team_plan::model::MemberState::Removed
+                        member.state != zerus_team_plan::model::MemberState::Removed
+                            && if member.id == team.lead {
+                                zerus_team_plan::ready::lead_work(&team, &task, None)
+                            } else {
+                                member.role == *role
+                            }
                     })
                     .map(|member| member.id),
                 _ => None,

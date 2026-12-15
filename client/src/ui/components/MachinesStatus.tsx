@@ -1,7 +1,7 @@
 import { Show, createMemo } from "solid-js";
 import { fleetRefresh, type BridgeMode } from "../../bridge";
 import { catalog } from "../../store/catalog";
-import { desktopService, firstChoicePending, servicePaused, serviceStatus } from "../../store/desktopService";
+import { desktopService, firstChoicePending, servicePaused, serviceStatus, serviceRepairAvailable } from "../../store/desktopService";
 import { setPage, toast } from "../../store/ui";
 import { tr } from "../../i18n";
 import { Icon } from "../lib/icons";
@@ -56,7 +56,7 @@ export function MachinesStatus(props: { mode: () => BridgeMode | "starting" }) {
     ...problems().map((c) => `${label(c.id)}: ${stateText(c.status)}${c.status === "reconnecting" && c.attempt ? ` (${tr("attempt %1", c.attempt)})` : ""}`),
   ].join("\n"));
   const accessible = () => `${tr("Open Machines")}\n${details()}`;
-  return <Show when={computers().length} fallback={<Show when={!servicePaused(desktopService.state()) && !firstChoicePending(desktopService.state())}><span>{props.mode() === "starting" ? tr("Starting…") : tr("Connecting…")}</span></Show>}>
+  return <Show when={computers().length} fallback={<Show when={!servicePaused(desktopService.state()) && !firstChoicePending(desktopService.state()) && !serviceRepairAvailable(desktopService.state())}><span>{props.mode() === "starting" ? tr("Starting…") : tr("Connecting…")}</span></Show>}>
     <button type="button" class="machines-status" classList={{ warn: connectionError() }}
       title={accessible()} aria-label={accessible()} onClick={() => setPage("machines")}>
       <Icon name="monitor" size={14} /><span class="tabular" aria-hidden="true">{live()}/{computers().length}</span>

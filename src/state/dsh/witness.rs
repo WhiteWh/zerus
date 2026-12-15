@@ -206,7 +206,8 @@ pub(super) enum Settled {
 /// Classifies the bridge's facts for one tracked message (`input-witness`).
 /// Replays the inbox splices from the one that inserted it: a claim (a
 /// removal without an outcome) followed by its `user/message` is delivery; a
-/// claim followed by `turn/end` without it is a drop; a canceled removal not
+/// claim ending without recording or returning it is a drop, except when
+/// interrupted claims can still be restored. A canceled removal not
 /// followed by a re-insert of the same message is a cancellation, the host's
 /// own when it falls in one of the bridge's disposal windows. A removal that
 /// re-inserts the same message (an edit) or a later re-insert (a move) keeps
@@ -216,8 +217,8 @@ pub(super) enum Settled {
 /// `facts.complete` false means the events stop before the log's end. A
 /// conclusion that a later event could still change (a receipt or a changed
 /// message, a cancellation that a re-insert could undo) is drawn only from a
-/// complete slice; otherwise the message is still pending. A claim followed by
-/// `turn/end` without its message is final whatever follows.
+/// complete slice; otherwise the message is still pending. The 0.3 host
+/// returns failed input to next-turn before it appends the error ending.
 pub(super) fn classify(facts: &Value, request_id: &str, digest: &str) -> Settled {
     match settle_events(facts, request_id, digest) {
         Settled::NotOffered(NotOfferedCode::DroppedAfterClaim) => {
@@ -268,13 +269,18 @@ fn settle_events(facts: &Value, request_id: &str, digest: &str) -> Settled {
                         }
                     }
                     Some(_) => {}
-                    None if !claimed => {
+                    None => {
                         if let Some(at) = again {
+                            // A failed step can return the very same claim to
+                            // the head of next-turn, including in a batch.
+                            if claimed && inserted[at]["rpcId"] != request_id {
+                                return Settled::Unknown(UnknownCode::Changed);
+                            }
                             position = Some((target.to_owned(), start + at as u64));
+                            claimed = false;
                             canceled_at = None;
                         }
                     }
-                    None => {}
                 }
             }
             "user/message" if string(event, "id") == id => {
@@ -288,7 +294,14 @@ fn settle_events(facts: &Value, request_id: &str, digest: &str) -> Settled {
                     Settled::Unknown(UnknownCode::Changed)
                 };
             }
-            "turn/end" if claimed => return Settled::NotOffered(NotOfferedCode::DroppedAfterClaim),
+            "turn/end" if claimed => {
+                // A restarted native host can restore an interrupted claim.
+                // Never turn a remaining queue entry into a definite refusal.
+                if event["reason"] == "interrupted" || facts["pending"] == true {
+                    return Settled::Pending;
+                }
+                return Settled::NotOffered(NotOfferedCode::DroppedAfterClaim);
+            }
             _ => {}
         }
     }
@@ -1020,6 +1033,52 @@ mod tests {
         splice(seq, "next-step", 0, 2, None, &[])
     }
     const DIGEST: &str = "d1";
+
+    #[test]
+    fn returned_claims_stay_pending_until_the_same_message_is_settled() {
+        let settle =
+            |events: &[Value]| classify(&facts(events.to_vec(), true, json!([])), REQUEST, DIGEST);
+        let mut events = vec![
+            insert(),
+            claim(12),
+            splice(13, "next-turn", 0, 0, None, &[("m1", Some(REQUEST))]),
+            turn_end(14),
+        ];
+        assert_eq!(settle(&events), Settled::Pending);
+        events.extend([
+            splice(15, "next-turn", 0, 1, None, &[]),
+            splice(
+                16,
+                "next-turn",
+                0,
+                0,
+                None,
+                &[("m2", None), ("m1", Some(REQUEST))],
+            ),
+            turn_end(17),
+        ]);
+        assert_eq!(settle(&events), Settled::Pending);
+        let mut canceled = events.clone();
+        canceled.push(splice(18, "next-turn", 0, 2, Some("canceled"), &[]));
+        assert_eq!(
+            settle(&canceled),
+            Settled::NotOffered(NotOfferedCode::Canceled)
+        );
+        events.push(splice(18, "next-turn", 0, 2, None, &[]));
+        events.push(user(19, "m1", Some(REQUEST), DIGEST));
+        assert_eq!(settle(&events), Settled::Received(19));
+        events[5]["inserted"][1]["rpcId"] = json!("foreign");
+        assert_eq!(settle(&events), Settled::Unknown(UnknownCode::Changed));
+        let mut interrupted = turn_end(13);
+        interrupted["reason"] = json!("interrupted");
+        assert_eq!(
+            settle(&[insert(), claim(12), interrupted]),
+            Settled::Pending
+        );
+        let mut pending = facts(vec![insert(), claim(12), turn_end(13)], true, json!([]));
+        pending["pending"] = json!(true);
+        assert_eq!(classify(&pending, REQUEST, DIGEST), Settled::Pending);
+    }
 
     #[test]
     fn classifies_every_fixed_code_from_the_hosts_facts() {

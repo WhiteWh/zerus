@@ -213,7 +213,12 @@ wire_api="responses"
 
     def launch(self, project, *arguments):
         width, height = map(str, self.geometry)
-        self.tmux('new-session', '-d', '-s', self.name, '-x', width, '-y', height,
+        # Codex suppresses mouse events when it detects tmux's default mouse=off.
+        # Set the private server's default before the wheel fixture probes it.
+        options = ()
+        if self._testMethodName == 'test_scrolled_working_composer_wheel_accepts_send_and_preserves_a_real_draft':
+            options = ('start-server', ';', 'set-option', '-g', 'mouse', 'on', ';')
+        self.tmux(*options, 'new-session', '-d', '-s', self.name, '-x', width, '-y', height,
             'env', 'CODEX_HOME=' + str(self.native_home), os.environ['HGS_CODEX_TEST_BIN'], '--no-daemon',
             '-c', 'tui.animations=' + self.animations,
             '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust',
@@ -596,10 +601,17 @@ wire_api="responses"
     def test_a_confirmed_clear_then_old_session_end_accepts_the_first_new_message(self):
         import test_clear_context
         self.resumed()
-        test_input.InputTransport.send(self, test_input.InputTransport.payload(self, text='Confirm the fixture conversation'))
+        prompt = 'Confirm the fixture conversation'
+        test_input.InputTransport.send(self, test_input.InputTransport.payload(self, text=prompt))
         def initial_idle():
+            # Deferred SessionStart can briefly report idle with the previous
+            # answer before UserPromptSubmit. Wait for this turn's Stop.
             record = json.loads(self.record_path.read_text())
-            return record.get('phase') == 'idle' and not record.get('expected_id')
+            return (record.get('conversation_id') == self.conversation_id
+                    and record.get('prompt') == prompt
+                    and record.get('last_message') == 'Isolated review complete.'
+                    and record.get('phase') == record.get('activity') == 'idle'
+                    and not record.get('expected_id'))
         self.settle(initial_idle, 'Initial native turn did not settle')
         self.assertEqual(test_clear_context.ClearContext.clear(self)['status'], 'confirmed')
         self.assert_reset_decoration()

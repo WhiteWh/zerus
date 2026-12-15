@@ -39,7 +39,9 @@ fn flag(details: &Value, key: &str) -> Option<bool> {
 /// as the frontend's `terminal()` in `actions-ui.ts` reads it: DeepSeek under
 /// either command name has Native UI instead).
 pub fn supported(facts: &TerminalFacts, details: &Value) -> bool {
-    if matches!(facts.cmd.as_str(), "dsh" | "deepseek" | "agy") {
+    if matches!(facts.cmd.as_str(), "dsh" | "deepseek")
+        || details.get("backend").and_then(Value::as_str) == Some("agy")
+    {
         return false;
     }
     if facts.cmd == "opencode" {
@@ -61,7 +63,7 @@ pub fn supported(facts: &TerminalFacts, details: &Value) -> bool {
 
 /// Why the session has no terminal (`NativeSessionCapabilities::terminalReason`).
 pub fn unsupported_reason(facts: &TerminalFacts, details: &Value) -> String {
-    if facts.cmd == "agy" {
+    if details.get("backend").and_then(Value::as_str) == Some("agy") {
         return crate::launch::ANTIGRAVITY_RETIRED.into();
     }
     let text = |key: &str, fallback: &str| -> String {

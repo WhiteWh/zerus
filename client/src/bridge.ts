@@ -92,7 +92,9 @@ export const taskEditorFiles = (handle: number, rev: number, change: import("./s
   desktop<import("./store/taskEditor").TaskEditorView>("task_editor_files", { handle, rev, change });
 export const taskFormSubmit = (input: import("./store/taskForms").FormSubmit) => desktop<import("./store/taskEditor").TaskEditorView<import("./store/taskForms").FormKind>>("task_form_submit", { input });
 export const taskFormCancel = (kind: import("./store/taskForms").FormKind, handle: number, rev: number) => desktop<import("./store/taskEditor").TaskEditorView<import("./store/taskForms").FormKind>>("task_form_cancel", { kind, handle, rev });
-export const assignTask = (project: string, task: string, target: { computer: string; name: string; run_id: string; conversation_id: string } | null, catalogKey: string | null, sessionId: string | null, mode?: "session" | "subagent" | "new_session") => desktop<void>("task_assign", { input: { project, task, target, catalog_key: catalogKey, session_id: sessionId, mode: mode ?? null } });
+export const readTaskExecutorArchive = (computer: string, machine: string, name: string, identity: string) =>
+  desktop<import("./types").ViewRow | null>("task_executor_archive", { computer, machine, name, identity });
+export const assignTask = (project: string, task: string, target: { computer: string; name: string; run_id: string; conversation_id: string } | null, catalogKey: string | null, sessionId: string | null, mode?: "session" | "subagent" | "new_session", recovery?: import("./store/taskRecovery").RecoveryDecision) => desktop<void>("task_assign", { input: { project, task, target, catalog_key: catalogKey, session_id: sessionId, mode: mode ?? null, ...(recovery && { recovery }) } });
 export const readTaskDetails = (project: string, task: string, before: string | null) => desktop<unknown>("task_details", { project, task, before });
 /**
  * Teams (src-tauri teams.rs): what one computer reads - its team list, Waiting
@@ -372,9 +374,9 @@ export async function metrics(windowMs?: number): Promise<Record<string, unknown
 }
 
 /** One guarded session action; an Err (a rejected promise) is an unknown outcome. */
-export async function runAction(target: Target, action: Action, delay?: import("./store/endActionBusy").EndReference): Promise<Outcome> {
+export async function runAction(target: Target, action: Action, delay?: import("./store/endActionBusy").EndReference, folder?: "keep" | "review"): Promise<Outcome> {
   if (!inTauri()) return { outcome: "failed", detail: "Actions need the desktop app." };
-  return actionInvoke<Outcome>("run_action", { target, action, delay });
+  return actionInvoke<Outcome>("run_action", { target, action, delay, folder });
 }
 
 /**
@@ -820,6 +822,7 @@ export async function setProjectCollapsed(project: string, collapsed: boolean): 
 
 /** What the browser build shows instead of the screen reads. */
 const DESKTOP_ONLY = "Reads need the desktop app.";
+const desktopOnly = <T>(run: () => Promise<T>): Promise<T> => (inTauri() ? run() : Promise.reject(new Error(DESKTOP_ONLY)));
 
 /** Tells the screens hub which screen shows; its reads run only while it does. */
 export async function screenVisible(screen: Screen, visible: boolean): Promise<void> {
@@ -924,6 +927,7 @@ export type MemoryOutcome =
   | { outcome: "uncertain"; detail: Text; request_id: string };
 /** Task 67: this computer's model servers (client/core model_servers over `hgs model-server`). */
 export interface ModelServer {
+  session_preview?: boolean;
   name: string; base_url: string; kind: string; ssh: string; has_key: boolean; up_minutes: number; contexts: unknown;
   status: string[]; up: string[]; down: string[]; logs: string[]; read_only: boolean; agent_url: string; models_url: string;
   status_text: string; up_text: string; down_text: string; logs_text: string;
@@ -953,7 +957,6 @@ export interface ModelServerUpPoll { running: boolean; outcome: ModelServerOutco
 export interface ModelServerLogs { lines: string[]; truncated: boolean }
 export interface ModelServerForm { was: string; name: string; base_url: string; kind: string; ssh: string; key_change: "" | "replace" | "remove"; key: string; status: string; up: string; down: string; logs: string }
 export interface ModelServerTest { tone: "ok" | "warn" | "error"; text: Text; raw: string[] }
-const desktopOnly = <T>(run: () => Promise<T>): Promise<T> => (inTauri() ? run() : Promise.reject(new Error(DESKTOP_ONLY)));
 // Build brokers: the brokers' own page, started on this computer's loopback.
 export const brokersAvailable = () => (inTauri() ? invoke<boolean>("brokers_available") : Promise.resolve(false));
 export const brokersPage = () => desktopOnly(() => invoke<string>("brokers_page"));
@@ -1067,9 +1070,11 @@ export async function accountEditClose(handle: string): Promise<void> {
   if (inTauri()) await invoke("account_edit_close", { handle });
 }
 export type AccountSetupKind="add"|"login"|"install"|"start"|"key";
-export interface AccountSetupHost {key:string;machine:string;label:string;online:boolean;providers:string[];saved:{id:string;provider:string;label:string;installed:boolean}[];listed:string[];deepseek_installed:boolean}
+export type AgentPreviewProvider = "qwen" | "agy" | "hermes";
+export interface AgentSetup { installed: boolean; enabled: boolean; installable: boolean }
+export interface AccountSetupHost {agent_setup?:Record<string,AgentSetup>;key:string;machine:string;label:string;online:boolean;providers:string[];saved:{id:string;provider:string;label:string;installed:boolean}[];listed:string[];deepseek_installed:boolean}
 export interface AccountSetupView {handle:string;kind:AccountSetupKind;hosts:AccountSetupHost[];host:string;provider:string;label:string}
-export interface AccountSetupValues {host?:string;provider?:string;saved?:string;label?:string;api_key?:string;
+export interface AccountSetupValues {action?:"install"|"enable_preview";host?:string;provider?:string;saved?:string;label?:string;api_key?:string;
  ollama_model?:string;ollama_endpoint?:string;ollama_context?:number;ollama_prepare?:string}
 export interface AccountBindRequest {host:string;request_id:string;name:string;conversation_id:string;directory:string;agent_home?:string;preview?:boolean;expected_identity?:string}
 export async function accountBindExisting(request:AccountBindRequest):Promise<unknown> {
@@ -1448,6 +1453,8 @@ export const onDeskNotice = (listener: (notice: DeskNotice) => void) => onEvent<
 
 /** Qt's global Refresh: nudge this computer and every listed peer, never a new source. */
 export const fleetRefresh = () => inTauri() ? invoke<number>("fleet_refresh").then(() => undefined) : Promise.resolve();
+export const dashboardWatch = (visible: boolean, refresh: boolean) =>
+  inTauri() ? invoke<void>("dashboard_watch", { visible, refresh }) : Promise.resolve();
 
 const UPDATES_DESKTOP_ONLY = "Updates need the desktop app.";
 export const updatesView = () => inTauri() ? invoke<UpdatesView>("updates_view") : Promise.resolve(emptyUpdatesView());
@@ -1645,10 +1652,10 @@ export const sessionFileAct = (id: number, action: "open_file" | "open_folder" |
 export const sessionFileClose = (id: number) => desktop<void>("session_file_close", { id });
 export const onSessionFileChanged = (listener: (view: SessionFileView) => void) => onEvent<SessionFileView>("session-file-changed", listener);
 export const onSessionFileNotice = (listener: (notice: { text: string; warn: boolean }) => void) => onEvent<{ text: string; warn: boolean }>("session-file-notice", listener);
-/** Task 248: a picture, animation or video an agent names (src-tauri session_files/media.rs). */
-export const sessionMedia = (request: number, computer: string, href: string, cwd: string, open: boolean) =>
-  desktop<import("./ui/sessions/media").MediaAnswer>("session_media", { request, computer, href, cwd, open });
-export const sessionMediaExternal = (token: string, remote: boolean) => desktop<void>("session_media_external", { token, remote });
+/** A picture, animation or video an agent names (src-tauri session_files/media.rs). */
+export const sessionMedia = (request: number, computer: string, href: string, key: string, open: boolean) =>
+  desktop<import("./ui/sessions/media").MediaAnswer>("session_media", { request, computer, href, key, open });
+export const sessionMediaExternal = (token: string) => desktop<void>("session_media_external", { token });
 export const onSessionMedia = (listener: (answer: import("./ui/sessions/media").MediaAnswer) => void) =>
   onEvent<import("./ui/sessions/media").MediaAnswer>("session-media", listener);
 
@@ -1685,6 +1692,9 @@ export const terminationCleanupManualConfirm = (id: string, confirmation: string
 export const terminationCleanupDismiss = (id: string, revision: number) => desktop<import("./store/terminationCleanup").CleanupView>("termination_cleanup_dismiss", { id, revision });
 export const terminationCleanupKeep = (revision: number) => desktop<import("./store/terminationCleanup").CleanupView>("termination_cleanup_keep", { revision });
 export const terminationCleanupRestore = (source: import("./store/terminationCleanup").RestoreSource) => desktop<Outcome>("termination_cleanup_restore", { source });
+export const terminationFolderSummary = (id: string) => desktop<import("./ui/sessions/termination-offer").FolderPreview>("termination_cleanup_files", { id, query: null });
+export const terminationFolderFiles = (id: string, query: import("./ui/sessions/termination-offer").FileQuery) =>
+  desktop<import("./ui/sessions/termination-offer").FilePage | { changed: true }>("termination_cleanup_files", { id, query });
 export const terminationCleanupInspect = (id: string, file = "", offset = 0, checkStop?: boolean) => desktop<import("./store/terminationCleanup").Inspection>("termination_cleanup_inspect", { id, file, offset, checkStop });
 export const onTerminationCleanupChanged = (changed: () => void) => inTauri() ? listen("termination-cleanup-changed", changed) : Promise.resolve(() => {});
 export const onTerminationFolderRemoved = (changed: (label: string) => void) => inTauri() ? listen<string>("termination-folder-removed", (e) => changed(e.payload)) : Promise.resolve(() => {});
@@ -1757,3 +1767,6 @@ export const gitDiff = (computer: ComputerId, path: string) => desktop<Record<st
 export const referenceLocalFile = (path: string) => desktop<string | null>("reference_local_file", { path });
 /** The system file dialog for Reference file's Browse…; null when cancelled. */
 export const pickReferenceFile = () => desktop<string | null>("pick_reference_file", {});
+
+export const agyPreviewStatus = (provider: AgentPreviewProvider = "agy") => desktop<{ ok: boolean; preview: "on" | "off" }>("agy_preview_status", { provider });
+export const agyPreviewSet = (on: boolean, provider: AgentPreviewProvider = "agy") => desktop<{ ok: boolean; preview: "on" | "off" }>("agy_preview_set", { on, provider });

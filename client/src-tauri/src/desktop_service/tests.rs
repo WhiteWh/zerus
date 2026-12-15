@@ -302,17 +302,26 @@ fn dirty_walk_finishes_its_cursor_and_coalesces_one_refresh_without_deleting_row
             key: "unseen".into(),
             row: zerus_client_core::view::row(&json!({"name":"codex/example/unseen"})),
         });
+        eventually("late baseline page delivered", || {
+            pump.row("", "row").is_some() && fixture.0.join("delta-started").exists()
+        })
+        .await;
+        assert_eq!(pump.row("", "covered").unwrap().status, "ready");
+        pump.take(Duration::ZERO);
+        fs::write(fixture.0.join("drain-baseline"), []).unwrap();
         eventually("partial delta waits", || {
             fixture.0.join("delta-page-two").exists()
         })
         .await;
-        // The next RPC can start before the view drain applies the prior row.
-        // Keep page two blocked while checking actual partial-view membership.
-        eventually(
-            "first delta row applied with page two still blocked",
-            || pump.row("", "inserted").is_some(),
-        )
+        // The removal ends revision 1. Wait until it has passed the view
+        // drain while the next RPC is still blocked on the page boundary.
+        eventually("first revision applied with page two still blocked", || {
+            pump.row("", "inserted").is_some() && pump.row("", "old-run").is_none()
+        })
         .await;
+        let partial = pump.take(Duration::ZERO);
+        let covered = pump.row("", "covered").unwrap().status;
+        assert_eq!(pump.row("", "first").unwrap().status, "paused");
         assert!(
             pump.row("", "unseen").is_some(),
             "partial catch-up cannot infer deletion"
@@ -322,6 +331,7 @@ fn dirty_walk_finishes_its_cursor_and_coalesces_one_refresh_without_deleting_row
             fixture.0.join("refresh-started").exists()
         })
         .await;
+        assert_eq!(pump.row("", "covered").unwrap().status, "ready");
         assert!(
             pump.row("", "unseen").is_none(),
             "fully consumed baseline plus delta establishes membership"
@@ -331,6 +341,14 @@ fn dirty_walk_finishes_its_cursor_and_coalesces_one_refresh_without_deleting_row
             pump.row("", "fresh").is_some()
         })
         .await;
+        assert_eq!(pump.row("", "covered").unwrap().status, "paused");
+        assert_eq!(covered, "ready", "journal rolled back the late page");
+        assert!(!partial.upserts.iter().any(|r| r.key == "covered"));
+        // The covered upsert must still establish replacement by name.
+        assert!(partial
+            .removes
+            .iter()
+            .any(|r| r.key == "old-run" && r.reason.as_deref() == Some("replaced")));
         let calls = fixture.calls();
         let pages: Vec<_> = calls
             .iter()

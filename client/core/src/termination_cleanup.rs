@@ -41,7 +41,8 @@ pub fn removal_offered(
     row_worktree: bool,
     exact_inspection_worktree: bool,
 ) -> bool {
-    let keeps_archive = live && tracked && matches!(cmd, "codex" | "claude" | "kimi" | "qwen" | "hermes");
+    let keeps_archive =
+        live && tracked && matches!(cmd, "codex" | "claude" | "kimi" | "qwen" | "hermes" | "agy");
     keeps_archive && (row_worktree || exact_inspection_worktree)
 }
 

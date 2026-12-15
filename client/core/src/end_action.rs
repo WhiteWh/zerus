@@ -30,6 +30,39 @@ pub fn needs_capture(action: &Action) -> bool {
     )
 }
 
+/// Non-destructive dispositions only. Explicit removal always uses its
+/// separate native confirmation. Neither value can initiate removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderChoice {
+    Keep,
+    Review,
+}
+impl FolderChoice {
+    /// Add the choice to the one guarded lifecycle write, never its reads.
+    /// The CLI includes this field in the durable request hash.
+    pub fn bind(self, inv: &Invocation) -> Result<Invocation, String> {
+        if !crate::worktrees::guarded(inv) || inv.request_id.is_none() {
+            return Err(STATE_CHANGED.into());
+        }
+        let mut body: Value = serde_json::from_slice(inv.stdin.as_deref().ok_or(STATE_CHANGED)?)
+            .map_err(|_| STATE_CHANGED)?;
+        if body["action"] != "terminate"
+            || body["request_id"].as_str() != inv.request_id.as_deref()
+            || body["expected_conversation_id"]
+                .as_str()
+                .is_none_or(str::is_empty)
+            || body.get("folder_choice").is_some()
+        {
+            return Err(STATE_CHANGED.into());
+        }
+        body["folder_choice"] = serde_json::json!(self);
+        let mut bound = inv.clone();
+        bound.stdin = Some(serde_json::to_vec(&body).map_err(|_| STATE_CHANGED)?);
+        Ok(bound)
+    }
+}
+
 /// The exact confirmation, not an execution permission. Deserialized values
 /// must pass `valid` again at every boundary; a reused name is never a target.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,8 +85,7 @@ impl Captured {
     pub fn valid(&self) -> bool {
         let t = &self.target;
         let archived = matches!(self.action, Action::ForgetArchive { .. });
-        !t.name.starts_with("agy/")
-            && bounded(&t.computer, 512, false)
+        bounded(&t.computer, 512, false)
             && bounded(&t.name, 512, true)
             && bounded(
                 &t.run_id,

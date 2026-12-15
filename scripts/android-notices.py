@@ -51,7 +51,6 @@ LICENSES = {
 PROJECT_TEXTS = {
     "org.commonmark": "commonmark-java.txt",
     "org.nibor.autolink:autolink": "autolink-java.txt",
-    "org.checkerframework:checker-qual": "checker-qual.txt",
     "androidx.datastore:datastore-preferences-external-protobuf": "protobuf.txt",
     # CameraX declares BSD-3-Clause for the libyuv code it contains.
     "androidx.camera:camera-core": "libyuv.txt",

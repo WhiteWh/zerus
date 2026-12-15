@@ -7,15 +7,27 @@ pub(super) fn path(id: &str) -> Result<PathBuf> {
     Ok(root().join("archives").join(format!("{id}.json")))
 }
 
+pub(super) fn read_archive_file(name: &str, id: &str) -> Result<Value> {
+    let record = archive_references::read_metadata(&path(id)?)
+        .map_err(|error| format!("{name}: cannot read archive {id}: {error}"))?;
+    validated_record(name, id, record)
+}
+
 pub(super) fn read_archive(name: &str, id: &str) -> Result<Value> {
     if let Some(store) = native_archive_store::named(name) {
+        if native_archive_store::is_hybrid_legacy(name) {
+            return match store.by_id(id) {
+                Ok(Some(row)) => validate_native_body(name, Some(row))
+                    .map_err(|error| format!("{name}: cannot read archive {id}: {error}")),
+                Ok(None) => read_archive_file(name, id),
+                Err(error) => Err(format!("{name}: cannot read archive {id}: {error}")),
+            };
+        }
         return store.by_id(id)
             .and_then(|row| validate_native_body(name, row))
             .map_err(|error| format!("{name}: cannot read archive {id}: {error}"));
     }
-    let record = archive_references::read_metadata(&path(id)?)
-        .map_err(|error| format!("{name}: cannot read archive {id}: {error}"))?;
-    validated_record(name, id, record)
+    read_archive_file(name, id)
 }
 
 pub(super) fn validate_native_body(name: &str, row: Option<Value>) -> Result<Value> {
@@ -959,6 +971,115 @@ mod tests {
         assert!(current.get("restore_archive_id").is_none());
         assert!(!clear_context::cleanup_pending(&current));
         assert!(!path(id).unwrap().exists());
+    }
+}
+
+#[cfg(test)]
+mod agy_archive_tests {
+    use super::*;
+    use std::env;
+
+    #[test]
+    fn pty_and_retired_agy_archives_coexist_and_list_cleanly() {
+        let private = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "state::archive::agy_archive_tests::pty_and_retired_agy_archives_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HOME", private.path())
+            .env("USERPROFILE", private.path())
+            .env("HGS_STATE_DIR", private.path().join("state"))
+            .env("HGS_CONFIG_DIR", private.path().join("config"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn pty_and_retired_agy_archives_probe() {
+        private_dir(&root()).unwrap();
+        let pty_name = "agy/example/pty-session";
+        let pty_record = json!({
+            "version": 1,
+            "agent": "agy",
+            "account_id": "native-agy",
+            "name": pty_name,
+            "session_id": uuid::Uuid::new_v4().to_string(),
+            "run_id": uuid::Uuid::new_v4().to_string(),
+            "conversation_id": uuid::Uuid::new_v4().to_string(),
+            "cwd": env::var("HOME").unwrap(),
+            "launch_dir": env::var("HOME").unwrap(),
+            "base": ["agy"],
+            "created": 1796587000,
+        });
+        let pty_id = {
+            let _guard = lock(None).unwrap();
+            save(&pty_record).unwrap()
+        };
+
+        // Reading, listing, and catalog paging work when agy/archives-v1.sqlite3 is absent.
+        let read_back = read_archive(pty_name, &pty_id).unwrap();
+        assert_eq!(read_back["archive_id"], pty_id);
+        assert_eq!(records().unwrap().len(), 1);
+        assert!(!retired_agy::archive_exists(pty_name, &pty_id));
+        let looked_up = archive_catalog::lookup_scoped(
+            &json!({"name": pty_name, "archive_id": pty_id}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(looked_up["archive_id"], pty_id);
+        let page = archive_catalog::page(&json!({"limit": 10})).unwrap();
+        assert!(page["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["archive_id"] == pty_id && row["name"] == pty_name));
+
+        // Publishing a retired ACP archive in agy/archives-v1.sqlite3 keeps both readable.
+        let legacy_name = "agy/example/legacy-acp";
+        let legacy_record = json!({
+            "version": 1,
+            "agent": "agy",
+            "backend": "agy",
+            "account_id": "native-agy",
+            "name": legacy_name,
+            "session_id": uuid::Uuid::new_v4().to_string(),
+            "run_id": uuid::Uuid::new_v4().to_string(),
+            "conversation_id": uuid::Uuid::new_v4().to_string(),
+            "created": 1796586000,
+            "archived_at": 1796586100.0,
+        });
+        let legacy_id = native_archive_store::RETIRED_AGY.publish(&legacy_record).unwrap();
+        assert!(retired_agy::archive_exists(legacy_name, &legacy_id));
+        assert!(!retired_agy::archive_exists(pty_name, &pty_id));
+        assert_eq!(read_archive(legacy_name, &legacy_id).unwrap()["archive_id"], legacy_id);
+        assert_eq!(read_archive(pty_name, &pty_id).unwrap()["archive_id"], pty_id);
+        let both_page = archive_catalog::page(&json!({"limit": 10})).unwrap();
+        let ids: Vec<_> = both_page["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["archive_id"].as_str())
+            .collect();
+        assert!(ids.contains(&pty_id.as_str()));
+        assert!(ids.contains(&legacy_id.as_str()));
+        assert_eq!(
+            archive_catalog::lookup_scoped(
+                &json!({"name": legacy_name, "archive_id": legacy_id}),
+                false
+            )
+            .unwrap()["archive_id"],
+            legacy_id
+        );
     }
 }
 

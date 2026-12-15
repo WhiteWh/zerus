@@ -57,7 +57,6 @@ pub(super) struct Screen {
     tabs: Vec<bool>,
     collect: Vec<u8>,
     collect_cell: Cell,
-    pub(super) compat: Compat,
 }
 
 impl Screen {
@@ -65,7 +64,7 @@ impl Screen {
         let sx = sx.max(1);
         let sy = sy.max(1);
         let mut screen = Self {
-            grid: Grid::new(sx, sy, HISTORY_LIMIT),
+            grid: Grid::new(sx, sy, HISTORY_LIMIT, compat),
             saved_grid: None,
             saved_cx: None,
             saved_cy: None,
@@ -80,7 +79,6 @@ impl Screen {
             tabs: Vec::new(),
             collect: Vec::new(),
             collect_cell: DEFAULT_CELL,
-            compat,
         };
         screen.reset_tabs();
         screen
@@ -113,7 +111,7 @@ impl Screen {
 
     fn view_set_padding(&mut self, x: usize, y: usize, bg: u32) {
         let py = self.abs(y);
-        if self.compat == Compat::Tmux37 {
+        if self.grid.compat == Compat::Tmux37 {
             self.grid.set_padding(x, py);
         } else {
             self.grid.set_cell(
@@ -130,7 +128,7 @@ impl Screen {
     /// Erase a cell that a write breaks up: tmux 3.7 resets it, 3.8 keeps
     /// its background (`screen_write_clear_cell`).
     fn erase_broken_cell(&mut self, x: usize, y: usize) {
-        let cell = if self.compat == Compat::Tmux37 {
+        let cell = if self.grid.compat == Compat::Tmux37 {
             DEFAULT_CELL
         } else {
             Cell {
@@ -758,7 +756,7 @@ impl Screen {
         }
         let total = usize::from(last.data.size) + usize::from(ud.size);
         if total > super::grid::UTF8_SIZE {
-            return self.compat != Compat::Tmux37 && zero_width;
+            return self.grid.compat != Compat::Tmux37 && zero_width;
         }
         let start = usize::from(last.data.size);
         last.data.bytes[start..total].copy_from_slice(ud.as_bytes());
@@ -778,7 +776,7 @@ impl Screen {
         // does not fit the window (here the size of the pane). tmux 3.7's
         // visible range wraps around when it starts past the right edge.
         let sx = self.sx();
-        if cx > sx && (self.compat != Compat::Tmux37 || cx - n <= sx) {
+        if cx > sx && (self.grid.compat != Compat::Tmux37 || cx - n <= sx) {
             return true;
         }
         self.set_cursor(Some(cx - n), Some(cy));
@@ -818,7 +816,7 @@ impl Screen {
                 if tmp.flags & FLAG_PADDING == 0 {
                     break;
                 }
-                if self.compat == Compat::Tmux37 && gc.flags & FLAG_TAB != 0 {
+                if self.grid.compat == Compat::Tmux37 && gc.flags & FLAG_TAB != 0 {
                     let mut space = *gc;
                     space.data = super::grid::Glyph::ascii(b' ');
                     self.view_set_cell(xx, cy, &space);
@@ -837,7 +835,7 @@ impl Screen {
             return;
         }
         let (sx, sy) = (self.sx(), self.sy());
-        let mut saved = Grid::new(sx, sy, 0);
+        let mut saved = Grid::new(sx, sy, 0, self.grid.compat);
         saved.duplicate_lines(0, &self.grid, self.grid.hsize, sy);
         self.saved_grid = Some(saved);
         if cursor {

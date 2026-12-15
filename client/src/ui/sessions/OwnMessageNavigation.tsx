@@ -4,7 +4,7 @@ import { keys, nativeText, onCommand } from "../../store/shortcuts";
 import { Icon } from "../lib/icons";
 import { ownMessageNavigation } from "./own-message-navigation";
 
-/** The same compact chips as the approved composer toolbar's Latest slot. */
+/** Navigate between the person's own messages in the current Activity view. */
 export function OwnMessageNavigation() {
   const previous = () => tr("Previous message from you"), next = () => tr("Next message from you");
   const tip = (back: boolean) => [back && ownMessageNavigation()?.loading() ? tr("Reading earlier messages…") : back ? previous() : next(),
@@ -17,10 +17,10 @@ export function OwnMessageNavigation() {
   return <>
     <button type="button" class="tchip icon" title={tip(true)} aria-label={previous()} aria-busy={!!ownMessageNavigation()?.loading()}
       disabled={!ownMessageNavigation()?.previous()} onClick={() => ownMessageNavigation()?.navigate(-1)}>
-      <Show when={ownMessageNavigation()?.loading()} fallback={<Icon name="arrow-up" size={14} />}><span class="cmp-progress" /></Show>
+      <Show when={ownMessageNavigation()?.loading()} fallback={<Icon name="arrow-up" size={15} />}><span class="cmp-progress" /></Show>
     </button>
     <button type="button" class="tchip icon" title={tip(false)} aria-label={next()}
-      disabled={!ownMessageNavigation()?.next()} onClick={() => ownMessageNavigation()?.navigate(1)}><Icon name="arrow-down" size={14} /></button>
+      disabled={!ownMessageNavigation()?.next()} onClick={() => ownMessageNavigation()?.navigate(1)}><Icon name="arrow-down" size={15} /></button>
     <Show when={ownMessageNavigation()?.loading()}><span class="sr-only" role="status">{tr("Reading earlier messages…")}</span></Show>
   </>;
 }

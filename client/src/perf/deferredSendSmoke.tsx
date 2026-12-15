@@ -11,8 +11,9 @@ import { render } from "solid-js/web";
 import { applyBatch, toSession } from "../store/catalog";
 import { setSelectedKey } from "../store/ui";
 import type { VoiceShown } from "../store/voice";
-import { emptyBatch, type ComposerView } from "../types";
+import { emptyBatch, emptyUsage, type ComposerView } from "../types";
 import { applySkin, skin } from "../skin/runtime";
+import { installFocusVisibility } from "../ui/lib/focus-visibility";
 import "../ui/styles/base.css";
 import "../ui/styles/app.css";
 import "../ui/styles/detail.css";
@@ -52,6 +53,10 @@ Object.assign(window, { __TAURI_INTERNALS__: {
   transformCallback: () => 1,
   invoke: async (command: string, args: { events?: typeof voiceEvents; input?: { kind: string } }) => {
     if (command === "composer_open") return view;
+    if (command === "session_usage") return {
+      ...emptyUsage(row.agent), status: "ok", checked_at: Date.now() / 1000,
+      windows: [{ id: "session", label: "Session", used: 100, minutes: 300, resets_at: Date.now() / 1000 + 300 }],
+    };
     if (command === "voice_support" || command === "voice_video") return { available: true };
     if (command === "voice_open") { voiceEvents = args.events; voiceEvents?.onmessage({ kind: "shown", shown: idleVoice }); }
     if (command === "voice_input" && args.input?.kind === "press") voiceEvents?.onmessage({ kind: "shown",
@@ -64,6 +69,8 @@ const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => req
 
 async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void): Promise<string[]> {
   const failures: string[] = [];
+  // Give the upward-opening popovers the space normally occupied by Activity.
+  root.style.paddingTop = "300px";
   const draft: ComposerView = {
     ...view, rev: 2, uncertain: false, delivery_pending: false, status: "", status_error: false, can_send: true,
     cache: { visible: true, tone: "success", label: "Cache ~46m", short_label: "~46m" },
@@ -94,7 +101,15 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
       const tools = q(".cmp-toolbar-tools");
       for (const selector of [".cmp-attachments", ".cmp-reference", ".cmp-queue"]) {
         const control = q(selector);
+        // Recreate a click which transfers focus from an editor. WebKit
+        // still matches :focus-visible after the programmatic transfer.
+        editor.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        editor.focus();
+        check(getComputedStyle(editor).outlineStyle === "solid", `pointer editor ring at ${width}`);
         control.focus();
+        check(document.activeElement === control && getComputedStyle(control).outlineStyle === "none",
+          `${selector} pointer focus has no ring at ${width}`);
+        control.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
         const focus = getComputedStyle(control);
         const edge = parseFloat(focus.outlineWidth) + parseFloat(focus.outlineOffset);
         const rect = control.getBoundingClientRect(), clip = tools.getBoundingClientRect();
@@ -106,6 +121,7 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
     const indicatorNode = q(".cmp-work-indicator");
     const indicator = indicatorNode.getBoundingClientRect();
     const labelBounds = q(".cmp-live-label").getBoundingClientRect();
+    const statusBounds = q(".cmp-session-status").getBoundingClientRect();
     const radius = Number.parseFloat(getComputedStyle(editor).borderTopLeftRadius);
     check(Math.abs(indicator.left - field.left - radius) < 1, `indicator inset at ${width}`);
     check(q(".cmp-elapsed").textContent?.startsWith("17m ") === true, `working time at ${width}`);
@@ -138,11 +154,33 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
     delete document.documentElement.dataset.animateActivity;
     const resize = q(".cmp-resize"), grip = q(".cmp-grip");
     const hit = resize.getBoundingClientRect(), handle = grip.getBoundingClientRect(), bar = q(".cmp-status-row").getBoundingClientRect();
-    check(getComputedStyle(composer).borderTopWidth === "0px" && getComputedStyle(grip).opacity === "0"
-      && hit.width === 44 && handle.width === 26 && handle.height === 2 && hit.top === bar.top && hit.bottom === bar.bottom
-      && Math.abs(handle.top + handle.height / 2 - bar.top - bar.height / 2) < .5
-      && (width !== 880 || Math.abs(handle.left + handle.width / 2 - bar.left - bar.width / 2) < .5)
-      && getComputedStyle(resize).backgroundColor === "rgba(0, 0, 0, 0)", `thin grip centered in the status row at ${width}`);
+    const navigation = q(".cmp-activity-controls");
+    const group = navigation.getBoundingClientRect();
+    const controls = [...navigation.querySelectorAll("button")];
+    const positions = controls.map(b => b.getBoundingClientRect().x);
+    check(hit.left === bar.left && hit.right === bar.right && hit.height >= 8 && hit.bottom === bar.top
+      && (width !== 880 || (bar.height === 26 && field.top - composer.getBoundingClientRect().top === 32))
+      && Math.abs(handle.left + handle.width / 2 - bar.left - bar.width / 2) < .5
+      && [hit.left + 4, hit.right - 4].every(x => document.elementFromPoint(x, hit.top + hit.height / 2) === resize),
+      `independent full-width resize target above status at ${width}`);
+    const edgeOpacity = () => {
+      for (const animation of resize.getAnimations()) animation.finish();
+      return getComputedStyle(resize).opacity;
+    };
+    check(edgeOpacity() === "0", `idle edge and grip hidden at ${width}`);
+    if (document.hasFocus()) {
+      resize.focus();
+      check(edgeOpacity() === "1" && editor.getBoundingClientRect().top === field.top,
+        `keyboard focus reveals the resize edge without moving the editor at ${width}`);
+      resize.blur();
+      check(edgeOpacity() === "0", `resize edge disappears on blur at ${width}`);
+    }
+    check(controls.length === 4 && controls[3].disabled && controls.every(button => {
+      const rect = button.getBoundingClientRect();
+      return rect.width >= 24 && rect.height >= 24 && rect.top >= hit.bottom;
+    }) && Math.abs(group.left + group.width / 2 - bar.left - bar.width / 2) < .5
+      && (statusBounds.right <= group.left || statusBounds.top >= group.bottom),
+      `four centered Activity controls clear of the status at ${width}`);
     const updateStatus = (status: string, caption: string) =>
       applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key, row: { ...row, status, caption } }] });
     updateStatus("ready", "Ready");
@@ -158,7 +196,8 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
     const cache = q(".cmp-metrics .cache-chip"), context = q(".cmp-metrics > button");
     const metrics = q(".cmp-metrics").getBoundingClientRect();
     check(cache.textContent === "Cache ~46m" && context.textContent === "65% (165.2k/256k)" && cache !== context
-      && cache.getBoundingClientRect().right <= context.getBoundingClientRect().left && hit.right <= metrics.left, `full usage metrics clear the grip at ${width}`);
+      && cache.getBoundingClientRect().right <= context.getBoundingClientRect().left
+      && (group.right <= metrics.left || group.bottom <= metrics.top), `full usage metrics clear Activity controls at ${width}`);
     apply({ ...draft, rev: rev + 1, ordinary_send_block: "Checking the session…", can_send: false });
     await frame();
     check(!q(".cmp-draft-status") && send.title === "Checking the session…" && send.disabled
@@ -185,11 +224,17 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
     apply({ ...draft, rev: rev + 4, waiting, status: waiting, can_send: false });
     await frame();
     const notice = q<HTMLButtonElement>(".cmp-status-row .cmp-draft-notice");
+    // Narrow layouts put elapsed time on a second row. The notice replaces
+    // both lines and stays centered in the original status area.
+    const noticeBounds = notice.getBoundingClientRect();
     check(notice.textContent === waiting && !!notice.closest(".waiting")
-      && notice.getBoundingClientRect().x === labelBounds.x && notice.getBoundingClientRect().y === labelBounds.y
+      && noticeBounds.x === labelBounds.x && noticeBounds.height === labelBounds.height
+      && Math.abs(noticeBounds.y + noticeBounds.height / 2 - statusBounds.y - statusBounds.height / 2) < .5
       && q(".cmp-work-indicator") === indicatorNode && q(".cmp-metrics").getBoundingClientRect().x === metrics.x
       && composer.getBoundingClientRect().height === composerHeight && editor.getBoundingClientRect().top === field.top
       && send.getBoundingClientRect().top === button.top, `waiting status preserves geometry at ${width}`);
+    check(controls.every((b, i) => b.isConnected && b.getBoundingClientRect().x === positions[i]),
+      `Activity controls stay put across status and draft changes at ${width}`);
     notice.click();
     await frame();
     const details = q(".cmp-notice-pop");
@@ -210,10 +255,49 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
     check(record === q(".rec-slot.warn") && record.textContent === "Voice notice"
       && before.x === after.x && before.y === after.y && before.width === after.width, "recording notice replaces the record button in place");
   }
+  if (!captureNotice) {
+    // A provider error used to be cut off after Mark as read in the scrolling tools.
+    const { activity } = await import("../store/session");
+    const { refreshSessionUsage } = await import("../store/sessionUsage");
+    const id = toSession("", key, row).key;
+    activity.follow({ id, computer: "", key, name: row.name, runId: row.run_id, conversationId: row.conversation_id });
+    applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key, row: {
+      ...row, status: "error", caption: "Provider error", unread: true,
+    } }] });
+    activity.applyActivity([{ computer: "", key, kind: "state", payload: { rev: 1, value: {
+      run_id: row.run_id, conversation_id: row.conversation_id, phase: "error",
+      provider_error: { error_kind: "quota", detail: "Example quota exceeded" },
+    } } }]);
+    await refreshSessionUsage();
+    apply({ ...draft, rev: 32 });
+    for (const width of [799, 552, 452, 360]) {
+      root.style.width = `${width}px`;
+      await frame();
+      const bounds = q(".cmp-status-row").getBoundingClientRect();
+      const navigation = q(".cmp-activity-controls").getBoundingClientRect();
+      const buttons = [...root.querySelectorAll<HTMLButtonElement>(".cmp-metrics button.tchip")];
+      check(buttons.length === 4 && !q('.composer [aria-label="Mark as read"]')
+        && buttons[0].textContent === "Details" && buttons[1].getAttribute("aria-label") === "Usage 100%", `provider error and quota beside cache at ${width}`);
+      for (const button of buttons) {
+        const rect = button.getBoundingClientRect();
+        check(rect.left >= bounds.left && rect.right <= bounds.right && rect.top >= bounds.top && rect.bottom <= bounds.bottom
+          && (rect.left >= navigation.right || rect.top >= navigation.bottom) && button.scrollWidth <= button.clientWidth,
+          `${button.textContent} fits clear of Activity controls at ${width}`);
+      }
+      const recovery = q<HTMLButtonElement>('.cmp-metrics button[aria-label^="Provider error"]');
+      recovery?.click();
+      await frame();
+      const pop = q(".recovery-pop");
+      check(pop?.textContent?.includes("Example quota exceeded") === true && pop.getBoundingClientRect().top >= 0
+        && pop.getBoundingClientRect().bottom < recovery.getBoundingClientRect().top, `provider details at ${width}`);
+      pop?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    }
+  }
   return failures;
 }
 
 async function run() {
+  installFocusVisibility(window);
   applySkin(skin());
   applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }], upserts: [{ computer: "", key, row }] });
   setSelectedKey(toSession("", key, row).key);
@@ -222,6 +306,8 @@ async function run() {
   const { Composer } = await import("../ui/sessions/Composer");
   const root = document.getElementById("root")!;
   root.style.cssText = "width:880px;padding:16px;box-sizing:border-box";
+  // Match Activity's bottom placement so upward-opening popovers have room.
+  if (checkLayout) root.style.cssText += "position:absolute;bottom:0;";
   render(() => <div class="cmp-col"><Composer /></div>, root);
   await new Promise((resolve) => setTimeout(resolve, 600));
   const retry = [...document.querySelectorAll("button")].some((b) => b.textContent?.includes("Allow retry"));

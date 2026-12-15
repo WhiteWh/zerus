@@ -2,8 +2,7 @@ import { batch, createEffect, createMemo, createRoot, createSignal, on } from "s
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri } from "../bridge";
 import { catalog, computerFresh, orderedRows } from "./catalog";
-import { archive, archivedSession, fleetComputers } from "./archive";
-import { machineCards } from "./machines";
+import { archive, archivedSession, fleet } from "./archive";
 import { defaultProject, groups } from "./organization";
 import { bindSearchRow, machineFilter, matchesFilter, page, projectFilter, accountFilter, folderFilter, search, selectedKey, setDetailTab, setSelectedKey, setSubagentOpen, stateFilter } from "./ui";
 import { compileScopes } from "../ui/sessions/scope-filters";
@@ -34,7 +33,7 @@ export const { contentSearch, searchItems, searchStatus, activateSearchItem, sea
   bindSearchRow(heldRow); bindSearchActionRow(heldRow);
   const liveRow = (computer: string, hit: FoundHit["hit"]) =>
     (hit.run_id ? catalog.rows[`${computer}\nrun:${hit.run_id}`] : undefined) ?? catalog.rows[`${computer}\nname:${hit.name}`];
-  const hosts = createMemo(() => fleetComputers(catalog.computers, orderedRows(), machineCards)
+  const hosts = createMemo(() => fleet()
     .filter((host) => !machineFilter().length || machineFilter().includes(host.machine))
     .filter((host) => !folderFilter() || folderFilter()!.computer === host.computer)
     .map((host) => ({ ...host, online: computerFresh(host.computer) })));

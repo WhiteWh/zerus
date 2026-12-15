@@ -36,6 +36,9 @@ smoke = load()
 
 
 class Anchors(unittest.TestCase):
+    def test_badge_spacing_preserves_the_exact_session_title(self):
+        self.assertEqual(smoke.line_text([{"text": "kept"}, {"text": " Ready"}]), "kept Ready")
+
     def test_every_anchor_is_in_its_product_source(self):
         for what, path, text in smoke.ANCHORS:
             with self.subTest(what=what):
@@ -50,6 +53,8 @@ class Anchors(unittest.TestCase):
             (smoke.REMOVE_FOLDER, "Remove working folder choice"),
             (smoke.STOP_AND_REMOVE, "Stop and remove folder button"),
             (smoke.ONE_PROGRAM, "one other program summary"),
+            (smoke.VIEW_PROGRAMS, "view programs button"),
+            (smoke.CLOSE_PROGRAMS, "close programs button"),
             ("(" + smoke.PROGRAM_PID, "program PID line"),
             (smoke.REVIEW_TITLE, "cleanup review title"),
         ]:
@@ -60,7 +65,7 @@ class Anchors(unittest.TestCase):
         source = SMOKE.read_text(encoding="utf-8")
         walk = source[source.index("def worker("):source.index("def outer(")]
         for constant in (smoke.TERMINATE, smoke.REMOVE_FOLDER, smoke.STOP_AND_REMOVE, smoke.ONE_PROGRAM,
-                         smoke.REVIEW_TITLE):
+                         smoke.VIEW_PROGRAMS, smoke.CLOSE_PROGRAMS, smoke.REVIEW_TITLE):
             with self.subTest(constant=constant):
                 self.assertNotIn(repr(constant), walk)
 

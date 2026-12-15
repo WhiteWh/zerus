@@ -142,6 +142,19 @@ fn retire(owner: &Arc<owner::Owner>, recorded: bool) -> Result<()> {
     record_write(owner, record)
 }
 
+// A settings walk can leave less than WINDOW for the message. Polling up
+// to the owner's expiry then guarantees that a missing proof cannot be
+// recorded: even reacquiring Root requires a live owner. Leave up to one
+// second for the final read, checked reacquisition and durable publication.
+// This only bounds polling after Enter. An immediate proof is still read.
+fn proof_deadline(window: Instant, owner_until: Instant) -> Instant {
+    window.min(
+        owner_until
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now),
+    )
+}
+
 pub(in crate::state::effort::picker_scope::driver) fn submit(
     owner: &Arc<owner::Owner>,
     progress: &Arc<Progress>,
@@ -170,7 +183,8 @@ pub(in crate::state::effort::picker_scope::driver) fn submit(
     let terminal = backend::current();
     // The exact bytes pasted: a composer taller than its view is proved
     // against them (zerus-33caz).
-    let pasted = String::from_utf8(super::pasted(owner)?).map_err(|_| "Original Send text is not UTF-8")?;
+    let pasted =
+        String::from_utf8(super::pasted(owner)?).map_err(|_| "Original Send text is not UTF-8")?;
     owner.release_send_root()?;
     loop {
         let shown = settle::settle_complete(terminal, &claim, &pasted, deadline)
@@ -186,8 +200,9 @@ pub(in crate::state::effort::picker_scope::driver) fn submit(
         owner.release_send_root()?;
     }
     owner.release_send_root()?;
+    let poll_until = proof_deadline(deadline, owner.until);
     let (proof, witnessed) =
-        settle::confirm_witnessed(terminal, &claim, transcript, text, pasted_at, deadline)
+        settle::confirm_witnessed(terminal, &claim, transcript, text, pasted_at, poll_until)
             .map_err(|_| "Claude recorded no submission of this message")?;
     if !proof.recorded() {
         return Err("Claude recorded no typed message or new enqueue for this send".into());
@@ -233,4 +248,18 @@ pub(in crate::state::effort::picker_scope::driver) fn uncertain(
         receipt_write(owner, receipt, false)?;
         retire(owner, false)
     })();
+}
+
+#[test]
+fn proof_polling_leaves_room_for_the_receipt_only_when_the_owner_is_short() {
+    let paste = Instant::now();
+    let window = paste + settle::WINDOW;
+    let short = paste + Duration::from_secs(3);
+    assert_eq!(
+        proof_deadline(window, paste + Duration::from_secs(25)),
+        window
+    );
+    assert_eq!(proof_deadline(short, short), paste + Duration::from_secs(2));
+    assert!(proof_deadline(window, paste + Duration::from_millis(500)) <= paste);
+    assert_eq!(proof_deadline(paste, short), paste);
 }

@@ -70,18 +70,57 @@ impl Destination {
         self.verify()?;
         after_verify()?;
         let mut held = Vec::new();
+        let opened = self.create_missing(&mut held);
+        #[cfg(unix)]
+        let opened = opened.map_err(|error| self.rollback(&held, error));
+        opened?;
+        Ok(held)
+    }
+
+    fn create_missing(&self, held: &mut Vec<Directory>) -> Result<()> {
         for name in &self.missing {
             // This name was absent at admission. Never adopt a directory
             // that arrived while the original session was being paused.
             let parent: &Directory = held.last().unwrap_or(&self.anchor);
-            let next = parent.create(name, &format!(".zerus-dir-{}", uuid::Uuid::new_v4()))?;
+            let staging = format!(".zerus-dir-{}", uuid::Uuid::new_v4());
+            #[cfg(unix)]
+            let next = parent.create_history(name, &staging)?;
+            #[cfg(windows)]
+            let next = parent.create(name, &staging)?;
             held.push(next);
         }
         self.verify()?;
-        for directory in &held {
+        for directory in held {
             directory.verify()?;
         }
-        Ok(held)
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Destination {
+    pub(super) fn rollback(&self, held: &[Directory], error: String) -> String {
+        match self.remove_created(held) {
+            Ok(()) => error,
+            Err(retained) => format!("{error}; {retained}"),
+        }
+    }
+
+    /// Removes only the provider-history directories this attempt created,
+    /// deepest first. A pre-existing anchor is never removed, and the walk
+    /// stops at the first directory that is non-empty or whose identity
+    /// changed. No fallback and no recursion. The error is propagated so the
+    /// Switch caller learns any retained private-name path.
+    fn remove_created(&self, held: &[Directory]) -> Result<()> {
+        for index in (0..held.len()).rev() {
+            let parent = if index == 0 {
+                &self.anchor
+            } else {
+                &held[index - 1]
+            };
+            held[index].remove_own(parent)?;
+        }
+        Ok(())
     }
 }
 
@@ -416,6 +455,16 @@ impl Drop for Staging<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn refusing_a_later_component_rolls_back_an_empty_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let mut destination = Destination::pin(&root.path().join("created")).unwrap();
+        destination.missing.push("a".repeat(4096));
+        assert!(destination.open().is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
 
     #[cfg(unix)]
     #[test]

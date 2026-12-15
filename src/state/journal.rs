@@ -726,12 +726,16 @@ fn kimi_completion_logged(db: &Connection, record: &Value, id: u64) -> Result<bo
 }
 
 pub(super) fn log_event(record: &Value, event: &Value) -> Result<()> {
-    log_event_with_send(record, event, None, None, None)
+    log_event_with_send(record, event, None, None, None, None)
 }
 
 pub(super) fn log_event_with_send(
-    record: &Value, event: &Value, claude_request: Option<&str>, kimi_request: Option<&str>,
+    record: &Value,
+    event: &Value,
+    claude_request: Option<&str>,
+    kimi_request: Option<&str>,
     codex_terminal_request: Option<&str>,
+    agy_terminal_request: Option<&str>,
 ) -> Result<()> {
     // Kimi's heartbeat and Claude's model switch change state, not Activity;
     // the model selector shows the switch.
@@ -773,6 +777,10 @@ pub(super) fn log_event_with_send(
     codex_busy::note_turn(record, event, &mut data);
     if let Some(request) = codex_terminal_request {
         data["codex_terminal_request_id"] = json!(request);
+        data["conversation_id"] = record["conversation_id"].clone();
+    }
+    if let Some(request) = agy_terminal_request {
+        data["agy_terminal_request_id"] = json!(request);
         data["conversation_id"] = record["conversation_id"].clone();
     }
     if record["agent"] == "claude" && event["hook_event_name"] == "UserPromptSubmit"
@@ -1028,11 +1036,14 @@ fn latest_reply_in(
             .map_or(json!({}), |(seq, at, scheduled)| reply(seq, at, scheduled)));
     }
     let result: Option<(i64, String)> = db
-        .query_row(
+        .prepare_cached(
             "SELECT seq, payload FROM events WHERE name = ? AND conversation = ?
          AND json_extract(payload, '$.type') = 'Stop' AND json_extract(payload, '$.agent_id') = ''
          AND COALESCE(json_extract(payload, '$.turn_origin'), '') != 'keep_warm'
          ORDER BY seq DESC LIMIT 1",
+        )
+        .map_err(|e| e.to_string())?
+        .query_row(
             params![journal_name(record), conversation],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -1147,7 +1158,7 @@ fn real_reply(db: &Connection, record: &Value, before: i64) -> Result<Option<(i6
 // mark the conversation unread every few minutes. Returns (seq, at, scheduled).
 fn kimi_reply(db: &Connection, record: &Value, skip_scheduled: bool) -> Result<Option<(i64, Value, bool)>> {
     let mut statement = db
-        .prepare(
+        .prepare_cached(
             "SELECT seq, json_extract(payload, '$.type'), json_extract(payload, '$.turn_origin'), payload FROM events
          WHERE name = ? AND conversation = ?
            AND COALESCE(json_extract(payload, '$.agent_id'), '') IN ('', 'main')
@@ -1205,6 +1216,15 @@ pub(super) fn listing_summary(
     })
 }
 
+// These projections are owned temporaries. Move their fields into the
+// listing row instead of cloning every key and nested value per session.
+fn extend_summary(output: &mut Value, fields: Value) {
+    let Value::Object(fields) = fields else {
+        unreachable!("summary projections are objects")
+    };
+    output.as_object_mut().unwrap().extend(fields);
+}
+
 fn observed_summary(
     record: &Value,
     live_pane: bool,
@@ -1212,15 +1232,12 @@ fn observed_summary(
     details: bool,
     replies: Option<&ListingReplies>,
 ) -> Value {
-    if record["backend"] == "agy" && !string(record, "archive_id").is_empty() {
+    if retired_agy::identity(record) {
         return retired_agy::row(record, None);
     }
     let mut output = normalized_activity(record, live_pane);
     output["conversation_id"] = record["conversation_id"].clone();
-    output
-        .as_object_mut()
-        .unwrap()
-        .extend(goals::summary(record).as_object().unwrap().clone());
+    extend_summary(&mut output, goals::summary(record));
     if let Some((schedules, inventory)) =
         claude_loops::projection(record, output["process_state"] == "running", details)
     {
@@ -1237,10 +1254,7 @@ fn observed_summary(
         None => latest_reply(record, recurring),
     };
     if let Ok(reply) = reply {
-        output
-            .as_object_mut()
-            .unwrap()
-            .extend(reply.as_object().unwrap().clone());
+        extend_summary(&mut output, reply);
     }
     if !string(record, "launch_id").is_empty() {
         output["launch_id"] = record["launch_id"].clone();
@@ -1265,11 +1279,8 @@ fn observed_summary(
     let tool = last_tool.map(|tool| string(tool, "name")).unwrap_or("");
     let detail = last_tool.map(|tool| string(tool, "detail")).unwrap_or("");
     let telemetry = telemetry::summary(record, &output, tool, detail);
-    output
-        .as_object_mut()
-        .unwrap()
-        .extend(telemetry.as_object().unwrap().clone());
-    output.as_object_mut().unwrap().extend(json!({"tracked": true, "run_id":record["run_id"], "worktree_owner_id":record["worktree_owner"]["id"], "model": string(record, "model"),
+    extend_summary(&mut output, telemetry);
+    extend_summary(&mut output, json!({"tracked": true, "run_id":record["run_id"], "worktree_owner_id":record["worktree_owner"]["id"], "model": string(record, "model"),
         "cwd":record["cwd"].as_str().unwrap_or_else(||string(record,"launch_dir")), "cwd_source":if live_pane {"hook"} else {"saved"},
         "prompt": clipped(user_prompt(record), 240), "last_event_at": record.get("last_event_at").unwrap_or(&json!(0)),
         "turn_started": record.get("turn_started").unwrap_or(&json!(0)),
@@ -1277,26 +1288,11 @@ fn observed_summary(
         "current_tool": last_tool.map(|tool| string(tool, "name")).unwrap_or(""),
         "tool_detail": last_tool.map(|tool| string(tool, "detail")).unwrap_or(""),
         // U30: a tool call running past the threshold makes the session wait.
-        "tool_started": last_tool.and_then(|tool| tool["started"].as_f64())}).as_object().unwrap().clone());
-    output.as_object_mut().unwrap().extend(
-        effort::summary(record, live_pane)
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
-    output.as_object_mut().unwrap().extend(
-        fork::summary(record, live_pane)
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
+        "tool_started": last_tool.and_then(|tool| tool["started"].as_f64())}));
+    extend_summary(&mut output, effort::summary(record, live_pane));
+    extend_summary(&mut output, fork::summary(record, live_pane));
     let resumed = resume_input::summary_check(record, live_pane);
-    output.as_object_mut().unwrap().extend(
-        session_action::summary(record, live_pane, &resumed, archive_name_taken)
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
+    extend_summary(&mut output, session_action::summary(record, live_pane, &resumed, archive_name_taken));
     output["terminal_supported"] = json!(live_pane && string(record,"archive_id").is_empty() && process_alive(record));
     output["terminal_reason"] = json!(if output["terminal_supported"] == true { "" } else { backend::TERMINAL_NEEDS_PANE.text() });
     output["subagent_count"] = output["subagent_active_count"].clone();
@@ -1318,7 +1314,7 @@ fn observed_summary(
     provider_errors::enrich(record, &mut output, live_pane);
     if live_pane {
         // Native startup choosers have no hook. A later recognized panel wins;
-        // an unrecognized chooser before a conversation stays visible read-only.
+        // startup choices without a reviewed card use the shared layout reader.
         let recognized = terminal_chooser(record);
         if let Some((question, phase, detail)) = &recognized {
             output["activity"] = json!("busy");
@@ -1371,7 +1367,7 @@ pub(super) fn terminal_chooser(record: &Value) -> Option<(Value, &'static str, &
         return None;
     }
     type Current = fn(&Value) -> Option<Value>;
-    let choosers: [(Current, &str, &str); 15] = [
+    let choosers: [(Current, &str, &str); 18] = [
         // First: any panel a later, known chooser recognizes wins.
         (claude_approval::idle_choice, "input", "Claude is waiting for your choice in Terminal"),
         (claude_approval::current, "approval", "Claude is waiting for your tool or safety approval"),
@@ -1388,6 +1384,9 @@ pub(super) fn terminal_chooser(record: &Value) -> Option<(Value, &'static str, &
         (codex_goal_resume::current, "input", "Codex is waiting for your paused goal choice"),
         (kimi_trust::current, "approval", "Kimi is waiting for folder trust approval"),
         (kimi_cache_hint::current, "input", "Kimi is waiting for your context choice"),
+        (agy_onboarding::current, "input", "Antigravity is waiting for you to finish setup in Terminal"),
+        (agy_trust::current, "approval", "Antigravity is waiting for folder trust approval"),
+        (agy_approval::current, "approval", "Antigravity is waiting for your tool approval"),
     ];
     choosers
         .into_iter()
@@ -1795,7 +1794,7 @@ pub(super) fn inspection_with(
         read(name)?
     };
     phases.mark("record");
-    if archive_id.is_some() && record["backend"] == "agy" {
+    if retired_agy::identity(&record) {
         drop(_guard);
         return Ok(retired_agy::row(&record, Some(after.max(0) as u64)));
     }
@@ -2000,6 +1999,7 @@ pub(super) fn inspection_with(
         if string(&record, "agent") == "claude" {
             session_state::observe_ttl(string(&output, "account_id"), &usage);
         }
+        agy_statusline::apply(&record, &mut usage);
         usage
     };
     output["session_clear"] = clear_context::event(&record).unwrap_or(Value::Null);
@@ -2647,6 +2647,7 @@ pub(super) fn update_activity_at(record: &mut Value, event: &Value, timestamp: f
             record["phase"] = json!(if ["AskUserQuestion", "request_user_input", "AskUser"]
                 .contains(&tool.as_str())
                 || (string(record, "agent") == "qwen" && tool == "ask_user_question")
+                    || (string(record, "agent") == "agy" && tool == "ask_question")
             {
                 "input"
             } else {

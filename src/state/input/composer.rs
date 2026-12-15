@@ -17,7 +17,7 @@ pub(crate) enum Composer {
 
 /// The agents whose composer can be read and cleared.
 pub(crate) fn supported(agent: &str) -> bool {
-    matches!(agent, "claude" | "codex" | "kimi" | "qwen" | "hermes")
+    matches!(agent, "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy")
 }
 
 /// Read-only listing precheck, never an input/admission proof. An unfamiliar
@@ -55,6 +55,7 @@ pub(crate) fn read(record: &Value, screen: &str, cursor_x: usize, cursor_y: usiz
     }
     let text = match agent {
         "claude" => claude_text(screen, cursor_y),
+        "agy" => agy_text(screen, cursor_y),
         // `codex_draft` reads plain rows; the empty check above needs the styles.
         "codex" => {
             let plain = screen
@@ -62,7 +63,8 @@ pub(crate) fn read(record: &Value, screen: &str, cursor_x: usize, cursor_y: usiz
                 .map(|row| styled_row(row).iter().map(|(ch, _)| ch).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
-            codex_draft(record, &plain, cursor_y).or_else(|| codex_bordered_text(record, screen, cursor_y))
+            codex_blank_draft(record, &plain, cursor_y)
+                .or_else(|| codex_bordered_text(record, screen, Some(cursor_x), cursor_y))
         }
         "qwen" => qwen_draft(screen, cursor_y),
         "hermes" => hermes_draft(screen, cursor_y),
@@ -74,29 +76,48 @@ pub(crate) fn read(record: &Value, screen: &str, cursor_x: usize, cursor_y: usiz
     }
 }
 
-// The unshaded Codex composer puts a rule, rather than a blank row,
-// between the draft and status. Only accept one complete editable row
-// between matching rules with the cursor in it and the native footer.
-fn codex_bordered_text(record: &Value, screen: &str, y: usize) -> Option<String> {
+// Codex 0.174 encloses its unshaded composer in matching rules. Every
+// continuation stays indented. A rule-shaped continuation is still text.
+pub(super) fn codex_bordered_text(record: &Value, screen: &str, x: Option<usize>, y: usize) -> Option<String> {
+    use unicode_width::UnicodeWidthStr;
     let rows: Vec<_> = screen.lines().collect();
-    let width = codex_rule_width(rows.get(y.checked_sub(1)?)?)?;
-    if width < 12 || codex_rule_width(rows.get(y + 1)?)? != width {
-        return None;
-    }
     let plain = |row: &str| styled_row(row).iter().map(|(ch, _)| ch).collect::<String>();
-    let [footer, rest @ ..] = rows.get(y + 2..)? else { return None };
-    if !codex_status_row(&plain(footer), codex_footer_model(record))
-        || !matches!(rest, [] | [_])
-        || rest.first().is_some_and(|row| !codex_warning_footer(row) && !codex_shortcuts_footer(&plain(row)))
-    {
+    let footer = (rows.len().saturating_sub(2)..rows.len())
+        .find(|&i| codex_status_row(&plain(rows[i]), codex_footer_model(record)))?;
+    if rows.get(footer + 1).is_some_and(|row| {
+        let label = plain(row);
+        !codex_warning_footer(row) && !codex_shortcuts_footer(&label) && label.trim() != "tab to queue message"
+    }) {
         return None;
     }
-    let cells = styled_cells(rows[y], &mut TerminalStyle::default());
+    let bottom = footer.checked_sub(1)?;
+    let width = codex_rule_width(rows[bottom])?;
+    if width < 12 || y >= bottom {
+        return None;
+    }
+    let start = (0..=y).rev().find(|&i| codex_prompt(&plain(rows[i])).is_some())?;
+    if codex_rule_width(rows[start.checked_sub(1)?])? != width {
+        return None;
+    }
+    let mut style = TerminalStyle::default();
+    let cells = styled_cells(rows[start], &mut style);
     let [('›' | '»', marker), (' ', _), text @ ..] = cells.as_slice() else { return None };
     if marker.dim || marker.inverse || text.iter().any(|(_, cell)| cell.dim || cell.inverse || cell.background) {
         return None;
     }
-    Some(text.iter().map(|(ch, _)| ch).collect::<String>().trim_end().to_owned())
+    let mut lines = vec![text.iter().map(|(ch, _)| ch).collect::<String>()];
+    for row in &rows[start + 1..bottom] {
+        let cells = styled_cells(row, &mut style);
+        if cells.iter().any(|(_, cell)| cell.dim || cell.inverse || cell.background) {
+            return None;
+        }
+        let line: String = cells.iter().map(|(ch, _)| ch).collect();
+        lines.push(if line.is_empty() { line } else { line.strip_prefix("  ")?.to_owned() });
+    }
+    if x.is_some_and(|column| column < 2 || column > lines[y - start].width() + 2) {
+        return None;
+    }
+    Some(lines.join("\n").trim_end().to_owned())
 }
 
 /// Claude Code's composer between its two rules (zerus-wkj9l.3): the cursor
@@ -133,6 +154,46 @@ fn claude_text(screen: &str, cursor_y: usize) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n");
     Some(text.trim().to_owned())
+}
+
+/// Google Antigravity's composer between its two `─` rules: reads non-placeholder
+/// user text (ignoring SGR 90 / dim placeholder cells).
+fn agy_text(screen: &str, cursor_y: usize) -> Option<String> {
+    let raw_rows: Vec<&str> = screen.lines().collect();
+    let plain_rows: Vec<String> = raw_rows.iter().map(|row| settle::plain(row)).collect();
+    if cursor_y >= plain_rows.len() {
+        return None;
+    }
+    let top = (0..cursor_y)
+        .rev()
+        .find(|&index| settle::separator(&plain_rows[index]))?;
+    let bottom = (cursor_y + 1..plain_rows.len()).find(|&index| settle::separator(&plain_rows[index]))?;
+    let first_plain = &plain_rows[top + 1];
+    if !(first_plain.starts_with("> ") || first_plain == ">") {
+        return None;
+    }
+    let mut style = TerminalStyle::default();
+    for row in raw_rows.iter().take(top + 1) {
+        styled_cells(row, &mut style);
+    }
+    let mut out = Vec::new();
+    for (n, row) in raw_rows[top + 1..bottom].iter().enumerate() {
+        let cells = styled_cells(row, &mut style);
+        let skip = if n == 0 { 2 } else { 0 };
+        let line: String = cells
+            .iter()
+            .skip(skip)
+            .filter(|(ch, cell)| ch.is_whitespace() || (!cell.dim && !cell.muted_fg))
+            .map(|(ch, _)| *ch)
+            .collect();
+        let trimmed = if n == 0 {
+            line.trim_end().to_owned()
+        } else {
+            line.strip_prefix("  ").unwrap_or(&line).trim_end().to_owned()
+        };
+        out.push(trimmed);
+    }
+    Some(out.join("\n").trim().to_owned())
 }
 
 /// Kimi Code 2.x's boxed composer: ` │ > first` and ` │   more` rows inside
@@ -205,6 +266,47 @@ mod tests {
     }
 
     #[test]
+    fn codex_0174_bordered_drafts_include_indented_rows_and_busy_text() {
+        let codex = record("codex");
+        let startup = include_str!("../../../tests/fixtures/codex-composer-bordered-startup-0174.txt");
+        let queued = include_str!("../../../tests/fixtures/codex-composer-bordered-queued-0174.txt");
+        let draft = include_str!("../../../tests/fixtures/codex-composer-bordered-draft-0174.txt");
+        let two = include_str!("../../../tests/fixtures/codex-composer-bordered-two-line-draft-0174.txt");
+        let plain = |screen: &str| screen.lines().map(settle::plain).collect::<Vec<_>>().join("\n");
+        for (frame, y) in [(startup, 20), (queued, 31)] {
+            assert_eq!(read(&codex, frame, 2, y), Composer::Empty);
+            assert!(codex_public_frame(&codex, &plain(frame)));
+        }
+        assert_eq!(read(&codex, draft, 24, 20), Composer::Text("single line draft 4171".into()));
+        for frame in [
+            include_str!("../../../tests/fixtures/codex-composer-bordered-busy-draft-0174.txt"),
+            include_str!("../../../tests/fixtures/codex-composer-bordered-after-turn-draft-0174.txt"),
+        ] {
+            assert_eq!(read(&codex, frame, 23, 31), Composer::Text("user draft while busy".into()));
+        }
+        let expected = "first pasted line 4172\nsecond pasted line 4173";
+        assert_eq!(codex_draft(&codex, &plain(two), 20).as_deref(), Some(expected));
+        assert!(!codex_public_frame(&codex, &plain(two)));
+        for (x, y) in [(2, 19), (24, 19), (2, 20), (25, 20)] {
+            assert_eq!(read(&codex, two, x, y), Composer::Text(expected.into()));
+        }
+        let rule = "─".repeat(78);
+        let line = two.replace("second pasted line 4173", &rule);
+        assert_eq!(read(&codex, &line, 25, 20), Composer::Text(format!("first pasted line 4172\n{rule}")));
+        assert_eq!(read(&codex, two, 2, 21), Composer::Unknown);
+        for bad in [
+            two.replacen(&"─".repeat(80), &"─".repeat(79), 1),
+            two.replace("  second", "unexpected"),
+            two.replace("  second", "  \x1b[2msecond"),
+            two.replace("  second", "\x1b[7m  second"),
+            two.replace("3 warnings", "0 warnings"),
+            two.replace("GPT-6.1-Sol", "unknown"),
+        ] {
+            assert_eq!(read(&codex, &bad, 2, 19), Composer::Unknown, "{bad}");
+        }
+    }
+
+    #[test]
     fn listing_codex_negative_needs_the_complete_known_composer_footer() {
         let record = json!({"agent":"codex","model":"gpt-6"});
         let frame = "› \n\n  gpt-6 high · /srv/example\n";
@@ -263,5 +365,59 @@ mod tests {
             read(&record("kimi"), " │ > text │\n", 9, 0),
             Composer::Unknown
         );
+    }
+
+    #[test]
+    fn agy_composer_treats_sgr90_placeholder_as_empty_and_rejects_busy_footer() {
+        let rule = "─".repeat(40);
+        let idle_placeholder = format!(
+            "{rule}\n> \x1b[90mAuto mode: edits & safe commands auto-approved\x1b[0m\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+        );
+        assert_eq!(read(&record("agy"), &idle_placeholder, 2, 1), Composer::Empty);
+
+        // Windows ConPTY 256-color first-turn placeholder (`38;5;103` slate gray).
+        let conpty_placeholder = format!(
+            "\x1b[38;5;239m{rule}\n\x1b[38;5;111m>\x1b[39m \x1b[38;5;103mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m\n\x1b[38;5;239m{rule}\n\x1b[38;5;103m? for shortcuts\x1b[39m   \x1b[38;5;215mauto\x1b[38;5;103m · Gemini 4 Neon · high\n"
+        );
+        assert_eq!(
+            read(&record("agy"), &conpty_placeholder, 2, 1),
+            Composer::Empty
+        );
+
+        // Truecolor muted placeholder (`38;2;135;135;175`).
+        let rgb_placeholder = format!(
+            "{rule}\n\x1b[38;2;135;175;255m>\x1b[39m \x1b[38;2;135;135;175mAuto mode: edits & safe commands auto-approved\x1b[39m\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+        );
+        assert_eq!(read(&record("agy"), &rgb_placeholder, 2, 1), Composer::Empty);
+
+        let user_draft = format!(
+            "{rule}\n\x1b[38;5;111m>\x1b[39m hello world\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+        );
+        assert_eq!(
+            read(&record("agy"), &user_draft, 13, 1),
+            Composer::Text("hello world".into())
+        );
+
+        // Bright white or saturated syntax-colored draft text must never be mistaken for a placeholder.
+        let bright_draft = format!(
+            "{rule}\n\x1b[38;5;111m>\x1b[39m \x1b[38;5;231m/help\x1b[39m\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+        );
+        assert_eq!(
+            read(&record("agy"), &bright_draft, 7, 1),
+            Composer::Text("/help".into())
+        );
+        let mention = "@README.md";
+        let colored_draft = format!(
+            "{rule}\n\x1b[38;5;111m>\x1b[39m \x1b[38;5;111m{mention}\x1b[39m\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+        );
+        assert_eq!(
+            read(&record("agy"), &colored_draft, 12, 1),
+            Composer::Text("@README.md".into())
+        );
+
+        let busy_footer = format!(
+            "⣻ Generating...\n{rule}\n> \n{rule}\nesc to cancel   auto · Gemini 4 Neon · high\n"
+        );
+        assert!(!composer_empty("agy", &busy_footer, 2, 2));
     }
 }

@@ -90,6 +90,7 @@ fn receipt(verified: &wire::Verified, phase: wire::Phase, drained: bool, code: &
             request_id: verified.plan.request_id.clone(),
             status: wire::SUBMITTED.into(),
             input_sha256: verified.plan.input_sha256.clone(),
+            claude_native_input: None,
         }),
     })
 }

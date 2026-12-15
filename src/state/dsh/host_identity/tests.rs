@@ -153,6 +153,7 @@ fn run(case: &str) {
         ])
         .env_clear()
         .env("HOME", temp.path())
+        .env("TMPDIR", temp.path())
         .env("PATH", bin)
         .env("HGS_STATE_DIR", temp.path().join("state"))
         .env("HGS_CONFIG_DIR", temp.path().join("config"))

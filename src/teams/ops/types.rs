@@ -219,6 +219,17 @@ pub enum PublicationProblemKind {
     Deferred,
 }
 
+/// Only presentation choices have a deterministic, non-authorizing answer.
+/// Never parse a recommendation from prose, a provider dialog or a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recommendation {
+    ReportChecklist,
+    ReportSummary,
+    ChangesFirst,
+    ChecksFirst,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
@@ -442,6 +453,22 @@ pub enum Operation {
     ArchiveMember {
         member: String,
     },
+    // Built only by the Tasks writer, never by a generic team command.
+    AddReviewedTask {
+        task: TaskRef,
+        role: Option<String>,
+        pipeline: Option<String>,
+        binding: Box<super::linked::Binding>,
+    },
+    ReviewVerdict {
+        node: NodeId,
+        generation: u32,
+        attempt: String,
+        digest: String,
+        commit: String,
+        pass: bool,
+        findings: String,
+    },
     AddTask {
         task: TaskRef,
         #[serde(default)]
@@ -558,6 +585,28 @@ pub enum Operation {
         node: NodeId,
         member: String,
         reason: String,
+    },
+    AskOwner {
+        node: NodeId,
+        generation: u32,
+        attempt: String,
+        question: zerus_team_plan::choice::Question,
+    },
+    AnswerChoice {
+        card: u64,
+        node: NodeId,
+        generation: u32,
+    },
+    AskRoutine {
+        node: NodeId,
+        generation: u32,
+        attempt: String,
+        recommended: Recommendation,
+    },
+    AnswerRoutine {
+        item: u64,
+        node: NodeId,
+        generation: u32,
     },
     Ask {
         node: NodeId,

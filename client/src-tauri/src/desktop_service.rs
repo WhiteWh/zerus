@@ -318,7 +318,7 @@ enum CatalogValue {
     },
     Finish {
         through: Option<Revision>,
-        keys: Option<BTreeSet<String>>,
+        keys: Option<BTreeMap<String, Option<Revision>>>,
         done: oneshot::Sender<()>,
     },
 }
@@ -408,7 +408,7 @@ impl CatalogDelivery {
                 }
                 let computer = ComputerId(self.computer);
                 if let (Some(keys), Some(_)) = (keys, through) {
-                    pump.service_catalog_finish(&computer, &keys);
+                    pump.service_catalog_finish(&computer, |key| keys.contains_key(key));
                 }
                 if computer.is_local() && through.is_some() {
                     pump.local_catalog_current();
@@ -2586,6 +2586,37 @@ pub fn desktop_service_retry(
         source.start_source()?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn desktop_service_repair(
+    source: tauri::State<'_, crate::commands::AppState>,
+) -> Result<(), String> {
+    if !cfg!(target_os = "macos") || !mode() || crate::actions::blocked() {
+        return Err("service_repair_unavailable".into());
+    }
+    let service = source
+        .desktop_service()
+        .ok_or("service_repair_unavailable")?;
+    let shared = &service.shared;
+    let ownership = shared.ownership.view();
+    if !shared.allowed
+        || shared.stopped.load(Ordering::Acquire)
+        || shared.snapshot.copy().connected
+        || ownership.pending
+        || ownership.running
+    {
+        return Err("service_repair_unavailable".into());
+    }
+    let controller = shared.mode_transition.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || controller.repair())
+        .await
+        .map_err(|_| "service_repair_unconfirmed")?;
+    // Both successful and uncertain returns get only a read-only observation.
+    if !shared.snapshot.copy().connected {
+        service.wake_connection(true);
+    }
+    result.map_err(String::from)
 }
 
 #[tauri::command]

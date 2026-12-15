@@ -11,14 +11,14 @@ import { Actions, Spinner, Status } from "../components/Status";
 import { AccountGlyph, AgentBadge, AgentTile, ProviderGlyph } from "../sessions/SessionCard";
 import { accountAppearance, accountMark } from "../../store/accountMarks";
 import { settings } from "../../store/settings";
-import type { Account, AccountHost, LocalUsage, ModelUsage, Spend, Subscription, SubscriptionState } from "../../types";
+import type { Account, Profile, AccountHost, LocalUsage, ModelUsage, Spend, Subscription, SubscriptionState } from "../../types";
 import type { UsageKeyAction } from "../../bridge";
 import { agentKind, catalog } from "../../store/catalog";
 import { machineCards } from "../../store/machines";
 import { accountMachine, accountsPage, activeAccounts, loadAccounts, requestedProfile, setAccountMachine, setRequestedProfile } from "../../store/accounts";
 import { connectionOf, osOf } from "../../store/overview";
 import { useNow } from "../../store/latest";
-import { setPage } from "../../store/ui";
+import { setPage, showProfileUsage } from "../../store/ui";
 import { balanceCompact, balanceKind, balanceLow, balanceTitle, clock, providerName, rateLimitNotice, stateText, windowsAt } from "../lib/usage";
 import { UsageMeters } from "../components/UsageMeter";
 import { compactCount, exactCount, localUsageGroups, localUsageNotes, spendNotes, spendRows } from "../lib/deepseek-usage";
@@ -284,10 +284,10 @@ function Detail(props: { a: Account }) {
     });
   };
   const shown = () => visibleMembers(props.a, m().key);
-  const nativeConfig = () => props.a.provider === "opencode";
+  const nativeConfig = () => props.a.provider === "opencode" || props.a.provider === "hermes";
   // zerus-f0uz8: one permission mode for the account unless it keeps one per computer.
   const perComputer = () => !!props.a.permissions_per_computer;
-  const defaultable = () => props.a.provider !== "dsh" && !nativeConfig();
+  const defaultable = () => props.a.provider !== "dsh" && props.a.provider !== "agy" && !nativeConfig();
   const tags = createMemo(() => profileTags(props.a));
   const [markEditor, setMarkEditor] = createSignal<{ origin: HTMLElement }>();
   // The selected machine, with its profile tag when another profile shares it.
@@ -327,7 +327,7 @@ function Detail(props: { a: Account }) {
         </div>
       </div>
       <Show when={markEditor()}>{(editor) => <Suspense><AccountMarkDialog account={props.a} origin={editor().origin} close={() => setMarkEditor(undefined)} /></Suspense>}</Show>
-      <div class="acct-identity selectable">
+      <div class="acct-identity">
         <Index each={metadata()} fallback={<div class="acct-meta-note muted" data-meta="note" title={identityNote() || tr("Unavailable")} aria-label={`${tr("Identity")}: ${identityNote() || tr("Unavailable")}`}>{identityNote() || tr("Unavailable")}</div>}>
           {(field) => <div class="acct-meta-field"><span class="acct-meta-label" title={field().label}>{field().label}</span><MetadataValue kind={field().kind} label={field().label} value={field().value} /></div>}
         </Index>
@@ -336,7 +336,9 @@ function Detail(props: { a: Account }) {
       <section class="acct-card box">
         <div class="acct-section-head">
           <h3>{tr("Machines")}</h3>
-          <button class="btn small acct-add" disabled={managementBusy()} onClick={event=>{accountManagement.close();accountSetup.close();accountManagement.clearNotice();accountSetup.clearNotice();void accountDistribution.open(props.a.key,m().key,event.currentTarget);}}><Icon name="plus" size={12} />{tr("Add to machine…")}</button>
+          <Show when={props.a.provider !== "agy" && props.a.provider !== "hermes"}>
+            <button class="btn small acct-add" disabled={managementBusy()} onClick={event=>{accountManagement.close();accountSetup.close();accountManagement.clearNotice();accountSetup.clearNotice();void accountDistribution.open(props.a.key,m().key,event.currentTarget);}}><Icon name="plus" size={12} />{tr("Add to machine…")}</button>
+          </Show>
         </div>
         {/* One row per profile: the row chooses it; the default is a badge or a separate button beside it. */}
         <div class="acct-mrows" classList={{ defaults: defaultable() }} role="radiogroup" aria-label={tr("Machine profile")} onKeyDown={stepProfile}>
@@ -463,6 +465,9 @@ function Detail(props: { a: Account }) {
           </div>
         </Show>
       </section>
+      <Show when={m().id}>
+        <button type="button" class="btn" onClick={()=>showProfileUsage(m())}><Icon name="analytics" size={16}/>{tr("Token usage")}</button>
+      </Show>
       <UsagePanel a={props.a} />
     </div>
   );
@@ -603,7 +608,7 @@ export function AccountsScreen() {
   const changed = () => { closeManagement(); clearManagementNotice(); setSelectedSubscription(undefined); };
   /** "Clear filters": every machine, agent and sign-in state again, and no search (AccountsPage.cpp:315-318). */
   const clearFilters = () => { changed(); setQuery(""); setProvider("*"); setSignFilter("all"); setAccountMachine("*"); };
-  const visible = createMemo(() => visibleAccounts(view(), accountMachine(), { query: query(), provider: provider(), sort: sort(), sign: signFilter() }));
+  const visible = createMemo(() => visibleAccounts({ ...view(), accounts: accounts() }, accountMachine(), { query: query(), provider: provider(), sort: sort(), sign: signFilter() }));
   const counts = createMemo(() => signedCounts(view(), accountMachine()));
   const cards = accountCards(visible);
   // The view also exposes keyless sources as targets for the header's Add key action.
@@ -867,7 +872,7 @@ export function AccountsScreen() {
         </div>
       </main>
       <Show when={accountDistribution.prompt()}>{prompt=><Suspense><AccountDistributionDialog prompt={prompt()}/></Suspense>}</Show>
-      <Show when={accountSetup.prompt()}>{prompt=><Suspense><AccountSetupDialog prompt={prompt()} busy={accountSetup.busy()} close={accountSetup.close} confirm={(values,handle)=>void accountSetup.confirm(values,handle)}/></Suspense>}</Show><Show when={bindNotice()}>{text=><Status kind="ok">{text()}</Status>}</Show>
+      <Show keyed when={accountSetup.prompt()}>{prompt=><Suspense><AccountSetupDialog prompt={prompt} busy={accountSetup.busy()} close={accountSetup.close} confirm={(values,handle)=>void accountSetup.confirm(values,handle)}/></Suspense>}</Show><Show when={bindNotice()}>{text=><Status kind="ok">{text()}</Status>}</Show>
       <Show when={accountUsageKeys.prompt()}>{prompt => <Suspense>
         <AccountUsageKeyDialog prompt={prompt()} busy={accountUsageKeys.busy()} applied={accountUsageKeys.applied}
           targets={addTargets().filter(t => t.online)}

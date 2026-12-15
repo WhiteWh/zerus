@@ -186,8 +186,9 @@ class UnderARecordedHost(unittest.TestCase):
         sentence = "This command runs inside a separate process namespace (for example an agent's sandbox)"
         claimed = self.unshared('task', 'comment', self.ref, env=self.claim, input='as the lead')
         self.assertNotEqual(claimed.returncode, 0, claimed.stdout)
-        self.assertIn('claude/example/lead', claimed.stderr)
+        # A namespace refusal precedes attribution to the claimed session.
         self.assertIn(sentence, claimed.stderr)
+        self.assertIn('must run outside that sandbox', claimed.stderr)
         person = self.unshared('task', 'add', '--project', 'orchard', '--title', 'x', env=self.env,
                                input='as the person')
         self.assertNotEqual(person.returncode, 0, person.stdout)
@@ -203,18 +204,22 @@ class UnderARecordedHost(unittest.TestCase):
         self.assertTrue(reply['message'].startswith(sentence), reply)
         self.assertEqual(self.history(), ['created'])
 
-    def test_a_person_in_a_pid_namespace_acts_when_no_host_is_recorded(self):
-        # zerus-ppd26.18: with no DeepSeek host recorded, the walk does not run,
-        # so a person in a sandboxed terminal is the person.
+    def test_an_empty_host_directory_does_not_prove_a_person_across_a_pid_namespace(self):
+        # A host without a record is still possible. The local Send exception
+        # at a verified namespace boundary does not authorize task or routing changes.
         self.need_namespaces()
         shutil.rmtree(self.state / 'dsh')
         person = self.unshared('task', 'comment', self.ref, env=self.env, input='from a sandboxed terminal')
-        self.assertEqual(person.returncode, 0, person.stderr)
+        self.assertEqual(person.returncode, 1, person.stdout)
+        self.assertIn('inside a separate process namespace', person.stderr)
         request = json.dumps(dict(expected_run_id='r', expected_conversation_id='c', expected_revision=0,
                                   send_to_parent=False))
         routing = self.unshared('question-routing', 'claude/example/child', '--json', env=self.env, input=request)
-        self.assertNotIn('agent_refused', routing.stdout)
-        self.assertNotIn('host_unverified', routing.stdout)
+        reply = json.loads(routing.stdout)
+        self.assertEqual((routing.returncode, reply['error']), (1, 'host_unverified'))
+        self.assertIn('inside a separate process namespace', reply['message'])
+        self.assertEqual(self.history(), ['created'])
+        self.call('task', 'comment', self.ref, input='from the person')
         self.assertEqual(self.history(), ['created', 'comment'])
 
     def send_request(self):

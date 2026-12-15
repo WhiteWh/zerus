@@ -140,7 +140,16 @@ impl Fixture {
     }
 
     fn publish(&mut self, after: i64) -> (i64, i64) {
-        drop(Store::open(&self.state).unwrap());
+        // A fork in another test can inherit the previous writer until
+        // exec. PublisherBusy occurs before opening either database. Wait
+        // once for that same gate before counting any publication steps.
+        match Store::open(&self.state) {
+            Err(error) if error.is::<store::PublisherBusy>() => {
+                await_writer_release(&self.state);
+                drop(Store::open(&self.state).unwrap());
+            }
+            result => drop(result.unwrap()),
+        }
         for _ in 0..2048 {
             let step = repair::background_for(&self.state, store::Index::Certified, &mut self.work)
                 .unwrap();
@@ -1348,6 +1357,47 @@ fn final_reopen_preserves_the_published_catalog_on_contention_or_hard_error() {
 }
 
 #[test]
+fn legacy_watch_answers_while_discovery_is_held_and_lists_the_new_roster() {
+    let mut fixture = Fixture::new(2);
+    assert!(fixture.command("disable_index_fixture").status().unwrap().success());
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("legacy-scan");
+    fixture.held("legacy-scan", &mut stream);
+    stream.ping();
+    stream.quiescent_through_pong();
+    fixture.remove_first_source();
+    fixture.add(2);
+    fixture.write_gate("legacy-scan-release", "");
+    stream.snapshot(&fixture.names);
+}
+
+#[test]
+fn saved_progress_requires_the_exact_published_source_and_rejects_rewrites() {
+    let mut fixture = Fixture::new(3);
+    fixture.publish(0);
+    let applied = watch::WatchCut::observe(&fixture.state).unwrap();
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    let names = fixture.names.iter().cloned().collect::<Vec<_>>();
+    fixture.replace_prompt(&names[0], "First");
+    let first = fixture.publish_point(&original);
+    fixture.replace_prompt(&names[1], "Second");
+    let newest = fixture.publish_point(&first);
+    let batch = applied.saved_progress(&fixture.state, applied.revision()).unwrap().unwrap();
+    assert_eq!(batch.rows.len(), 2);
+    assert_eq!(batch.through, newest.high_water);
+    batch.verify(&fixture.state).unwrap();
+    assert!(applied.saved_progress(&fixture.state, batch.through).unwrap().is_none());
+    fixture.replace_prompt(&names[1], "Unpublished");
+    assert!(batch.verify(&fixture.state).is_err());
+    let valid = applied.saved_progress(&fixture.state, applied.revision()).unwrap().unwrap();
+    valid.verify(&fixture.state).unwrap();
+    assert_eq!(valid.rows.len(), 1);
+    assert_eq!(valid.rows[0].row["prompt"], "First");
+    storage::atomic(&fixture.state.join("renames/change.json"), "{}").unwrap();
+    assert!(valid.verify(&fixture.state).is_err());
+}
+
+#[test]
 fn legacy_watch_retries_a_changed_census_on_the_same_stream() {
     let mut fixture = Fixture::new(1);
     assert!(fixture.command("disable_index_fixture").status().unwrap().success());
@@ -1361,26 +1411,66 @@ fn legacy_watch_retries_a_changed_census_on_the_same_stream() {
     stream.snapshot(&fixture.names);
 }
 
-#[test]
-fn ordinary_listing_retries_a_changed_canonical_source_before_publication() {
-    let fixture = Fixture::new(1);
-    assert!(fixture.command("disable_index_fixture").status().unwrap().success());
+fn ordinary_rows_after(mut fixture: Fixture, point: &str, change: impl FnOnce(&mut Fixture)) -> Vec<Value> {
     fixture.write_gate("armed", "");
     let mut child = fixture.command("ordinary_listing_fixture")
-        .env("ZERUS_WATCH_PAGING_PAUSE", "canonical-publication")
+        .env("ZERUS_WATCH_PAGING_PAUSE", point)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn().unwrap();
-    fixture.held_child("canonical-publication", &mut child);
-    let name = fixture.names.iter().next().unwrap();
-    fixture.replace_prompt(name, "Replacement before publication");
-    fixture.write_gate("canonical-publication-release", "");
+    fixture.held_child(point, &mut child);
+    change(&mut fixture);
+    fixture.write_gate(&format!("{point}-release"), "");
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8(output.stdout).unwrap();
     let body: Value = stdout.lines().find_map(|line| serde_json::from_str(line).ok()).unwrap();
-    let rows = body["sessions"].as_array().unwrap();
+    body["sessions"].as_array().unwrap().clone()
+}
+
+fn canonical_rows_after(change: impl FnOnce(&mut Fixture)) -> Vec<Value> {
+    let fixture = Fixture::new(1);
+    assert!(fixture.command("disable_index_fixture").status().unwrap().success());
+    ordinary_rows_after(fixture, "canonical-publication", change)
+}
+
+#[test]
+fn ordinary_listing_retries_a_removed_indexed_overlay() {
+    let mut fixture = Fixture::new(0);
+    fixture.add_agent(0, "kimi");
+    let (generation, _) = fixture.publish(0);
+    let rows = ordinary_rows_after(fixture, "overlay", |fixture| {
+        fixture.remove_first_source();
+        fixture.publish(generation);
+    });
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn ordinary_listing_retries_a_changed_canonical_source_before_publication() {
+    let name = "codex/example/row-0000";
+    let rows = canonical_rows_after(|fixture| {
+        fixture.replace_prompt(name, "Replacement before publication");
+    });
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["name"], name.as_str());
+    assert_eq!(rows[0]["name"], name);
     assert_eq!(rows[0]["prompt"], "Replacement before publication");
+}
+
+#[test]
+fn ordinary_listing_retries_a_removed_canonical_source_before_publication() {
+    let rows = canonical_rows_after(|fixture| {
+        fixture.remove_first_source();
+    });
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn ordinary_listing_retries_a_new_canonical_source_before_publication() {
+    let rows = canonical_rows_after(|fixture| {
+        fixture.add(1);
+    });
+    let mut names: Vec<_> = rows.iter().map(|row| row["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["codex/example/row-0000", "codex/example/row-0001"]);
 }

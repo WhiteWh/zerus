@@ -228,6 +228,18 @@ pub(super) fn extend(db: &Connection) -> Result<()> {
     result
 }
 
+/// Use the live phase in the same transaction for every planned lead task.
+pub(crate) fn lead_work(db: &Connection, team: &Team, node: &Node) -> Result<bool> {
+    let current = (node.source == NodeSource::Planned)
+        .then(|| phase(db, &team.id, node.phase))
+        .transpose()?;
+    Ok(zerus_team_plan::ready::lead_work(
+        team,
+        node,
+        current.as_ref(),
+    ))
+}
+
 pub(crate) fn phase(db: &Connection, team: &str, n: u32) -> Result<Phase> {
     let text: Option<Option<String>> = db.query_row(
         "SELECT CASE WHEN length(CAST(data AS BLOB))<=4096 THEN data END FROM phases WHERE team=?1 AND n=?2",

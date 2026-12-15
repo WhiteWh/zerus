@@ -10,6 +10,7 @@ import time
 import unittest
 import uuid
 
+import helper_custody
 from test_tasks import Fixture, HGS, TMUX, agent_record
 from test_watch import Stream
 
@@ -18,6 +19,10 @@ from test_watch import Stream
 class TaskListBindingReads(Fixture):
     def setUp(self):
         super().setUp()
+        # Watch shares this lifetime channel with CLI reads. Its stop
+        # cleanup runs before the listing worker is disabled and drained.
+        self.custody = helper_custody.HelperCustody()
+        self.run_fixture = helper_custody.fixture_runner(self, HGS, helpers=self.custody)
         # Prove this worker's own PID/birth as a private fixture agent. The
         # real ancestor guard stays enabled; no Person authority is fabricated.
         name = "codex/private-page-reader"
@@ -42,6 +47,7 @@ class TaskListBindingReads(Fixture):
         with (self.root / "stdout").open("w+") as out, (self.root / "stderr").open("w+") as err:
             child = subprocess.Popen([str(HGS), "task", *args],
                                      env=dict(self.env, HGS_TEST_IO_REPORT=str(report), **extra_env),
+                                     pass_fds=(self.custody.writer,),
                                      stdin=subprocess.DEVNULL, stdout=out, stderr=err)
             try:
                 until = time.monotonic() + 30
@@ -100,7 +106,7 @@ class TaskListBindingReads(Fixture):
         self.script("tmux", '#!/bin/sh\nprintf "%s" "${HGS_TEST_IO_REPORT-unset}" > "' + str(probe) +
                     '"\n[ -d "' + str(self.socket.parent) + '" ] || { echo "private tmux socket directory is gone" >&2; exit 97; }\nexec ' +
                     TMUX + ' -S "' + str(self.socket) + '" -f /dev/null "$@"\n')
-        result = subprocess.run([str(HGS), "ls", "--json", "--local", "--no-archives"],
+        result = self.run_fixture([str(HGS), "ls", "--json", "--local", "--no-archives"],
                                 env=dict(self.env, HGS_TEST_IO_REPORT=str(report)),
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -190,6 +196,7 @@ class TaskListBindingReads(Fixture):
                 break
         self.assertEqual(rows, expected)
         read = read_count() - before
+        self.assertEqual(stream.close(), 0)
         self.assertLess(read, 2 * 1024 * 1024, f"a one-row task window read {read} unrelated bytes")
 
     def test_incomplete_discovery_never_reports_a_session_missing_and_background_refresh_finishes(self):

@@ -412,9 +412,9 @@ it("does not open a row that went offline after the menu opened", () => {
   expect(menuItem("Open terminal", sessionMenu(target))).toMatchObject({ disabled: true, hint: "Machine unavailable. Reconnect when it is online." });
 });
 
-it("offers no active lifecycle for a retired Antigravity record", () => {
+it("offers no active lifecycle for a retired Antigravity ACP record", () => {
   applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }] });
-  const row = { name: "agy/project/example", agent: "agy", state: "stopped", status: "paused", run_id: "run-agy",
+  const row = { name: "agy/project/example", agent: "agy", backend: "agy", state: "stopped", status: "paused", run_id: "run-agy",
     conversation_id: "conversation-agy", resumable: false, allowed_actions: [] };
   const actions = sessionMenu(toSession("", "run:run-agy", row))
     .filter((entry): entry is Extract<MenuEntry, { label: string }> => "label" in entry);

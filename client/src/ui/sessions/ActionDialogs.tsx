@@ -1,6 +1,7 @@
+import { createTaskImpact, impactProject } from "./SessionTaskImpact";
 import { previewRename } from "../../store/rename";
 import { TextInput } from "../lib/TextField";
-import { For, Show, createEffect, createMemo, createSignal, lazy, onCleanup, onMount, untrack } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, lazy, onCleanup, onMount, untrack } from "solid-js";
 import { Icon } from "../lib/icons";
 import { catalog, computerOffline } from "../../store/catalog";
 import { GONE, change, copyCommand, copyFolder, copyName, copySessionId, copyReference, end, forget, interrupting, notify, perform, stillListed, pendingNotifications, toggleMute, updating } from "../../store/actions";
@@ -10,18 +11,19 @@ import { bindResumeTerminalConfirm } from "../../store/sessionTerminal";
 import { cancelRestoreFollow, forgetArchived, refreshArchiveWhenDone, restoreSession } from "../../store/restores";
 import type { MenuEntry } from "../../store/ui";
 import type { Details, Outcome } from "../../types";
-import type { Session } from "./types";
+import { isRetiredAgy, type Session } from "./types";
 import { FRESH_CHANGED, STATE_CHANGED, archiveNameOccupied, canStartStopped, FRESH_TIP, copyState, dialogReducer, freshCopy, freshEntry, freshStillValid, menuState, notificationsState, renameParts, renameProblem, forgetArchivedCopy, forgetCopy, forgetOpening, snapshotOf, terminateCopy, terminates, type ForgetScope, type ActionRow, type DialogEvent } from "./actions-ui";
 import type { BatchConfirmation, SelectionRow } from "./selection";
 import { childChoiceText, childHintText, childKillText, childLineText, childStayText, childStoppedText, killedByTerminate, stoppedChild, type ChildAction, type ChildOffer } from "./end-children";
 import { terminationCleanupOffer, terminationCleanupCancel } from "../../bridge";
 import { targetOf } from "../../store/actions";
-import { setSetting } from "../../store/settings";
+import { flag, setSetting } from "../../store/settings";
 import { sessionForks } from "../../store/sessionForks";
 import { FORK_CHECKING, FORK_HINT } from "./fork-ui";
 import { switchAvailable } from "./switch-ui";
 import { tr, trc } from "../../i18n";
-import { readCleanupOffer, waitForCleanupOffer, type CleanupProgram } from "./termination-offer";
+import { readCleanupOffer, waitForCleanupOffer, type CleanupOfferState } from "./termination-offer";
+import { FileSummary, OwnedFolderFiles } from "./RemovalFiles";
 import { TerminationPrograms } from "./TerminationPrograms";
 import { CleanupOfferNotice } from "./CleanupOfferNotice";
 import { captureUntrackedShell, untrackedShell, UNVERIFIED_SHELL } from "../../store/untrackedShell";
@@ -35,7 +37,7 @@ const SwitchDialog = lazy(() => import("./SwitchDialog"));
 // Their notices go to the window's notice bus (store/notices.ts). The
 // Terminate and Move to archive confirmations of a parent with live child
 // sessions also offer to end those, off by default (zerus-sa9qn.17); Move to
-// archive asks only then. An archived row's change entry is
+// archive also confirms the disposition of project tasks. An archived row's change entry is
 // Restore session (store/restores.ts). While a selection batch runs
 // (store/batch.ts, Qt's m_pending) every write entry here is off. A
 // successful Rename or Move to archive reloads the archive pages (Qt's
@@ -103,7 +105,7 @@ export function actionEntries(s: Session, details?: Details, options: { context?
       ? { label: trc("session action", "Archive"), icon: "archive", disabled: !m.archive.enabled, hint: hint(m.archive.enabled, m.archive.reason), action: () => {
         // A parent with live child sessions confirms first and may end them too.
         const children = childOfferFor(row, "archive");
-        if (children.ending.length || children.staying.length) { send({ type: "open", kind: "archive", row }); return; }
+        if (children.ending.length || children.staying.length || impactProject(row)) { send({ type: "open", kind: "archive", row }); return; }
         void perform(row, { kind: "archive" }).then(refreshArchiveWhenDone);
       } }
       : undefined,
@@ -137,10 +139,10 @@ export function switchEntry(s: Session): Item {
 /** Both menus share the inspected source and the one guarded Fork path. */
 export function forkEntry(s: Session, details?: Details): Item {
   const row = snapshotOf(s);
-  const available = s.cmd !== "agy" && sessionForks.available(row, details);
+  const available = !isRetiredAgy(s, details) && sessionForks.available(row, details);
   return { label: tr("Fork session…"), icon: "git-fork", disabled: !available,
     hint: details ? details.fork_reason || tr(FORK_HINT) : tr(FORK_CHECKING),
-    action: () => { if (s.cmd !== "agy" && details && sessionForks.available(row, details)) send({ type: "open", kind: "fork", row, details: { ...details } }); },
+    action: () => { if (!isRetiredAgy(s, details) && details && sessionForks.available(row, details)) send({ type: "open", kind: "fork", row, details: { ...details } }); },
   };
 }
 
@@ -248,9 +250,12 @@ function RenameDialog(props: { row: ActionRow; close: () => void }) {
 }
 
 export function StopSavedDialog(props: { row: ActionRow; close: () => void }) {
+  const impact = createTaskImpact(props.row);
   const submit = () => {
+    if (impact.blocked()) return;
+    const settle = impact.capture();
     props.close();
-    void perform(props.row, { kind: "stop_saved" });
+    void perform(props.row, { kind: "stop_saved" }).then(settle);
   };
   return (
     <>
@@ -258,53 +263,106 @@ export function StopSavedDialog(props: { row: ActionRow; close: () => void }) {
       <div class="dlg-body">
         <div class="confirm-body" id="action-dlg-body">{tr("Stop %1? Any running turn ends. You can resume the conversation from Saved.", props.row.name)}</div>
         <div class="dlg-detail">{tr("Computer: %1", props.row.machine)}</div>
+        <impact.Panel />
       </div>
       <div class="dlg-foot">
         <span class="spacer" />
-        <button type="button" class="btn solid-danger" onClick={submit}>{tr("Stop session")}</button>
+        <button type="button" class="btn solid-danger" onClick={submit} disabled={impact.blocked()}>{tr("Stop session")}</button>
         <button type="button" class="btn primary" data-initial autofocus onClick={props.close}>{tr("Cancel")}</button>
       </div>
     </>
   );
 }
 
+const REMOVE_AFTER_STOP = "workspace/removeWorktreeAfterTermination";
+
 export function TerminateDialog(props: { row: ActionRow; close: () => void }) {
+  const impact = createTaskImpact(props.row);
   const copy = terminateCopy(props.row);
   const shell = untrackedShell(props.row);
   const [terminal, setTerminal] = createSignal<Extract<Action, { kind: "terminate_shell" }>>();
   const [terminalError, setTerminalError] = createSignal("");
-  const [offer, setOffer] = createSignal<string>();
-  const [remove, setRemove] = createSignal(false);
-  const [programs, setPrograms] = createSignal<readonly CleanupProgram[]>([]);
-  const [offerError, setOfferError] = createSignal("");
+  const target = !shell && copy.action === "terminate" && props.row.gitWorktree !== false && props.row.conversationId
+    ? targetOf(props.row, "terminate") : undefined;
+  const [review, setReview] = createSignal<CleanupOfferState>();
+  const offer = () => review()?.offer?.id ?? undefined;
+  const manual = () => review()?.offer?.manual;
+  const root = () => review()?.offer?.root || props.row.gitRoot;
+  const programs = () => review()?.offer?.programs ?? [];
+  const preferred = !!target && untrack(() => flag(REMOVE_AFTER_STOP));
+  const [remove, setRemove] = createSignal(preferred);
+  const [expired, setExpired] = createSignal(false);
+  const waiting = () => remove() && (expired() || !offer() && !manual());
+  const mode = () => !remove() ? "archive" : waiting() ? "waiting" : manual() ? "review" : "remove";
   // The live child sessions as the dialog opened; a verified shell has none.
   const children = shell ? { ending: [], staying: [] } : untrack(() => childOfferFor(props.row, "terminate"));
   const [alsoChildren, setAlsoChildren] = createSignal(false);
   let closed = false, consumed = false, submitting = false;
   let cleanupRead: Promise<string | undefined> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let deadline = Infinity;
+  const expire = () => {
+    if (!closed && !submitting && performance.now() >= deadline) setExpired(true);
+  };
+  const check = () => {
+    if (!target || closed || submitting) return;
+    const previous = offer();
+    clearTimeout(timer);
+    deadline = Infinity;
+    setReview(undefined);
+    setExpired(false);
+    cleanupRead = (async () => {
+      if (previous) {
+        try { await terminationCleanupCancel(previous); }
+        catch (error) {
+          if (!closed) setReview({ error: String(error) });
+          return String(error);
+        }
+      }
+      if (closed) return;
+      const start = performance.now();
+      return readCleanupOffer(target, { offer: terminationCleanupOffer, cancel: terminationCleanupCancel }, () => !closed, state => {
+        if (state.offer?.id && state.offer.remaining_millis !== undefined) {
+          // Leave time for Undo. The native owner is the final expiry check.
+          deadline = start + state.offer.remaining_millis - 5000;
+          expire();
+          timer = setTimeout(expire, Math.max(0, Math.ceil(deadline - performance.now())));
+        }
+        setReview(state);
+      });
+    })();
+  };
   onMount(() => {
     if (shell) {
       void captureUntrackedShell(props.row).then((action) => { if (!closed) setTerminal(action); })
         .catch(() => { if (!closed) setTerminalError(UNVERIFIED_SHELL); });
       return;
     }
-    const target = targetOf(props.row, "terminate");
-    if (copy.action !== "terminate" || !target || !target.conversation_id || props.row.gitWorktree === false) return;
-    cleanupRead = readCleanupOffer(target, { offer: terminationCleanupOffer, cancel: terminationCleanupCancel }, () => !closed, (state) => {
-      setOffer(state.offer?.id); setRemove(state.offer?.checked ?? false); setOfferError(state.error ?? "");
-      setPrograms(state.offer?.programs ?? []);
-    });
+    if (!target?.conversation_id) return;
+    window.addEventListener("focus", expire);
+    document.addEventListener("visibilitychange", expire);
+    check();
   });
-  onCleanup(() => { closed = true; const id = offer(); if (id && !consumed) void terminationCleanupCancel(id); });
+  onCleanup(() => {
+    closed = true;
+    clearTimeout(timer);
+    window.removeEventListener("focus", expire);
+    document.removeEventListener("visibilitychange", expire);
+    const id = offer();
+    if (id && !consumed) void terminationCleanupCancel(id).catch(() => {});
+  });
   const submit = async () => {
-    if (shell && !terminal()) return;
-    if (submitting) return;
+    expire();
+    if (closed || submitting || impact.blocked() || waiting() || shell && !terminal()) return;
     submitting = true;
     const chosen = alsoChildren() ? children.ending : [];
     const id = remove() ? offer() : undefined;
     const released = !id ? offer() : undefined;
     consumed = !!id || !!released;
-    if (offer() && !remove()) void setSetting("workspace/removeWorktreeAfterTermination", false);
+    const folder = !target || id ? undefined : remove() && manual()
+      ? { choice: "review" as const, root: root()! }
+      : { choice: "keep" as const };
+    const settle = impact.capture();
     props.close();
     // An unpublished review already owns the native write lane. Its late
     // offer must finish cancellation before the ordinary End can reserve it.
@@ -317,35 +375,104 @@ export function TerminateDialog(props: { row: ActionRow; close: () => void }) {
       catch (error) { notify("error", String(error), true); void endAfter("terminate", props.row, undefined, chosen); return; }
     }
     // The children only after this session's own outcome, never with its folder choice.
-    void end(props.row, terminal() ?? copy.action, id).then((out) => endAfter("terminate", props.row, out, chosen));
+    void end(props.row, terminal() ?? copy.action, id ?? folder).then((out) => {
+      // A manual review alone never opts a later session into removal.
+      if (preferred && folder?.choice === "keep" && out.outcome === "done") {
+        void setSetting(REMOVE_AFTER_STOP, false);
+      }
+      void settle(out);
+      return endAfter("terminate", props.row, out, chosen);
+    });
   };
+  const reviewFolder = () => {
+    // Opening the existing review neither terminates nor removes anything.
+    const { computer } = props.row;
+    const path = root();
+    if (!path) return;
+    props.close();
+    void import("../../store/worktreeCleanup").then(({ openWorktreeReview }) => openWorktreeReview(computer, path, path))
+      .catch((error) => notify("error", String(error), true));
+  };
+  const removeLabel = tr("Stop and remove folder");
+  const reviewLabel = tr("Stop and review removal…");
   return (
     <>
-      <div class="dlg-head"><Icon name="triangle-alert" size={18} class="accent" /><h2 id="action-dlg-title">{copy.title}</h2></div>
+      <div class="dlg-head">
+        <span class="terminate-icon"><Icon name="circle-stop" size={19} /></span>
+        <h2 id="action-dlg-title">{copy.title}</h2>
+        <span class="terminate-machine" title={copy.detail}>
+          <Icon name="monitor" size={14} />
+          <span id="action-dlg-machine" class="sr-only">{copy.detail}</span>
+          <bdi class="ell" aria-hidden="true">{props.row.machine}</bdi>
+        </span>
+      </div>
       <div class="dlg-body">
-        <div class="confirm-body" id="action-dlg-body">{shell ? tr("Close the verified shell terminal for %1? Its working folder will be kept; no archive will be created.", props.row.name) : copy.text}</div>
-        <div class="dlg-detail">{copy.detail}</div>
+        <div id="action-dlg-body">
+          <div class="terminate-name" dir="auto">{props.row.name}</div>
+          <p>{shell ? tr("The terminal will close without archiving. The working folder will be kept. Detached jobs may continue running.") : copy.text}</p>
+        </div>
         <Show when={shell}>
-          <p class="hint">{tr("The working folder will be kept. Detached jobs may continue after this shell terminal closes.")}</p>
-          <Show when={terminalError()}><p class="dlg-error">{tr(terminalError())}</p></Show>
+          <div role="status" class="terminate-shell">
+            <Show when={!terminal() && !terminalError()}>{tr("Checking terminal…")}</Show>
+            <Show when={terminalError()}><p class="dlg-error">{tr(terminalError())}</p></Show>
+          </div>
         </Show>
-        <Show when={offerError()}><CleanupOfferNotice error={offerError()} review={props.row.cwdPath ? () => {
-          // Opening the existing review neither terminates nor removes anything.
-          const { computer, cwdPath } = props.row;
-          props.close();
-          void import("../../store/worktreeCleanup").then(({ openWorktreeReview }) => openWorktreeReview(computer, cwdPath, cwdPath))
-            .catch((error) => notify("error", String(error), true));
-        } : undefined} /></Show>
-        <Show when={offer()}>
-          <label class="check" style={{ "margin-top": "10px" }}><input type="checkbox" checked={remove()} onChange={(e) => setRemove(e.currentTarget.checked)} /> {programs().length ? tr("Stop programs using the folder and remove it") : tr("Remove the working folder after stopping")}</label>
-          <Show when={remove()}><TerminationPrograms programs={programs()} /></Show>
-          <p class="hint" style={{ "margin-top": "6px" }}>{programs().length ? tr("Archive cleanup keeps your branch and checks for local changes. This option also stops the listed programs on %1.", props.row.machine) : tr("Archive cleanup keeps your branch and checks for local changes on %1.", props.row.machine)}</p>
+        <Show when={target}>
+          <section class="terminate-folder" aria-label={tr("Working folder")}>
+            <div class="terminate-path"><Icon name="folder" size={15} /><bdi>{root() || tr("Working folder")}</bdi></div>
+            <div class="terminate-choices" role="radiogroup" aria-label={tr("Working folder")} aria-describedby="terminate-folder-status">
+              <label>
+                <input type="radio" name="folder" value="keep" checked={!remove()} onChange={() => setRemove(false)} />
+                {tr("Keep working folder")}
+              </label>
+              <label>
+                <input type="radio" name="folder" value="remove" checked={remove()} onChange={() => setRemove(true)} />
+                {tr("Remove working folder")}
+              </label>
+            </div>
+            <div id="terminate-folder-status" aria-live="polite">
+              <Show when={!remove()}><p>{tr("Automatic cleanup will skip this folder.")}</p></Show>
+              <Switch fallback={<p>{tr("Folder removal is unavailable for this session.")}</p>}>
+                <Match when={!review()}>
+                  <p class="terminate-pending" role="status"><Icon name="loader-circle" class="su-spin" size={15} />{tr("Checking working folder…")}</p>
+                </Match>
+                <Match when={expired()}>
+                  <p>{tr("This program list expired. Check again before removing the folder.")}</p>
+                </Match>
+                <Match when={review()?.error}>
+                  {error => <CleanupOfferNotice error={error()} review={root() ? reviewFolder : undefined} />}
+                </Match>
+                <Match when={manual()}>{preview => <>
+                  <p>{tr("Zerus couldn’t verify who created this worktree. After stopping, review the files and confirm removal separately.")}</p>
+                  <FileSummary data={preview()} id={preview().inspection} path={root()!} />
+                </>}</Match>
+                <Match when={offer()}>
+                  <TerminationPrograms programs={programs()} />
+                  <Show when={review()?.offer?.root}>
+                    <OwnedFolderFiles id={offer()!} path={root()!} />
+                  </Show>
+                  <Show when={remove()}><p>{tr("Zerus checks for local changes and keeps your branch.")}</p></Show>
+                </Match>
+              </Switch>
+              <Show when={review() && (!offer() && !manual() || expired())}>
+                <button class="btn" type="button" onClick={check}>{tr("Check again")}</button>
+              </Show>
+            </div>
+          </section>
         </Show>
         <ChildSessions action="terminate" offer={children} checked={alsoChildren()} onChange={setAlsoChildren} />
+        <impact.Panel />
       </div>
       <div class="dlg-foot">
         <span class="spacer" />
-        <button type="button" class="btn solid-danger" onClick={submit} disabled={shell && !terminal()}>{offer() ? remove() ? tr("Stop and remove folder") : tr("Stop and archive") : copy.confirm}</button>
+        {/* Enabling removal after discovery requires a fresh press. */}
+        <Show keyed when={mode()}>{action =>
+          <button type="button" class="btn solid-danger" onClick={submit} disabled={action === "waiting" || impact.blocked() || shell && !terminal()}
+            data-alternate={target ? (action === "archive" ? removeLabel : copy.confirm) : undefined}
+            data-review={target ? (action === "review" ? removeLabel : reviewLabel) : undefined}>
+            <span>{action === "archive" ? copy.confirm : action === "review" ? reviewLabel : removeLabel}</span>
+          </button>
+        }</Show>
         <button type="button" class="btn primary" data-initial autofocus onClick={props.close}>{tr("Cancel")}</button>
       </div>
     </>
@@ -397,24 +524,28 @@ function ChildSessions(props: { action: ChildAction; offer: ChildOffer; checked:
  * through its own Move to archive.
  */
 export function ArchiveDialog(props: { row: ActionRow; close: () => void }) {
+  const impact = createTaskImpact(props.row);
   const children = untrack(() => childOfferFor(props.row, "archive"));
   const [alsoChildren, setAlsoChildren] = createSignal(false);
   const submit = () => {
     const chosen = alsoChildren() ? children.ending : [];
+    if (impact.blocked()) return;
+    const settle = impact.capture();
     props.close();
-    void perform(props.row, { kind: "archive" }).then(refreshArchiveWhenDone).then((out) => endAfter("archive", props.row, out, chosen));
+    void perform(props.row, { kind: "archive" }).then(refreshArchiveWhenDone).then((out) => { void settle(out); return endAfter("archive", props.row, out, chosen); });
   };
   return (
     <>
       <div class="dlg-head"><Icon name="archive" size={18} class="accent" /><h2 id="action-dlg-title">{tr("Move to archive?")}</h2></div>
       <div class="dlg-body">
-        <div class="confirm-body" id="action-dlg-body">{tr("Move %1 to Archive? Its live child sessions stay listed under it until they end too.", props.row.name)}</div>
+        <div class="confirm-body" id="action-dlg-body">{children.ending.length || children.staying.length ? tr("Move %1 to Archive? Its live child sessions stay listed under it until they end too.", props.row.name) : tr("Move %1 to Archive?", props.row.name)}</div>
         <div class="dlg-detail">{tr("Computer: %1", props.row.machine)}</div>
         <ChildSessions action="archive" offer={children} checked={alsoChildren()} onChange={setAlsoChildren} />
+        <impact.Panel />
       </div>
       <div class="dlg-foot">
         <span class="spacer" />
-        <button type="button" class="btn" onClick={submit}>{tr("Move to archive")}</button>
+        <button type="button" class="btn" onClick={submit} disabled={impact.blocked()}>{tr("Move to archive")}</button>
         <button type="button" class="btn primary" data-initial autofocus onClick={props.close}>{tr("Cancel")}</button>
       </div>
     </>
@@ -532,9 +663,15 @@ export function ActionDialogs() {
       if ((state.kind === "rename" || state.kind === "fork") && initial instanceof HTMLInputElement) initial.select();
     });
   });
+  const terminate = () => open()?.kind === "terminate";
+  const wide = () => open()?.kind === "fork" || open()?.kind === "switch";
+  const isAlert = () => !!open() && open()?.kind !== "rename" && !wide();
   return (
-    <dialog class="dlg" ref={el} role={open()?.kind === "rename" || open()?.kind === "fork" || open()?.kind === "switch" || !open() ? "dialog" : "alertdialog"} aria-labelledby="action-dlg-title"
-      aria-describedby={open() && open()?.kind !== "rename" && open()?.kind !== "fork" && open()?.kind !== "switch" ? "action-dlg-body" : undefined} style={{ width: open()?.kind === "fork" || open()?.kind === "switch" ? "480px" : "460px" }} onClose={closeDialog}>
+    <dialog class="dlg" classList={{ "terminate-dialog": terminate() }} ref={el}
+      role={isAlert() ? "alertdialog" : "dialog"} aria-labelledby="action-dlg-title"
+      aria-describedby={terminate() ? "action-dlg-machine action-dlg-body" : isAlert() ? "action-dlg-body" : undefined}
+      style={{ width: terminate() ? undefined : wide() ? "480px" : "460px" }}
+      onClose={e => { if (!e.currentTarget.open) closeDialog(); }}>
       <Show when={open()} keyed>
         {(p) => (p.kind === "fork" ? <ForkDialog row={p.row} details={p.details} close={closeDialog} />
           : p.kind === "switch" ? <SwitchDialog row={p.row} close={closeDialog} /> : p.kind === "rename" ? <RenameDialog row={p.row} close={closeDialog} />

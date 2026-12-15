@@ -5,6 +5,7 @@ import { countedAttention } from "../../store/attention";
 import { catalog, computerFresh, computerOffline } from "../../store/catalog";
 import { activateSearchItem, searchCursor, searchItems, setSearchCursor, type SearchItem } from "../../store/contentSearch";
 import { composer } from "../../store/composer";
+import { refreshDashboard } from "../../store/dashboard";
 import { detailsFor, followedFor } from "../../store/actions";
 import { openSession } from "../../store/desk";
 import { machineEditor } from "../../store/machineEditor";
@@ -147,6 +148,10 @@ export function focusSessionSearch() {
 
 /** Ctrl+R and F5: the fleet's listings, the selected session's inspection and an open Machines page. */
 export function refreshView() {
+  if (page() === "dashboard") {
+    void refreshDashboard();
+    return;
+  }
   void fleetRefresh().catch((error) => toast(tr("Connection"), String(error), "error", true));
   if (selected()) void composer.refresh();
   if (page() === "machines") machineEditor.choose(machineEditor.selected(), true);

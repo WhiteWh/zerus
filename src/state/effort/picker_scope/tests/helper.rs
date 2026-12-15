@@ -44,21 +44,40 @@ fn until() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 
+pub(in crate::state::effort::picker_scope) fn ready_peer(mut stream: UnixStream) -> UnixStream {
+    // Darwin accepts a nonblocking stream from a nonblocking listener.
+    // A read timeout only bounds a blocking read, including a split greeting.
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut ready = [0; 5];
+    stream.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready");
+    stream
+}
+
+#[test]
+fn nonblocking_peer_can_deliver_its_greeting_in_parts() {
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    writer.write_all(b"re").unwrap();
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        writer.write_all(b"ady").unwrap();
+    });
+    let mut peer = ready_peer(reader);
+    sender.join().unwrap();
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+}
+
 pub(in crate::state::effort::picker_scope) fn await_peer(
     listener: &UnixListener,
     deadline: Instant,
 ) -> UnixStream {
     loop {
         match listener.accept() {
-            Ok((mut stream, _)) => {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                let mut ready = [0; 5];
-                stream.read_exact(&mut ready).unwrap();
-                assert_eq!(&ready, b"ready");
-                return stream;
-            }
+            Ok((stream, _)) => return ready_peer(stream),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => panic!("original fixture peer: {error}"),
         }

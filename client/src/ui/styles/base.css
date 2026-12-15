@@ -6,6 +6,15 @@
 
 @layer reset {
   *, *::before, *::after { box-sizing: border-box; }
+  /* Keep a drag across desktop controls from selecting their labels. Inherit
+     explicitly so nested spans and Markdown follow the same rule in every engine. */
+  * { -webkit-user-select: inherit; user-select: inherit; }
+  body, dialog, button:not([role="link"]), [role="button"], select {
+    -webkit-user-select: none; user-select: none;
+  }
+  input, textarea, [contenteditable]:not([contenteditable="false"]) {
+    -webkit-user-select: text; user-select: text;
+  }
   html, body { height: 100%; margin: 0; }
   button, input, select, textarea { font: inherit; color: inherit; }
   button { cursor: pointer; background: none; border: 0; padding: 0; }
@@ -44,6 +53,12 @@
   .mono { font-family: var(--z-font-mono); }
   .tabular { font-variant-numeric: tabular-nums; }
   :focus-visible { outline: 2px solid var(--z-color-focus); outline-offset: 1px; }
+  /* A pointer-initiated focus transfer can still match :focus-visible in
+     WebKit. Only reset the default ring here, below selection and hover
+     styles. Text editors keep their usual indication for either input. */
+  :where(:root[data-pointer-focus]) :focus-visible:where(:not(:read-write, textarea, [role="textbox"], [contenteditable])) {
+    outline: none;
+  }
   * { scrollbar-width: thin; scrollbar-color: var(--z-color-scrollbar) transparent; }
   ::-webkit-scrollbar { width: 7px; height: 7px; }
   ::-webkit-scrollbar-track { background: transparent; }
@@ -86,7 +101,10 @@
     font-size: var(--fs-sm); min-width: 0;
     transition: border-color var(--z-motion-fast), box-shadow var(--z-motion-fast);
   }
-  .field:focus { outline: none; border-color: var(--z-color-accent-muted); box-shadow: var(--z-shadow-focus-ring); }
+  .field:where(input, textarea, [contenteditable]):focus,
+  :where(:root:not([data-pointer-focus])) .field:focus-visible {
+    outline: none; border-color: var(--z-color-accent-muted); box-shadow: var(--z-shadow-focus-ring);
+  }
   .field::placeholder { color: var(--z-color-dim); }
   textarea.field { height: auto; padding: 8px 10px; resize: vertical; line-height: 1.45; }
   select.field { padding-right: 24px; }
@@ -166,12 +184,18 @@
     box-shadow: var(--z-shadow-popover); font-size: var(--fs-sm);
     /* Menus appear at their measured final geometry on the first paint. */
   }
+  .menu.project-menu { width: min(320px, calc(100vw - 16px)); }
+  .project-menu-scroll { overflow-y: auto; overscroll-behavior: contain; }
+  .project-menu-scroll .menu-item { height: 100%; }
+  .project-menu .menu-item > svg { flex: none; }
+  .project-menu .menu-item > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .menu-agent { flex: none; display: inline-grid; place-items: center; width: 14px; height: 14px; }
   .menu-item {
     display: flex; align-items: center; gap: 8px; width: 100%; min-height: 26px; padding: 3px 8px;
     border-radius: var(--z-radius-sm); text-align: left; color: var(--z-color-text-2);
   }
-  .menu-item:hover, .menu-item:focus-visible { background: var(--z-color-hover); color: var(--z-color-text); outline: none; }
+  .menu-item:hover,
+  :where(:root:not([data-pointer-focus])) .menu-item:focus-visible { background: var(--z-color-hover); color: var(--z-color-text); outline: none; }
   .menu-item.danger { color: var(--z-color-danger); }
   .menu-item .kbd { margin-left: auto; }
   .menu-item[aria-disabled="true"] { opacity: .45; cursor: default; }
@@ -234,23 +258,35 @@
   /* Tooltip (pure CSS, delayed) */
   [data-tip] { position: relative; }
   [data-tip]:hover::after {
-    content: attr(data-tip); position: absolute; z-index: 60; left: 50%; top: calc(100% + 6px); translate: -50% 0;
+    content: attr(data-tip); position: absolute; z-index: 60; left: 50%; top: calc(100% + 6px);
+    translate: var(--tip-offset, -50%) 0;
     padding: 4px 8px; border-radius: var(--z-radius-sm); white-space: nowrap; pointer-events: none;
     background: var(--z-color-raised); color: var(--z-color-text); border: 1px solid var(--z-color-border);
     font-size: var(--fs-xs); font-weight: 400; box-shadow: var(--z-shadow-popover);
     animation: fadeIn var(--z-motion-fast) 450ms both;
   }
-  [data-tip-pos="right"]:hover::after { left: calc(100% + 8px); top: 50%; translate: 0 -50%; }
-  [data-tip-pos="left"]:hover::after { left: auto; right: calc(100% + 8px); top: 50%; translate: 0 -50%; }
+  [data-tip-pos="right"]:hover::after { left: calc(100% + 8px); }
+  [data-tip-pos="left"]:hover::after { left: auto; right: calc(100% + 8px); }
+  [data-tip-pos="left"]:hover::after, [data-tip-pos="right"]:hover::after {
+    top: 50%; translate: 0 var(--tip-offset, -50%);
+  }
+  /* Half-pixel translations blur the whole tooltip in WebKit. Snap the
+     centering axis without changing the gap between the tip and its button. */
+  @supports (translate: round(nearest, -50%, 1px)) {
+    [data-tip]:hover::after { --tip-offset: round(nearest, -50%, 1px); }
+  }
 
   /* Toast */
-  /* Notices never block a control: clicks pass through, except a sticky notice's Dismiss. */
   /* A lazily loaded view still loading, or one that failed with Retry (lazy-boundary.tsx, zerus-ycycu). */
   .lazy-waiting { padding: 8px 10px; font-size: var(--fs-sm); color: var(--z-color-muted); }
   .lazy-failed { display: flex; gap: 10px; align-items: center; padding: 8px 10px; border-radius: var(--z-radius-md); font-size: var(--fs-sm); background: var(--z-color-info-bg); color: var(--z-color-text-2); }
   .lazy-failed.floating { position: fixed; left: 50%; bottom: 40px; transform: translateX(-50%); z-index: 71; border: 1px solid var(--z-color-border); background: var(--z-color-raised); box-shadow: var(--z-shadow-popover); }
   .toasts { position: fixed; right: 16px; bottom: 40px; z-index: 70; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
-  .toast { pointer-events: auto; min-width: 260px; max-width: 380px; padding: 10px 12px; border-radius: var(--z-radius-lg); background: var(--z-color-raised); border: 1px solid var(--z-color-border); box-shadow: var(--z-shadow-popover); font-size: var(--fs-sm); animation: slideL var(--z-motion-base) var(--ease) both; }
+  .toast { position: relative; pointer-events: auto; min-width: 260px; max-width: 380px; padding: 10px 12px; border-radius: var(--z-radius-lg); background: var(--z-color-raised); border: 1px solid var(--z-color-border); box-shadow: var(--z-shadow-popover); font-size: var(--fs-sm); animation: slideL var(--z-motion-base) var(--ease) both; }
+  .toast-countdown { position: absolute; pointer-events: none; inset-inline: var(--z-radius-lg); bottom: 0; height: 2px; border-radius: 2px;
+    background: var(--z-color-accent); transform-origin: left; animation: toastCountdown linear both; }
+  .toast.warn .toast-countdown { background: var(--z-color-warn); }
+  .toast.error .toast-countdown { background: var(--z-color-danger); }
   .toast b { display: block; margin-bottom: 2px; }
   .toast .busy-arc { display: inline-block; vertical-align: middle; margin: 0 7px 0 0; border-color: var(--z-color-accent); border-right-color: transparent; }
   .toast.error { border-color: color-mix(in srgb, var(--z-color-danger) 45%, transparent); }
@@ -293,6 +329,7 @@
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 
+@keyframes toastCountdown { to { transform: scaleX(0); } }
 @keyframes pulse { 0%, 100% { opacity: 1; scale: 1; } 50% { opacity: .45; scale: .8; } }
 @keyframes spin { to { rotate: 360deg; } }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
@@ -318,6 +355,7 @@
    scrollbars beneath it go; overlay scrollbars take no space, so nothing moves. */
 @layer variants {
   :root[data-platform="linux"]:has(dialog:modal) :not(dialog, dialog *) { scrollbar-width: none; }
+  :root[data-platform="linux"] .queue-pop:has(dialog:modal) :is(.queue-scroll, .queue-copy, .queue-excerpt) { scrollbar-width: none; }
 }
 
 /* Without accelerated compositing (the shared-memory renderer), WebKitGTK paints
@@ -330,7 +368,7 @@
    not the whole document; popups.test.ts keeps both lists complete. */
 @layer variants {
   :root[data-platform="linux"]:has(:is(.menu, .att-pop, .archive-pop, .acct-more, .acct-connection[open], .acct-switch-pop, .ns-choice-list, .tk-tip, .goto-scrim, .goto, .cat-confirm, .nt-confirm, .pm-lane-menu, .designer-model-menu, .term-menu, dialog.ns-model-pop[open], dialog.diff-dlg[open], :popover-open))
-    :is(.dlg-body, .set-scroll, .perf-host, .content-search-list, .cr-scroll, .act-scroll, .att-rows, .act-table-wrap, .act-code, .act-queue-text, .queue-scroll, .queue-copy, .queue-excerpt, .cmp-toolbar-tools,
+    :is(.dlg-body, .set-scroll, .perf-host, .content-search-list, .cr-scroll, .act-scroll, .act-held-details, .queue-review-message, .ri-scroll, .force-programs, .acct-agents, .project-menu-scroll, .tk-assign, .tk-session-menu, .att-rows, .act-table-wrap, .act-code, .act-queue-text, .queue-scroll, .queue-copy, .queue-excerpt, .cmp-toolbar-tools,
       .insp-scroll, .insp-tabs, .proc-list, .proc-output, .draft-list, .draft-preview, .qcard-scroll, .fb-list, .goto-list,
       .shortcut-help-list, .mach-page, .catalog-detail, .mach-list, .mach-log, .acct-scroll, .acct-main-scroll, .am-grid, .acct-more-list, .acct-connection-body, .atm-list, .atm-results,
       .ns-accounts, .wt-tree, .ocm-list, .wtp-tree, .parent-choices, .session-picker-results, .advisor-picker-body, .su-page, .proj-list, .su-tablewrap, .ip-summary, .ip-body, .ip-diff,

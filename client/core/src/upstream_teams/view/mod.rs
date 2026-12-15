@@ -634,6 +634,8 @@ pub struct RoutingPipeline {
     pub id: String,
     pub name: String,
     pub role: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lead_assignable: bool,
 }
 
 /// One bounded display identity for a first page recovered after a refusal.
@@ -692,6 +694,8 @@ pub struct TeamView {
 /// here: the desktop's session attention data already carries it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct WaitingItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<zerus_team_plan::choice::View>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
     /// Team and card sequence, for the decision that answers it.

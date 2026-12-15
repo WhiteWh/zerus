@@ -204,8 +204,14 @@ The first, `deferred_send` (`desktop::deferred_send`, ABI
   content or another session is refused. So a record matches only when its
   session (`name`), run, conversation, stdin digest and terminal transport
   are all the plan's and its status is `submitted`. The outcome carries
-  that digest. `in_progress`, a duplicate or missing field, or more than
-  256 KiB is never an outcome.
+  that digest. `in_progress`, a duplicate or missing required field, or
+  more than 256 KiB is never an outcome.
+  For a direct text-only Claude submission the service also preserves the
+  transcript UUID and prompt ID from the same receipt when both are valid.
+  Activity uses that pair to reconcile the local card with Claude history
+  after a plain send, compaction or resume. A resume uses the new run.
+  Older outcomes omit the pair. Missing display evidence does not change
+  delivery status or permit another send.
   Failed only at the no-spawn boundary (`deferred_send_not_started`), and
   only when the drain finds no record of the request: an exact `submitted`
   record still records it, and any other record leaves it Unknown.

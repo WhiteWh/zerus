@@ -1,18 +1,17 @@
-import { Dropdown } from "../lib/Dropdown";
-import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+import { TaskSessionSelect } from "./TaskSessionSelect";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { changeTaskQuickReview } from "../../bridge";
 import { tr } from "../../i18n";
 import { taskDetails } from "../../store/taskDetails";
 import { setWritingTask, writingTask } from "../../store/taskBoard";
 import { taskEditor } from "../../store/taskEditor";
-import { TextArea, TextInput } from "../lib/TextField";
+import { TextArea } from "../lib/TextField";
 import { assigneeKey, outcomeLabel, reviewDetail, reviewField, reviewText, type QuickDisposition, type QuickReport, type ReportGuard } from "./quick-review";
-import { reviewSessionChoices } from "./TaskReviewOutcome";
+import { reviewSessionChoices, reviewSessionKey } from "./TaskReviewOutcome";
 import { sessionLabel, type Task } from "./tasks-ui";
 
 type Draft = ReportGuard & { project: string; task: string; kind: QuickDisposition["kind"]; text: string; assignee: string };
 const KINDS = ["ready", "check", "rework", "parked"] as const;
-const PAGE = 50;
 
 function reviewAction(kind: Draft["kind"]) {
   switch (kind) {
@@ -37,7 +36,6 @@ function reviewFailure(error: unknown): string {
   }
 }
 
-
 const guard = (report: QuickReport): ReportGuard =>
   ({ report_id: report.report_id, history_revision: report.history_revision });
 const matches = (a: ReportGuard, b?: ReportGuard) =>
@@ -47,17 +45,14 @@ export function TaskQuickReview(props: { project: string; task: Task; stale: boo
   const [draft, setDraft] = createSignal<Draft>();
   const [busy, setBusy] = createSignal(false), [failed, setFailed] = createSignal("");
   const [applied, setApplied] = createSignal<ReportGuard>();
-  const [search, setSearch] = createSignal(""), [page, setPage] = createSignal(0);
   const report = () => props.task.quickReport;
   const disposition = () => report()?.disposition;
   const editedReportChanged = (d: Draft) => d.project !== props.project || d.task !== props.task.uuid || !matches(d, report());
   const available = () => props.task.writable && !props.stale && !busy() && !writingTask() && !!report()
     && !(applied() && matches(applied()!, report()));
-  const filtered = createMemo(() => {
-    const needle = search().trim().toLocaleLowerCase();
-    return [...reviewSessionChoices().entries()].filter(([, row]) => !!row && row.label.toLocaleLowerCase().includes(needle));
-  });
-  const shown = () => filtered().slice(page() * PAGE, (page() + 1) * PAGE);
+  const choosingReviewer = createMemo(() => draft()?.kind === "check");
+  const reviewers = createMemo(() => choosingReviewer()
+    ? [...reviewSessionChoices().values()].flatMap(row => row ? [row.session] : []) : []);
   const picked = (key: string) => reviewSessionChoices().get(key);
   const assigneeLabel = () => {
     const saved = disposition();
@@ -74,7 +69,7 @@ export function TaskQuickReview(props: { project: string; task: Task; stale: boo
   const edit = (kind?: Draft["kind"]) => {
     const current = report();
     if (!available() || !current) return;
-    setFailed(""); setSearch(""); setPage(0);
+    setFailed("");
     const disposition = current.disposition;
     setDraft({ ...guard(current), project: props.project, task: props.task.uuid, kind: kind ?? disposition?.kind ?? "ready",
       text: reviewDetail(disposition), assignee: disposition?.kind === "check" ? assigneeKey(disposition.assignee) : "" });
@@ -155,29 +150,17 @@ export function TaskQuickReview(props: { project: string; task: Task; stale: boo
             disabled={busy() || editedReportChanged(d())} onClick={() => {
               if (kind === d().kind) return;
               setDraft({ ...d(), kind, text: "", assignee: "" });
-              setSearch(""); setPage(0);
             }}>{reviewAction(kind)}</button>}</For>
         </div>
         <label>{reviewField(d().kind)}<TextArea class="field" rows={3} value={d().text} maxLength={1024}
           disabled={busy() || editedReportChanged(d())} onInput={(event) => setDraft({ ...d(), text: event.currentTarget.value })} /></label>
         <Show when={d().kind === "check"}>
-          <label>{tr("Find a session on this computer")}<TextInput class="field" value={search()}
-            onInput={(event) => { setSearch(event.currentTarget.value); setPage(0); }} /></label>
           <label>{tr("Check assignee")}
-            <Dropdown aria-label={tr("Check assignee")} value={d().assignee} disabled={busy() || editedReportChanged(d())}
-              onChange={assignee => setDraft({ ...d(), assignee })}
-              options={[
-                { value: "", label: tr("Choose a session") },
-                ...(d().assignee && picked(d().assignee) && !shown().some(([key]) => key === d().assignee)
-                  ? [{ value: d().assignee, label: picked(d().assignee)!.label }] : []),
-                ...shown().map(([value, row]) => ({ value, label: row!.label })),
-              ]} />
+            <TaskSessionSelect review sessions={reviewers()} value={picked(d().assignee)?.session}
+              disabled={busy() || editedReportChanged(d())}
+              onChange={session => setDraft({ ...d(), assignee: session ? reviewSessionKey(session) : "" })} />
           </label>
-          <Show when={!reviewSessionChoices().size}><p role="status">{tr("No verified sessions on this computer.")}</p></Show>
-          <Show when={filtered().length > PAGE}><div class="tv-review-buttons">
-            <button type="button" class="btn small ghost" disabled={!page()} onClick={() => setPage(page() - 1)}>{tr("Previous")}</button>
-            <button type="button" class="btn small ghost" disabled={(page() + 1) * PAGE >= filtered().length} onClick={() => setPage(page() + 1)}>{tr("Next")}</button>
-          </div></Show>
+          <Show when={!reviewers().length}><p role="status">{tr("No verified sessions on this computer.")}</p></Show>
         </Show>
         <Show when={editedReportChanged(d())}><p role="status">{tr("The report changed. Reopen the review form to use the current report.")}</p></Show>
         <div class="tv-review-buttons">

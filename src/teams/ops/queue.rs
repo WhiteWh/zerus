@@ -1,13 +1,19 @@
 use super::*;
 
 pub(super) fn add(ctx: &mut Context<'_>) -> Result<()> {
-    let Operation::AddTask {
-        task,
-        role,
-        pipeline,
-    } = ctx.op
-    else {
-        unreachable!()
+    let (task, role, pipeline, binding) = match ctx.op {
+        Operation::AddTask {
+            task,
+            role,
+            pipeline,
+        } => (task, role, pipeline, None),
+        Operation::AddReviewedTask {
+            task,
+            role,
+            pipeline,
+            binding,
+        } => (task, role, pipeline, Some(binding.as_ref())),
+        _ => unreachable!(),
     };
     ctx.active()?;
     if !ctx.team.settings.queue || task.project != ctx.team.project {
@@ -15,6 +21,9 @@ pub(super) fn add(ctx: &mut Context<'_>) -> Result<()> {
     }
     uuid(&task.uuid)?;
     if let Some(node) = existing_node(ctx, task)? {
+        if linked::binding(ctx.db, &ctx.team.id, node)?.as_ref() != binding {
+            return Err(invalid("The task already has a different review route."));
+        }
         ctx.reply.node = Some(node);
         return Ok(());
     }
@@ -35,6 +44,9 @@ pub(super) fn add(ctx: &mut Context<'_>) -> Result<()> {
         .map_err(storage)?;
     let routed = !n.role.is_empty();
     ctx.db.execute("INSERT INTO nodes(team,id,data,rank,admitted,routed,task_revision,task_stage,task_cancelled,integration_required) VALUES(?1,?2,?3,'',?4,?5,'','unobserved',0,?6)",params![ctx.team.id,n.id,rows::node_payload(&n)?,admitted,routed,ctx.team.settings.integration==Integration::Branch]).map_err(storage)?;
+    if let Some(binding) = binding {
+        linked::enroll(ctx, &n, binding)?;
+    }
     if !is_router(ctx) && (role.is_some() || pipeline.is_some()) {
         ctx.db
             .execute(
@@ -233,18 +245,27 @@ pub(super) fn route(ctx: &mut Context<'_>) -> Result<()> {
         return Err(invalid("Only waiting or pending tasks may be routed."));
     }
     validation::route_valid(ctx.team, role, pipeline)?;
+    if let Some(binding) = linked::binding(ctx.db, &ctx.team.id, *node)? {
+        binding.route(ctx.team, role, pipeline, assignee.as_deref())?;
+    }
+    preserve_review(ctx, &n.pipeline, pipeline)?;
     validate_deps(ctx, *node, deps)?;
     validation::write_paths(writes)?;
-    if let Some(id) = assignee {
-        let m = ctx.member(id)?;
-        if m.role != *role || m.id == ctx.team.lead || m.state == MemberState::Removed {
-            return Err(invalid("Assignee cannot take this role."));
-        }
-    }
     n.role = role.clone();
     n.pipeline = pipeline.clone();
     n.writes = writes.clone();
     n.assignee = assignee.clone();
+    if let Some(id) = assignee {
+        let m = ctx.member(id)?;
+        let allowed = if m.id == ctx.team.lead {
+            store::phase_controls::lead_work(ctx.db, ctx.team, &n)?
+        } else {
+            m.role == *role
+        };
+        if !allowed || m.state == MemberState::Removed {
+            return Err(invalid("Assignee cannot take this role."));
+        }
+    }
     ctx.db
         .execute(
             "UPDATE nodes SET data=?3,routed=1 WHERE team=?1 AND id=?2",
@@ -267,6 +288,37 @@ pub(super) fn route(ctx: &mut Context<'_>) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn preserve_review(ctx: &Context<'_>, old: &str, pipeline: &str) -> Result<()> {
+    // A lead cannot first strip an independent gate and then assign the
+    // ungated pipeline to itself in a second request.
+    if !is_person(ctx.actor)
+        && ctx
+            .team
+            .settings
+            .delegations
+            .autonomy
+            .is_some_and(|p| p.lead_self_accept)
+        && !old.is_empty()
+        && old != pipeline
+    {
+        let routes = &ctx.team.bundle.pipelines;
+        let independent = routes
+            .iter()
+            .find(|p| p.id == old)
+            .is_none_or(|p| !p.stages.is_empty() || p.accept != Acceptance::Lead);
+        if independent
+            && routes
+                .iter()
+                .any(|p| p.id == pipeline && p.stages.is_empty() && p.accept == Acceptance::Lead)
+        {
+            return Err(invalid(
+                "Only the person can replace this review route with lead acceptance.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_deps(ctx: &Context<'_>, node: u32, deps: &[Dep]) -> Result<()> {
     if deps.len() > 200 {
         return Err(over("Too many dependencies."));

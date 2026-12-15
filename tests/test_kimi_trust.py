@@ -7,7 +7,7 @@ import unittest
 import uuid
 
 import test_input as fixtures
-from test_questions import Questions, terminal_only
+from test_questions import Questions, native_choice
 
 FAKE = fixtures.SIGNAL_SAFE_READ + r'''
 import os,pathlib,signal,sys,termios,tty
@@ -122,7 +122,7 @@ class FolderTrust(unittest.TestCase):
     def test_changed_folder_and_run_reject_without_input(self):
         self.answer(self.payload(expected_run_id='other'),success=False)
         self.redraw('folder','/other/folder','/other/folder')
-        terminal_only(self,'Trust this folder?')
+        native_choice(self,'Trust this folder?')
         self.answer(self.payload(),success=False)
         self.assertEqual(self.received(),b'')
 
@@ -139,11 +139,21 @@ class FolderTrust(unittest.TestCase):
         self.assertEqual(receipt['status'], 'answered')
         self.assertEqual((self.root/'submitted').read_text(), 'Trust this folder')
 
-    def test_unrelated_output_above_panel_is_not_answerable(self):
+    def test_unrelated_output_above_panel_is_excluded_from_the_new_card(self):
         self.redraw('prelude', 'agent said:', 'agent said:')
-        self.assertNotIn('agent said', terminal_only(self, 'Trust this folder?')['questions'][0]['body'])
+        current = native_choice(self, 'Trust this folder?')
+        item = current['questions'][0]
+        self.assertNotIn('agent said', item['body'])
+        self.assertEqual(item['options'][1]['description'], 'Exit Kimi Code. Asked again next launch.')
         self.answer(self.payload(), success=False)
         self.assertEqual(self.received(), b'')
+        self.card = current
+        payload = self.payload(answers=[dict(question_id='prompt', selected_option_ids=['2'], text='')])
+        receipt = self.answer(payload)
+        self.assertEqual(receipt['status'], 'answered')
+        self.assertEqual((self.root/'submitted').read_text(), "Don't trust")
+        self.assertEqual(self.answer(payload), receipt)
+        self.assertEqual(self.received().count(b'\r'), 1)
 
     def test_missing_acknowledgement_is_not_retried(self):
         (self.root/'hold-dialog').touch();p=self.payload()

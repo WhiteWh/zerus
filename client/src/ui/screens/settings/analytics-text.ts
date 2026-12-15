@@ -1,8 +1,4 @@
-
-import { trNoop, tr } from "../../../i18n";// Settings > Private analytics: the texts AnalyticsSettings.cpp writes from
-// what the core's analytics page drew (zerus_client_core::analytics::page).
-// Numbers QLocale writes follow the person's locale; those Qt writes with
-// QString::arg stay plain.
+import { trNoop, tr } from "../../../i18n";
 
 export interface Histogram { counts: number[]; count: number; sum: number }
 export interface Waits { observed: number; complete: boolean }
@@ -47,11 +43,15 @@ export function displayRoute(route: string): string {
   return route === "" ? tr(THIS_COMPUTER) : route;
 }
 
-/** A reported measure: unavailable when absent, minutes for durations. */
+/** Keep short queue and processing times distinct from a measured zero. */
 export function measure(values: Record<string, number>, key: string, locale?: string): string {
   if (!(key in values)) return tr("Unavailable");
   const n = values[key];
-  if (key.endsWith("_ms")) return tr("%1 min", localNumber(n / 60000, 2, locale));
+  if (key.endsWith("_ms")) {
+    if (n < 1000) return tr("%1 ms", localNumber(n, 0, locale));
+    if (n < 60_000) return tr("%1 s", localNumber(n / 1000, 2, locale));
+    return tr("%1 min", localNumber(n / 60000, 2, locale));
+  }
   return localNumber(Math.trunc(n), 0, locale);
 }
 
@@ -59,82 +59,9 @@ const pad = (n: number, width = 2) => String(n).padStart(width, "0");
 
 /** Seconds since the epoch as `yyyy-MM-dd HH:mm:ss UTC`. */
 export function timeText(seconds: number | null): string {
-  if (seconds === null) return "Unknown";
+  if (seconds === null) return tr("Unknown");
   const t = new Date(Math.trunc(seconds * 1000));
   return `${pad(t.getUTCFullYear(), 4)}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())} ${pad(t.getUTCHours())}:${pad(t.getUTCMinutes())}:${pad(t.getUTCSeconds())} UTC`;
-}
-
-export function codes(values: string[]): string {
-  return values.length ? values.map((code) => code.replaceAll("_", " ")).join(", ") : tr("None reported");
-}
-
-/** Each counter's line: its name in words and its measure. */
-export function describeCounters(counts: Record<string, number>, names: string[], locale?: string): string {
-  return names.map((name) => {
-    let label = name.endsWith("_ms") ? name.slice(0, -3) : name;
-    label = label.replaceAll("_", " ");
-    if (name === "audio_ms") label = tr("Accepted audio");
-    else if (name === "queue_ms") label = tr("Total queue time");
-    else if (name === "processing_ms") label = tr("Total processing time");
-    return `${label}: ${measure(counts, name, locale)}`;
-  }).join("\n");
-}
-
-/** The overview above the coverage. */
-export function overviewText(report: Report, locale?: string): string {
-  let histogram = tr("Recorded fleet work histogram: Unavailable (missing, incompatible or overflowing samples).");
-  if (report.work) {
-    const count = report.work.count;
-    const mean = count > 0 ? `${localNumber(report.work.sum / count, 1, locale)} ms` : tr("Unavailable (no samples)");
-    histogram = tr("Recorded fleet work histogram: %1 samples; weighted mean %2.", localNumber(count, 0, locale), mean);
-  }
-  return tr("%1 through %2 UTC (%3 selected route(s), %4 current unique computer(s)). ", report.from, report.through, report.routes, report.present) +
-    tr("Recorded current totals: %1 completed turns; %2 work.\n", measure(report.totals, "turn_completed", locale), measure(report.totals, "work_ms", locale)) +
-    `${histogram}\n` + tr("Coverage below applies to every total and recorded sample.");
-}
-
-/** One computer's coverage: its paragraph, then its error, waits and providers. */
-export function coverageText(c: ComputerReport): string {
-  const lines = [
-    `${displayRoute(c.route)} (${c.current ? "Current" : tr("Last known (excluded)")}); generated ${timeText(c.generated_at)}; revision ${Math.trunc(c.revision)}\n` +
-    tr("Coverage %1 to %2; %3\n", timeText(c.start), timeText(c.end), c.partial ? "partial" : "no partial flag reported") +
-    `Gaps: ${codes(c.gaps)}\nUnsupported: ${codes(c.unsupported)}\nCollection: ${c.collecting ? "enabled" : "disabled"}`,
-  ];
-  if (c.error) lines.push(c.error);
-  if (c.waits) lines.push(tr("Current unresolved waits observed: %1 (%2)", Math.trunc(c.waits.observed), c.waits.complete ? "reported complete" : "incomplete observation"));
-  for (const p of c.providers) {
-    const known = p.partial !== null;
-    lines.push(`${p.provider} coverage: ${known ? (p.partial ? "partial" : "reported") : "unknown"}; unsupported: ${known ? codes(p.unsupported ?? []) : "unknown"}`);
-  }
-  return lines.join("\n");
-}
-
-/** QJsonDocument's compact writing of an object of counts: keys in order. */
-function compact(values: Record<string, number>): string {
-  return `{${Object.keys(values).sort().map((key) => `${JSON.stringify(key)}:${values[key]}`).join(",")}}`;
-}
-
-export function voiceText(v: VoiceReport, locale?: string): string {
-  if (!v.read) return `${displayRoute(v.route)}: ${v.error}`;
-  const r = v.read;
-  let text = `${displayRoute(v.route)} (${r.current ? "latest read" : "last known"}; speech collection ${r.enabled ? "enabled" : "disabled"})\n` +
-    `${describeCounters(r.totals.counters, SPEECH_COUNTERS, locale)}\nTyped errors: ${compact(r.totals.error_codes)}`;
-  if (!r.identified) text += "\n\nComputer identity unavailable; this route is not included in any fleet total.";
-  return text;
-}
-
-/** A selected day: every reported count, then each sampled histogram's mean. */
-export function detailText(row: Row, locale?: string): string {
-  let text = describeCounters(row.counters, COUNTERS, locale);
-  for (const name of Object.keys(row.histograms).sort()) {
-    const h = row.histograms[name];
-    if (h.count > 0) text += `\n${name} histogram mean: ${(h.sum / h.count).toFixed(1)} ms (${h.count} samples)`;
-  }
-  return text;
-}
-
-export function pageText(offset: number, shown: number, total: number): string {
-  return tr("%1–%2 of %3 daily buckets (up to 50 per page)", shown ? offset + 1 : 0, offset + shown, total);
 }
 
 /** The default range: the last 30 UTC days through today. */

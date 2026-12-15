@@ -231,7 +231,7 @@ class ProducedDeliveryReceipt(unittest.TestCase):
 
     def test_actual_send_with_symlinked_tmpdir_retains_binding_and_never_replays(self):
         # Keep this socket path short on macOS as well as Linux.
-        with tempfile.TemporaryDirectory(prefix='hgs-dr-', dir='/tmp') as scratch:
+        with tempfile.TemporaryDirectory(prefix='hgs-dr-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp')) as scratch:
             root = Path(scratch).resolve()
             physical, alias = root / 'p', root / 'a'
             physical.mkdir(mode=0o700)

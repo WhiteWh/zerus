@@ -855,7 +855,7 @@ mod tests {
             WRITER.with(|slot| *slot.borrow_mut() = Some((blocked_tx, resume_rx)));
             h.store
                 .db
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .busy_handler(Some(wait_for_writer))
                 .unwrap();

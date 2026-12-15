@@ -74,10 +74,16 @@ impl Ports for Work {
         }
         .into()
     }
-    fn report(&mut self, _: &TaskRef) -> Result<Option<String>> {
+    fn report(&mut self, _: &TaskRef) -> Result<Option<crate::teams::tasks::ReportPreview>> {
         self.phase.push("report");
         self.reports += 1;
-        Ok(self.text.clone())
+        Ok(self
+            .text
+            .clone()
+            .map(|text| crate::teams::tasks::ReportPreview {
+                text,
+                needs_commit: true,
+            }))
     }
     fn reported(&mut self, _: &Team, _: &Member) -> Result<integrate::Reported> {
         self.heads += 1;
@@ -181,6 +187,13 @@ fn run(h: &mut Harness, a: &mut super::super::Runtime, p: &mut Work, now: i64) {
     a.begin_pass();
     a.tick(&mut h.store, p, TEAM, now, false).unwrap();
 }
+/// Reopen the real actor ledger and run a complete pass with synthetic ports.
+#[cfg(unix)]
+pub(crate) fn tick_for_test(h: &mut Harness, now: i64) {
+    let mut runtime = actor(h);
+    run(h, &mut runtime, &mut Work::default(), now);
+}
+
 fn actor(h: &Harness) -> super::super::Runtime {
     super::super::Runtime::open(h.temp.path(), &h.store.team(TEAM).unwrap().unwrap().home).unwrap()
 }

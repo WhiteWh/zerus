@@ -46,7 +46,7 @@ export function ServiceModeReview() {
     </Show>
     <details>
       <summary>{tr("Technical details")}</summary>
-      <dl class="selectable" style={{ "overflow-wrap": "anywhere" }}>
+      <dl style={{ "overflow-wrap": "anywhere" }}>
         <dt>{tr("Original request")}</dt><dd><code>{display().request_id}</code></dd>
         <dt>{tr("Configuration")}</dt><dd><code title={display().configuration} aria-label={display().configuration} tabIndex={0} onCopy={event => {
           event.clipboardData?.setData("text/plain", display().configuration); event.preventDefault();

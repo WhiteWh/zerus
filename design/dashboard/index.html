@@ -1,0 +1,1947 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zerus — Dashboard design review</title>
+<style>
+/* Zerus Light and Dark. All assets and sample events live in this file. */
+:root {
+  color-scheme: light;
+  --page:#f5f7f9; --surface:#fff; --tile:#f3f6f8; --line:#dce2e8; --divider:#e3e8ed;
+  --text:#1a2733; --second:#424f5d; --muted:#627082; --accent:#167357; --on-accent:white;
+  --selected:#e0f0e9; --hover:#edf2f5; --warning:#925812; --amber:#f4ce65; --ink:#392900;
+  --working:#145b37; --workbg:#d6f3e4; --info:#366ba9; --sky:#e9f0f8; --purple:#6c43b8;
+  --codex:#38755d; --claude:#956044; --deepseek:#315bb1; --kimi:#5657a2;
+  --bar:#329876; --hot:#c88625; --rail:56px; --ease:cubic-bezier(.33,1,.68,1);
+  --duration:220ms;
+}
+[data-theme=dark] {
+  color-scheme:dark;
+  --page:#161b21; --surface:#1c2229; --tile:#242c34; --line:#333c47; --divider:#303944;
+  --text:#e8edf4; --second:#c2cbd6; --muted:#a2adbc; --accent:#8bdfc0; --on-accent:#12372b;
+  --selected:#203e37; --hover:#272f39; --warning:#edbd77; --amber:#ffda76;
+  --working:#97f0ba; --workbg:#194d36; --info:#98bdeb; --sky:#273b53; --purple:#c5a8f5;
+  --codex:#a6d8c5; --claude:#e8b29b; --deepseek:#8cb9ff; --kimi:#bac1ff;
+  --bar:#73c9a7; --hot:#edbd77;
+}
+* {box-sizing:border-box}
+body,h1,h2,h3,p {margin:0}
+body {
+  font:13px/1.45 "Segoe UI",-apple-system,"SF Pro Text","Noto Sans",system-ui,sans-serif;
+  font-variant-numeric:tabular-nums; background:var(--page); color:var(--text);
+  height:100vh; height:100dvh; display:flex; flex-direction:column;
+}
+svg {display:block;flex:none}
+button,select {font:inherit; font-variant-numeric:inherit; color:inherit; cursor:pointer; border:0; background:none; padding:0}
+button {border-radius:7px; display:inline-flex; align-items:center; justify-content:center; gap:6px; text-align:left}
+button:hover,select:hover {background:var(--hover)}
+button:focus-visible,select:focus-visible {outline:2px solid var(--accent);outline-offset:-2px;z-index:2}
+button:active {filter:brightness(.94)}
+[hidden] {display:none!important}
+small,.small {font-size:12px; color:var(--muted)}
+h1 {font-size:21px;letter-spacing:-.6px;line-height:1.35}
+h2 {font-size:15px;letter-spacing:-.22px;display:flex;align-items:center;gap:8px;line-height:1.3}
+h3 {font-size:14px}
+b,strong,h1,h2,h3 {font-weight:650}
+.row {display:flex;align-items:center;gap:8px;min-width:0}
+.spread {justify-content:space-between}
+.spacer {flex:1}
+.clip {display:block; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; min-width:0}
+.subtle {color:var(--muted)}
+.green {color:var(--accent)}
+.gold {color:var(--warning)}
+.icon {flex:none;color:var(--muted)}
+.link {min-height:28px;padding:4px 6px;font-size:12px;font-weight:550;color:var(--accent)}
+/* Token usage controls, shared colors and dimensions from the desktop skin. */
+:root {
+  --field:#f8fafb;--active:#e0f0e9;--focus:#4f8f78;--tint:rgba(22,115,87,.08);
+  --focus-ring:0 0 0 3px rgba(22,115,87,.08);--pop-shadow:0 12px 36px rgba(20,30,40,.18);
+  --dialog-shadow:0 24px 56px rgba(20,30,40,.24);--fast:120ms cubic-bezier(.2,.8,.2,1);
+}
+[data-theme=dark] {
+  --field:#171d24;--active:#233d35;--focus:#589d85;--tint:rgba(139,223,192,.1);
+  --focus-ring:0 0 0 3px rgba(125,211,176,.10);--pop-shadow:0 12px 40px rgba(0,0,0,.45);
+  --dialog-shadow:0 24px 64px rgba(0,0,0,.55);
+}
+.segment {padding:3px;border-radius:9px;display:flex;background:var(--field);border:1px solid var(--line);align-items:center;gap:2px}
+.segment button {font-size:11.5px;line-height:16px;flex:1;white-space:nowrap;padding:5px 9px;border-radius:6px;color:var(--muted)}
+.segment button:hover,.icon:hover {color:var(--text)}
+.segment [aria-pressed=true],.segment [aria-pressed=true]:hover,.btn[aria-pressed=true],.btn.accounts {
+  color:var(--accent);background:var(--active)}
+.btn,.icon,.segment button {transition:background-color var(--fast),color var(--fast),border-color var(--fast)}
+.btn,.field {height:28px;border-radius:6px;border:1px solid var(--line);font:inherit;font-size:11.5px;color:var(--text)}
+.btn {display:inline-flex;align-items:center;flex:none;gap:6px;background:var(--surface);padding:0 12px;white-space:nowrap}
+.btn:hover {background:var(--hover)}
+.btn.primary {color:var(--on-accent);background:var(--accent);border-color:var(--accent);font-weight:600}
+.btn.primary:hover {filter:brightness(.93)}
+.field {background:var(--field);padding:0 10px;min-width:0;transition:border-color var(--fast),box-shadow var(--fast)}
+.field::placeholder {color:var(--muted)}
+.field:focus {outline:0;box-shadow:var(--focus-ring);border-color:var(--focus)}
+.icon {width:28px;height:28px;border-radius:6px}
+.tally {display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;flex:none;
+  background:color-mix(in srgb,currentColor 13%,transparent);font-size:10.5px;padding:0 5px;border-radius:99px;font-weight:600}
+.app {flex:1; min-height:0; display:grid; grid-template-columns:var(--rail) minmax(0,1fr)}
+.rail {background:var(--surface);border-right:1px solid var(--divider);display:flex;align-items:center;flex-direction:column;gap:6px; padding:10px 0; overflow:auto}
+.rail button {width:40px;height:40px;flex:none;position:relative;color:var(--muted);border-radius:9px}
+.rail .home,.rail .add {background:var(--selected);color:var(--accent)}
+.rail .home.hot {color:var(--warning)}
+.rail .add {height:29px;margin:4px 0}
+.rail .bubble {position:absolute;top:0;right:-2px;background:var(--warning);color:var(--surface);font-size:10px;line-height:16px;min-width:16px;border-radius:20px; padding:0 4px;box-shadow:0 0 0 2px var(--surface)}
+main {position:relative;overflow:auto; overflow-anchor:none;background:var(--surface);margin:8px;border:1px solid var(--line);border-radius:12px; scrollbar-color:var(--line) transparent; scrollbar-width:thin}
+.frame {margin:auto; width:min(100%,1248px);padding:22px clamp(18px,2.4vw,36px) 32px}
+.top {min-height:34px;margin-bottom:20px}
+.shortcuts {gap:6px}
+.shortcut {height:32px; padding:0 9px; font-size:13px; font-weight:550}
+.shortcut b {color:var(--accent)}
+.sep {display:block; height:16px;width:1px;background:var(--line)}
+.columns {display:grid;grid-template-columns:minmax(0,1fr) clamp(338px,30vw,396px);gap:clamp(20px,2.4vw,36px);align-items:start}
+#feed,aside {min-width:0}
+#feed {position:relative}
+.head {display:flex;gap:8px;min-height:32px;align-items:center;margin-bottom:10px}
+.head:not(:first-child) {margin-top:19px}
+.head .segment {margin-left:auto}
+.count {padding:0 6px;min-width:19px;line-height:18px;border-radius:9px;background:var(--tile);color:var(--second);font-size:12px;letter-spacing:0;text-align:center}
+.count:not(:disabled):hover {box-shadow:0 0 0 1px var(--muted)}
+.count.alert {background:color-mix(in srgb,var(--amber) 32%,var(--surface));color:var(--warning)}
+[data-theme=dark] .count.alert {background:#4b3b20}
+.item {
+  position:relative; display:grid; grid-template-columns:34px minmax(0,1fr) 116px 106px 42px;
+  width:100%; min-width:0; height:64px; align-items:center; justify-content:stretch; gap:12px;
+  background:var(--surface); padding:0 15px; color:var(--text); border-radius:0;
+  border-inline:1px solid var(--line); border-bottom:1px solid var(--divider);
+}
+.item.first {border-top:1px solid var(--line);border-radius:11px 11px 0 0}
+.item.last {border-bottom-color:var(--line);border-radius:0 0 11px 11px}
+.item.first.last {border-radius:11px}
+.item:is(.input,.approval,.reply,.later,.draft)::before {
+  content:""; position:absolute; left:0;top:12px;bottom:12px;width:3px;background:var(--edge);border-radius:3px;
+}
+.item.draft::before {background:var(--edge-draft)}
+/* Zerus skin tokens and the SessionCard / MachineTile badge geometry. */
+:root {
+  --entity-fill:17%;--entity-ink:52%;--entity-base:#fff;--ink-base:#111820;
+  --provider:#e5ebef;--logo-bg:#fff;--logo-line:#d3dae1;
+  --edge:#805000;--edge-draft:#5b8cc9;--workbg:#ccefdc;
+  --normal:#237a62;--warning-usage:#bd6519;--critical:#ce3d47;--track:#d7e0e6;--elapsed:#7f90a1;
+  --background-bg:#e9f0f8;--background-fg:#466b99;--draft-bg:#e3edf9;--draft-fg:#2f5f93;
+  --scheduled-bg:#d3edf4;--scheduled-fg:#165a6b;--waiting-bg:#f5e8c7;--waiting-fg:#795913;
+}
+[data-theme=dark] {
+  --entity-fill:22%;--entity-ink:62%;--entity-base:#171e25;--ink-base:#fff;
+  --provider:#303942;--logo-bg:#0f1318;--logo-line:#232932;
+  --edge:#ffda76;--edge-draft:#6b9bd8;--workbg:#194d36;
+  --normal:#72cdb2;--warning-usage:#f0a35b;--critical:#f07878;--track:#36434e;--elapsed:#8395a5;
+  --background-bg:#273544;--background-fg:#aac0df;--draft-bg:#263446;--draft-fg:#9cc0ec;
+  --scheduled-bg:#173e48;--scheduled-fg:#9fe0f0;--waiting-bg:#443a25;--waiting-fg:#edd096;
+}
+.glyph {width:34px;height:34px;border-radius:9px;display:inline-grid;place-items:center;flex:none;color:var(--agent);
+  border:1px solid var(--logo-line);background:var(--logo-bg)}
+.agent-badge,.mbadge {display:inline-flex;align-items:center;flex:none;white-space:nowrap;line-height:18px;height:18px;
+  padding:0 6px;border-radius:4px;font-size:11px;font-weight:400}
+.agent-badge {color:var(--agent);background:var(--provider);gap:5px;padding-left:4px;font-weight:500}
+.mbadge {background:color-mix(in srgb,var(--entity) var(--entity-fill),var(--entity-base));
+  color:color-mix(in srgb,var(--entity) var(--entity-ink),var(--ink-base))}
+.mbadge.dim {opacity:.6}
+.account-title .hosts {margin-left:auto}
+.hosts {display:inline-flex;gap:4px;align-items:center;flex:none}
+.mtile {position:relative;display:grid;place-items:center;flex:none;width:26px;height:26px;background:var(--page);
+  color:var(--second);border:1px solid var(--line);border-radius:7px;margin-right:2px}
+.mtile::after {content:"";position:absolute;bottom:-3px;right:-3px;width:10px;height:10px;
+  border-radius:50%;background:var(--normal);box-shadow:0 0 0 2px var(--surface)}
+.offline .mtile::after {background:var(--critical)}
+.codex {--agent:var(--codex)}
+.claude {--agent:var(--claude)}
+.deepseek {--agent:var(--deepseek)}
+.kimi {--agent:var(--kimi)}
+.copy {min-width:0;display:grid;gap:2px}
+.name {font-size:14px;letter-spacing:-.14px}
+.project {font-size:12px;color:var(--muted);flex-shrink:2}
+.project:before {content:"/";margin-right:8px;opacity:.65}
+.summary {font-size:12.5px;color:var(--second)}
+.host,.time {color:var(--muted);font-size:12px;gap:6px;white-space:nowrap}
+.time {text-align:right}
+.pill {justify-self:start;display:inline-flex;align-items:center;gap:5px;font-weight:500;white-space:nowrap;
+  line-height:20px;border-radius:5px;padding:0 8px 0 6px;font-size:11px;color:var(--second);background:var(--tile)}
+.pill.approval,.pill.input,.pill.reply,.pill.later {color:var(--ink);background:var(--amber)}
+.pill.draft {color:var(--draft-fg);background:var(--draft-bg)}
+.pill.working {color:var(--working);background:var(--workbg)}
+.pill.background {color:var(--background-fg);background:var(--background-bg)}
+.pill.scheduled {color:var(--scheduled-fg);background:var(--scheduled-bg)}
+.pill.waiting {color:var(--waiting-fg);background:var(--waiting-bg)}
+.pill .mark {display:inline-grid;place-items:center;width:12px;font-style:normal;font-weight:700}
+.pill .dot:before {content:"";width:5px;height:5px;background:currentColor;border-radius:50%}
+.empty {min-height:58px;display:flex;align-items:center;gap:10px;color:var(--muted);padding:0 16px;border:1px solid var(--line);border-radius:10px}
+.more {width:100%;height:34px;color:var(--accent);font-weight:550;font-size:12px}
+/* A moving row covers any departing text it passes over. */
+#feed>* {position:relative;z-index:1;background-color:var(--surface)}
+#feed>.item:hover,#feed>.more:hover {background:var(--hover)}
+#feed>.head {z-index:3}
+#feed>.head:not(:first-child)::before {content:"";position:absolute;inset:-18px 0 -9px;z-index:-1;background:var(--surface)}
+#feed>.moving {z-index:2}
+#feed>.head.moving {z-index:3}
+#ghosts {position:absolute;inset:0; pointer-events:none;overflow:clip;z-index:0}
+#ghosts>* {position:absolute;margin:0!important}
+.panel {background:var(--surface);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+.panel+.head {margin-top:19px}
+.panel button:is(.machine,.account) {width:100%;border-radius:0;display:block;padding:13px 15px}
+.panel button:is(.account,.machine)+button {border-top:1px solid var(--divider)}
+.meter {display:flex;gap:10px;align-items:center; min-width:0}
+.track {background:var(--divider);height:5px;flex:1;border-radius:4px;overflow:hidden}
+.track i {display:block; height:100%; width:100%; transform:scaleX(var(--value)); transform-origin:left; background:var(--bar);transition:transform var(--duration) var(--ease);border-radius:4px}
+.stat {display:grid;grid-template-columns:1fr 1fr; gap:20px; margin-top:9px; line-height:17px; font-size:11.5px;color:var(--muted)}
+.stat b {font-weight:550;color:var(--second);width:32px;text-align:right}
+.machine .track {background:var(--track)}
+.machine .track i {background:var(--normal)}
+.machine .track .high {background:var(--warning-usage)}
+.machine .track .critical {background:var(--critical)}
+.stat .high {color:var(--warning)}
+.stat .critical {color:var(--critical)}
+.health {font-size:11.5px;color:var(--accent)}
+.offline .health {color:var(--muted)}
+.offline .stat {display:flex;justify-content:space-between;gap:4px;color:var(--warning)}
+.panel button.machine {padding:8px 12px}
+.machine .stat {margin-top:5px}
+.machine .local {font-size:11px;font-weight:600;white-space:nowrap}
+#accountPanel,#directoryRows .account,.account,.account-title {min-width:0}
+.account {container-type:inline-size}
+.compact-access,.inline-host {display:none}
+.panel button.account {position:relative;display:grid;grid-template-columns:minmax(0,1fr);justify-content:stretch;gap:5px;padding:8px 12px 8px 14px;min-width:0}
+.panel button.account:hover {background:var(--hover)}
+.account::before {content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:0 2px 2px 0;background:var(--tone)}
+[data-tone=normal] {--tone:var(--normal)}
+[data-tone=warning] {--tone:var(--warning-usage)}
+[data-tone=critical] {--tone:var(--critical)}
+[data-tone=none] {--tone:var(--muted)}
+.account-title {display:flex;align-items:center;min-width:0;gap:6px}
+.account-title b {min-width:0;font-size:13px;font-weight:600}
+.account-data {display:flex;justify-content:space-between;align-items:center;gap:6px;min-width:0}
+.account-data small {font-size:11.5px}
+.windows {display:inline-flex;align-items:center;gap:12px;font-size:11px;white-space:nowrap;min-height:20px}
+.window {display:inline-flex;align-items:center;gap:6px;color:var(--tone)}
+.rails {width:27px;display:grid;gap:2px}
+.rails .track {display:block;flex:none;height:3px;background:var(--track)}
+.rails .track i {background:var(--tone)}
+.rails .pace {height:2px}
+.rails .pace i {background:var(--elapsed)}
+.window .value {min-width:6.7ch}
+.account-footer .gold {color:var(--warning);gap:5px}
+@container (max-width:365px) {
+  .account-title:has(.mbadge:nth-child(3)) .agent-badge span {display:none}
+}
+.account-footer {padding:4px 7px 4px 10px;display:flex;align-items:center;gap:5px;min-height:38px;
+  background:var(--page);border-top:1px solid var(--divider);font-size:11.5px;color:var(--muted)}
+.account-footer .icon {width:27px;height:27px}
+button:disabled {cursor:default;opacity:.38;pointer-events:none}
+.account-footer .range {min-width:74px;text-align:right}
+.filters {display:flex;align-items:center;gap:8px;min-width:0;min-height:34px;margin-bottom:12px}
+#tokens {display:flex;align-items:center;gap:6px;min-width:0;overflow:auto;scrollbar-width:none;flex:1}
+#tokens:empty {display:none}
+#tokens .btn {padding:0 8px;max-width:215px;font-size:10.5px}
+#tokens .btn:hover {border-color:var(--muted)}
+.table-head {display:flex;align-items:center;justify-content:space-between;flex:none;gap:8px;border-bottom:1px solid var(--divider);padding:11px 14px}
+.table-head input {width:210px;max-width:52%}
+.pager {display:flex;align-items:center;gap:3px;white-space:nowrap;color:var(--muted);font-size:10.5px;flex:none}
+.pager .range {min-width:0}
+.btn.coverage {color:var(--warning);background:color-mix(in srgb,var(--warning) 9%,var(--surface));margin-left:auto}
+.btn.coverage:hover {border-color:var(--warning)}
+#picker {position:fixed;inset:auto;margin:0;padding:16px;width:min(480px,100vw - 16px);max-width:calc(100vw - 16px);
+  max-height:calc(100dvh - 16px);border:1px solid var(--line);border-radius:12px;box-shadow:var(--pop-shadow);overflow:auto;
+  font-size:13px;scrollbar-width:thin}
+#picker[open] {display:flex;flex-direction:column;gap:14px}
+#picker::backdrop {background:transparent}
+@keyframes open-panel {from {opacity:0;transform:translateY(-4px)} to {opacity:1;transform:none}}
+@media(prefers-reduced-motion:no-preference) {
+  #picker[open]:not(.still) {animation:open-panel var(--fast) both}
+}
+.picker-body {display:grid;grid-template-columns:120px minmax(0,1fr);gap:10px}
+.picker-body nav {display:flex;flex-direction:column;gap:4px}
+.preset {justify-content:space-between;padding:7px 10px;border:1px solid transparent;gap:4px;border-radius:7px;font-size:11.5px}
+.preset[aria-pressed=true] {color:var(--accent);background:var(--tint);border-color:var(--accent)}
+#find {flex:1}
+#choices {height:min(414px,48vh);overflow:auto;scrollbar-width:thin;margin-block:8px;overflow-anchor:none}
+#choices label {display:flex;align-items:center;gap:8px;min-height:38px;cursor:pointer;border-radius:6px;padding:5px}
+#choices label:hover {background:var(--hover)}
+#choices label:has(:checked) {background:var(--active);color:var(--accent)}
+#choices input {margin:0 3px;accent-color:var(--accent);flex:none}
+#choices .empty {border:none;justify-content:center}
+.entity-name,.entity-meta,.entity-stack {display:flex;align-items:center;gap:6px;min-width:0}
+.entity-stack {flex-direction:column;align-items:flex-start;gap:2px}
+.entity-meta {color:var(--muted);font-size:10.5px;flex-wrap:wrap;gap:4px}
+.entity-meta .hosts {flex-wrap:wrap}
+.entity-icon {display:grid;place-items:center;flex:none;width:19px;height:19px;border-radius:50%;
+  font-size:11px;color:#112328;background:var(--mark);font-weight:600}
+.entity-name .glyph,.entity-meta .glyph {width:20px;height:20px;border-radius:5px}
+.entity-meta .glyph {width:18px;height:18px}
+.direction {width:8px;height:8px;border-radius:50%;background:var(--tone);margin-inline:4px}
+#picker .picker-end {flex:none}
+@media(max-width:735px) {
+  .filters {flex-wrap:wrap}
+  #tokens {order:4;flex:1 0 100%}
+}
+@media(max-width:500px) {
+  #picker {padding:12px}
+  .picker-body {grid-template-columns:minmax(0,1fr)}
+  .picker-body nav {flex-direction:row;overflow:auto;scrollbar-width:thin;gap:2px}
+  .preset {flex:1;padding:6px 5px;justify-content:center}
+  #choices {height:min(398px,45vh)}
+  #tokens {flex-wrap:wrap;row-gap:5px}
+  .filters {gap:5px}
+  .filters .btn {padding:0 7px}
+  .filters .coverage svg {display:none}
+  .table-head {padding:10px 8px}
+}
+@media(max-width:390px) {
+  .filters .coverage {display:none}
+  .preset {font-size:11px;padding:5px 3px}
+  .preset .tally {padding:0 3px;min-width:15px;height:15px}
+  #picker .btn {padding-inline:8px}
+}
+@media(max-width:350px) {
+  .picker-body nav {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .preset {justify-content:space-between;padding-inline:8px}
+  #choices {height:min(380px,39vh)}
+}
+dialog.directory {width:min(870px,96vw);height:min(704px,90vh);max-height:90vh}
+dialog.directory[open],.directory #details,.directory .panel {display:flex;flex-direction:column}
+.directory #details {padding:14px 18px;min-height:0;flex:1}
+.directory .panel {flex:1;min-height:126px}
+#directoryRows {flex:1;min-height:0;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+#directoryRows .empty {border:none}
+.directory .filters,.directory header {flex:none}
+.directory .panel {overflow:clip}
+#details .rails {width:40px}
+#details .account-data small {font-size:12px}
+#details .windows {font-size:12px}
+#details .reading {padding:10px 0}
+#details .reading .rails {width:100%;margin:8px 0}
+#details .reading .track {height:5px}
+#details .reading .pace {height:3px}
+#details .reading b {color:var(--tone)}
+#details .legend {margin-top:10px;color:var(--muted);font-size:12px}
+#details .back {margin:-5px 0 13px -6px}
+#details .hosts {flex-wrap:wrap}
+#details .account-title .hosts {flex-wrap:nowrap}
+@media(min-width:820px) {
+  #directoryRows .account {grid-template-columns:1.04fr 1fr;gap:18px;align-items:center;min-height:49px}
+  #directoryRows .account-title b {font-size:13.5px}
+}
+@media(max-width:540px) {
+  #details .account .rails {width:22px}
+  #details .windows {font-size:11px}
+  .directory #details {padding:10px}
+  #details .account-title .hosts {gap:3px}
+  .directory .legend {display:none}
+}
+@container (max-width:302px) {
+  .account-title .agent-badge {padding:0 4px}
+  .account-title .agent-badge span {display:none}
+  .mbadge {padding:0 4px}
+}
+@container (max-width:257px) {
+  .account-title {display:grid;grid-template-columns:1fr auto}
+  .account-title .hosts {grid-column:span 2;margin-left:0}
+  .account-title .agent-badge span {display:inline}
+}
+@media(max-width:380px) {
+  .machine .local {display:none}
+  .inline-host .mbadge {padding:0 4px}
+}
+/* Machine identity has a separate line. All four readings keep the same slots. */
+#machines {margin-bottom:0}
+#machines h2 button {font:inherit;letter-spacing:inherit;gap:6px;min-height:28px;padding:0 6px;margin-left:-6px}
+#machines h2 svg {color:var(--muted);transition:transform var(--duration) var(--ease)}
+#machines h2 button[aria-expanded=false] svg {transform:rotate(-90deg)}
+.machine-shelf {display:grid;grid-template-rows:1fr;transition:grid-template-rows var(--duration) var(--ease),opacity var(--duration) var(--ease)}
+.machine-shelf[inert] {grid-template-rows:0fr;opacity:0}
+.machine-clip {min-height:0;overflow:hidden}
+#machinePanel {margin-top:10px}
+#machineShelf + .head {margin-top:19px}
+#machinePager {margin-left:4px}
+#machinePager .pager {font-size:11.5px;gap:4px}
+#machinePager .range {min-width:51px;text-align:right}
+#machinePager .icon {height:28px;width:28px}
+#machinePager .icon:disabled {background:none;cursor:default;opacity:.38}
+/* The machine strip and both lists share the same gutters. Only an explicit
+   collapse changes the height of the strip, even when a host goes offline. */
+.band {width:min(100%,1450px);--space:clamp(18px,1.9vw,28px)}
+.band .top {gap:20px;margin-bottom:16px}
+.band #machines {margin:0 auto 0 0;gap:0}
+.band #machines h2 {font-size:13px;font-weight:550;letter-spacing:0}
+.band #machines .spacer {display:none}
+.band #machines .link {gap:4px}
+.band #machinePanel {
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space);
+  margin:0 0 20px;border:0;border-radius:0
+}
+.band #machinePanel .machine {
+  container-type:inline-size;min-width:0;border-radius:11px;border:1px solid var(--line)
+}
+.band .columns {
+  grid-template-columns:minmax(0,1fr) max(354px,calc((100% - var(--space) * 2) / 3));
+  gap:var(--space)
+}
+.band #limits {min-height:34px;margin-top:0;white-space:nowrap;container-type:inline-size}
+#riskShortcut {padding-inline:8px;gap:5px}
+#compactRisk {color:var(--warning);font-weight:600}
+#online.gold,#compactMachines.gold {color:var(--warning)}
+@media(max-width:500px) {#compactRisk span {display:none}}
+@container(max-width:390px) {
+  #riskShortcut {padding-inline:6px}
+  #riskShortcut svg {display:none}
+  #limits .link:last-child {padding-inline:2px}
+}
+@container(max-width:360px) {
+  #limits .link:last-child svg {display:none}
+}
+#machinePanel,.machine-list {container-type:inline-size}
+.panel .machine.resource {padding:14px 16px 15px}
+.resource .row {gap:10px}
+.resource .local {font-size:11.5px;font-weight:500;color:var(--muted)}
+.resource .machine-tail {display:flex;align-items:center;font-size:11.5px;color:var(--muted);gap:5px}
+.resource:hover .machine-tail {color:var(--accent)}
+.resource .stat {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;align-items:center;
+  height:50px;margin-top:12px}
+.resource .meter {display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:3px;height:50px}
+.resource .metric-label {font-size:11.5px;line-height:15px;color:var(--muted)}
+.resource .meter b {font-weight:600;font-size:14px;line-height:18px;color:var(--text);width:auto;text-align:left}
+.resource .meter b.high {color:var(--warning)}
+.resource .meter b.critical {color:var(--critical)}
+.resource .meter b.exception {color:var(--muted);font-size:12px;font-weight:500}
+.resource .meter .track {height:4px;margin-top:5px}
+.resource .meter .track i {transition:transform var(--duration) var(--ease),background-color var(--fast)}
+.resource.offline .stat {display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:0 12px;color:var(--muted);background:var(--field);border-radius:8px}
+.resource.offline .machine-tail {color:var(--warning)}
+.resource .offline-count {text-align:right}
+.machine-facts {margin-top:16px}
+.machine-fact {display:grid;grid-template-columns:minmax(60px,1fr) 3fr;gap:10px;padding:10px 0;border-bottom:1px solid var(--divider)}
+.machine-fact dt {color:var(--muted)}
+.machine-fact dd {margin:0}
+@container(max-width:350px) {
+  .panel .machine.resource {padding-inline:13px}
+  .resource .stat {gap:14px}
+  .resource .row {gap:7px}
+}
+@container(max-width:310px) {
+  .resource .stat {gap:10px}
+  .resource .local {display:none}
+  .resource.offline .stat {font-size:11px;padding:0 7px}
+}
+.sort-bar {display:flex;align-items:center;gap:4px;flex:none;min-height:32px;padding:2px 8px;
+  background:var(--field);border-bottom:1px solid var(--divider);font-size:11.5px;color:var(--muted)}
+.sort-bar button {padding:4px 8px;white-space:nowrap;min-width:0;border-radius:6px}
+.sort-bar button[aria-pressed=true] {color:var(--accent);background:var(--active);font-weight:600}
+.sort-bar button:hover {color:var(--text)}
+.sort-bar button:nth-last-child(2) {margin-left:auto}
+.sort-bar .dir {font-size:12px;line-height:12px}
+#directoryOrder {padding-inline:13px}
+#directoryOrder button:nth-last-child(-n+2) {justify-content:center;width:92px}
+/* Keep each percentage and its two rails under the corresponding window heading.
+   The header stays with the list while the page scrolls. */
+#accountPanel {container-type:inline-size;overflow:clip;--gutter:16px;--column:52px;--gap:18px}
+#previewOrder {position:sticky;top:0;z-index:3;min-height:40px;padding:4px var(--gutter) 4px 10px}
+#previewOrder button {padding-inline:7px}
+#previewOrder button:nth-last-child(-n+2) {width:var(--column);padding-inline:0}
+#previewOrder button:last-child {margin-left:calc(var(--gap) - 4px)}
+#accountRows {overflow:clip}
+#accountRows .account {height:64px;padding:0 var(--gutter);align-items:center;scroll-margin-top:42px}
+#accountRows .account::before {top:13px;bottom:13px}
+#accountRows .account:is([data-tone=normal],[data-tone=none])::before {display:none}
+#accountRows .account+.account {border-top-color:color-mix(in srgb,var(--divider) 75%,transparent)}
+.preview-content {display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
+.preview-content .identity {display:grid;gap:6px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.preview-content .account-title {gap:8px}
+.preview-content .account-title b {font-weight:600;font-size:13px}
+.preview-content .hosts {gap:5px}
+.preview-content .windows {flex:none;gap:var(--gap)}
+.preview-content .window {width:var(--column);flex-direction:column-reverse;gap:7px;font-size:13px;line-height:18px;font-weight:600}
+.preview-content .value {min-width:0;text-align:center}
+.preview-content .window[data-tone=normal] .value {color:var(--text)}
+.preview-content .rails {width:100%;gap:3px}
+.preview-content .windows small {font-size:11.5px}
+.preview-content .period {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#accountFooter {min-height:44px;padding-inline:12px}
+@container(max-width:380px) {
+  #previewOrder,#accountRows {--gutter:12px;--column:44px;--gap:14px}
+  #previewOrder button {padding-inline:5px}
+  .preview-content {gap:8px}
+  .preview-content .hosts {gap:3px}
+  .preview-content .mbadge {padding-inline:4px}
+}
+@container(max-width:315px) {
+  #previewOrder,#accountRows {--gutter:10px;--column:35px;--gap:10px}
+  #previewOrder {gap:2px;padding-left:5px}
+  #previewOrder button {padding-inline:4px;gap:2px}
+  #previewOrder button:last-child {margin-left:calc(var(--gap) - 2px)}
+  .preview-content .window {font-size:12px}
+  .preview-content .mbadge {padding-inline:3px;font-size:10.5px}
+  .preview-content .hosts {gap:2px}
+  .preview-content .account-title {display:flex}
+}
+@media(max-width:620px) {
+  #directoryOrder button:nth-last-child(-n+2) {width:auto}
+  #directoryOrder {gap:2px;padding-inline:5px}
+  .sort-bar button {padding-inline:6px}
+}
+@media(max-width:390px) {
+  .sort-bar button {padding-inline:4px;gap:2px}
+}
+/* Approximation of today's screen, using the very same events. */
+.tiles,.oldgrid {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.tiles button,.oldcard {display:flex;align-items:flex-start;justify-content:center;flex-direction:column;border:1px solid var(--line);border-radius:8px;gap:0;padding:13px;font-size:12px}
+.tiles button b {font-size:18px}
+.tiles .attention {color:var(--warning);background:color-mix(in srgb,var(--amber) 14%,var(--surface));border-color:var(--hot)}
+.oldgrid {grid-template-columns:repeat(auto-fit,minmax(min(100%,328px),1fr))}
+.oldcard {height:104px;display:grid;grid-template-columns:34px minmax(0,1fr);gap:10px;padding:10px}
+.oldcard .pill {line-height:19px}
+.oldcard .copy {width:100%}
+.oldcard .pill:is(.later,.reply) {background:var(--amber);color:var(--ink)}
+.oldcard.needs {border-left:4px solid var(--hot)}
+#current .head {margin:19px 0 8px}
+#current .panel {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr));border:0;gap:10px}
+#current .panel button {border:1px solid var(--line);border-radius:10px}
+#current .stat {grid-template-columns:1fr;gap:7px}
+#current .meter .track {max-width:120px}
+#current .meter b {font-size:15px}
+#current .machine .stat {grid-template-columns:1fr 1fr}
+#current .machine .meter {display:grid;grid-template-columns:1fr 1fr}
+#current .machine .meter b {font-size:20px;grid-row:2;grid-column:1;color:var(--accent)}
+#current .machine .meter .track {grid-row:2}
+#current .machine.offline .stat {display:block}
+#current .machine {min-height:132px}
+
+/* The comparison toolbar is separate from the proposed product UI. */
+.lab {flex:none;display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;
+  padding:10px 12px;color:#dce4ec;background:#1a222b;border-top:1px solid #35404b;
+  --field:#232e39;--active:#233d35;--tile:#2a3541;--surface:#414f5d;--hover:#35414f;--muted:#c0ccda;--text:#fff;--line:#45505b;--accent:#8bdfc0;
+  color-scheme:dark; font-size:12px;max-height:42vh;overflow:auto}
+.lab .segment button {min-height:26px}
+.lab .segment [aria-pressed=true] {background:var(--active);color:var(--accent)}
+.lab select,.lab>button,.lab .row button {border-radius:7px;min-height:32px;padding:0 9px}
+.lab select {appearance:none;background:var(--field);border:1px solid var(--line);font-size:11.5px;color:var(--text);border-radius:6px}
+.lab label {position:relative;display:inline-flex}
+.lab label select {padding-right:25px}
+.lab label svg {position:absolute;right:7px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--muted)}
+.lab .row {gap:3px}
+.lab .start {color:#12372b;background:#8bdfc0;font-weight:650;min-width:84px}
+.lab .start:hover {background:#a5edd4}
+.lab .tools {display:flex;align-items:center;gap:5px}
+.lab .tools button {min-height:32px;padding:0 6px}
+.lab .tools button:last-child {gap:4px}
+.lab #theme {width:32px;flex-shrink:0}
+.lab #event {color:#c0ccda;width:clamp(124px,16vw,258px);font-size:11.5px}
+.lab .labtitle {font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:#9eb0c3}
+dialog {width:min(526px,96vw);max-height:86vh;border:1px solid var(--line);border-radius:15px;color:var(--text);background:var(--surface);padding:0;box-shadow:var(--dialog-shadow)}
+dialog::backdrop {background:#0e1c2a60}
+dialog header {position:sticky;top:0;background:var(--surface);border-bottom:1px solid var(--line);padding:14px 20px;z-index:5}
+dialog h2 {font-size:17px}
+#details {padding:20px}
+#details h3 {margin:18px 0 6px}
+#details h3:first-child {margin-top:0}
+#details p {color:var(--second);line-height:1.65}
+#details .line {width:100%;padding:10px 6px;justify-content:space-between;border-bottom:1px solid var(--divider);border-radius:0}
+#details .line>span:first-child {min-width:0}
+#details .card {padding:16px;border:1px solid var(--line);border-radius:10px;margin:12px 0;background:var(--tile)}
+#details .panel>div.machine {padding:13px 15px}
+#details .primary {margin-top:16px}
+#details .step {display:grid;grid-template-columns:28px 1fr;gap:10px;margin:16px 0}
+#details .step h3 {margin:0 0 3px}
+#details .step b {text-align:center;line-height:26px;height:26px;border-radius:8px;background:var(--selected);color:var(--accent)}
+#details .step:last-child {margin-bottom:0}
+@media(min-width:1001px) and (max-width:1170px) {
+  .item {grid-template-columns:32px minmax(0,1fr) 108px 83px 36px;gap:8px;padding:0 10px}
+}
+@media(max-width:1350px) {
+  .lab .labtitle {display:none}
+  .lab {gap:8px}
+}
+@media(max-width:1170px) {
+  .lab #event {order:10;width:100%;text-align:center}
+}
+@media(max-width:1000px) {
+  .columns {grid-template-columns:1fr;gap:22px}
+  .compact-access {display:flex}
+  aside {display:grid;grid-template-columns:1fr 1fr;gap:8px 16px;align-items:start}
+  aside>.panel,aside>.machine-shelf {grid-row:2}
+  #machinePanel {margin-top:0}
+
+  aside .head {margin:0!important}
+  .frame {padding:16px 18px 24px}
+}
+@media(min-width:771px) and (max-width:1000px) {
+  #machineShelf[inert] {display:none}
+  #machineShelf[inert] ~ #accountPanel {grid-column:1/-1}
+}
+@media(max-width:770px) {
+  .item {grid-template-columns:31px minmax(0,1fr) auto 38px;gap:8px;padding:0 10px}
+  .item .host,.item .project {display:none}
+  .inline-host {display:flex;flex:none}
+  .item .copy .row {gap:5px}
+  .item .glyph {width:30px;height:30px}
+  .segment button {padding:3px 6px}
+  aside {display:block}
+  aside .head {margin:14px 0 8px!important}
+  .tiles {grid-template-columns:1fr 1fr}
+  .shortcuts {gap:0}
+  .top {margin-bottom:14px}
+}
+@media(max-width:630px) {
+  .app {display:flex}
+  main {width:100%;margin:0;border:0;border-radius:0}
+  .rail,.lab .sep,.shortcuts .sep,.shortcut>svg {display:none}
+  .frame {padding:14px 12px 24px}
+  .head {flex-wrap:wrap}
+  .shortcut {padding:0 6px;font-size:12px}
+  .top {flex-wrap:wrap;gap:4px}
+  .lab {gap:6px;padding:7px}
+  .lab #event {font-size:11px}
+  .lab .row button,.lab select,.lab>button {padding:0 6px}
+  .lab .start {min-width:68px}
+  .head .segment {margin-left:0}
+  #feed>.head:first-child {justify-content:space-between}
+  h1 {font-size:18px}
+  .item {grid-template-columns:30px minmax(0,1fr) auto;grid-template-rows:1fr 1fr;gap:0 8px;height:66px}
+  .item .copy,.item .glyph {grid-row:1/3}
+  .item .time,.item .pill {justify-self:end;align-self:start;margin-top:2px}
+  .item .pill {align-self:end;font-size:10.5px;padding:0 5px}
+  .summary,.project {font-size:11.5px}
+  .name {font-size:13px}
+  #feed .project {display:none}
+  .shortcuts .compact-access {padding:0 2px}
+  .shortcuts .compact-access svg {display:block}
+  .lab .row {gap:0}
+}
+@media(max-width:445px) {
+  h2 {font-size:14px}
+  #feed>.head:first-child .segment {order:-1;width:100%;margin-bottom:5px}
+  #feed>.head:first-child .segment button {flex:1}
+  .lab .tools {gap:3px}
+  .lab .tools button {padding:0 2px}
+  .lab .segment button {font-size:11px;padding:0 5px}
+  .lab button,.lab select {font-size:11px}
+}
+@media(prefers-reduced-motion: reduce) {
+  *,*::before,*::after {transition:none!important}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <nav class="rail" aria-label="Zerus">
+    <button class="home" data-action="home" aria-current="page" title="Overview"><i data-icon="zerus" data-size="28"></i></button>
+    <button class="add" data-action="add" title="Simulate a new session"><i data-icon="add"></i></button>
+    <button data-action="all" title="Sessions"><i data-icon="sessions"></i><b id="bubble" class="bubble"></b></button>
+    <button data-action="projects" title="Projects"><i data-icon="projects"></i></button>
+    <button data-action="machines" title="Machines"><i data-icon="machines"></i></button>
+    <button data-action="accounts" title="Accounts"><i data-icon="accounts"></i></button>
+    <span class="spacer"></span>
+    <button data-action="settings" title="Preview preferences"><i data-icon="settings"></i></button>
+  </nav>
+  <main id="scroll">
+    <div class="frame" id="frame">
+      <header class="row spread top">
+        <h1>Overview</h1>
+        <div class="row shortcuts" id="shortcuts">
+          <button data-action="machines" class="compact-access shortcut" title="Machines"><i data-icon="machines"></i><span id="compactMachines"></span></button>
+          <button data-action="accounts" class="compact-access shortcut" id="compactAccounts" title="Account limits"><i data-icon="accounts"></i><span id="compactRisk" hidden></span></button>
+          <button class="shortcut" data-action="active" title="All active sessions, including sub-sessions"><i data-icon="active"></i>Active <b id="active"></b></button>
+          <span class="sep"></span>
+          <button class="shortcut" data-action="all">All sessions <b id="all"></b><i data-icon="chevron-right"></i></button>
+        </div>
+        <button id="oldRefresh" class="icon" data-action="refresh" title="Refresh overview" hidden><i data-icon="refresh"></i></button>
+      </header>
+      <div id="proposed" class="columns">
+        <div id="feed"></div>
+        <aside aria-label="Resource status">
+          <div class="head" id="machines">
+            <h2><button data-action="toggleMachines" aria-expanded="true" aria-controls="machineShelf" title="Collapse machines">Machines<i data-icon="chevron-down" data-size="14"></i></button></h2>
+            <span class="spacer"></span>
+            <button class="link" data-action="machines"><span id="online"></span><i data-icon="chevron-right"></i></button>
+            <div id="machinePager" hidden></div>
+          </div>
+          <div class="machine-shelf" id="machineShelf">
+            <div class="machine-clip"><div class="panel" id="machinePanel"></div></div>
+          </div>
+          <div class="head" id="limits">
+            <h2>Account limits <span id="accountCount" class="count"></span></h2>
+            <button type="button" class="btn coverage" id="riskShortcut" data-action="risk" title="View all accounts at risk" hidden></button>
+            <span class="spacer"></span>
+            <button class="icon" data-action="refresh" title="Refresh account limits"><i data-icon="refresh" data-size="15"></i></button>
+            <button class="link" data-action="accounts">View all<i data-icon="chevron-right"></i></button>
+          </div>
+          <div class="panel" id="accountPanel">
+            <div class="sort-bar" id="previewOrder" role="group" aria-label="Sort accounts"></div>
+            <div id="accountRows"></div>
+            <div class="account-footer" id="accountFooter"></div>
+          </div>
+        </aside>
+      </div>
+      <section id="current" aria-label="Illustration of the current layout" hidden></section>
+    </div>
+    <div id="ghosts" inert aria-hidden="true"></div>
+  </main>
+</div>
+<footer class="lab" aria-label="Prototype controls">
+  <strong class="labtitle">Prototype</strong>
+  <div class="segment" role="group" aria-label="Compare layouts">
+    <button data-action="current" aria-pressed="false" title="Reconstruction of the current layout and order">Current</button>
+    <button data-action="stacked" aria-pressed="false" title="Previous proposal with machines above accounts in the sidebar">Stacked</button>
+    <button data-action="proposed" aria-pressed="true" title="One row of machines above sessions and limits">Proposed</button>
+  </div>
+  <label><select id="scenario" aria-label="Sample data">
+    <option value="many" selected>24 accounts</option><option value="typical">Typical</option><option value="busy">Busy</option>
+    <option value="fleet">6 machines</option><option value="quiet">Quiet</option><option value="offline">Offline</option>
+  </select><i data-icon="chevron-down" data-size="13"></i></label>
+  <span class="sep"></span>
+  <div class="row">
+    <button id="play" class="start" data-action="play"></button>
+    <button data-action="next" title="Step through one change">Next</button>
+    <button data-action="burst" title="Apply six events in quick succession"><i data-icon="active" data-size="14"></i>Burst</button>
+    <button data-action="reset" title="Restart the scenario"><i data-icon="reset" data-size="15"></i></button>
+  </div>
+  <span id="event" class="clip" role="status" aria-live="polite"></span>
+  <div class="tools">
+    <label><select id="speed" aria-label="Motion">
+      <option value="1">1× speed</option><option value="4">Slow 4×</option><option value="0">Motion off</option>
+    </select><i data-icon="chevron-down" data-size="13"></i></label>
+    <button data-action="theme" id="theme" title="Switch theme"></button>
+    <button data-action="review" title="Read the design review"><i data-icon="inspector" data-size="15"></i><span>Design review</span></button>
+  </div>
+</footer>
+<dialog id="dialog" aria-labelledby="modalHeading">
+  <header class="row spread"><h2 id="modalHeading"></h2><button class="icon" title="Close" data-action="close"><i data-icon="close"></i></button></header>
+  <div id="details"></div>
+</dialog>
+<dialog id="picker" aria-labelledby="pickerHeading">
+  <div class="row spread">
+    <b id="pickerHeading">Filters</b>
+    <button class="icon" data-action="discard" title="Close" autofocus><i data-icon="close" data-size="16"></i></button>
+  </div>
+  <div class="picker-body">
+    <nav id="categories" aria-label="Filter categories"></nav>
+    <div>
+      <div class="row">
+        <input id="find" class="field" placeholder="Search" type="search" aria-label="Search options">
+        <button id="selectedOnly" class="btn" aria-pressed="false" data-action="selectedOnly">Selected</button>
+      </div>
+      <div id="choices"></div>
+      <div class="row spread">
+        <button class="btn" data-action="clearCategory">Clear</button>
+        <div id="choicesPager"></div>
+      </div>
+    </div>
+  </div>
+  <div class="row spread picker-end">
+    <button class="btn" data-action="clearDraft">Reset all</button>
+    <button class="btn primary" data-action="apply">Apply</button>
+  </div>
+</dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const select = selector => document.querySelector(selector);
+const all = selector => [...document.querySelectorAll(selector)];
+// Agent tile paths from client/src/ui/lib/agent-logos.ts, including the MIT-licensed
+// OpenAI mark from @lobehub/icons-static-svg. Marks identify their respective providers.
+// Inline Zerus glyphs from client/src/ui/lib/{qt-icons,os-icons,icons}.
+const icons = {
+  "list-filter": {body:'<path d="M2 5h20M6 12h12M9 19h6"/>'},
+  "chevron-down": {body:'<path d="M6 9L12 15L18 9"/>'},
+  "zerus": {"body":"<g transform=\"translate(50 50) scale(1.06) translate(-50 -50)\"><path transform=\"translate(56 30) scale(.88) translate(-56 -30)\" d=\"M39 9 C54 3 70 13 77 29 C72 25 69 24 72 32 C81 44 77 58 65 65 C70 51 65 36 52 28 C40 21 30 25 22 34 C25 21 38 15 51 19 C57 21 56 16 51 13 C47 11 43 10 39 9 Z\"/><path transform=\"rotate(120 50 50) translate(56 30) scale(.88) translate(-56 -30)\" d=\"M39 9 C54 3 70 13 77 29 C72 25 69 24 72 32 C81 44 77 58 65 65 C70 51 65 36 52 28 C40 21 30 25 22 34 C25 21 38 15 51 19 C57 21 56 16 51 13 C47 11 43 10 39 9 Z\"/><path transform=\"rotate(240 50 50) translate(56 30) scale(.88) translate(-56 -30)\" d=\"M39 9 C54 3 70 13 77 29 C72 25 69 24 72 32 C81 44 77 58 65 65 C70 51 65 36 52 28 C40 21 30 25 22 34 C25 21 38 15 51 19 C57 21 56 16 51 13 C47 11 43 10 39 9 Z\"/></g>","fill":true,"view":100},
+  "add": {"body":"<path d=\"M12 5V19M5 12H19\"/>"},
+  "sessions": {"body":"<rect x=\"4\" y=\"4\" width=\"16\" height=\"7\" rx=\"2\"/><rect x=\"4\" y=\"14\" width=\"16\" height=\"6\" rx=\"2\"/><path d=\"M8 7.5h.01M12 7.5H16\"/>"},
+  "projects": {"body":"<path d=\"M3 8V5H10L12 8H21V19H3Z\"/>"},
+  "machines": {"body":"<rect x=\"3\" y=\"4\" width=\"18\" height=\"12\" rx=\"2\"/><path d=\"M12 16V20M8 20H16\"/>"},
+  "accounts": {"body":"<circle cx=\"10\" cy=\"7\" r=\"3.5\"/><path d=\"M3 20C3 11 17 11 17 20\"/><circle cx=\"18\" cy=\"12\" r=\"2\"/><path d=\"M18 14V20M18 18H21\"/>"},
+  "settings": {"body":"<circle cx=\"12\" cy=\"12\" r=\"6\"/><circle cx=\"12\" cy=\"12\" r=\"2.5\"/><path d=\"M12 19L12 21M7.05 16.95L5.636 18.364M5 12L3 12M7.05 7.05L5.636 5.636M12 5L12 3M16.95 7.05L18.364 5.636M19 12L21 12M16.95 16.95L18.364 18.364\"/>"},
+  "active": {"body":"<path d=\"M13 3L5 13H11L10 21L19 10H13Z\"/>"},
+  "chevron-right": {"body":"<path d=\"M9 6L15 12L9 18\"/>"},
+  "refresh": {"body":"<path d=\"M17.3623 7.5005A7 7 0 1 0 18.0622 15.5\"/><path d=\"M19 4V9H14\"/>"},
+  "reset": {"body":"<path d=\"M6.6377 7.5005A7 7 0 1 1 5.9378 15.5\"/><path d=\"M5 4V9H10\"/>"},
+  "inspector": {"body":"<rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M14 4V20M17 8H18M17 12H18\"/>"},
+  "close": {"body":"<path d=\"M6 6L18 18M6 18L18 6\"/>"},
+  "context-warning": {"body":"<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7V12M12 16h.01\"/>"},
+  "question": {"body":"<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M10 10C10 7 15 7 15 10C15 12 12 11 12 14M12 17h.01\"/>"},
+  "status-unread": {"body":"<g stroke-linecap=\"square\" stroke-linejoin=\"bevel\"><rect x=\"2\" y=\"3\" width=\"8\" height=\"6\" rx=\"1\"/><path d=\"M2 3L6 6M6 6L10 3\"/></g>","view":12,"stroke":1},
+  "task-clock": {"body":"<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><path d=\"M12 7.5V12L15 14\"/>"},
+  "terminal": {"body":"<rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M7 9L10 12L7 15M13 15H17\"/>"},
+  "drafts": {"body":"<path d=\"M11 21H4V3H13L18 8V10\"/><path d=\"M13 3V8H18M7 11H12M7 15H9\"/><path d=\"M12 17L19 10L22 13L15 20L11 21Z\"/><path d=\"M17 12L20 15\"/>"},
+  "calendar": {"body":"<rect x=\"4\" y=\"5\" width=\"16\" height=\"16\" rx=\"2\"/><path d=\"M4 10H20M8 3V7M16 3V7M8 14h.01M12 14h.01M16 14h.01\"/>"},
+  "status-scheduled": {"body":"<circle cx=\"6\" cy=\"6\" r=\"4.5\"/><path d=\"M6 6V3.2M6 6H8.2\"/>","view":12,"stroke":1.3},
+  "circle-check": {"body":"<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M7 12L10 15L17 8\"/>"},
+  "agents": {"body":"<g stroke-linecap=\"square\" stroke-linejoin=\"bevel\"><circle cx=\"5.5\" cy=\"5.75\" r=\"2\"/><circle cx=\"11.5\" cy=\"6.75\" r=\"2\"/><path d=\"M9.5 11.75A4 3 0 0 0 1.5 11.75M14.5 12.25A3.5 2.5 0 0 0 7.5 12.25\"/></g>","view":16,"stroke":1.2},
+  "pause": {"body":"<path d=\"M8 5V19M16 5V19\"/>"},
+  "play": {"body":"<path d=\"M8 5L19 12L8 19Z\"/>"},
+  "linux": {"body":"<path d=\"M12 2.5C9.8 2.5 8.7 4.2 8.7 6.6C8.7 8.2 8.2 9.2 7.2 10.6C6 12.3 5.2 14.2 5.6 16.2C5.9 17.8 7.2 19 9 19H15C16.8 19 18.1 17.8 18.4 16.2C18.8 14.2 18 12.3 16.8 10.6C15.8 9.2 15.3 8.2 15.3 6.6C15.3 4.2 14.2 2.5 12 2.5Z\"/><path d=\"M9.6 11.8C8.9 13 8.6 14.3 8.9 15.5C9.2 16.6 10.4 17.2 12 17.2S14.8 16.6 15.1 15.5C15.4 14.3 15.1 13 14.4 11.8\"/><path d=\"M10.6 6.3V6.31M13.4 6.3V6.31\"/><path d=\"M10.8 8.4L12 9.5L13.2 8.4\"/><path d=\"M8.4 19C7 19.5 6.2 20.3 6.6 20.9C7 21.4 8.7 21.2 10.3 20.5M15.6 19C17 19.5 17.8 20.3 17.4 20.9C17 21.4 15.3 21.2 13.7 20.5\"/>"},
+  "macos": {"body":"<path d=\"M8.286 7.008c-3.216 0 -4.286 3.23 -4.286 5.92c0 3.229 2.143 8.072 4.286 8.072c1.165 -.05 1.799 -.538 3.214 -.538c1.406 0 1.607 .538 3.214 .538s4.286 -3.229 4.286 -5.381c-.03 -.011 -2.649 -.434 -2.679 -3.23c-.02 -2.335 2.589 -3.179 2.679 -3.228c-1.096 -1.606 -3.162 -2.113 -3.75 -2.153c-1.535 -.12 -3.032 1.077 -3.75 1.077c-.729 0 -2.036 -1.077 -3.214 -1.077\"/><path d=\"M12 4a2 2 0 0 0 2 -2a2 2 0 0 0 -2 2\"/>"},
+  "Codex": {"body":"<path d=\"M19.503 0H4.496A4.496 4.496 0 000 4.496v15.007A4.496 4.496 0 004.496 24h15.007A4.496 4.496 0 0024 19.503V4.496A4.496 4.496 0 0019.503 0z\" fill=\"#000000\"/><path d=\"M9.988 9.594v-1.627c0 -0.137 0.052 -0.24 0.171 -0.308l3.271 -1.884c0.446 -0.257 0.976 -0.377 1.524 -0.377c2.055 0 3.357 1.593 3.357 3.288c0 0.12 0 0.257 -0.017 0.394l-3.391 -1.986a0.574 0.574 0 0 0 -0.616 0l-4.298 2.501zm7.638 6.336V12.043c0 -0.24 -0.103 -0.41 -0.309 -0.531l-4.298 -2.501l1.404 -0.805a0.312 0.312 0 0 1 0.343 0l3.271 1.884c0.942 0.547 1.576 1.712 1.576 2.843c0 1.302 -0.77 2.501 -1.987 2.997zM8.977 12.506l-1.404 -0.822c-0.12 -0.068 -0.172 -0.171 -0.172 -0.308V7.607c0 -1.832 1.404 -3.22 3.306 -3.22c0.72 0 1.387 0.24 1.953 0.668L9.286 7.008c-0.205 0.12 -0.308 0.291 -0.308 0.531v4.967zM12 14.252l-2.012 -1.13v-2.398L12 9.594l2.012 1.13v2.398L12 14.252zm1.293 5.206c-0.72 0 -1.387 -0.239 -1.953 -0.667l3.374 -1.953c0.205 -0.12 0.308 -0.291 0.308 -0.531v-4.967l1.421 0.822c0.12 0.068 0.171 0.171 0.171 0.308v3.768c0 1.832 -1.421 3.22 -3.322 3.22zm-4.059 -3.818l-3.272 -1.884c-0.942 -0.548 -1.575 -1.712 -1.575 -2.843A3.227 3.227 0 0 1 6.391 7.915v3.905c0 0.24 0.103 0.411 0.308 0.531l4.282 2.483l-1.404 0.805a0.311 0.311 0 0 1 -0.343 0zm-0.189 2.808c-1.935 0 -3.357 -1.455 -3.357 -3.254c0 -0.137 0.017 -0.274 0.034 -0.41l3.374 1.951c0.206 0.12 0.411 0.12 0.616 0l4.298 -2.483v1.627c0 0.137 -0.05 0.24 -0.171 0.308l-3.271 1.884c-0.446 0.257 -0.976 0.377 -1.524 0.377zm4.247 2.038a4.282 4.282 0 0 0 4.195 -3.424C19.407 16.564 20.64 14.765 20.64 12.933c0 -1.199 -0.513 -2.363 -1.439 -3.203c0.086 -0.36 0.137 -0.719 0.137 -1.079c0 -2.449 -1.986 -4.282 -4.281 -4.282c-0.462 0 -0.907 0.068 -1.354 0.223A4.293 4.293 0 0 0 10.708 3.36a4.282 4.282 0 0 0 -4.195 3.425C4.593 7.282 3.36 9.08 3.36 10.913c0 1.2 0.513 2.364 1.439 3.203c-0.086 0.36 -0.137 0.72 -0.137 1.079c0 2.449 1.986 4.281 4.281 4.281c0.462 0 0.907 -0.068 1.354 -0.222a4.291 4.291 0 0 0 2.997 1.233z\" fill=\"#ffffff\"/>","fill":true},
+  "Claude": {"body":"<path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.970 2.970 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.030.456.898.243.832.091.255h.158V9.010l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.020.225.79.522.474.638-.079.485-1.215.62-1.640-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.810 2.509 2.330.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.620h-.128v.17l.444.649 2.345 3.521.122 1.080-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.530.286-1.900.17-.632-.012-.042-.14.018-1.434 1.967-2.180 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.440-1.882.93-1.086-.006-.158h-.055L4.132 18.560l-1.130.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\"/>","fill":true},
+  "Kimi": {"body":"<path d=\"M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z\" fill=\"#1783FF\"/><path d=\"M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.820c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.770c0 .128.083.23.186.23h2.690c.103 0 .186-.102.186-.23v-3.250c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.060c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z\" fill=\"currentColor\"/>","fill":true},
+  "DeepSeek": {"body":"<path d=\"M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.140.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.730 1.730 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z\" fill=\"#4D6BFE\"/>","fill":true},
+  "status-draft": {"body":"<path d=\"M3 9L8.5 3.5M7.5 2.5L9.5 4.5M3 9L2.5 9.5\"/>","view":12,"stroke":1.4},
+  "chevron-left": {"body":"<path d=\"M15 6L9 12L15 18\"/>"},
+  "search": {"body":"<circle cx=\"10.5\" cy=\"10.5\" r=\"6\"/><path d=\"M15 15L20 20\"/>"},
+  "sun": {"body":"<circle cx=\"12\" cy=\"12\" r=\"4\"/><path transform=\"rotate(0 12 12)\" d=\"M12 2V4\"/><path transform=\"rotate(45 12 12)\" d=\"M12 2V4\"/><path transform=\"rotate(90 12 12)\" d=\"M12 2V4\"/><path transform=\"rotate(135 12 12)\" d=\"M12 2V4\"/><path transform=\"rotate(180 12 12)\" d=\"M12 2V4\"/><path transform=\"rotate(225 12 12)\" d=\"M12 2V4\"/><path transform=\"rotate(270 12 12)\" d=\"M12 2V4\"/><path transform=\"rotate(315 12 12)\" d=\"M12 2V4\"/>"},
+  "moon": {"body":"<path d=\"M20 15.6A9 9 0 0 1 8.4 4 9 9 0 1 0 20 15.6Z\"/>"}
+};
+function icon(name, size = 16) {
+  const { body, view = 24, fill, stroke = 1.65 } = icons[name];
+  return `<svg width="${size}" height="${size}" viewBox="0 0 ${view} ${view}" aria-hidden="true" fill="${fill ? "currentColor" : "none"}" stroke="${fill ? "none" : "currentColor"}" stroke-width="${stroke}" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+}
+const glyph = (agent, size = 20) => `<span class="glyph ${agent.toLowerCase()}" title="${agent}">${icon(agent,size)}</span>`;
+// Same fallback palette and hashing as Zerus MachineBadge, without user overrides.
+const palette = ["#5fbfa5","#8ea9f4","#c098e6","#e7ae66","#e38f9e","#75bfcf","#acc577","#8d9baa"];
+function machineBadge(id) {
+  const {name,online} = machines[id];
+  let hash = 0;
+  for (let i=0;i<name.length;i++) hash = (hash*31+name.charCodeAt(i))|0;
+  const title = name + (id===0?" (this computer)":"") + (online?"":" (offline)");
+  return `<span class="mbadge${online?"":" dim"}" data-machine="${id}" style="--entity:${palette[Math.abs(hash)%8]}" title="${title}">${name}</span>`;
+}
+const machineBadges = ids => `<span class="hosts">${ids.map(machineBadge).join("")}</span>`;
+function provider(agent) {
+  const shapes = {
+    Claude:Array.from({length:8},(_,i)=>`<path transform="rotate(${i*45} 6 6)" d="M6 8V11"/>`).join(""),
+    Kimi:'<path d="M3 2V10M3 6L9 2M6 6L9 10"/>'
+  };
+  return `<span class="agent-badge ${agent.toLowerCase()}" title="${agent}"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${shapes[agent] || '<path d="M2 3L5 6L2 9M7 9H10"/>'}</svg><span>${agent}</span></span>`;
+}
+for (const el of all("[data-icon]")) el.outerHTML = icon(el.dataset.icon, Number(el.dataset.size || 16));
+for (const el of all(".rail button, .icon, #theme, [data-action=reset]")) el.setAttribute("aria-label",el.title);
+
+
+// Synthetic fixtures. Each key follows one session across all status changes.
+const groups = [
+  { title:"Needs attention", max:4, empty:"No pending requests or unread replies." },
+  { title:"In progress", max:6, empty:"No sessions are working right now." },
+  { title:"Drafts & waiting", max:3 }
+];
+const kinds = {
+  approval:[0,"Approval","context-warning"], input:[0,"Needs input","question"],
+  reply:[0,"New reply","status-unread"], later:[0,"Review later","task-clock"],
+  working:[1,"Working","active"], background:[1,"Background","terminal"],
+  draft:[2,"Draft","drafts"], scheduled:[2,"Scheduled","calendar"], waiting:[2,"Waiting","status-scheduled"],
+  idle:[-1,"Idle","circle-check"]
+};
+// Sample machine readings. A missing measurement is distinct from an idle GPU.
+const hosts = [
+  {name:"workstation",os:"linux",cpu:24,mem:47,cores:16,ram:64,gpu:62,vram:78,videoGiB:24},
+  {name:"mac-studio",os:"macos",cpu:38,mem:69,cores:12,ram:32,gpu:18,vram:null,shared:true},
+  {name:"build-02",os:"linux",cpu:71,mem:82,cores:24,ram:64,gpu:null,vram:null}
+];
+const extraHosts = [
+  {name:"render-01",os:"linux",cpu:53,mem:73,cores:32,ram:128,gpu:92,vram:86,videoGiB:48},
+  {name:"mac-mini",os:"macos",cpu:16,mem:39,cores:10,ram:24,gpu:10,vram:null,shared:true},
+  {name:"runner-03",os:"linux",cpu:17,mem:32,cores:16,ram:32,gpu:null,vram:null}
+];
+// One fixture per account identity. Multiple machines share the same usage.
+const accountFixtures = [
+  ["Personal","Codex","Pro",[0,1],[38,62],[51,70]],
+  ["Studio","Claude","Max",[2],[84,46],[68,55]],
+  ["Builds","Codex","Team",[0,1,2],[97,73],[41,76]],
+  ["Research","Claude","Pro",[1],[23,40],[52,80]],
+  ["Atlas","Codex","Plus",[0,2],[62,29],[56,38]],
+  ["Playground","DeepSeek","API",[0],[],[],"$18.20"],
+  ["Desktop","Codex","Pro",[0,1],[52,37],[59,44]],
+  ["Mobile","Claude","Team",[1],[29,68],[37,75]],
+  ["Beacon","Codex","Plus",[0,2],[100,65],[79,70]],
+  ["UX","Claude","Max",[0],[12,37],[18,60]],
+  ["Cloud","Kimi","API",[1,2],[],[],"$12.70"],
+  ["Reviewer","Codex","Team",[2],[45,73],[57,66]],
+  ["Sandbox","Claude","Max",[0,1],[53,29],[71,74]],
+  ["Nightly","Codex","Pro",[2],[37,12],[48,49]],
+  ["Localization","DeepSeek","API",[0,2],[],[],"$6.20"],
+  ["Engineering","Claude","Team",[1,2],[17,39],[35,43]],
+  ["Code review","Codex","Pro",[0,1,2],[42,49],[68,74]],
+  ["Platform","Claude","Pro",[0],[9,27],[21,66]],
+  ["Test runner","Codex","Team",[1,2],[25,88],[31,55]],
+  ["Archive","Kimi","API",[2],[],[]],
+  ["Prototypes","Claude","Max",[1],[16,8],[21,19]],
+  ["Payments","Codex","Plus",[0],[42,54],[66,67]],
+  ["Docs","Claude","Team",[0,1],[32,19],[58,49]],
+  ["Infrastructure","Codex","Team",[2],[10,74],[29,88]]
+];
+let accounts, accountPage = 0, directoryPage = 0;
+const pageSize = 12, directorySize = 24;
+const samples = [
+  ["release-check","Zerus","Codex",0,"approval","Run the desktop signing checks on this machine?","1m"],
+  ["checkout-flow","Atlas","Claude",1,"input","Should guests be able to save their cart?","3m"],
+  ["search-index","Beacon","DeepSeek",2,"reply","Index rebuilt. All 128 search tests passed.","8m"],
+  ["session-list","Zerus","Codex",0,"working","Checking keyboard focus after a list update","8s"],
+  ["api-migration","Atlas","Claude",2,"working","Migrating the remaining billing endpoints","23s"],
+  ["ios-preview","Zerus","Codex",1,"background","Simulator build running in the background","2m"],
+  ["contrast-audit","Beacon","Kimi",0,"working","Reviewing the dark theme contrast ratios","4m"],
+  ["release-notes","Zerus","Claude",1,"draft","Add a note about the new session filters","12m"],
+  ["nightly-report","Beacon","Codex",2,"scheduled","Next run at 23:00","38m"],
+  ["edge-cases","Atlas","Claude",2,"working","Checking the legacy API fixtures","1m","api-migration"],
+  ["voice-over","Zerus","Codex",1,"working","Verifying accessibility labels","2m","ios-preview"],
+  ["packaging","Zerus","Codex",0,"idle","Desktop packages ready for review.","1h"],
+  ["query-planner","Beacon","DeepSeek",2,"idle","Reviewed the search plans.","2h"],
+  ["webhooks","Atlas","Claude",0,"idle","Added the event fixtures.","3h"],
+  ["locale-fallback","Atlas","Kimi",1,"idle","Checked the fallback strings.","1d"],
+  ["syntax-colors","Zerus","Claude",0,"idle","Compared both editor themes.","2d"],
+  ["backups","Beacon","Codex",2,"idle","Backup report is available.","3d"],
+  ["empty-state","Atlas","Codex",0,"idle","Added the empty cart illustration.","3d"]
+];
+const moreNames = ["invoice-export","rate-limit","push-alerts","csv-parser","error-states","load-test","account-switcher","pricing-copy","inline-edit","auth-callback","mail-queue","unicode-search","cache-keys","export-panel","settings-nav","agent-jobs","tab-order","tooltips","data-retention","screen-share","latency","accessibility","logs","session-tree"];
+const examples = {
+  input:"Which configuration should be the default?", approval:"Allow the integration tests to start a local server?",
+  reply:"The changes are ready for review.", later:"Saved for review on this device.",
+  working:"Running the integration suite", background:"Watching for changes in the workspace",
+  scheduled:"Next run tomorrow at 09:00", waiting:"Waiting for a session to finish", draft:"Check the migration notes"
+};
+let sessions, machines, clock, step, created, timer, isPlaying = false, expanded = false, layout = "proposed";
+const scroller = $("scroll"), feed = $("feed"), dialog = $("dialog");
+const desktop = matchMedia("(min-width: 1001px)");
+const bandLayout = () => layout==="proposed" && desktop.matches;
+let machinePage = 0;
+const machinePageSize = 3;
+const groupOf = s => kinds[s.state][0];
+const fresh = s => machines[s.host].online;
+const live = s => groupOf(s) >= 0 && (fresh(s) || ["draft","later"].includes(s.state));
+const inScope = s => expanded || !s.parent || groupOf(s) === 0;
+const request = s => s.state==="input" || s.state==="approval";
+const byGroup = n => sessions.filter(s => live(s) && groupOf(s) === n && inScope(s))
+  .sort((a,b) => Number(request(b))-Number(request(a)) || a.order-b.order);
+function pill(state) {
+  const mark = ["working","background"].includes(state) ? '<i class="mark dot"></i>' :
+    ["input","approval","later"].includes(state) ? '<i class="mark">!</i>' : icon(state==="draft"?"status-draft":kinds[state][2],12);
+  return `<span class="pill ${state}">${mark}${kinds[state][1]}</span>`;
+}
+const message = text => { $("event").title = $("event").textContent = text; };
+const scene = () => $("scenario").value;
+function reset() {
+  stop();
+  settle();
+  scroller.scrollTop = 0;
+  step = created = 0;
+  playLabel();
+  accountPage = 0;
+  accounts = accountFixtures.slice(0,["typical","quiet"].includes(scene())?2:24)
+    .map(([label,agent,plan,hosts,usage,elapsed,balance],id)=>({id,label,agent,plan,hosts,usage:[...usage],elapsed,balance}));
+  machinePage = 0;
+  const fleet = scene()==="fleet";
+  machines = (fleet ? [...hosts,...extraHosts] : hosts).map((host,i)=>({...host,online:scene()!=="offline" || i!==2}));
+  $("machinePanel").replaceChildren();
+  $("accountRows").replaceChildren();
+  if (fleet) {
+    // Shared logins stay single rows even when the linked computer changes.
+    accounts[1].hosts = [2,3];
+    accounts[6].hosts = [0,4];
+    accounts[8].hosts = [0,2,5];
+  }
+  if (scene()==="busy") {
+    Object.assign(machines[0],{gpu:96,vram:92});
+    Object.assign(machines[2],{gpu:82,vram:56,videoGiB:16});
+  }
+  if (scene()==="quiet") Object.assign(machines[0],{cpu:6,gpu:0,vram:8});
+  const data = [...samples];
+  if (scene() === "busy") {
+    const pool = ["input","approval","reply","later","working","working","waiting","background","working"];
+    moreNames.forEach((name,i) => {
+      const state = pool[i%pool.length];
+      data.push([name,["Beacon","Atlas","Zerus"][i%3],["Codex","Claude","Kimi"][i%3],i%3,state,examples[state],(i+9)+"m"]);
+    });
+  }
+  sessions = data.map(([key,project,agent,host,state,summary,age,parent],i) => {
+    if (scene() === "quiet" && state !== "idle") {
+      state = "idle"; summary = "Last run completed."; age = "1h";
+    }
+    if (fleet && i>=3 && i%5<3) host = 3 + i%5;
+    return {key,project,agent,host,state,summary,age,parent,order:i,updated:-i};
+  });
+  clock = sessions.length;
+  render(false);
+  message(layout === "current" ? "Current layout simulation" : "Sample data ready");
+}
+function change(s, state, summary) {
+  if (groupOf(s) !== kinds[state][0]) s.order = clock;
+  Object.assign(s,{state,summary,age:"now",updated:++clock});
+}
+function insert(state) {
+  const idx = created++;
+  const key = ["sync-retry","test-snapshots","router","diff-view"][idx%4] + (idx>=4 ? "-"+(1+Math.floor(idx/4)) : "");
+  const s = {key,project:["Atlas","Beacon","Zerus"][idx%3],agent:idx%2 ? "Codex" : "Claude",host:idx%2,order:clock,state:"idle"};
+  sessions.push(s);
+  change(s,state,state==="input" ? "How many retries should we allow?" : examples[state]);
+  return s;
+}
+function advance() {
+  let label;
+  const first = state => sessions.filter(s => fresh(s) && s.state === state && inScope(s)).sort((a,b)=>a.order-b.order)[0];
+  switch (step++ % 10) {
+    case 0:
+      label = "New question from " + insert("input").key; break;
+    case 1: {
+      const s = first("working") || insert("working");
+      change(s,"working","Running regression tests on the latest changes");
+      label = s.key + " updated its progress"; break;
+    }
+    case 2: {
+      const s = first("input") || first("approval") || insert("input");
+      change(s,"working","Applying the selected changes");
+      label = s.key + " resumed work"; break;
+    }
+    case 3: {
+      const s = first("working") || insert("working");
+      change(s,"reply","All checks passed. Ready for review.");
+      label = "New reply from " + s.key; break;
+    }
+    case 4:
+      label = insert("working").key + " started"; break;
+    case 5: {
+      const s = first("working") || insert("working");
+      change(s,"background","A background build is still running");
+      label = s.key + " has a background job"; break;
+    }
+    case 6:
+      machines[2].online = !machines[2].online;
+      label = "build-02 " + (machines[2].online ? "reconnected" : "went offline"); break;
+    case 7:
+      machines[2].online = !machines[2].online;
+      label = "build-02 " + (machines[2].online ? "reconnected" : "went offline"); break;
+    case 8: {
+      const s = first("reply") || first("background") || first("working") || insert("working");
+      change(s,"idle","Last run completed.");
+      label = s.key + " left the active list"; break;
+    }
+    case 9:
+      label = "Approval requested by " + insert("approval").key; break;
+  }
+  machines[0].cpu = 16 + (step*13)%51;
+  machines[1].mem = 55 + (step*5)%24;
+  machines[0].gpu = [62,75,92,81,69,53,38,57,79,64][step%10];
+  machines[0].vram = [78,81,88,93,72,65,57,68,71,79][step%10];
+  machines[1].gpu = 9+(step*7)%39;
+  render();
+  message(label);
+}
+function commandButton(action,label,cls="link") {
+  if (cls==="primary") cls="btn primary";
+  return `<button class="${cls}" data-action="${action}">${label}</button>`;
+}
+const scope = () => `<div class="segment" role="group" aria-label="Sessions to show"><button data-action="main" aria-pressed="${!expanded}">Main only</button><button data-action="subs" aria-pressed="${expanded}">With sub-sessions<span class="extra"></span></button></div>`;
+const loadTone = value => value>=90?"critical":value>=70?"high":"";
+const resourcesShown = {cpu:"CPU",mem:"RAM",gpu:"GPU",vram:"VRAM"};
+function reading(m,key) {
+  const value = m[key];
+  const shared = key==="vram" && m.shared;
+  const size = key==="mem" ? m.ram : key==="vram" ? m.videoGiB : null;
+  const present = Number.isFinite(value) && !shared;
+  const label = resourcesShown[key];
+  const text = shared ? "Shared" : present ? value+"%" : "—";
+  const tip = shared ? "The GPU uses shared system memory. See RAM for total usage." :
+    !present ? label+" readings are unavailable on this machine." :
+    size ? `${(size*value/100).toFixed(1)} of ${size} GiB used` :
+    key==="cpu" ? `${value}% across ${m.cores} CPU cores` : `${value}% GPU utilization`;
+  return {value,text,tip,label,present,tone:present ? loadTone(value):"exception"};
+}
+function meter(m,key,old) {
+  const r = reading(m,key);
+  const label = old && key==="mem" ? "Memory" : r.label;
+  const track = r.present ? `<span class="track"><i style="--value:${r.value/100}" class="${r.tone}"></i></span>` : "";
+  const number = `<b class="${r.tone}">${r.text}</b>`;
+  return `<span class="meter" data-metric="${key}" title="${r.tip}" aria-label="${label}, ${r.tip}">
+    <span class="metric-label">${label}</span>${old ? track+number : number+track}</span>`;
+}
+function machineCard(m,i,old=false,interactive=true) {
+  const total = sessions.filter(s=>s.host===i).length;
+  const element = interactive ? "button" : "div";
+  const metrics = old ? ["cpu","mem"] : Object.keys(resourcesShown);
+  const status = old ? '<span class="health">'+(m.online?"Connected":"Offline")+'</span>' :
+    `<span class="machine-tail">${m.online?total+" sessions":"Offline"}${interactive?icon("chevron-right",13):""}</span>`;
+  return `<${element} ${interactive?'data-action="host/'+i+'"':""} class="machine ${old?"":"resource"} ${m.online?"":"offline"}" title="${m.online ? 'Connected, sampled 8 seconds ago' : 'Last seen 12 minutes ago'}">
+    <span class="row"><span class="mtile">${icon(m.os,15)}</span>${machineBadge(i)}${i===0?'<span class="local">This machine</span>':""}<span class="spacer"></span>${status}</span>
+    <div class="stat">${m.online ? metrics.map(key=>meter(m,key,old)).join("") : `<span>Last seen 12 min ago</span><span class="offline-count">${total} sessions offline</span>`}</div>
+    ${old && m.online?`<small>${total} sessions</small>`:""}</${element}>`;
+}
+// Use the same usage-versus-time projection as ui/lib/usage.ts.
+function toneFor(used,elapsed) {
+  if (used>=100 || elapsed<8) return used>=90?"critical":used>=70?"warning":"normal";
+  if (used<=elapsed) return used>=90?"warning":"normal";
+  return (100-used)*elapsed/used >= (100-elapsed)/2 ? "warning":"critical";
+}
+const available = a => a.hosts.some(id=>machines[id].online);
+function accountTone(a) {
+  if (!available(a) || !a.usage.length) return "none";
+  const levels = a.usage.map((used,j)=>toneFor(used,a.elapsed[j]));
+  return levels.includes("critical")?"critical":levels.includes("warning")?"warning":"normal";
+}
+const sortKeys = {risk:"Risk",name:"Name",agent:"Provider",short:"5h",week:"7d"};
+const compareNames = new Intl.Collator("en",{numeric:true,sensitivity:"base"}).compare;
+let order = "risk", descending = true;
+function ordered(rows) {
+  function rank(a) {
+    if (order==="name") return a.label;
+    if (order==="agent") return a.agent;
+    if (!available(a) || !a.usage.length) return null;
+    if (order==="risk") return a.usage.includes(100)?4:({critical:3,warning:2,normal:1})[accountTone(a)];
+    return a.usage[order==="short"?0:1] ?? null;
+  }
+  return [...rows].sort((a,b)=>{
+    const x = rank(a), y = rank(b);
+    if ((x===null)!==(y===null)) return x===null?1:-1;
+    const cmp = typeof x==="string"?compareNames(x,y):x-y;
+    return (descending?-cmp:cmp) || compareNames(a.label,b.label) || a.id-b.id;
+  });
+}
+function sortControls() {
+  const hints = {risk:"Rank by the worst current limit. Exhausted, critical, warning, on track. Names break ties. Missing limits stay last.",
+    name:"Account name",agent:"Provider, then account name",short:"Five-hour usage",week:"Weekly usage"};
+  return Object.entries(sortKeys).map(([key,title])=>{
+    const active = order===key;
+    const dir = active ? (descending?"descending":"ascending"):"";
+    return `<button data-action="order/${key}" aria-label="${title} ${dir}" title="${hints[key]}" aria-pressed="${active}">${title}${active?`<span class="dir">${descending?"↓":"↑"}</span>`:""}</button>`;
+  }).join("");
+}
+function sortBy(key) {
+  descending = order===key?!descending:!["name","agent"].includes(key);
+  order = key;
+  accountPage = directoryPage = 0;
+  accountPreview();
+  if (dialog.open) filterAccounts();
+  const panel = dialog.open ? $("directoryOrder") : $("previewOrder");
+  panel.querySelector(`[data-action="order/${key}"]`)?.focus({preventScroll:true});
+}
+const atRisk = a => ["critical","warning"].includes(accountTone(a));
+const rails = (used,elapsed) => `<span class="rails">
+  <span class="track"><i style="--value:${used/100}"></i></span>
+  <span class="track pace"><i style="--value:${elapsed/100}"></i></span></span>`;
+function resetIn(a,j) {
+  const mins = Math.round((100-a.elapsed[j])*(j?10080:300)/100);
+  if (mins>=1440) return Math.floor(mins/1440)+"d "+Math.floor(mins%1440/60)+"h";
+  return mins>=60?Math.floor(mins/60)+"h "+mins%60+"m":mins+"m";
+}
+function accountWindows(a) {
+  if (!available(a)) return "<small>Offline</small>";
+  if (!a.usage.length) return `<small>${a.balance?"Balance "+a.balance:"Limits unavailable"}</small>`;
+  return a.usage.map((used,j)=>`<span class="window" data-tone="${toneFor(used,a.elapsed[j])}"
+    title="${j?"7d":"5h"} limit. ${used}% used, ${a.elapsed[j]}% of the window elapsed. Resets in ${resetIn(a,j)}.">
+    ${rails(used,a.elapsed[j])}<span class="value"><span class="period">${j?"7d":"5h"} </span>${used}%</span></span>`).join("");
+}
+function previewRow(a) {
+  return `<button class="account" data-action="account/${a.id}" data-tone="${accountTone(a)}" title="${a.label} / ${a.agent} / ${a.plan}">
+    <span class="preview-content">
+      <span class="identity"><span class="account-title"><b class="clip">${a.label}</b>${provider(a.agent)}</span>${machineBadges(a.hosts)}</span>
+      <span class="windows">${accountWindows(a)}</span>
+    </span></button>`;
+}
+function accountCard(a) {
+  return `<button class="account" data-action="account/${a.id}" data-tone="${accountTone(a)}">
+    <span class="account-title"><b class="clip" title="${a.label}">${a.label}</b>${provider(a.agent)}${machineBadges(a.hosts)}</span>
+    <span class="account-data"><small class="clip">${a.plan}</small><span class="windows">${accountWindows(a)}</span></span>
+  </button>`;
+}
+function pagination(key,total,page,size) {
+  const offset = page*size;
+  const arrow = (dir,name,disabled)=>`<button class="icon" data-action="${key}/${dir}" title="${name}" aria-label="${name}" ${disabled?"disabled":""}>${icon(dir==="next"?"chevron-right":"chevron-left",14)}</button>`;
+  const range = total ? `${offset+1}–${Math.min(offset+size,total)} / ${total}` : "0";
+  return `<span class="pager"><span class="range" aria-live="polite">${range}</span>${arrow("prev","Previous",!page)}${arrow("next","Next",offset+size>=total)}</span>`;
+}
+function updatePart(node,html) {
+  if (node.rendered === html) return;
+  const focused = node.contains(document.activeElement) ? document.activeElement.dataset.action : null;
+  node.innerHTML = html;
+  node.rendered = html;
+  if (focused) (node.querySelector(`[data-action="${focused}"]:enabled`) || node.querySelector(".icon:enabled"))?.focus({preventScroll:true});
+}
+function accountPreview() {
+  const start = accountPage*pageSize, risk = accounts.filter(atRisk).length;
+  $("accountCount").textContent = accounts.length;
+  updatePart($("previewOrder"),sortControls());
+  const list = ordered(accounts).slice(start,start+pageSize);
+  const rows = $("accountRows");
+  const existing = new Map([...rows.children].map(node=>[node.dataset.action,node]));
+  const changed = list.length!==rows.children.length || list.some((a,i)=>rows.children[i].dataset.action!=="account/"+a.id);
+  const animate = changed && existing.size && layout!=="current" && speed();
+  const before = new Map();
+  if (animate) {
+    for (const row of existing.values()) before.set(row,row.getBoundingClientRect().top);
+    for (const row of existing.values()) stopMotion(row);
+  }
+  const focus = document.activeElement;
+  let cursor = rows.firstElementChild;
+  for (const a of list) {
+    const key = "account/"+a.id;
+    let row = existing.get(key);
+    if (!row) {
+      if (cursor) cursor.insertAdjacentHTML("beforebegin",previewRow(a));
+      else rows.insertAdjacentHTML("beforeend",previewRow(a));
+      row = cursor ? cursor.previousElementSibling : rows.lastElementChild;
+      row.querySelector(".windows").rendered = accountWindows(a);
+    } else {
+      existing.delete(key);
+      if (row!==cursor) rows.insertBefore(row,cursor);
+      row.dataset.tone = accountTone(a);
+      row.querySelectorAll(".mbadge").forEach(tag=>{
+        const id = Number(tag.dataset.machine);
+        if (tag.classList.contains("dim")===machines[id].online) tag.outerHTML = machineBadge(id);
+      });
+      updatePart(row.querySelector(".windows"),accountWindows(a));
+    }
+    cursor = row.nextElementSibling;
+  }
+  for (const row of existing.values()) row.remove();
+  if (focus!==document.body && document.activeElement===document.body) {
+    (focus.isConnected ? focus : rows.firstElementChild)?.focus({preventScroll:true});
+  }
+  if (animate) {
+    for (const row of rows.children) {
+      const dy = before.get(row)-row.getBoundingClientRect().top;
+      // Local moves glide. Reordering the whole list fades distant rows in place.
+      if (!Number.isFinite(dy) || Math.abs(dy)>52) {
+        move(row,{opacity:.2,transform:"translateY(-4px)"},{opacity:1,transform:"translateY(0)"});
+      } else if (Math.abs(dy)>.5) {
+        move(row,{transform:`translateY(${dy}px)`},{transform:"translateY(0)"});
+      }
+    }
+  }
+  const warning = icon("context-warning",14)+risk+" at risk";
+  $("compactRisk").hidden = !risk;
+  updatePart($("compactRisk"),risk+"<span> at risk</span>");
+  $("compactAccounts").dataset.action = risk ? "risk" : "accounts";
+  $("compactAccounts").title = risk ? "View accounts at risk" : "Account limits";
+  $("compactAccounts").setAttribute("aria-label",risk ? "View "+risk+" accounts at risk" : "Account limits");
+  $("riskShortcut").hidden = !bandLayout() || !risk;
+  updatePart($("riskShortcut"),warning);
+  const footerNote = risk ? commandButton("risk",warning,"link gold") : "<span>No limit warnings</span>";
+  $("accountFooter").hidden = accounts.length<=pageSize && (!risk || bandLayout());
+  updatePart($("accountFooter"),(bandLayout()?"":footerNote)+
+    '<span class="spacer"></span>'+pagination("page",accounts.length,accountPage,pageSize));
+}
+function resources() {
+  const panel = $("machinePanel");
+  const paged = bandLayout() && machines.length>machinePageSize;
+  const start = paged ? machinePage*machinePageSize : 0;
+  const shown = paged ? machines.slice(start,start+machinePageSize) : machines;
+  const pager = $("machinePager");
+  pager.hidden = !paged || $("machineShelf").inert;
+  if (paged) updatePart(pager,pagination("machinePage",machines.length,machinePage,machinePageSize));
+  while (panel.childElementCount>shown.length) panel.lastElementChild.remove();
+  const totals = machines.map(()=>0);
+  for (const row of sessions) totals[row.host]++;
+  shown.forEach((m,slot)=>{
+    const i = start+slot;
+    const el = panel.children[slot];
+    if (!el) panel.insertAdjacentHTML("beforeend",machineCard(m,i));
+    else if (el.dataset.action!=="host/"+i || el.classList.contains("offline")===m.online) {
+      const focused = document.activeElement === el;
+      el.outerHTML = machineCard(m,i);
+      if (focused) panel.children[slot].focus({preventScroll:true});
+    } else {
+      const tail = el.querySelector(".machine-tail").firstChild;
+      const status = m.online ? totals[i]+" sessions" : "Offline";
+      if (tail.nodeValue!==status) tail.nodeValue = status;
+      el.querySelectorAll(".meter").forEach(line=>{
+        const key = line.dataset.metric;
+        const r = reading(m,key), track = line.querySelector("i");
+        if (Boolean(track)!==r.present) {
+          line.outerHTML = meter(m,key,false);
+          return;
+        }
+        if (line.title===r.tip) return;
+        if (track) {
+          track.style.setProperty("--value",r.value/100);
+          track.className = r.tone;
+        }
+        line.title = r.tip;
+        line.setAttribute("aria-label",r.label+", "+r.tip);
+        const label = line.querySelector("b");
+        label.className = r.tone;
+        label.textContent = r.text;
+      });
+    }
+  });
+  accountPreview();
+}
+
+function currentView(stats) {
+  const list = sessions.filter(s => live(s) && inScope(s)).sort((a,b) =>
+    Number(groupOf(b)===0)-Number(groupOf(a)===0) || b.updated-a.updated);
+  const tile = (key,n,text) => commandButton(key,`<b>${n}</b>${text}`,key==="group/0" && n ? "attention":"");
+  $("current").innerHTML = `<div class="tiles">
+    ${tile("group/0",stats.attention,"Needs attention")}${tile("active",stats.active,"Active")}
+    ${tile("machines",stats.online,"Machines online")}${tile("all",sessions.length,"Sessions")}
+    </div><div class="head"><h2>Machines</h2></div>
+    <div class="panel">${machines.map((m,i)=>machineCard(m,i,true)).join("")}</div>
+    <div class="head spread"><h2>Accounts</h2>${commandButton("accounts","Manage accounts →")}</div>
+    <div class="panel">${accounts.map(accountCard).join("")}</div>
+    <div class="head"><h2>Attention &amp; in progress</h2>${scope()}<span class="spacer"></span>${commandButton("all","All sessions →")}</div>
+    ${machines.some(m=>!m.online)?`<p class="gold">${sessions.filter(s=>!fresh(s)).length} sessions on offline machines. Live status is unavailable.</p>`:""}
+    <div class="oldgrid">${list.map(s=>`<button class="oldcard ${groupOf(s)===0?"needs":""}" data-action="session/${s.key}">
+      ${glyph(s.agent)}<span class="copy">
+      <span class="row"><b class="clip name">${s.key}</b>${pill(s.state)}</span>
+      <span class="row spread"><small class="clip">${s.project} / ${s.key}</small>${machineBadge(s.host)}</span>
+      <span class="clip">${s.summary}</span><small>${s.agent}</small></span></button>`).join("") || "No sessions are working, need attention or have drafts."}</div>`;
+}
+
+// Model the Sessions motion contract with the Web Animations API. Motion is
+// presentation only. The new data, hit targets and counters commit immediately.
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+const speed = () => reduced.matches || document.hidden || !Element.prototype.animate ? 0 : Number($("speed").value);
+const playing = new Map();
+function stopMotion(el) {
+  const active = playing.get(el);
+  if (!active) return;
+  clearTimeout(active.timer);
+  active.animation.cancel();
+  el.classList.remove("moving");
+  playing.delete(el);
+}
+function settle() {
+  for (const el of playing.keys()) stopMotion(el);
+  $("ghosts").replaceChildren();
+}
+function move(el, from, to, ms = 220, {remove = false, delay = 0, shift = false} = {}) {
+  const duration = ms*speed();
+  if (!duration) {
+    if (remove) el.remove();
+    return;
+  }
+  stopMotion(el);
+  if (shift) el.classList.add("moving");
+  // Keep the terminal frame active until the same main-thread commit that
+  // removes the animation, as in client/src/ui/sessions/row-motion.ts.
+  const hold = duration + 1000;
+  const animation = el.animate([
+    ...(delay ? [{...from,offset:0}] : []),
+    {...from,offset:delay*speed()/hold,easing:"cubic-bezier(.33,1,.68,1)"},
+    {...to,offset:duration/hold}, {...to,offset:1}
+  ],{duration:hold,fill:"both"});
+  const timer = setTimeout(() => {
+    stopMotion(el);
+    if (remove) el.remove();
+  },duration+40);
+  playing.set(el,{animation,timer});
+}
+function exit(copy,box,opacity,viewport) {
+  if (opacity < .01) return;
+  copy.removeAttribute("data-key");
+  copy.inert = true;
+  Object.assign(copy.style,{
+    width:box.width+"px",height:box.height+"px",
+    left:(box.left-viewport.left-scroller.clientLeft)+"px",
+    top:(box.top-viewport.top-scroller.clientTop)+"px"
+  });
+  $("ghosts").append(copy);
+  move(copy,{opacity,transform:"translateY(0)"},{opacity:0,transform:"translateY(-5px)"},120,{remove:true});
+}
+function updateSession(node,s,animate) {
+  const m = machines[s.host];
+  const hostIdentity = s.host+"/"+m.online;
+  if (node.dataset.host!==hostIdentity) {
+    node.dataset.host = hostIdentity;
+    node.dataset.action = "session/"+s.key;
+    node.innerHTML = `${glyph(s.agent)}<span class="copy">
+      <span class="row"><b class="name clip">${s.key}</b><span class="project clip">${s.project}</span><span class="inline-host">${machineBadge(s.host)}</span>${s.parent?icon("agents",14):""}</span>
+      <span class="summary clip"></span></span>
+      ${pill(s.state)}<span class="row host">${machineBadge(s.host)}</span><span class="time"></span>`;
+  } else if (node.dataset.state !== s.state) {
+    const badge = node.querySelector(".pill");
+    stopMotion(badge);
+    badge.outerHTML = pill(s.state);
+    if (animate) move(node.querySelector(".pill"),{opacity:.45},{opacity:1},150);
+  }
+  node.dataset.state = s.state;
+  const summary = node.querySelector(".summary"), time = node.querySelector(".time");
+  if (summary.textContent !== s.summary) summary.textContent = s.summary;
+  if (time.textContent !== s.age) time.textContent = s.age;
+  node.title = `${s.agent} / ${s.project} / ${s.key} on ${m.name}${s.parent?" (child of "+s.parent+")":""}\n${s.summary}`;
+}
+function feedRows() {
+  const rows = [];
+  groups.forEach(({title,max,empty},index) => {
+    const list = byGroup(index);
+    if (!list.length && !empty) return;
+    rows.push({key:"head-"+index,cls:"head",update:node=>{
+      if (!node.children.length) {
+        node.innerHTML = `<h2>${title}<button class="count" title="View all in this group" data-action="group/${index}"></button></h2>${!index?scope():""}`;
+      }
+      const count = node.querySelector(".count");
+      count.textContent = list.length;
+      count.classList.toggle("alert",!index && !!list.length);
+      count.setAttribute("aria-label",`${title}, ${list.length} sessions`);
+      if (!index) {
+        const hidden = sessions.filter(s=>live(s) && s.parent && groupOf(s)!==0).length;
+        node.querySelector(".extra").textContent = hidden ? "+"+hidden : "";
+        for (const b of node.querySelectorAll(".segment button")) b.setAttribute("aria-pressed",(b.dataset.action==="subs")===expanded);
+      }
+    }});
+    if (!list.length) {
+      rows.push({key:"empty-"+index,cls:"empty",update:node=>{
+        node.innerHTML = `<span class="green">${icon(index?"sessions":"circle-check",18)}</span>${empty}`;
+      }});
+    }
+    const visible = list.slice(0,max);
+    visible.forEach((s,i) => rows.push({key:s.key,button:true,group:index,state:s.state,
+      cls:`item ${s.state}${!i?" first":""}${i===visible.length-1?" last":""}`,
+      update:(node,animate) => updateSession(node,s,animate)}));
+    if (list.length > max) rows.push({key:"more-"+index,button:true,cls:"more",update:node=>{
+      node.dataset.action = "group/"+index;
+      node.textContent = `View all ${list.length}     →`;
+    }});
+  });
+  return rows;
+}
+function reconcile(animate) {
+  const rows = feedRows();
+  // A heartbeat or badge change during a glide must not restart that glide.
+  const mounted = [...feed.children];
+  if (mounted.length === rows.length && rows.every(({key,group},i) =>
+    mounted[i].dataset.key === key && mounted[i].dataset.group === String(group))) {
+    rows.forEach((row,i)=>{
+      const node = mounted[i];
+      if (row.state && node.dataset.state !== row.state) {
+        node.className = row.cls + (node.classList.contains("moving") ? " moving" : "");
+      }
+      row.update(node,animate);
+    });
+    return;
+  }
+  const next = new Map(rows.map(row=>[row.key,row]));
+  const before = new Map(), viewport = scroller.getBoundingClientRect();
+  const visible = box => box.bottom>viewport.top && box.top<viewport.bottom;
+  const focus = document.activeElement;
+  let fallback, anchor;
+  // Read every currently visible position *before* cancelling interrupted moves.
+  for (const node of feed.children) {
+    const key = node.dataset.key, row = next.get(key);
+    const box = node.getBoundingClientRect();
+    const leaving = !row || String(row.group)!==node.dataset.group;
+    const opacity = animate && visible(box) ? Number(getComputedStyle(node).opacity) : 1;
+    const copy = leaving && animate && visible(box) ? node.cloneNode(true) : null;
+    if (!anchor && scroller.scrollTop>60 && !leaving && box.top>=viewport.top && visible(box)) anchor = {node,top:box.top};
+    if (node.contains(focus) && !row) fallback = node.dataset.group || 0;
+    before.set(key,{node,box,opacity,copy,leaving});
+  }
+  for (const [key,old] of before) {
+    stopMotion(old.node);
+    if (!next.has(key)) old.node.remove();
+  }
+  let cursor = feed.firstElementChild;
+  for (const row of rows) {
+    const old = before.get(row.key);
+    const node = old?.node || document.createElement(row.button ? "button":"div");
+    node.dataset.key = row.key;
+    node.dataset.group = String(row.group);
+    node.className = row.cls;
+    row.update(node,animate && !old?.leaving);
+    if (node !== cursor) feed.insertBefore(node,cursor);
+    cursor = node.nextElementSibling;
+  }
+  if (anchor) scroller.scrollTop += anchor.node.getBoundingClientRect().top - anchor.top;
+  if (focus !== document.body && document.activeElement === document.body) {
+    const target = focus.isConnected ? focus : feed.querySelector(`[data-action="group/${fallback}"]`) || feed.querySelector(".count");
+    target.focus({preventScroll:true});
+  }
+  if (!animate) return;
+  // Capture final layout once. Cross-group moves use a short exit and entry
+  // instead of flying across unrelated controls.
+  const after = [...feed.children].map(node=>[node,node.getBoundingClientRect()]);
+  $("ghosts").style.top = scroller.scrollTop+"px";
+  $("ghosts").style.height = scroller.clientHeight+"px";
+  for (const old of before.values()) {
+    if (old.copy) exit(old.copy,old.box,old.opacity,viewport);
+  }
+  for (const [node,box] of after) {
+    const old = before.get(node.dataset.key);
+    if (!visible(box) && (!old || !visible(old.box))) continue;
+    if (!old || old.leaving) {
+      move(node,{transform:"translateY(-5px)",opacity:0},{transform:"translateY(0)",opacity:1},220,{delay:56});
+    } else {
+      const dy = old.box.top-box.top;
+      if (Math.abs(dy)>.5 || old.opacity<1) {
+        move(node,{transform:`translateY(${dy}px)`,opacity:old.opacity},{transform:"translateY(0)",opacity:1},220,{shift:Math.abs(dy)>.5});
+      }
+    }
+  }
+}
+function render(animate=true) {
+  const stats = {
+    online:machines.filter(m=>m.online).length+" / "+machines.length,
+    attention:byGroup(0).length,
+    active:sessions.filter(live).length
+  };
+  $("bubble").hidden = !stats.attention;
+  $("bubble").textContent = stats.attention;
+  select(".home").classList.toggle("hot",!!stats.attention);
+  $("compactMachines").textContent = stats.online;
+  $("online").textContent = stats.online+" online";
+  const offline = machines.some(m=>!m.online);
+  $("online").classList.toggle("gold",offline);
+  $("compactMachines").classList.toggle("gold",offline);
+  $("all").textContent = sessions.length;
+  $("active").textContent = stats.active;
+  resources();
+  if (layout==="current") currentView(stats);
+  else reconcile(animate && !!speed());
+}
+
+
+function modal(title,html,wide=false) {
+  stop();
+  dialog.classList.toggle("directory",wide);
+  $("modalHeading").textContent = title;
+  $("details").innerHTML = html;
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+  dialog.querySelector("button").focus({preventScroll:true});
+}
+function list(title,rows) {
+  modal(`${title} (${rows.length})`,rows.map(s=>
+    commandButton("session/"+s.key,`<span class="row">${glyph(s.agent)}<span class="copy">
+      <b class="clip">${s.key}</b><span class="row"><small class="clip">${s.project}</small>${machineBadge(s.host)}</span>
+      </span></span>${fresh(s)||live(s)?pill(s.state):"<small>Offline</small>"}`,"line")
+  ).join("") || "<p>No sessions in this group.</p>");
+}
+function activity(key) {
+  const s = sessions.find(row=>row.key===key);
+  const local = ["draft","later"].includes(s.state);
+  const note = !fresh(s) && !local ? "Last known status. This machine is offline." :
+    ["approval","input"].includes(s.state) ? "Open the full request in Activity to respond. This preview cannot grant permission or send an answer." :
+    s.state==="background" ? "The agent is ready for a message while its background process continues." :
+    "This preview shows the latest session event. In Zerus the row opens Activity.";
+  modal("Activity preview",`<div class="row">${glyph(s.agent)}<div class="copy"><b class="name">${s.key}</b>
+    <span class="row"><small class="clip">${s.project}</small>${machineBadge(s.host)}</span></div><div class="spacer"></div>${pill(s.state)}</div>
+    ${s.parent?`<h3>Parent session</h3>${commandButton("session/"+s.parent,s.parent)}`:""}
+    <div class="card"><small>${s.age==="now"?"Now":s.age+" ago"}</small><p>${s.summary}</p></div><p>${note}</p>
+    ${groupOf(s)===0 && (local || fresh(s)) ? commandButton("resolve/"+key,["input","approval"].includes(s.state)?"Simulate work resuming":"Simulate review completed","primary"):""}`);
+}
+function detailsMachine(id) {
+  const m = machines[id];
+  const rows = sessions.filter(s=>s.host===Number(id));
+  const facts = Object.keys(resourcesShown).map(key=>{
+    const r = reading(m,key);
+    return `<div class="machine-fact"><dt>${r.label}</dt><dd>${r.tip}</dd></div>`;
+  }).join("");
+  modal(m.name,`<div class="panel machine-list">${machineCard(m,Number(id),false,false)}</div>
+    ${m.online?`<dl class="machine-facts">${facts}</dl><small>Last sample 8 seconds ago</small>`:
+      '<h3>Machine offline</h3><p>Live readings are unavailable. Last seen 12 minutes ago.</p>'}
+    <div>${commandButton("local/"+id,`View ${rows.length} sessions`,"primary")}</div>`);
+}
+function detailsAccount(id) {
+  const a = accounts[id];
+  const back = dialog.classList.contains("directory") && dialog.open;
+  if (back) directorySelection = id;
+  const online = available(a);
+  const readings = !online ? "<p>All linked machines are offline. Live limits are unavailable.</p>" :
+    a.usage.length ? a.usage.map((used,j)=>`<div class="reading" data-tone="${toneFor(used,a.elapsed[j])}">
+      <div class="row spread"><strong>${j?"Weekly":"Five-hour"} limit</strong><b>${used}% used</b></div>
+      ${rails(used,a.elapsed[j])}
+      <div class="row spread"><small>${a.elapsed[j]}% elapsed</small><small>Resets in ${resetIn(a,j)}</small></div></div>`).join("")+
+      '<p class="legend">The upper bar shows usage. The lower bar shows elapsed time. Orange and red indicate a risk of running out before reset.</p>' :
+    `<p>${a.balance?"Available balance "+a.balance:"Limits unavailable for this account."}</p>`;
+  modal(a.label,`${back?commandButton("directoryBack",icon("chevron-left",14)+"Back to accounts","link back"):""}
+    <div class="row">${glyph(a.agent)}${provider(a.agent)}<b>${a.plan}</b></div>
+    <h3>Machines</h3>${a.hosts.map(h=>`<div class="row spread" style="padding:4px 0">${machineBadge(h)}<small>${machines[h].online?"Connected":"Offline"}</small></div>`).join("")}
+    <h3>${a.plan==="API"?"Balance":"Usage"}</h3>${readings}`);
+}
+
+// Standalone version of TokenUsage's filter strip and anchored picker.
+// Applied choices and the open draft never share mutable selections.
+const facets = {account:"Accounts",machine:"Machines",agent:"Providers",status:"Limits"};
+const statuses = {risk:"At risk",normal:"On track",none:"No live limits"};
+const picker = $("picker"), optionsPerPage = 8;
+const emptySelection = () => ({account:[],machine:[],agent:[],status:[]});
+const tally = n => `<span class="tally">${n}</span>`;
+let filters, query, directorySelection, draft, category, onlySelected, optionPage, anchor;
+
+function optionsFor(key) {
+  switch(key) {
+    case "account": return accounts.map(a=>String(a.id));
+    case "agent": return [...new Set(accounts.map(a=>a.agent))];
+    case "machine": return machines.map((m,i)=>String(i));
+    case "status": return Object.keys(statuses);
+  }
+}
+function choiceName(key,id) {
+  if (key==="account") return accounts[id].label;
+  if (key==="machine") return machines[id].name;
+  if (key==="status") return statuses[id];
+  return id;
+}
+function entity(key,id,meta=false) {
+  const name = choiceName(key,id);
+  if (key==="machine") return machineBadge(Number(id));
+  if (key==="agent") return `<span class="entity-name">${glyph(id,13)}${name}</span>`;
+  if (key==="status") return `<span class="entity-name"><i class="direction" data-tone="${id==="risk"?"warning":id}"></i>${name}</span>`;
+  const a = accounts[id];
+  return `<span class="entity-stack"><span class="entity-name">
+    <span class="entity-icon" style="--mark:${palette[a.id%palette.length]}">${name[0]}</span><span class="clip">${name}</span>
+    </span>${meta?`<span class="entity-meta">${glyph(a.agent,12)}${a.agent}${machineBadges(a.hosts)}</span>`:""}</span>`;
+}
+function directory(mode="all") {
+  if (mode!=="back") {
+    filters = emptySelection();
+    if (mode==="risk") filters.status = ["risk"];
+    directoryPage = 0;
+    query = "";
+  }
+  modal("Account limits",`<div class="filters">
+    <button class="btn accounts" id="accountsButton" aria-haspopup="dialog" aria-controls="picker" aria-expanded="false" data-action="pick/account"></button>
+    <button class="btn" id="filterButton" aria-haspopup="dialog" aria-controls="picker" aria-expanded="false" data-action="pick/machine"></button>
+    <div id="tokens"></div>
+    <button class="icon" title="Reset filters" aria-label="Reset filters" id="resetFilters" data-action="resetFilters">${icon("reset",15)}</button>
+    <button class="btn coverage" id="risks" data-action="riskOnly">${icon("context-warning",14)}${accounts.filter(atRisk).length} at risk</button>
+    </div>
+    <div class="panel"><div class="table-head">
+      <input id="query" class="field" type="search" aria-label="Search accounts" placeholder="Search accounts">
+      <div id="directoryPager"></div></div>
+      <div class="sort-bar" id="directoryOrder" role="group" aria-label="Sort accounts"></div>
+      <div id="directoryRows"></div>
+    </div>
+    <p class="legend">The upper bar shows usage and the lower bar shows elapsed time. Open an account for reset times and machine details.</p>`,true);
+  $("query").value = query;
+  $("query").oninput = e => {
+    query = e.currentTarget.value;
+    directoryPage = 0;
+    filterAccounts();
+  };
+  showApplied();
+  filterAccounts();
+  if (mode==="back") $("directoryRows").querySelector(`[data-action="account/${directorySelection}"]`)?.focus();
+}
+function showApplied() {
+  const count = Object.values(filters).reduce((n,ids)=>n+ids.length,0);
+  const number = filters.account.length;
+  $("accountsButton").innerHTML = (number?"Accounts"+tally(number):"All accounts")+icon("chevron-down",13);
+  $("filterButton").innerHTML = icon("list-filter",14)+"Filters"+(count?tally(count):"");
+  $("resetFilters").hidden = !count;
+  $("risks").hidden = !!count || !accounts.some(atRisk);
+  $("tokens").innerHTML = Object.keys(facets).map(key=>{
+    const ids = filters[key];
+    if (!ids.length) return "";
+    const names = ids.map(id=>choiceName(key,id)).join(", ");
+    return `<button class="btn" data-action="remove/${key}" title="${names}" aria-label="Remove ${facets[key]} filter, ${names}">
+      ${entity(key,ids[0])}${ids.length>1?tally(ids.length):""}${icon("close",12)}</button>`;
+  }).join("");
+}
+function applyFilters(value) {
+  filters = value;
+  directoryPage = 0;
+  showApplied();
+  filterAccounts();
+}
+function filterAccounts() {
+  updatePart($("directoryOrder"),sortControls());
+  const matches = (key,id) => !filters[key].length || filters[key].includes(String(id));
+  const term = query.trim().toLowerCase();
+  const rows = accounts.filter(a=>
+    [a.label,a.agent,a.plan,...a.hosts.map(h=>machines[h].name)].join(" ").toLowerCase().includes(term) &&
+    matches("account",a.id) && matches("agent",a.agent) &&
+    a.hosts.some(id=>matches("machine",id)) && matches("status",atRisk(a)?"risk":accountTone(a)));
+  const start = directoryPage*directorySize;
+  $("directoryRows").scrollTop = 0;
+  $("directoryRows").innerHTML = ordered(rows).slice(start,start+directorySize).map(accountCard).join("") ||
+    '<div class="empty">No accounts match these filters.</div>';
+  updatePart($("directoryPager"),pagination("directoryPage",rows.length,directoryPage,directorySize));
+  dialog.scrollTop = 0;
+}
+
+// Position like the shared RangePanel. Keep the picker inside short windows.
+function positionPicker() {
+  if (!picker.open) return;
+  const box = anchor.getBoundingClientRect();
+  const height = picker.offsetHeight, below = box.bottom+6;
+  const y = below+height<=innerHeight-8?below:box.top-height-6;
+  picker.style.left = Math.max(8,Math.min(box.left,innerWidth-picker.offsetWidth-8))+"px";
+  picker.style.top = Math.max(8,Math.min(y,innerHeight-height-8))+"px";
+}
+function openPicker(button,key) {
+  anchor = button;
+  draft = Object.fromEntries(Object.keys(facets).map(k=>[k,[...filters[k]]]));
+  $("categories").innerHTML = Object.keys(facets).map(k=>commandButton("facet/"+k,facets[k],"preset")).join("");
+  setFacet(key);
+  anchor.setAttribute("aria-expanded","true");
+  picker.classList.toggle("still",!speed());
+  picker.showModal();
+  picker.scrollTop = 0;
+  positionPicker();
+}
+function closePicker() {
+  picker.close();
+  anchor.setAttribute("aria-expanded","false");
+  anchor.focus({preventScroll:true});
+  draft = null;
+}
+function setFacet(key) {
+  category = key;
+  onlySelected = false;
+  optionPage = 0;
+  $("find").value = "";
+  showOptions();
+}
+function updateCounts() {
+  for (const button of $("categories").children) {
+    const key = button.dataset.action.split("/")[1];
+    const n = draft[key].length;
+    button.setAttribute("aria-pressed",category===key);
+    button.innerHTML = facets[key]+(n?tally(n):"");
+  }
+  $("selectedOnly").setAttribute("aria-pressed",onlySelected);
+  $("selectedOnly").innerHTML = "Selected"+tally(draft[category].length);
+}
+function showOptions() {
+  updateCounts();
+  const selected = draft[category], term = $("find").value.trim().toLowerCase();
+  const ids = optionsFor(category).filter(id=>(!onlySelected || selected.includes(id)) &&
+    choiceName(category,id).toLowerCase().includes(term));
+  optionPage = Math.min(optionPage,Math.max(0,Math.ceil(ids.length/optionsPerPage)-1));
+  const start = optionPage*optionsPerPage;
+  $("choices").scrollTop = 0;
+  $("choices").innerHTML = ids.slice(start,start+optionsPerPage).map(id=>
+    `<label><input type="checkbox" value="${id}" aria-label="${choiceName(category,id)}" ${selected.includes(id)?"checked":""}>
+      ${entity(category,id,true)}</label>`).join("") ||
+      `<div class="empty">${onlySelected && !selected.length?"Nothing selected":"No matches"}</div>`;
+  updatePart($("choicesPager"),pagination("optionPage",ids.length,optionPage,optionsPerPage));
+}
+$("find").oninput = () => { optionPage = 0; showOptions(); };
+$("choices").onchange = e => {
+  const {value,checked} = e.target;
+  const picked = draft[category];
+  draft[category] = checked ? [...picked,value] : picked.filter(id=>id!==value);
+  if (onlySelected) {
+    const index = [...$("choices").querySelectorAll("input")].indexOf(e.target);
+    showOptions();
+    const inputs = $("choices").querySelectorAll("input");
+    (inputs[Math.min(index,inputs.length-1)] || $("selectedOnly")).focus({preventScroll:true});
+  } else updateCounts();
+};
+picker.addEventListener("cancel",e=>{ e.preventDefault(); closePicker(); });
+picker.addEventListener("keydown",e=>{
+  if (e.key!=="Tab") return;
+  const fields = [...picker.querySelectorAll("input:enabled,button:enabled")];
+  const index = fields.indexOf(document.activeElement);
+  e.preventDefault();
+  fields[(index+(e.shiftKey?-1:1)+fields.length)%fields.length].focus();
+});
+window.addEventListener("resize",positionPicker);
+new ResizeObserver(positionPicker).observe(picker);
+function review() {
+  const points = [
+    ["Keep work and limits in sight","Stacking machines above the limits pushes most account warnings below the fold. Three parallel columns squeeze the questions. Instead, put one collapsible row of machines above two lists. Sessions get two thirds of the width, with limits alongside. The first request and account controls start at the same height."],
+    ["Compare the tradeoff","In the 1360 × 890 preview with 24 accounts, Stacked fits nine sessions and three accounts. Proposed fits seven sessions and eight accounts, including all six at risk. The two drafts move below the fold. Collapse Machines to see both drafts."],
+    ["Keep the machine row predictable","Try 6 machines. The arrows page through three at a time in a stable order. The online count opens the entire list. Additional hosts, load samples and reconnects leave both lists in place. In narrow windows, put sessions first and keep shortcuts to machines and accounts in the header."],
+    ["Separate requests from replies","The first rows show who needs you and why. Use the same amber badges as Sessions. The exclamation mark identifies a request, the envelope identifies an unread reply. A row leads to Activity with the full context. Opening the dashboard never grants permission."],
+    ["Give each session a stable place","The current Overview sorts by the last event within an attention tier and renders cards inside virtual grid rows. An ordinary progress update can change the order and crossing a row boundary can recreate a card. Give each session a stable row. Keep questions and approvals ahead of replies. Append new items within their priority. Progress text, timestamps and load samples stay in place."],
+    ["Use the Sessions transitions","Move neighbors for 220 ms. Fade entries over 5 px and fade exits out of the interaction tree. For a state change inside a group, fade just the badge for 150 ms. Sample the visible position again if interrupted. Honor reduced motion and skip replay after a hidden tab."],
+    ["Keep the overview short","Show up to four attention rows, six in progress and three drafts or waits. Counts open the full group. Active includes hidden sub-sessions, drafts and pending work. A child asking for a decision stays visible even in Main only. A production list should reuse the existing filters and virtualized Sessions view."],
+    ["Show resources where they matter","Each machine gets an identity line and four aligned readings for CPU, RAM, GPU utilization and video memory. Shared memory appears once under RAM. A dash means no reading. An offline host loses its live readings, while local drafts and review marks remain. Keep both usage and elapsed time for each verified account. Put refresh beside the only data it reloads, the account limits."],
+    ["Give the numbers room","Each account has the same row height as a session. The two percentages line up under the pinned window headings. Hover over a meter for its reset time, or open the account for the full reading and plan."],
+    ["Keep shared accounts together","The preview shows twelve accounts per page. Risk puts exhausted limits first, followed by critical, warning and on-track accounts. Missing readings stay last. Select a sort button twice to reverse it. Each account appears once with every linked machine in its usual color. Open At risk to see all warnings across pages, or View all to search and filter by machine, provider and limit status."],
+    ["Use the Analytics filters","All accounts and Filters open the same picker. Multiple values in one category widen a search. Different categories narrow it. Apply saves the selection. Escape discards pending changes. Remove an active filter by clicking its label."],
+    ["Validate on the desktop","Current reconstructs the existing screen. Compare Stacked and Proposed with the same data, then try Burst at slow speed. In the client, respect the configured Overview width when choosing the layout. Check native WebKit frame pacing, focus, scroll anchoring, large catalogs and translated text before shipping."]
+  ];
+  modal("Dashboard design review",`<p>Start with the session that needs a person, then show what is running and which resources are under pressure.</p>
+    ${points.map(([title,text],i)=>`<div class="step"><b>${i+1}</b><div><h3>${title}</h3><p>${text}</p></div></div>`).join("")}`);
+}
+function playLabel() {
+  $("play").innerHTML = icon(isPlaying?"pause":"play",15)+(isPlaying?"Pause":step>=10?"Replay":"Play");
+  $("play").setAttribute("aria-label",isPlaying?"Pause updates":step>=10?"Replay updates":"Play updates");
+}
+function stop() {
+  clearTimeout(timer);
+  isPlaying = false;
+  playLabel();
+}
+function run(burst) {
+  stop();
+  if (step>=10) reset();
+  let remaining = burst ? 6 : 10-step;
+  isPlaying = true;
+  playLabel();
+  const advanceOnce = () => {
+    advance();
+    const gap = burst ? (speed()===4 ? 420 : 105) : (speed()===4 ? 3600 : 2300);
+    if (--remaining>0) timer = setTimeout(advanceOnce,gap);
+    else stop();
+  };
+  advanceOnce();
+}
+// Keep keyboard order equal to reading order. Both placements use the same
+// controls and cards, including their collapse state and focused element.
+function placeMachines() {
+  const band = bandLayout();
+  $("frame").classList.toggle("band",band);
+  if (band) {
+    if ($("machines").parentElement!==select(".top")) {
+      select(".top h1").after($("machines"));
+      select(".top").after($("machineShelf"));
+    }
+  } else if ($("machines").parentElement!==select("#proposed aside")) {
+    select("#proposed aside").prepend($("machines"),$("machineShelf"));
+  }
+}
+function switchLayout(value) {
+  stop();
+  settle();
+  layout = value;
+  placeMachines();
+  const old = layout==="current";
+  $("proposed").hidden = $("shortcuts").hidden = old;
+  $("current").hidden = $("oldRefresh").hidden = !old;
+  if (!old) $("current").replaceChildren();
+  for (const id of ["current","stacked","proposed"]) select(`[data-action="${id}"]`).setAttribute("aria-pressed",layout===id);
+  scroller.scrollTop = 0;
+  render(false);
+  message(old?"Current layout simulation":value==="stacked"?"Machines in the sidebar":"Stable session groups");
+}
+function theme(value) {
+  document.documentElement.dataset.theme = value;
+  $("theme").innerHTML = icon(value==="dark"?"sun":"moon",16);
+  $("theme").title = "Switch to "+(value==="dark"?"light":"dark")+" theme";
+  $("theme").setAttribute("aria-label",$("theme").title);
+}
+let preferredSpeed = $("speed").value;
+function motionSettings() {
+  settle();
+  $("speed").disabled = reduced.matches;
+  $("speed").title = reduced.matches ? "Reduced motion is enabled on your device" : "Choose motion speed";
+  $("speed").value = reduced.matches ? "0" : preferredSpeed;
+  document.documentElement.style.setProperty("--duration",220*speed()+"ms");
+}
+document.addEventListener("click",event=>{
+  if (event.target===picker) {
+    const rect = picker.getBoundingClientRect();
+    if (event.clientX<rect.left || event.clientX>rect.right || event.clientY<rect.top || event.clientY>rect.bottom) closePicker();
+    return;
+  }
+  if (event.target===dialog) {
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX<rect.left || event.clientX>rect.right || event.clientY<rect.top || event.clientY>rect.bottom) dialog.close();
+  }
+  const button = event.target.closest("[data-action]");
+  if (!button) return;
+  const [action,id] = button.dataset.action.split("/");
+  switch (action) {
+    case "home": scroller.scrollTop = 0; break;
+    case "current": case "stacked": case "proposed": switchLayout(action); break;
+    case "main": case "subs": expanded = action==="subs"; render(); break;
+    case "play": isPlaying ? stop() : run(false); break;
+    case "next": stop(); if (step>=10) reset(); advance(); playLabel(); break;
+    case "burst": run(true); break;
+    case "reset": reset(); break;
+    case "add": stop(); message(insert("working").key+" started"); render(); break;
+    case "theme": theme(document.documentElement.dataset.theme==="light"?"dark":"light"); break;
+    case "close": dialog.close(); break;
+    case "review": review(); break;
+    case "active": list("Active sessions",sessions.filter(live)); break;
+    case "all": list("All sessions",sessions); break;
+    case "group": list(groups[id].title,byGroup(Number(id))); break;
+    case "projects": modal("Projects",["Zerus","Atlas","Beacon"].map(p=>commandButton("project/"+p,p+icon("chevron-right"),"line")).join("")); break;
+    case "project": list(id,sessions.filter(s=>s.project===id)); break;
+    case "session": activity(id); break;
+    case "toggleMachines": {
+      const shelf = $("machineShelf");
+      shelf.inert = !shelf.inert;
+      button.setAttribute("aria-expanded",String(!shelf.inert));
+      button.title = shelf.inert?"Show machines":"Collapse machines";
+      $("machinePager").hidden = shelf.inert || !bandLayout() || machines.length<=machinePageSize;
+      break;
+    }
+    case "machinePage":
+      machinePage += id==="next"?1:-1;
+      resources();
+      move($("machinePanel"),{opacity:.35},{opacity:1},150);
+      break;
+    case "machines": modal("Machines",`<div class="panel machine-list">${machines.map((m,i)=>machineCard(m,i)).join("")}</div>`); break;
+    case "host": detailsMachine(id); break;
+    case "local": list(machines[id].name,sessions.filter(s=>s.host===Number(id))); break;
+    case "accounts": directory(); break;
+    case "pick": openPicker(button,id); break;
+    case "facet": setFacet(id); break;
+    case "discard": closePicker(); break;
+    case "selectedOnly": onlySelected = !onlySelected; optionPage = 0; showOptions(); break;
+    case "clearCategory": draft[category] = []; onlySelected = false; optionPage = 0; showOptions(); break;
+    case "clearDraft": draft = emptySelection(); setFacet(category); break;
+    case "apply": applyFilters(draft); closePicker(); break;
+    case "riskOnly": applyFilters({...filters,status:["risk"]}); $("filterButton").focus(); break;
+    case "remove": applyFilters({...filters,[id]:[]}); $("filterButton").focus(); break;
+    case "resetFilters":
+      query = $("query").value = "";
+      applyFilters(emptySelection());
+      $("filterButton").focus();
+      break;
+    case "optionPage":
+      optionPage += id==="next"?1:-1;
+      showOptions();
+      break;
+    case "risk": directory("risk"); break;
+    case "directoryBack": directory("back"); break;
+    case "order": sortBy(id); break;
+    case "page":
+      accountPage += id==="next"?1:-1;
+      accountPreview();
+      break;
+    case "directoryPage":
+      directoryPage += id==="next"?1:-1;
+      filterAccounts();
+      break;
+    case "account": detailsAccount(id); break;
+    case "settings": modal("Preview preferences",`<p>Try a different theme or use the controls below the dashboard to change the sample data and motion speed.</p>${commandButton("theme","Switch theme","primary")}`); break;
+    case "resolve": {
+      const s = sessions.find(s=>s.key===id);
+      if (s.state==="input" || s.state==="approval") change(s,"working","Continuing the task after a response");
+      else change(s,"idle","Review completed");
+      dialog.close();
+      render();
+      message(s.key+" updated");
+      break;
+    }
+    case "refresh":
+      accounts[0].usage[0] = accounts[0].usage[0]>=88 ? 38 : accounts[0].usage[0]+5;
+      render();
+      message("Account limits refreshed");
+      break;
+  }
+});
+$("scenario").onchange = reset;
+$("speed").onchange = () => { preferredSpeed = $("speed").value; motionSettings(); };
+reduced.addEventListener("change",motionSettings);
+document.addEventListener("visibilitychange",()=>{ if (document.hidden) {stop();settle();} });
+window.addEventListener("resize",settle);
+desktop.addEventListener("change",()=>{
+  const focused = document.activeElement;
+  placeMachines();
+  resources();
+  if (focused!==document.body && document.activeElement===document.body) {
+    (focused.isConnected ? focused : select('[data-action="toggleMachines"]')).focus({preventScroll:true});
+  }
+});
+theme(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");
+motionSettings();
+if (location.hash==="#stacked" || location.hash==="#current") layout = location.hash.slice(1);
+if (location.hash==="#fleet") $("scenario").value = "fleet";
+placeMachines();
+reset();
+if (layout!=="proposed") switchLayout(layout);
+if (["#accounts","#filters"].includes(location.hash)) directory();
+if (location.hash==="#filters") openPicker($("filterButton"),"machine");
+</script>
+<!--
+Tabler macOS icon
+MIT License
+
+Copyright (c) 2020-2026 Paweł Kuna
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+ -->
+</body>
+</html>

@@ -54,7 +54,8 @@
 //! write breaks up a wide character or a tab, 3.7 resets the remaining
 //! columns (and turns a broken tab's columns into one-column tabs) where 3.8
 //! keeps their background; 3.8 also keeps the cursor still when a joined
-//! character ends beyond the right edge.
+//! character ends beyond the right edge. Starting with tmux 3.8a, compact
+//! padding entries retain zero width when a line is reflowed.
 //!
 //! [`ScreenModel::repaint`] draws what a terminal can show. It cannot place a
 //! cursor that a resize left beyond the last column (it waits to wrap at the
@@ -76,12 +77,13 @@ use grid::{
 };
 use write::*;
 
-/// Which tmux release's behaviour to reproduce where 3.7 and 3.8 differ.
+/// Which tmux release's behaviour to reproduce.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Compat {
     Tmux37,
     #[default]
     Tmux38,
+    Tmux38a,
 }
 
 /// The two forms of `tmux capture-pane`.
@@ -905,7 +907,7 @@ fn us_codes(us: u32) -> Vec<u32> {
 /// `hgs __screen-capture`: feed standard input to a model and print what it
 /// captures. A private test entry for the differential tmux test.
 ///
-/// Options: `--rows R --cols C` (the size, required), `--tmux 3.7|3.8`,
+/// Options: `--rows R --cols C` (the size, required), `--tmux 3.7|3.8|3.8a`,
 /// `--resize-after OFFSET:ROWSxCOLS` (repeatable; resize once OFFSET bytes
 /// were processed), and one output: `--plain` (default), `--styled`,
 /// `--info`, `--repaint`, `--grid` (stored cells, for debugging) or `--json`
@@ -942,6 +944,7 @@ pub fn cli(args: &[String]) -> Result<i32, String> {
                 compat = match value(index, arg)?.as_str() {
                     "3.7" => Some(Compat::Tmux37),
                     "3.8" => Some(Compat::Tmux38),
+                    "3.8a" => Some(Compat::Tmux38a),
                     other => return Err(format!("unsupported tmux behaviour {other}")),
                 };
                 index += 2;
@@ -963,7 +966,7 @@ pub fn cli(args: &[String]) -> Result<i32, String> {
         }
     }
     let (Some(rows), Some(cols)) = (rows, cols) else {
-        return Err("usage: hgs __screen-capture --rows R --cols C [--tmux 3.7|3.8] \
+        return Err("usage: hgs __screen-capture --rows R --cols C [--tmux 3.7|3.8|3.8a] \
              [--resize-after OFFSET:ROWSxCOLS]... [--plain|--styled|--info|--repaint|--grid|--json]"
             .into());
     };

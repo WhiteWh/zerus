@@ -1,6 +1,6 @@
 name: CI regression
 
-# Dev completion is a wake-up signal, even when the build or tail was cancelled.
+# Main CI completion is a wake-up signal, even when the build or tail was cancelled.
 # The catch-up tick also covers a quiet main and incomplete candidate attempts.
 on:
   workflow_run:
@@ -20,7 +20,7 @@ concurrency:
   # event must not acquire the slot or displace a trusted pending wake-up.
   group: >-
     ${{ github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' &&
-    github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' &&
+    github.event.repository.private == false &&
     (github.event_name == 'schedule' || (github.event_name == 'workflow_run' &&
     github.event.workflow_run.path == '.github/workflows/ci.yml' &&
     github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
@@ -33,7 +33,7 @@ jobs:
     name: Select latest main regression
     if: >-
       github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' &&
-      github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' &&
+      github.event.repository.private == false &&
       (github.event_name == 'schedule' || (github.event_name == 'workflow_run' &&
       github.event.workflow_run.path == '.github/workflows/ci.yml' &&
       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
@@ -68,6 +68,12 @@ jobs:
     if: >-
       !cancelled() && needs.overlap.result == 'success' &&
       needs.overlap.outputs.run_checks == 'true' && needs.overlap.outputs.source != ''
+    # Close the race between source observation and a new candidate. Keep
+    # every admitted release gate, even when three callers arrive together.
+    concurrency:
+      group: verify-source-${{ needs.overlap.outputs.source }}
+      cancel-in-progress: false
+      queue: max
     uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ needs.overlap.outputs.source }}

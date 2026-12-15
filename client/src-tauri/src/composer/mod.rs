@@ -331,13 +331,14 @@ pub struct AttachmentView {
     pub image_size: Option<attachments::image::Size>,
 }
 
-/// The message a "Compact and continue" holds while the desktop service
-/// compacts first (zerus-pabah): it left the composer but is not sent yet.
+/// A pending message held by the desktop service during compaction or resume.
 /// Shown as pending until it is sent; if it is not, the draft comes back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct HeldView {
     /// The send's request: its local row, which this entry stands for.
     pub request_id: String,
+    /// The original plan determines the label even if the session has changed phase.
+    pub after_resume: bool,
     pub text: String,
     /// The names of its files.
     pub attachments: Vec<String>,
@@ -404,6 +405,12 @@ pub struct ComposerView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_binding: Option<outbox::QueueBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub discard_binding: Option<outbox::QueueBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cold_queue: Option<outbox::ColdQueue>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queue_compacting: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_waiting: Option<outbox::QueueBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleared_waiting: Option<outbox::ClearedWaiting>,
@@ -450,11 +457,11 @@ pub struct ComposerView {
     /// (`SessionsWindow.cpp:3763`).
     pub cancel_send: bool,
     /// Cancel send stays shown but locked, with its reason as the title:
-    /// the desktop service holds this "Compact and continue".
+    /// the desktop service holds this continuation.
     pub cancel_locked: bool,
     /// A compaction waits to send this draft (compact-to-send).
     pub compacting: bool,
-    /// The message the desktop service holds until its compaction ends.
+    /// The message the desktop service holds during compaction or resume.
     pub held: Option<HeldView>,
     /// U35: the messages hgs holds until the agent takes the previous one,
     /// oldest first (the held-messages bar above the composer).
@@ -572,6 +579,7 @@ pub(crate) struct Composer {
     /// The native Check result that may admit Restore for this exact head.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     delivery_check: Option<outbox::DeliveryCheck>,
+    queue_compact: Option<outbox::QueueCompact>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     delivery_generation: u64,
     /// The desktop service still reported this draft's send in progress:
@@ -636,6 +644,7 @@ impl Composer {
             outbox_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             delivery_check: None,
+            queue_compact: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             delivery_generation: 0,
             handed: None,
@@ -806,6 +815,7 @@ pub(crate) struct Hub {
     /// The questions waiting for an answer, by token.
     pub(crate) prompts: HashMap<u64, send::Prompt>,
     pub(crate) next_token: u64,
+    queue_prompt: Option<(u64, outbox::QueueBinding)>,
     /// Computer and catalog key to draft key of the sessions opened, so a
     /// session that leaves the catalog drops its rows; at most 512, the
     /// oldest go first.
@@ -2244,7 +2254,10 @@ impl Composers {
             earlier_input_held: session.earlier_input_held,
             waiting_in_zerus: outbox::view(composer, key, context.as_ref(), self.now(), hub.outbox_route_revision),
             queue_revision: composer.outbox_revision,
+            cold_queue: context.as_ref().and_then(|ctx| self.cold_queue(hub, ctx)),
+            queue_compacting: composer.queue_compact.is_some(),
             queue_binding: context.as_ref().and_then(|ctx| self.queue_binding(hub, ctx)),
+            discard_binding: context.as_ref().and_then(|ctx| self.discard_binding(hub, ctx)),
             skip_waiting: (hub.open_key.as_deref() == Some(key))
                 .then(|| self.skip_waiting_binding(hub)).flatten(),
             cleared_waiting: (hub.open_key.as_deref() == Some(key))
@@ -2296,6 +2309,7 @@ impl Composers {
                 .filter(|handed| composer.sending && handed.locked())
                 .map(|handed| HeldView {
                     request_id: handed.plan.row().to_owned(),
+                    after_resume: matches!(handed.plan, handed::HandedPlan::Resume(_)),
                     text: composer.draft.text.clone(),
                     attachments: composer
                         .draft

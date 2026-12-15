@@ -1,3 +1,4 @@
+import { interrupted, recoverable } from "./task-continuity";
 import { selected as selectedSession } from "../../store/ui";
 import { writingTask } from "../../store/taskBoard";
 import { openTaskAssignment } from "../../store/taskAssignment";
@@ -8,7 +9,7 @@ import { TaskTeamReview } from "./TaskReviewOutcome";
 import { onTaskExecutors } from "../../bridge";
 import { taskStarts, supportsTaskStart, taskStartBlocker, pendingStart, reviewTaskStart } from "../../store/taskStart";
 import { requestAttemptCancellation } from "../../store/taskCancel";
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import { lazy, For, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { attachmentPin, attachmentUnpin, inTauri, openTaskAttachment } from "../../bridge";
 import { notify } from "../../store/actions";
@@ -18,6 +19,7 @@ import { taskFileCard, taskFiles } from "../../store/taskFiles";
 import type { Fetched } from "../../types";
 import { TaskWorkflow } from "./TaskWorkflow";
 import { TaskTitle } from "./TaskTitle";
+import { BackToActivity, TaskId } from "./TaskShortcuts";
 import { TaskExecution } from "./TaskExecution";
 import { taskRenameRequest, setTaskRenameRequest, taskDescriptionRequest, setTaskDescriptionRequest } from "../../store/taskNavigation";
 import { TaskInput } from "./TaskInput";
@@ -30,6 +32,8 @@ import { assignmentText, assignmentLabel, reviewNext, stageIcon, STAGE_LABEL, st
 import { changeRequest, deliveryError, deliveryText, historyAction } from "./task-history-ui";
 import { outcomeLabel, reviewDetail, reviewField } from "./quick-review";
 import { tr } from "../../i18n";
+
+const TaskRecovery = lazy(() => import("./TaskRecovery"));
 
 /** One file of a task, its reads in `taskFileCard`; a shown copy stays pinned in the cache. */
 function TaskFile(props: { file: Fetched; project: string; task: string }) {
@@ -117,6 +121,7 @@ export function TaskInspector(props: { project: string; task: Task; presentation
   });
   const detailStale = () => taskDetails.loading() || !!taskDetails.error() || projectUnavailable();
   const item = () => props.presentation ?? props.task;
+  const stopped = () => interrupted(item().continuity);
   const workflowTask = () => {
     const current = detail();
     return current?.teamRouted || current?.quickStatus ? { ...item(),
@@ -125,9 +130,12 @@ export function TaskInspector(props: { project: string; task: Task; presentation
   const shown = () => detail()?.log.slice(-count()) ?? [];
   const discussion = () => detail()?.log.filter((e) => e.kind === "message" || e.kind === "comment") ?? [];
   return <>
-    <div class="tv-col"><header class="tv-head"><div class="tv-title-row"><TaskTitle project={props.project} task={item()} title={detail()?.title || item().title || tr("Untitled task")} renaming={renaming()} setRenaming={setRenaming} saved={taskDetails.refresh} /><button class="icon-btn tv-more" aria-label={tr("Task actions")} title={tr("Task actions")} aria-haspopup="menu" onClick={(e) => { const box = e.currentTarget.getBoundingClientRect(); setMenu({ x: box.left, y: box.bottom, items: [{ label: tr("Rename task"), icon: "pencil", disabled: !item().writable, action: (): void => { setRenaming(true); } }, { separator: true }, ...TABS.map((name) => ({ label: name === "Task" ? tr("Task and discussion") : name, checked: tab() === name, action: () => setTab(name) }))] }); }}><Icon name="ellipsis" size={17} /></button></div>
-      <div class="tv-context"><span class={`tv-stage st-${item().stage}`}><Icon name={stageIcon(item().stage)} size={15} /><span>{stageLabel(item().stage)}</span></span><span class="mono tv-id">{item().id}</span><button class="tchip tv-assign" aria-label={tr("Task executor")} disabled={["todo", "backlog"].includes(item().stage) ? !item().writable || !!writingTask() : !props.executorAvailable} onClick={(e) => { if (["todo", "backlog"].includes(item().stage)) openTaskAssignment(props.project, item(), e.currentTarget); else props.openExecutor(); }} title={`${assignmentText(item(), selectedSession())}\n${["todo", "backlog"].includes(item().stage) ? tr("Change executor assignment") : tr("Open executor Activity")}`}><Icon name={["todo", "backlog"].includes(item().stage) ? "user-round-cog" : "bot"} size={12} /><span class="ell">{assignmentText(item(), selectedSession())}</span><Icon name={["todo", "backlog"].includes(item().stage) ? "chevron-down" : "arrow-up-right"} size={12} /></button><span class="grow" /><TaskWorkflow project={props.project} task={workflowTask()} /></div>
+    <div class="tv-col"><header class="tv-head"><div class="tv-title-row"><TaskTitle project={props.project} task={item()} title={detail()?.title || item().title || tr("Untitled task")} renaming={renaming()} setRenaming={setRenaming} saved={taskDetails.refresh} />
+      <BackToActivity />
+      <button class="icon-btn tv-more" aria-label={tr("Task actions")} title={tr("Task actions")} aria-haspopup="menu" onClick={(e) => { const box = e.currentTarget.getBoundingClientRect(); setMenu({ x: box.left, y: box.bottom, items: [{ label: tr("Rename task"), icon: "pencil", disabled: !item().writable, action: (): void => { setRenaming(true); } }, { separator: true }, ...TABS.map((name) => ({ label: name === "Task" ? tr("Task and discussion") : name, checked: tab() === name, action: () => setTab(name) }))] }); }}><Icon name="ellipsis" size={17} /></button></div>
+      <div class="tv-context"><span class={`tv-stage st-${stopped() ? "interrupted" : item().stage}`}><Icon name={stopped() ? "triangle-alert" : stageIcon(item().stage)} size={15} /><span>{stopped() ? tr("Interrupted") : stageLabel(item().stage)}</span></span><TaskId id={item().id} /><button class="tchip tv-assign" aria-label={tr("Task executor")} disabled={["todo", "backlog"].includes(item().stage) ? !item().writable || !!writingTask() : !props.executorAvailable} onClick={(e) => { if (["todo", "backlog"].includes(item().stage)) openTaskAssignment(props.project, item(), e.currentTarget); else props.openExecutor(); }} title={`${assignmentText(item(), selectedSession())}\n${["todo", "backlog"].includes(item().stage) ? tr("Change executor assignment") : tr("Open executor Activity")}`}><Icon name={["todo", "backlog"].includes(item().stage) ? "user-round-cog" : "bot"} size={12} /><span class="ell">{assignmentText(item(), selectedSession())}</span><Icon name={["todo", "backlog"].includes(item().stage) ? "chevron-down" : "arrow-up-right"} size={12} /></button><span class="grow" /><Show when={!stopped() || !recoverable(item())}><TaskWorkflow project={props.project} task={workflowTask()} /></Show></div>
       <Show when={supportsTaskStart(item()) && ["todo", "backlog"].includes(item().stage) && taskStartBlocker(props.project, item())}>{(reason) => <div class="tv-blocker"><Icon name="triangle-alert" size={13} /><span>Cannot start: {reason()}</span><span class="grow" /><Show when={pendingExecutor(props.project, item().uuid)}>{(launch) => <button class="btn small" onClick={(e) => setTaskExecutorReview({ task: { ...item() }, view: { ...launch() }, origin: e.currentTarget })}><Icon name="eye" size={12} />{tr("Review executor launch")}</button>}</Show><Show when={pendingStart(props.project, item())}><button class="btn small" onClick={(e) => reviewTaskStart(props.project, item(), e.currentTarget)}><Icon name="eye" size={12} />{tr("Review task start")}</button></Show></div>}</Show>
+      <Show when={stopped()}><TaskRecovery project={props.project} task={item()} /></Show>
       <nav class="tv-tabs" aria-label={tr("Task details")}>
         <For each={TABS}>{name => <button type="button" class="btn small ghost" aria-pressed={tab() === name}
           onClick={() => setTab(name)}>{name === "Task" ? tr("Task") : name === "Result" ? tr("Result") : tr("History")}</button>}</For>

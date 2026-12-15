@@ -122,6 +122,8 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] voice <session> --json  send and inspect persistent voice messages (JSON stdin; voice-video-v1)
        hgs [@host] speech --json      host speech providers and durable jobs (JSON stdin)
        hgs [@host] analytics --json   private bounded computer analytics (JSON stdin)
+       hgs [@host] analytics --json --token-report   read-only token bins (token-report-v1)
+       hgs analytics --json --token-usage   local token usage (JSON stdin; usage-defaults-v1)
        hgs [@host] mobile phones|invite|revoke-phone <id> [--workspace ID --server URL] --json   phones paired through this mobile connection
        Speech profile management v1
        hgs [@host] a <session>        attach by full name (see hgs ls)
@@ -138,6 +140,8 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] reference <session> --json [--archive ID] [--agent ID]   copy a session reference
        hgs self [--json]              the calling agent's own session reference
        hgs [@host] guide [topic]      how agents message, wait for, launch and stop sessions and use tasks
+       hgs delegate [--agent A] [--to SESSION] [--file PATH]... [--edit PATH]... -- TASK   another model does a task in this folder
+       hgs review [--agent A] [--to SESSION] [--focus TEXT] PATH...   another model reviews these files
        hgs inspect 'zerus://session?...'   resolve and inspect a referenced conversation
        hgs [@host] watch --json   long-lived NDJSON event stream (stdin control)
        Event stream ABI: watch-v1
@@ -247,7 +251,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] account start native-opencode   start the shared OpenCode service if none runs; inspection never starts it
        hgs [@host] account favorite native-opencode --model PROVIDER/MODEL --favorite on|off --request-id UUID   star an OpenCode model on that computer
        hgs [@host] account models native-opencode [--location DIR]   every OpenCode model of that computer and folder as JSON; never starts OpenCode
-       hgs [@host] account install codex|claude|kimi|dsh   install an agent in this terminal
+       hgs [@host] account install codex|claude|kimi|dsh|qwen|hermes|agy|opencode   install an agent in this terminal
        hgs [@host] account inspect --session SESSION [--refresh]
        hgs [@host] account inspect --usage-key zai [--refresh]   the plan's limits of the saved usage key
        hgs account copy ID --from MACHINE --to MACHINE --as NEW_ID [--label NAME]
@@ -277,6 +281,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] worktrees policy get|set --json   worktree-maintenance-v1 (host-local cleanup rules)
        hgs [@host] worktrees sweep --json   one bounded automatic cleanup step
        hgs [@host] worktrees inspect --path WORKTREE --common-dir DIR [--file RELATIVE_PATH] [--json]   bounded read-only changes
+       hgs [@host] worktrees inspect --path WORKTREE --common-dir DIR --local-data QUERY --json   page local changes and ignored files
        hgs worktrees inspect --path WORKTREE --common-dir DIR --blockers-only --recorded-machine ID --owner-id ID --json   current blockers without cleanup settlement
        hgs [@host] worktrees remove --path WORKTREE --common-dir DIR --fingerprint HASH [--ignored-fingerprint HASH] [--discard-fingerprint HASH] [--preserve-archive-restore] [--delete-branch] [--json]
        hgs [@host] worktrees keep-folder --path FOLDER --common-dir DIR --fingerprint HASH [--request-id ID] [--json]   forget a partial-removal record; the folder stays
@@ -305,6 +310,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        question-route-person-v1
        question-route-person-v2
        retired-provider-selector-v1
+       agy-terminal-v1
        session-parent-v1
        session-parent-project-v1
        launch-parent-v1
@@ -339,9 +345,11 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        Mobile task media ABI: task-media-upload-v1
        Mobile task edit ABI: task-admitted-edit-v1
        hgs [@host] team preview on|off|status | catalog | template | create | list | waiting | status | inbox | queue | cards | journal | current | admit | route | accept | return | reassign | hold | release | cancel | reply | ask | pause-member | resume-member | stop-member | archive-member   Agent Teams (preview; JSON on stdin)
+       hgs preview agy on|off|status [--json]   per-computer Google Antigravity preview switch
+       hgs preview qwen|hermes on|off|status [--json]   per-computer agent preview switches
        hgs clip                       PNG from this box's clipboard to stdout (rc 1: no image)
        hgs paste <session> <pane> [client]   the tmux C-v binding; not for hand use
-  cmd      claude | codex | kimi | qwen (know --resume) | opencode (native API) | sh (login shell) | any command
+  cmd      claude | codex | kimi | qwen | hermes (know --resume) | opencode (native API) | sh (login shell) | any command
   project  name from ~/.config/hgs/projects, a path, or omitted = current dir
   -c       resume the dir's last conversation (claude/kimi/qwen -c, codex resume --last)
   -c ID    resume this exact conversation UUID; --resume=ID is also accepted
@@ -972,6 +980,11 @@ pub(crate) fn dispatch_at(args: Vec<String>, entered: Instant) -> Result<i32> {
     #[cfg(not(any(windows, test)))]
     let _ = entered;
     let json = args.iter().any(|arg| arg == "--json");
+    #[cfg(windows)]
+    if std::env::var_os("SSH_CONNECTION").is_some_and(|value| !value.is_empty()) {
+        crate::platform::own_new_files()
+            .map_err(|e| Error::new(1, format!("Cannot set the Windows SSH file owner: {e}")))?;
+    }
     let result = dispatch_normal(args);
     // A read that refused because several sessions share the label it named,
     // with nothing in the request selecting one (zerus-ucck P3c), exits 5 with
@@ -1455,6 +1468,16 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             }
             return sandbox_folder(args);
         }
+        "delegate" | "review" => {
+            if !target.is_empty() && !config.is_self(&target) {
+                return Err(Error::new(1, format!("hgs {command} runs in the session that asks for it; omit @host")));
+            }
+            if dry {
+                return Err(Error::new(1, format!("hgs {command} does not support --dry-run")));
+            }
+            local_sessions()?;
+            return crate::delegate::dispatch(command, args);
+        }
         _ => {}
     }
     if args.first().is_some_and(|value| value.starts_with("zerus://")) {
@@ -1778,6 +1801,10 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         "task" => crate::tasks::dispatch(&config, args, dry),
         // WhiteWh fork: `hgs team` is the fork's own teams (state::teams, the
         // arm above); upstream's Agent Teams CLI (crate::teams) is not wired.
+        "preview" if (guarded || explicit_client) && crate::agy_preview::mutation(args) => {
+            Err(local_preview_writer())
+        }
+        "preview" => crate::agy_preview::dispatch(&config, args, dry),
         _ => launch(&config, command, args, &client, dry, None),
     }
 }
@@ -1796,9 +1823,6 @@ fn run(args: &[String]) -> Result<i32> {
             1,
             "--run needs a base command after the resume arguments",
         ));
-    }
-    if retired_agy_program(&args[n + 1]) || n != 0 && retired_agy_program(&args[1]) {
-        return Err(Error::new(1, state::retired_agy::RETIRED));
     }
     if env::var("HGS_SESSION").is_ok_and(|s| !s.is_empty())
         && env::var("HGS_TRACKING").as_deref() != Ok("0")
@@ -2124,7 +2148,9 @@ fn selector_markers(command: &str, args: &[String]) -> Result<Option<Vec<Marker>
     let selector = session_id_flag(inner, rest)?;
     let reference = is_reference_call(inner, rest);
     let keep_saved = inner == "terminate" && rest.iter().any(|arg| arg == "--keep-saved");
-    if selector.is_none() && !reference && !keep_saved {
+    if needs_agy_terminal(command, args) {
+        markers.push(Marker::Line("agy-terminal-v1"));
+    } else if selector.is_none() && !reference && !keep_saved {
         return Ok(None);
     }
     if keep_saved {
@@ -2231,24 +2257,16 @@ fn retired_agy_program(command: &str) -> bool {
     leaf.eq_ignore_ascii_case("agy") || leaf.eq_ignore_ascii_case("agy.exe")
 }
 
-fn retired_agy_route(command: &str, args: &[String], forwarding: bool) -> bool {
+fn retired_agy_route(command: &str, args: &[String], _forwarding: bool) -> bool {
+    routed_words(command, args).is_some_and(|(verb, _)| verb == "agy-worker")
+}
+
+// A pre-retirement peer could interpret these commands as writes to its old
+// ACP backend. Only peers advertising the terminal implementation may act.
+fn needs_agy_terminal(command: &str, args: &[String]) -> bool {
     use state::retired_agy::{named, ACCOUNT};
-    let (command, args) = if command == "--expect-machine" {
-        let offset = if args.get(1).is_some_and(|arg| arg == "--client") { 3 } else { 1 };
-        let Some((inner, rest)) = args.get(offset..).and_then(<[String]>::split_first) else {
-            return false;
-        };
-        (inner.as_str(), rest)
-    } else {
-        (command, args)
-    };
-    let (command, args) = if command == "__state" {
-        let Some((inner, rest)) = args.split_first() else { return false };
-        (inner.as_str(), rest)
-    } else {
-        (command, args)
-    };
-    if retired_agy_program(command) || command == "agy-worker" {
+    let Some((command, args)) = routed_words(command, args) else { return false; };
+    if retired_agy_program(command) || (command == "preview" && args.first().is_some_and(|arg| arg == "agy")) {
         return true;
     }
     if command == "account" {
@@ -2263,7 +2281,7 @@ fn retired_agy_route(command: &str, args: &[String], forwarding: bool) -> bool {
     }
     let target = if command == "delivery" && args.first().is_some_and(|op| op == "outbox-offer") {
         args.get(1)
-    } else if retired_agy_session_command(command) || forwarding && command == "session-action" {
+    } else if retired_agy_session_command(command) || command == "session-action" {
         args.first()
     } else {
         None
@@ -2478,7 +2496,7 @@ fn bound_terminal(session: &str) -> Result<Option<(String, String)>> {
 /// Commands that start a session, one list for the hosted forwarding refusal,
 /// the claimed-parent gate (`fork` takes no `--parent`) and the forwarded
 /// parent link; with `--parent` a launch names its parent.
-const LAUNCH_COMMANDS: &[&str] = &["claude", "codex", "kimi", "qwen", "hermes", "dsh", "opencode", "fork"];
+const LAUNCH_COMMANDS: &[&str] = &["claude", "codex", "kimi", "qwen", "hermes", "agy", "dsh", "opencode", "fork"];
 
 /// Why forwarding `command` to another computer is refused for a resident
 /// DeepSeek host's tool call (`HGS_AGENT=dsh`) without its hosted proof, or
@@ -2530,6 +2548,7 @@ fn hosted_forwarding_refusal(
 const LAUNCH_VALUE_OPTIONS: &[&str] = &[
     "-n",
     "--model",
+    "--model-server",
     "--effort",
     "--account",
     "--parent-link",
@@ -2649,7 +2668,7 @@ thread_local! {
 /// Commands that act the same for an agent and the person (answer,
 /// interrupt, terminal input, `wait` with its ticket), or that refuse an
 /// unknown caller there (`parent`, `wait begin`), still forward.
-pub(crate) const PERSON_ONLY_FORWARDED: &[&str] = &["task", "team", "question-routing"];
+pub(crate) const PERSON_ONLY_FORWARDED: &[&str] = &["task", "team", "preview", "question-routing"];
 
 /// The command a forwarded call runs: past `--expect-machine ID [--client
 /// C]` and the private `__state` entry.
@@ -2705,6 +2724,13 @@ fn local_team_writer() -> Error {
     Error::new(
         1,
         "Run this Teams command locally on the computer that owns the team.",
+    )
+}
+
+fn local_preview_writer() -> Error {
+    Error::new(
+        1,
+        "Run this preview command locally on the computer you want to change.",
     )
 }
 
@@ -2798,7 +2824,7 @@ fn forwarded_answer_input(command: &str, args: &[String]) -> Result<Option<fs::F
     if bytes.len() > 128 * 1024 {
         return Err(Error::new(1, "answer payload exceeds128 KiB"));
     }
-    if let Some(reason) = serde_json::from_slice::<Value>(&bytes)
+    if let Some(reason) = serde_json::from_slice::<Value>(crate::state::without_bom(&bytes))
         .ok()
         .and_then(|answer| {
             let id = answer["question_id"].as_str()?;
@@ -2882,6 +2908,11 @@ fn remote_via(
         .is_some_and(|(verb, words)| verb == "team" && crate::teams::mutation(words))
     {
         return Err(local_team_writer());
+    }
+    if routed_words(command, args)
+        .is_some_and(|(verb, words)| verb == "preview" && crate::agy_preview::mutation(words))
+    {
+        return Err(local_preview_writer());
     }
     person_only_forwarding(command, args)?;
     let login = account_sign_in(command, args);
@@ -3119,6 +3150,8 @@ fn remote_via(
         platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qEx '[[:space:]]*session-keep-warm-v1[[:space:]]*'; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to keep the prompt cache warm' >&2; exit 1; fi",platform::join(&remote_args)))
     } else if command == "hooks" {
         platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qF 'hooks-health-v1'; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to inspect hook health' >&2; exit 1; fi",platform::join(&remote_args)))
+    } else if command == "analytics" && args.iter().any(|arg| arg == "--token-report") {
+        platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qF 'token-report-v1'; then exec ~/.local/bin/hgs {} --read-only; else echo 'hgs: update the selected computer to read token reports' >&2; exit 1; fi",platform::join(&remote_args)))
     } else if command == "analytics" {
         platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qF 'hgs [@host] analytics --json'; then exec ~/.local/bin/hgs {} --read-only; else echo 'hgs: update the selected computer to read analytics' >&2; exit 1; fi",platform::join(&remote_args)))
     } else if command == "watch" {
@@ -3186,11 +3219,12 @@ fn remote_via(
             "question-routing" => vec![("session-question-routing-v1", true)],
             "parent" => vec![(parent_peer_marker(&args), true)],
             "hooks" => vec![("hooks-health-v1", false)],
+            "analytics" if args.iter().any(|arg| arg == "--token-report") => vec![("token-report-v1", false)],
             "analytics" => vec![("hgs [@host] analytics --json", false)],
             "path-info" => vec![("hgs [@host] path-info --path", false)],
             "watch" => vec![(zerus_watch_protocol::HELP_MARKER, false)],
             "guide" => vec![("hgs [@host] guide", false)],
-            "claude" | "codex" | "kimi" | "qwen" | "dsh" | "opencode" if args.iter().take_while(|s| s.as_str() != "--").any(|s| s == "--parent") => vec![("claimed-parent-v1", true)],
+            "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy" | "dsh" | "opencode" if args.iter().take_while(|s| s.as_str() != "--").any(|s| s == "--parent") => vec![("claimed-parent-v1", true)],
             _ => vec![],
         };
         if let Some(selected) = selector_markers(command, &args)? {
@@ -3529,10 +3563,9 @@ const WATCH_TERMINAL_RANK: &str = "_watch_terminal_rank";
 
 pub(crate) fn local_indexed_listing(
     config: &Config,
-    mut save: impl FnMut(&mut Value) -> anyhow::Result<()>,
+    mut save: impl FnMut(&mut Value, Box<serde_json::value::RawValue>) -> anyhow::Result<()>,
 ) -> anyhow::Result<(Value, state::WatchCut)> {
     const MAX_PAGES: usize = 4096;
-    const MAX_BYTES: usize = 512 << 20;
     let root = state::watch_source::state_root();
     let walk = state::WatchWalk::start(&root)?;
     let launches = state::launches::Evidence::read();
@@ -3542,7 +3575,6 @@ pub(crate) fn local_indexed_listing(
     let mut sessions = Vec::new();
     let mut issues = Vec::new();
     let mut issues_truncated = false;
-    let mut bytes = 0usize;
     let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
     let profile_started = Instant::now();
     for _ in 0..MAX_PAGES {
@@ -3569,10 +3601,6 @@ pub(crate) fn local_indexed_listing(
             .map(std::mem::take)
             .ok_or_else(|| anyhow::anyhow!("Invalid indexed session listing"))?;
         let page_rows = rows.len();
-        bytes = bytes.saturating_add(serde_json::to_vec(&rows)?.len());
-        if bytes > MAX_BYTES {
-            anyhow::bail!("Indexed watch listing exceeds its 512-MiB bound");
-        }
         let page_meta = page.as_object_mut().unwrap();
         issues_truncated |= page_meta.remove("session_issues_truncated") == Some(Value::Bool(true));
         if let Some(Value::Array(page_issues)) = page_meta.remove("session_issues") {
@@ -3580,14 +3608,16 @@ pub(crate) fn local_indexed_listing(
             issues_truncated |= page_issues.len() > remaining;
             issues.extend(page_issues.into_iter().take(remaining));
         }
-        // Charge the complete public row first. Keep only the fields needed
+        // The walk already charged the full rows. Keep only the fields needed
         // for catalog assembly in memory while fetching subsequent pages.
-        for row in &mut rows {
+        let wires = walk.take_wires();
+        anyhow::ensure!(wires.len() == rows.len(), "Mismatched indexed page bodies");
+        for (row, wire) in rows.iter_mut().zip(wires) {
             if row.get(state::WATCH_SAVED_SOURCE).is_some()
                 && row.get(WATCH_TERMINAL_RANK).is_none()
                 && row.get(state::watch_source::UNCLAIMED_TERMINAL).is_none()
             {
-                save(row)?;
+                save(row, wire.ok_or_else(|| anyhow::anyhow!("Missing indexed row body"))?)?;
             }
         }
         sessions.extend(rows);
@@ -4886,13 +4916,25 @@ fn launch(
     let switch_project = crate::swarm::SwitchProject::take_env();
     let experimental = gateway_recipe.is_some();
     let mut options = LaunchOptions::parse(args, global_dry)?;
-    if retired_agy_program(command) || options.account.as_deref() == Some(state::retired_agy::ACCOUNT) {
-        return Err(Error::new(1, state::retired_agy::RETIRED));
+    if retired_agy_program(command) && !crate::agy_preview::enabled(&config.state) {
+        return Err(Error::new(
+            1,
+            format!(
+                "{}: {}",
+                crate::agy_preview::INACTIVE_CODE,
+                crate::agy_preview::INACTIVE_MESSAGE
+            ),
+        ));
     }
     let (directory, project) = resolve_project(config, command, &options)?;
     let command_name = basename(command);
+    let provider_enabled = crate::accounts::enabled(&command_name, &config.state);
+    if !provider_enabled && (options.new_only || options.fresh || options.account.is_some())
+    {
+        return Err(Error::new(1, "Enable this provider's preview on the owning computer first."));
+    }
     if options.require_creation
-        && (!options.new_only || !matches!(command_name.as_str(), "claude" | "codex" | "kimi"))
+        && (!options.new_only || !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy"))
     {
         return Err(Error::new(1, state::launch_identity::WRITER_CLOSED));
     }
@@ -4921,8 +4963,8 @@ fn launch(
             return Err(Error::new(1, "choose --permissions or the agent's own permission flags, not both"));
         }
     }
-    if state::parent_link::claimed_launch() && !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "dsh" | "opencode") {
-        return Err(Error::new(1, "--parent is available for Claude, Codex, Kimi, Qwen Code, DeepSeek and OpenCode launches"));
+    if state::parent_link::claimed_launch() && !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy" | "dsh" | "opencode") {
+        return Err(Error::new(1, "--parent is available for Claude, Codex, Kimi, Qwen Code, Hermes, Antigravity, DeepSeek and OpenCode launches"));
     }
     if command_name=="opencode" {
         if options.account.as_deref().is_some_and(|id|id!="native-opencode") {return Err(Error::new(1,"Choose native-opencode; separate OpenCode profiles are not supported"));}
@@ -5027,10 +5069,10 @@ fn launch(
         Vec::new()
     };
     let requested_session = if let Some(id) = &options.resume_id {
-        if !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes") {
+        if !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy") {
             return Err(Error::new(
                 1,
-                "resuming a conversation ID requires claude, codex, kimi, qwen or hermes",
+                "resuming a conversation ID requires claude, codex, kimi, qwen, hermes or agy",
             ));
         }
         if options.tag.is_empty() {
@@ -5059,7 +5101,7 @@ fn launch(
             }
         )
     });
-    let tracked = matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes")
+    let tracked = matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy")
         && env::var("HGS_TRACKING").as_deref() != Ok("0");
     let terminal_exists = session_exists(&session);
     let creation = if options.new_only
@@ -5121,8 +5163,16 @@ fn launch(
             ),
         ));
     }
+    // Only attach and exact saved restore remain available with a preview
+    // disabled. A raw native ID must not create another session this way.
+    if !provider_enabled && !existing && !requested_saved
+        && (options.resume_id.is_some() || !binding_exists(config, &session)?)
+    {
+        return Err(Error::new(1, "Enable this provider's preview on the owning computer first."));
+    }
     // Attaching/restoring a named session keeps its saved account binding.
     if !experimental
+        && options.model_server.is_none()
         && !explicit_account
         && options.resume_id.is_none()
         && !existing
@@ -5181,7 +5231,7 @@ fn launch(
     #[cfg(unix)]
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let (mut base, mut resume): (Vec<String>, Vec<String>) = match command_name.as_str() {
-        "claude" | "kimi" | "qwen" => (
+        "claude" | "kimi" | "qwen" | "agy" => (
             vec![command_name.clone()],
             vec![command_name.clone(), "-c".into()],
         ),
@@ -5248,7 +5298,7 @@ fn launch(
         base.extend([
             match command_name.as_str() {
                 "codex" => "resume",
-                "claude" => "--resume",
+                "claude" | "agy" | "qwen" | "hermes" => "--resume",
                 "kimi" => "--session",
                 "qwen" | "hermes" => "--resume",
                 _ => unreachable!(),
@@ -5299,6 +5349,16 @@ fn launch(
             {
                 auto = false
             }
+            "agy"
+                if options.extra.iter().any(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "-c" | "--continue" | "-r" | "--resume" | "--conversation"
+                    )
+                }) =>
+            {
+                auto = false
+            }
             _ => {}
         }
         base.extend(options.extra.clone());
@@ -5323,11 +5383,12 @@ fn launch(
     // Capture the account defaults in the new conversation's launch recipe.
     // Saved resumes/forks and explicit native choices retain their own settings.
     if !experimental
+        && options.model_server.is_none()
         && !existing
         && !auto
         && options.resume_id.is_none()
         && (creation.is_some() || options.fresh || !binding_exists(config, &session)?)
-        && ["codex", "claude", "kimi", "qwen"].contains(&command_name.as_str()) {
+        && ["codex", "claude", "kimi", "qwen", "agy"].contains(&command_name.as_str()) {
         crate::accounts::apply_model_defaults(config, options.account.as_deref().unwrap_or(""), &command_name, &mut base)?;
     }
     if options.remote_control {
@@ -5340,7 +5401,7 @@ fn launch(
     }
     let executable = executable_path()?.to_string_lossy().into_owned();
     let hint_environment = crate::config::agent_hint_environment(&command_name);
-    if experimental {
+    if experimental || options.model_server.is_some() {
         let config_directory = std::path::absolute(&config.dir)?;
         let config_directory = config_directory
             .to_str()
@@ -5423,6 +5484,10 @@ fn launch(
         } else {
             Ok(rc)
         };
+    }
+    // The saved binding may have disappeared while preparing the launch.
+    if !provider_enabled {
+        return Err(Error::new(1, "Enable this provider's preview on the owning computer first."));
     }
     if experimental && !tracked {
         return Err(Error::new(
@@ -5553,6 +5618,9 @@ fn launch(
             ),
             "HGS_TRACKING=1".into(),
         ]);
+        if crate::accounts::preview(&command_name) {
+            spec.env.push(format!("HGS_PROVIDER_PREVIEW={command_name}"));
+        }
         let allocation = allocation.as_ref().expect("tracked launch allocation");
         if options.new_only {
             if let Some(project) = switch_project {
@@ -5564,7 +5632,7 @@ fn launch(
             |helper| helper.environment(allocation),
         );
         spec.env.extend(handoff.into_iter().map(|(key, value)| format!("{key}={value}")));
-        for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "QWEN_HOME"] {
+        for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "QWEN_HOME", "HERMES_HOME"] {
             spec.env
                 .push(format!("{key}={}", env::var(key).unwrap_or_default()));
         }
@@ -5648,23 +5716,36 @@ mod tests {
     }
 
     #[test]
-    fn retired_antigravity_old_client_routes_refuse_before_forwarding() {
+    fn explicit_antigravity_writes_require_a_terminal_peer() {
         for words in [
-            &["agy", "/srv/example"][..],
-            &["/opt/example/agy", "/srv/example"],
-            &["account", "login", "native-agy"],
-            &["account", "ls", "--provider", "agy"],
-            &["--expect-machine", "machine", "--client", "peer", "account", "install", "native-agy"],
-            &["codex", "/srv/example", "--account", "native-agy"],
-            &["resume", "agy/project/tag", "--archive", "id"],
-            &["session-action", "agy/project/tag", "--json"],
-            &["__state", "agy-worker", "agy/project/tag"],
+            &["agy", "/example"][..],
+            &["account", "inspect", "native-agy"],
+            &["send", "agy/project/tag", "--json"],
+            &["--expect-machine", "host", "--client", "desktop", "resume", "agy/project/tag"],
+            &["--expect-machine", "host", "resume", "agy/project/tag"],
+            &["preview", "agy", "status"],
+        ] {
+            let args = words[1..].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let markers = super::selector_markers(words[0], &args).unwrap()
+                .unwrap_or_else(|| panic!("missing negotiation for {words:?}"));
+            assert!(markers.iter().any(|m| matches!(m, super::Marker::Line("agy-terminal-v1"))));
+        }
+        assert!(!super::needs_agy_terminal("inspect", &["agy/project/tag".into()]));
+    }
+
+    #[test]
+    fn retired_antigravity_worker_route_refuses_before_forwarding() {
+        for words in [
+            &["__state", "agy-worker", "agy/project/tag"][..],
+            &["--expect-machine", "machine", "__state", "agy-worker", "agy/project/tag"],
         ] {
             let args: Vec<String> = words[1..].iter().map(ToString::to_string).collect();
             assert!(super::retired_agy_route(words[0], &args, true), "{words:?}");
         }
         for words in [
-            &["codex", "/srv/example", "--", "--account", "native-agy"][..],
+            &["agy", "/srv/example"][..],
+            &["account", "ls", "--provider", "agy"],
+            &["codex", "/srv/example", "--", "--account", "native-agy"],
             &["opencode", "/srv/example", "--model", "google/gemini"],
             &["account", "ls"],
             &["inspect", "agy/project/tag", "--archive", "id"],
@@ -6042,7 +6123,7 @@ mod tests {
             "history-projection", "processes", "terminal", "session-action", "interrupt",
             "clear-context", "compact-context", "answer", "effort", "settings", "recovery",
             "read", "notifications", "voice", "schedules", "attachment", "file-read",
-            "claude", "codex", "kimi", "qwen", "sh", "resume", "pause", "fork", "reference",
+            "claude", "codex", "kimi", "qwen", "hermes", "sh", "resume", "pause", "fork", "reference",
             "archive", "terminate", "dirs", "worktrees", "git-status", "__state", "__host",
             "repository-git-worker", "Repository", "repository-extra", ""] {
             assert!(needs_local_sessions(command), "{command}");

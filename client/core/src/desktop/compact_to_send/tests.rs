@@ -360,6 +360,7 @@ fn sent(plan: &Plan) -> deferred_send::Outcome {
         request_id: plan.send_request_id.clone(),
         status: deferred_send::SUBMITTED.into(),
         input_sha256: plan.input_sha256.clone(),
+        claude_native_input: None,
     }
 }
 fn component<O>(step: Step, outcome: Option<O>) -> Component<O> {

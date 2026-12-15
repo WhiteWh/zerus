@@ -260,7 +260,7 @@ fn terminal_agent(value: &str) -> bool {
     value
         .split('/')
         .next()
-        .is_some_and(|agent| super::creation_launch::AGENTS.contains(&agent))
+        .is_some_and(|agent| matches!(agent, "codex" | "claude" | "kimi"))
 }
 fn local_session(value: &str) -> bool {
     local_name(value) && terminal_agent(value)
@@ -597,6 +597,7 @@ impl Receipt {
                 o.request_id == self.binding.send_request_id
                     && o.status == deferred_send::SUBMITTED
                     && o.input_sha256 == self.binding.input_sha256
+                    && o.valid_attribution(&self.binding.session, &self.binding.conversation_id)
             })
             // The send may start only after a compaction that ran or may
             // have; after one that never started it never does.

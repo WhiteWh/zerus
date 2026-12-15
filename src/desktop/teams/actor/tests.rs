@@ -122,6 +122,8 @@ mod commands;
 mod native_tasks;
 mod tasks;
 mod work;
+#[cfg(unix)]
+pub(crate) use work::tick_for_test;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod production;

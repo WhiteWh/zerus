@@ -357,5 +357,75 @@ impl Recovery {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(super) fn observe_test_release(
+    location: &Location,
+    record: &Record,
+    held: Arc<InheritedLock>,
+    delayed_release: bool,
+    check_held: impl Fn(),
+) -> Observation {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // An unrelated fork can retain the same open-file description until
+    // exec closes it, even after the parent's only Arc has been dropped.
+    // Duplicate only this fd so the control cannot hold another test's
+    // descriptors. Its worker closes it only after a real Held probe.
+    let inherited = delayed_release.then(|| {
+        let fd = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(
+            fd >= 0,
+            "duplicate custody: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: fcntl returned a new descriptor owned by this control.
+        unsafe { std::fs::File::from_raw_fd(fd) }
+    });
+    let references = std::sync::Arc::strong_count(&held);
+    let descriptor = held.as_raw_fd();
+    assert_eq!(references, 1);
+    drop(held);
+    std::thread::scope(|scope| {
+        let (release, gate) = std::sync::mpsc::sync_channel(1);
+        let worker = inherited.map(|file| {
+            scope.spawn(move || {
+                // A failed assertion must still let the scoped worker join.
+                let _ = gate.recv_timeout(Duration::from_secs(8));
+                drop(file);
+            })
+        });
+        let mut release = worker.as_ref().map(|_| release);
+        let until = Instant::now() + Duration::from_secs(8);
+        let observed = loop {
+            let observed = probe(location, record);
+            match &observed {
+                Observation::Released { record: released, .. } => {
+                    assert_eq!(released.as_ref(), record);
+                    break observed;
+                }
+                Observation::Held => {
+                    check_held();
+                    assert!(Instant::now() < until,
+                        "after drop: observation=Held; original_holder={record:?}; parent_references={references}; dropped_fd={descriptor}");
+                    if let Some(release) = release.take() {
+                        release.send(()).unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Observation::Unavailable => panic!(
+                    "after drop: observation=Unavailable; original_holder={record:?}; parent_references={references}; dropped_fd={descriptor}"),
+            }
+        };
+        assert!(
+            release.is_none(),
+            "an inherited descriptor must keep custody Held"
+        );
+        if let Some(worker) = worker {
+            worker.join().unwrap();
+        }
+        observed
+    })
+}
+
 #[cfg(test)]
 mod tests;

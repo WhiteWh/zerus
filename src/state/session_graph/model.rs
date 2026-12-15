@@ -38,7 +38,7 @@ impl Endpoint {
     pub fn valid(&self) -> bool {
         uuid::Uuid::parse_str(&self.machine)
             .is_ok_and(|id| !id.is_nil() && id.to_string() == self.machine)
-            && ["claude", "codex", "kimi", "qwen", "dsh", "opencode"].contains(&self.provider.as_str())
+            && ["claude", "codex", "kimi", "qwen", "agy", "dsh", "opencode"].contains(&self.provider.as_str())
             && self.namespace.len() == 72
             && self.namespace.starts_with("account:")
             && self.namespace[8..]
@@ -52,7 +52,7 @@ impl Endpoint {
         let conversation = text(record, "conversation_id");
         let run = text(record, "run_id");
         if !uuid::Uuid::parse_str(machine).is_ok_and(|id| !id.is_nil() && id.to_string() == machine)
-            || !["claude", "codex", "kimi", "qwen", "dsh", "opencode"].contains(&provider)
+            || !["claude", "codex", "kimi", "qwen", "agy", "dsh", "opencode"].contains(&provider)
             || !valid(run, 128)
             || (!conversation.is_empty() && !valid(conversation, 512))
             || record["creation_pending"] == true
@@ -135,7 +135,7 @@ pub(super) fn project(machine: &str, record: &Value) -> Option<Projection> {
         .map(|(id,c)|(id.clone(),json!({"name":label(c,"name",240),
             "state":if ["working","finished"].contains(&text(c,"state")){text(c,"state")}else{"unknown"},
             "started":c["started"].as_f64().filter(|n|n.is_finite()&&*n>0.0),
-            "provider":if ["claude","codex","kimi","dsh","opencode"].contains(&text(c,"provider")){text(c,"provider")}else{endpoint.provider.as_str()}}))).collect();
+            "provider":if ["claude","codex","kimi","agy","dsh","opencode"].contains(&text(c,"provider")){text(c,"provider")}else{endpoint.provider.as_str()}}))).collect();
     let summary = json!({"name":name,"cmd":endpoint.provider,"run_id":record["run_id"],"conversation_id":endpoint.conversation,
         "archive_id":archive,"archived_at":record["archived_at"].as_f64().filter(|n|n.is_finite()&&(0.0..253402300800.0).contains(n)).unwrap_or(0.0),"state":if archive.is_empty(){"stopped"}else{"archived"},
         "title":label(record,"label",240),"cwd":label(record,"cwd",1024),"tracked":true,"resumable":false,"subagents":children});
@@ -207,7 +207,7 @@ pub(super) fn project(machine: &str, record: &Value) -> Option<Projection> {
                 "child",
                 json!({
                     "parent":node,"agent_id":child_id,"generation":generation,
-                    "label":label(child,"name",240),"provider":if child["external"]==true && ["claude","codex","kimi","dsh","opencode"].contains(&text(child,"provider")){text(child,"provider")}else{&endpoint.provider},
+                    "label":label(child,"name",240),"provider":if child["external"]==true && ["claude","codex","kimi","agy","dsh","opencode"].contains(&text(child,"provider")){text(child,"provider")}else{&endpoint.provider},
                     "binding":binding,"source":"native_roster"
                     ,"state":if ["working","finished"].contains(&text(child,"state")){text(child,"state")}else{"unknown"}
                 }),

@@ -177,6 +177,35 @@ def loaded_identity(printed, destination, argv):
     return int(pid) if pid and pid.isdecimal() else None
 
 
+def stopped_job(printed):
+    """Only an absent job or an observed terminal failure, never a starting PID."""
+    if printed is None:
+        return None
+    if printed.returncode:
+        return "bootstrap" if printed.returncode == 113 else None
+    lines = printed.stdout.splitlines()
+    if any(line.startswith("\tpid = ") for line in lines):
+        return None
+    states = [line for line in lines if line.startswith("\tstate = ")]
+    if states not in ([], ["\tstate = not running"], ["\tstate = spawn scheduled"]):
+        return None
+    # Read only top-level fields. An earlier exit code can also appear on a
+    # running job, and nested process groups have their own unrelated state.
+    jobs = [line for line in lines if line.startswith("\tjob state = ")]
+    if jobs == ["\tjob state = spawn failed"]:
+        return "reload"
+    if jobs not in ([], ["\tjob state = exited"]):
+        return None
+    exits = [line for line in lines if line.startswith("\tlast exit code = ")]
+    if len(exits) != 1:
+        return None
+    if re.fullmatch(r"\tlast exit code = 78(?:: EX_CONFIG)?", exits[0]):
+        return "reload"
+    if exits[0] == "\tlast exit code = 0" and (jobs or "\tstate = not running" in lines):
+        return "start"
+    return None
+
+
 def ready(value, status, pid):
     require(isinstance(status, dict) and isinstance(status.get("lifecycle"), dict),
             "Missing desktop lifecycle status.")
@@ -480,9 +509,33 @@ class ModeTransition:
                 "last_cancelled_rollback_request_id": request_id,
                 "message": "Pending rollback metadata cancelled; native receipts, selected mode and manager kept."}
 
+    def repair_offer(self, printed, status=None):
+        """Bind an explicit repair to this exact unchanged, inactive registration."""
+        action = stopped_job(printed)
+        record = self.record or {}
+        if (not action or not self.original_definition or self.original_definition[0] != self.content
+                or record.get("transition") or record.get("pending_restart")
+                or record.get("selected_mode", self.value.get("mode", "passive")) != self.value.get("mode", "passive")
+                or (record and (_activation.pending(record) or _activation.automatic_blocked(record)))):
+            return None
+        if printed.returncode == 0:
+            loaded_identity(printed.stdout, self.destination, self.value["argv"])
+        if status is None:
+            status = self.query("status", "--json")
+        if (status.get("running") is not False or status.get("configuration") != self.value["configuration"]
+                or ready(self.value, status, None) or status["lifecycle"].get("ipc_ready") is not False
+                or status["lifecycle"].get("pid") is not None):
+            return None
+        binding = hashlib.sha256(self.content)
+        binding.update(action.encode())
+        if self.record_identity:
+            binding.update(self.record_identity[0])
+        return binding.hexdigest()
+
     def status(self, printed, old_definition):
         mode = selected_mode(old_definition)
         lifecycle = {}
+        result = None
         if printed is not None and printed.returncode == 0:
             pid = loaded_identity(printed.stdout, self.destination, old_definition["ProgramArguments"])
             result = self.query("status", "--json")
@@ -491,6 +544,7 @@ class ModeTransition:
         record = self.record or {}
         return {"schema": 1, "operation": "status", "configuration": self.value["configuration"], "label": LABEL,
                 "registered": old_definition is not None, "selected_mode": record.get("selected_mode", mode),
+                "repair_id": self.repair_offer(printed, result) if not lifecycle.get("ipc_ready") else None,
                 "mode_selection": record.get("mode_selection", "retained") if old_definition is not None else None,
                 "activation_pending": _activation.pending(record) if record else None,
                 "activation_automatic_blocked": _activation.automatic_blocked(record) if record else False,
@@ -525,7 +579,12 @@ def registration_lock(home):
 def install(binary, home, source, restart=False, check_only=False, remove=False,
             command=run, clock=time.monotonic, sleep=time.sleep, runner_hgs=None, refresh_runner=False,
             mode=None, status_only=False, cancel_rollback=None, hold_factory=None,
-            activation_id=None, activation_status=False, default_only=False, review_activation=None, after_review=None):
+            activation_id=None, activation_status=False, default_only=False, review_activation=None, after_review=None,
+            repair_id=None):
+    require(repair_id is None or (re.fullmatch(r"[a-f0-9]{64}", repair_id)
+            and mode is None and not (restart or check_only or remove or runner_hgs or refresh_runner
+                or status_only or cancel_rollback or activation_id or activation_status or default_only
+                or review_activation or after_review)), "Repair accepts only the observed unavailable registration.")
     require(after_review is None or (_activation.canonical_uuid(after_review)
             and activation_id is not None and mode == "background"
             and not (restart or check_only or remove or refresh_runner or status_only
@@ -548,7 +607,7 @@ def install(binary, home, source, restart=False, check_only=False, remove=False,
                 sleep=sleep, runner_hgs=runner_hgs, refresh_runner=refresh_runner, mode=mode, status_only=status_only,
                 cancel_rollback=cancel_rollback, hold_factory=hold_factory,
                 activation_id=activation_id, activation_status=activation_status, default_only=default_only,
-                review_activation=review_activation, after_review=after_review)
+                review_activation=review_activation, after_review=after_review, repair_id=repair_id)
     if review_activation is not None:
         _install(binary, home, source, **dict(args, check_only=True))
         # This is the same lock that spans reservation, all manager effects,
@@ -573,7 +632,8 @@ def install(binary, home, source, restart=False, check_only=False, remove=False,
 def _install(binary, home, source, restart=False, check_only=False, remove=False,
              command=run, clock=time.monotonic, sleep=time.sleep, runner_hgs=None, refresh_runner=False,
              mode=None, status_only=False, cancel_rollback=None, hold_factory=None,
-             activation_id=None, activation_status=False, default_only=False, review_activation=None, after_review=None):
+             activation_id=None, activation_status=False, default_only=False, review_activation=None, after_review=None,
+             repair_id=None):
     require(mode in (None, "passive", "background") and (mode is None or not (remove or refresh_runner or status_only or check_only)),
             "Explicit mode selection cannot be combined with remove/check/status/runner refresh.")
     require(home.is_absolute(), "Desktop service HOME must be absolute.")
@@ -677,6 +737,12 @@ def _install(binary, home, source, restart=False, check_only=False, remove=False
                 require(previous_definition.get("AbandonProcessGroup") is True,
                         "The old desktop definition cannot preserve its process group during unload; it was kept.")
         require(read_definition(destination) == previous, "Desktop definition changed during preflight; it was kept.")
+        repair = None
+        if repair_id is not None or (loaded and not changed and mode is None
+                and not (remove or restart or status_only or check_only)):
+            repair = transition.repair_offer(printed)
+            if repair_id is not None:
+                require(repair == repair_id, "The stopped service changed. Check its status again.")
         if check_only:
             return "checked"
         if status_only:
@@ -700,7 +766,24 @@ def _install(binary, home, source, restart=False, check_only=False, remove=False
         transition.prepare(previous, old_mode)
         pending_restart = bool(transition.record and transition.record["pending_restart"])
         transition.revalidate()
-        if loaded and (remove or restart or changed or pending_restart):
+        action = None
+        if repair:
+            if repair_id is not None:
+                transition.caller()
+            # Read IPC first. Make the manager observation the last external
+            # probe so an intervening replacement cannot inherit a stale PID check.
+            status = transition.query("status", "--json")
+            require(transition.repair_offer(launchctl("print", target), status) == repair
+                    and read_definition(destination) == previous
+                    and read_definition(transition.path) == transition.record_identity,
+                    "Desktop service changed before repair. Check its status again.")
+            action = stopped_job(printed)
+            if action == "start":
+                # Never use -k. If a replacement started meanwhile, leave it running.
+                # launchd may wait through the registration's ten-second throttle.
+                require(guarded(["launchctl", "kickstart", target], env=env, timeout=18).returncode == 0,
+                        "Could not start the stopped desktop service.")
+        if loaded and (remove or restart or changed or pending_restart or action == "reload"):
             result = launchctl("bootout", target)
             require(result.returncode == 0, "Cannot unload the owned desktop service; inspect it before retrying.")
             deadline = clock() + 15
@@ -746,6 +829,14 @@ def _install(binary, home, source, restart=False, check_only=False, remove=False
                 require(result.returncode == 0, "Desktop readiness command failed; inspect hgs desktop status --json.")
                 status = json.loads(result.stdout)
                 if ready(value, status, pid):
+                    if repair_id is not None:
+                        require(status["lifecycle"].get("mode") == desired_mode,
+                                "The repaired service mode changed. Check its status again.")
+                        require(read_definition(destination) == previous
+                                and read_definition(transition.path) == transition.record_identity,
+                                "Desktop registration changed during repair. Check its status again.")
+                        return {"schema": 1, "operation": "repair", "ok": True, "repair_id": repair_id,
+                                "configuration": value["configuration"], "ipc_ready": True}
                     if mode is not None:
                         require(status["lifecycle"].get("mode") == desired_mode, "Selected desktop mode is not running; inspect its pending registration.")
                         transition.revalidate()
@@ -782,6 +873,7 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--check-only", action="store_true")
     group.add_argument("--remove", action="store_true")
+    group.add_argument("--repair-unavailable", metavar="ID", help="restore only the observed stopped desktop registration")
     parser.add_argument("--restart", action="store_true", help="reload only this owned desktop service after a backend upgrade")
     parser.add_argument("--runner-hgs", type=Path, help="stable independent CLI for ordinary service descendants")
     parser.add_argument("--refresh-runner", action="store_true", help="retain an owned paired service during a CLI-only install")
@@ -818,7 +910,7 @@ def main():
                         activation_id=None if args.review_activation else args.activation_id,
                         activation_status=args.activation_status, default_only=args.default_only,
                         review_activation=args.activation_id if args.review_activation else None,
-                        after_review=args.after_review)
+                        after_review=args.after_review, repair_id=args.repair_unavailable)
         if isinstance(state, dict):
             print(json.dumps(state))
         elif args.json:

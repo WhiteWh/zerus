@@ -292,7 +292,7 @@ class OpenCodeNative(unittest.TestCase):
             raise RuntimeError('The opted-in OpenCode suite requires OpenCode 2 and a built hgs')
         # Keep the private desktop socket below macOS's sockaddr_un limit
         # even when the runner's default temporary path is deeply nested.
-        cls.temp = tempfile.TemporaryDirectory(prefix='zoc-', dir='/tmp' if sys.platform == 'darwin' else None)
+        cls.temp = tempfile.TemporaryDirectory(prefix='zoc-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp') if sys.platform == 'darwin' else None)
         cls.root = Path(cls.temp.name)
         cls.model = None
         try:

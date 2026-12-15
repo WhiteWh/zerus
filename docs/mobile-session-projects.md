@@ -130,16 +130,26 @@ acceptance; this document grants none of them.
 `.github/workflows/android-project-ui.yml` runs on relevant pull requests and
 offers an explicit exact-commit manual run. It has read-only repository access,
 no secrets, publication environment or caches, and uses SHA-pinned actions on a
-standard disposable GitHub-hosted Ubuntu VM. The finite reviewed image list is
-`20261012.334.1`, `20261018.339.1`, `20261023.334.3` and `20261111.370.1`.
-The last image's official release and README identities are recorded in
-`android-project-ui-pins.json`. It bundles Java 17.0.21+9, so both UI workflows
-explicitly install the original Temurin 17.0.20.1+1 with SHA-pinned `setup-java`
-on that exact hosted image, without caching. The subsequent admission still
-checks the actual Java release before checkout. The observed `20261111.127.1`
+standard disposable GitHub-hosted Ubuntu VM. The reviewed image list is
+`20261012.334.1`, `20261018.339.1`, `20261023.334.3`, `20261111.370.1`,
+`20261122.23.1` and `20261129.29.1`. The official runner release, Git commit
+and README identities are recorded in `android-project-ui-pins.json`.
+The [20261129.29 image](https://github.com/actions/runner-images/blob/869a8c5bac4db14fb1aa56a3a3aa28db5b23e253/images/ubuntu/Ubuntu2404-Readme.md)
+includes Java 17.0.21+2 and Platform-Tools 37.0.3. On the three November
+images, both UI workflows provision Temurin 17.0.20.1+1 with SHA-pinned
+`setup-java` and no cache. Admission then checks the actual Java release
+before checkout. The observed `20261111.127.1`
 has no available matching official release metadata and remains refused.
 Other images or JDKs require review. Manual package inputs must equal the
 checked-in pins; there is no latest-version fallback.
+
+Only the two disposable UI jobs pass `scripts/ci/android-project-ui-maven.gradle`
+to Gradle for both native preparation and the debug APK build. It points each
+Maven Central entry at [Google Cloud's Central mirror](https://docs.cloud.google.com/docs/buildpacks/java#google_cloud_hosted_maven_central_mirror)
+to avoid rate limits on shared runners. Each settings scope must contain
+exactly one Central entry. The Android and plugin repositories keep their order.
+Both builds start with separate empty Gradle homes. Local and release builds
+keep their existing repositories.
 
 Admission retains the bounded actual JDK `release` file and names the failing
 guard before checkout. The exact Temurin Java 17.0.20.1 build 1 must be proved by the
@@ -162,7 +172,10 @@ directory. Its own `source.properties` must report revision 37.2.12 and build
 16428233; the selected binary's runtime version must agree before any app build.
 No package-manager metadata is synthesized and no unversioned emulator is
 requested or used as a fallback. The system-image 9.0.0 assertion remains.
-The Ubuntu runtime-library versions are also recorded in the pin file. Before
+The pin file records all nine Ubuntu runtime libraries. On 2026-12-14,
+the signed Noble package indexes identified `libexpat1` 2.6.1-2ubuntu0.9
+and `libxi6` 2:1.8.1-1ubuntu0.2. Their amd64 archive sizes and SHA-256
+digests match those indexes. Before
 fixture execution, both workflows check every offered apt version, install the
 exact batch without recommendations, then verify and retain the installed
 versions. A changed candidate is a refusal, even if the older version is still

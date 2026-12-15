@@ -11,10 +11,24 @@ export const serviceView = (patch: Partial<DesktopService> = {}): DesktopService
 describe("desktop service presentation", () => {
   it("shows blocked read transfer and its existing Retry path until durable completion", () => {
     expect(pendingReadNotice(undefined)).toBe("");
+    const service = createDesktopService();
+    const ready = { ready: true, code: "ready" };
     const pending = { required: true, complete: false, running: true, code: "pending_read_import_waiting", through: 0, superseded: 0, delivered: false as const };
-    expect(pendingReadNotice(serviceView({ pending_read_import: pending }))).toContain("Transferring saved read marks");
-    expect(pendingReadNotice(serviceView({ pending_read_import: { ...pending, running: false } }))).toContain("Retry to continue");
-    expect(pendingReadNotice(serviceView({ pending_read_import: { ...pending, running: false, complete: true, superseded: 1 } }))).toBe("");
+    const apply = (transfer: typeof pending) => service.apply(serviceView({
+      background: { reads: ready, fleet: ready }, pending_read_import: transfer,
+    }));
+    apply(pending);
+    expect(service.ready("reads")).toBe(false);
+    expect(service.ready("fleet")).toBe(true);
+    expect(pendingReadNotice(service.state())).toContain("Transferring saved read marks");
+    apply({ ...pending, running: false });
+    expect(service.ready("reads")).toBe(false);
+    expect(pendingReadNotice(service.state())).toContain("Retry to continue");
+    apply({ ...pending, required: false, running: false });
+    expect(service.ready("reads")).toBe(true);
+    apply({ ...pending, complete: true, running: false, superseded: 1 });
+    expect(service.ready("reads")).toBe(true);
+    expect(pendingReadNotice(service.state())).toBe("");
   });
   it("is off until the native startup mode publishes a projection; IPC alone enables no component", () => {
     const service = createDesktopService();

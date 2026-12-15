@@ -85,3 +85,30 @@ fn product_written_refusals_keep_their_field_in_the_desktop_outcome() {
         assert_eq!(outcome["detail"], row["error"]["message"]);
     }
 }
+
+#[test]
+fn settings_keep_the_explicit_policy_and_validate_its_delay() {
+    let mut call = call();
+    if let TeamAction::Settings { settings } = &mut call.action {
+        settings.delegations.autonomy = Some(zerus_team_plan::model::Autonomy::NEW_TEAM);
+    }
+    let (invocation, _) = prepare(&call).unwrap();
+    let sent: Value = serde_json::from_slice(invocation.stdin.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        sent["settings"]["delegations"]["autonomy"],
+        json!(zerus_team_plan::model::Autonomy::NEW_TEAM)
+    );
+    if let TeamAction::Settings { settings } = &mut call.action {
+        settings
+            .delegations
+            .autonomy
+            .as_mut()
+            .unwrap()
+            .choice_minutes = Some(8);
+    }
+    let outcome = serde_json::to_value(prepare(&call).unwrap_err()).unwrap();
+    assert_eq!(
+        outcome["field"],
+        "settings.delegations.autonomy.choice_minutes"
+    );
+}

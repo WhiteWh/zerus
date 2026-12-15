@@ -209,6 +209,39 @@ struct Rollout {
 }
 
 fn rollout(record: &Value, pid: u32, until: Instant) -> Option<Rollout> {
+    rollout_with_stat(record, pid, until, |fd| fs::metadata(fd))
+}
+
+fn rollout_with_stat(
+    record: &Value,
+    pid: u32,
+    until: Instant,
+    mut stat: impl FnMut(&Path) -> io::Result<fs::Metadata>,
+) -> Option<Rollout> {
+    let mut closed = false;
+    let mut scan = |closed: &mut bool| {
+        scan_rollout(record, pid, until, |fd| {
+            stat(fd)
+                .inspect_err(|err| *closed = err.kind() == io::ErrorKind::NotFound)
+                .ok()
+        })
+    };
+    let observed = scan(&mut closed);
+    if closed && Instant::now() < until {
+        // Codex can close a transient history descriptor after read_link.
+        // Discard the whole partial inventory. Only one fresh, unambiguous
+        // scan inside this probe can supply evidence, never the lost fd.
+        return scan(&mut closed);
+    }
+    observed
+}
+
+fn scan_rollout(
+    record: &Value,
+    pid: u32,
+    until: Instant,
+    mut descriptor: impl FnMut(&Path) -> Option<fs::Metadata>,
+) -> Option<Rollout> {
     let agent_home = string(record, "agent_home");
     let account = if agent_home.is_empty() {
         home().join(".codex")
@@ -251,7 +284,7 @@ fn rollout(record: &Value, pid: u32, until: Instant) -> Option<Rollout> {
                 && metadata.dev() == expected.dev()
                 && metadata.ino() == expected.ino()
         };
-        if !expected.is_file() || !same_file(fs::metadata(&fd).ok()?) {
+        if !expected.is_file() || !same_file(descriptor(&fd)?) {
             return None;
         }
         let meta = resume_input::read_history_meta(file).ok()?;
@@ -269,7 +302,7 @@ fn rollout(record: &Value, pid: u32, until: Instant) -> Option<Rollout> {
         {
             continue;
         }
-        if !same_file(fs::metadata(&fd).ok()?) || !same_file(fs::symlink_metadata(&path).ok()?) {
+        if !same_file(descriptor(&fd)?) || !same_file(fs::symlink_metadata(&path).ok()?) {
             return None;
         }
         let candidate = Rollout {
@@ -284,6 +317,23 @@ fn rollout(record: &Value, pid: u32, until: Instant) -> Option<Rollout> {
         found = Some(candidate);
     }
     found
+}
+
+// Codex can open the child history and draw an empty prompt before it has
+// finished the fork. Only inspect the startup header. Copied messages can
+// contain the same words.
+fn forking_header(screen: &str) -> bool {
+    if !screen.contains("Forking session") {
+        return false;
+    }
+    let mut rows = screen
+        .lines()
+        .take(6)
+        .map(input::settle::plain)
+        .filter(|row| !row.trim().is_empty());
+    // The working directory sits between the banner and the startup status.
+    rows.next().is_some_and(|row| row.trim_start().starts_with(">_ OpenAI Codex ("))
+        && rows.nth(1).is_some_and(|row| matches!(row.trim(), "Forking session…" | "Forking session..."))
 }
 
 fn empty_composer(record: &Value, until: Instant) -> Option<()> {
@@ -315,17 +365,22 @@ fn empty_composer(record: &Value, until: Instant) -> Option<()> {
         )
         .ok()
     };
-    let before = state()?;
-    let screen = terminal
-        .capture_until(pane, backend::Capture::Styled, until, 512 * 1024)
-        .ok()?;
-    let after = state()?;
-    if (before.cursor_x, before.cursor_y) != (after.cursor_x.clone(), after.cursor_y.clone()) {
+    let (screen, (x, y)) = composer_frame(
+        until,
+        || {
+            let input = state()?;
+            Some((input.cursor_x.parse().ok()?, input.cursor_y.parse().ok()?))
+        },
+        || {
+            terminal
+                .capture_until(pane, backend::Capture::Styled, until, 512 * 1024)
+                .ok()
+        },
+    )?;
+    let screen = std::str::from_utf8(&screen).ok()?;
+    if forking_header(screen) {
         return None;
     }
-    let x = after.cursor_x.parse().ok()?;
-    let y = after.cursor_y.parse().ok()?;
-    let screen = std::str::from_utf8(&screen).ok()?;
     if input::composer::read(record, screen, x, y) == input::composer::Composer::Empty {
         return Some(());
     }
@@ -339,4 +394,154 @@ fn empty_composer(record: &Value, until: Instant) -> Option<()> {
         .ok()?;
     let columns = info.fields().first()?.parse().ok()?;
     input::codex_wrapped_empty(record, screen, x, y, columns).then_some(())
+}
+
+type Cursor = (usize, usize);
+
+fn composer_frame(
+    until: Instant,
+    mut cursor: impl FnMut() -> Option<Cursor>,
+    mut capture: impl FnMut() -> Option<Vec<u8>>,
+) -> Option<(Vec<u8>, Cursor)> {
+    let before = cursor()?;
+    let screen = capture()?;
+    let after = cursor()?;
+    if before == after {
+        return Some((screen, after));
+    }
+    // Codex can move the prompt by one row as its startup footer settles.
+    // Discard the torn frame. Revalidate ownership around one fresh capture
+    // at the new position, still inside the original probe deadline.
+    if before.0 != 2
+        || after.0 != 2
+        || before.1.abs_diff(after.1) != 1
+        || Instant::now() >= until
+        || cursor()? != after
+    {
+        return None;
+    }
+    let fresh = capture()?;
+    (cursor()? == after && Instant::now() < until).then_some((fresh, after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reflow_discards_the_old_screen_even_if_it_looked_empty() {
+        let mut positions = [(2, 21), (2, 20), (2, 20), (2, 20)].into_iter();
+        let mut frames = [b"empty".to_vec(), b"draft".to_vec()].into_iter();
+        let frame = composer_frame(
+            Instant::now() + PROBE,
+            || positions.next(),
+            || frames.next(),
+        );
+        assert_eq!(frame, Some((b"draft".to_vec(), (2, 20))));
+        assert!(positions.next().is_none());
+    }
+
+    #[test]
+    fn a_fork_in_progress_can_already_have_an_empty_codex_prompt() {
+        let banner = concat!(
+            "\n  \x1b[38;2;99;168;248m>_ \x1b[1m\x1b[39mOpenAI Codex\x1b[0;2m (v0.177.4)\x1b[0m\n",
+            "     \x1b[2m~/project with spaces\x1b[0m\n",
+        );
+        let rule = "─".repeat(80);
+        let prompt = format!("\n{rule}\n› \x1b[2mAsk Codex to do anything\x1b[0m\n{rule}\n  ? for shortcuts");
+        let loading = format!("{banner}\x1b[2m  Forking session…\x1b[0m\n{prompt}");
+        let record = json!({"agent":"codex"});
+        assert_eq!(input::composer::read(&record, &loading, 2, 6), input::composer::Composer::Empty);
+        assert!(forking_header(&loading));
+        assert!(forking_header(&format!("{banner}  Forking session...\n{prompt}")));
+        let loaded = format!("{banner}  permissions: default\n\n  Forking session…\n{prompt}");
+        assert!(!forking_header(&loaded));
+        assert!(!forking_header("Forking session…\n"));
+    }
+
+    #[test]
+    fn reflow_does_not_extend_the_probe_or_accept_a_moving_or_unowned_pane() {
+        let probe = |positions: &[Cursor], until| {
+            let mut reads = positions.iter().copied();
+            composer_frame(until, || reads.next(), || Some(Vec::new()))
+        };
+        let until = Instant::now() + PROBE;
+        assert!(probe(&[(2, 21), (2, 20)], until).is_none());
+        assert!(probe(&[(2, 21), (2, 20), (2, 20)], until).is_none());
+        assert!(probe(&[(2, 21), (2, 20), (2, 21), (2, 21)], until).is_none());
+        assert!(probe(&[(2, 21), (2, 20), (2, 20), (2, 19)], until).is_none());
+        assert!(probe(&[(2, 21), (3, 21), (3, 21), (3, 21)], until).is_none());
+        assert!(probe(&[(2, 21), (2, 19), (2, 19), (2, 19)], until).is_none());
+        assert!(probe(&[(2, 21), (2, 20), (2, 20), (2, 20)], Instant::now()).is_none());
+    }
+
+    #[test]
+    fn one_closed_descriptor_requires_a_complete_fresh_rollout_scan() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let record = json!({
+            "agent_home": home.path(), "launch_dir": home.path(),
+            "base": ["codex"], "fork_parent_id": "parent",
+        });
+        let open = |name: &str| {
+            let path = sessions.join(format!("rollout-{name}.jsonl"));
+            let row = json!({"type": "session_meta", "payload": {
+                "id": uuid::Uuid::new_v4().to_string(), "source": "cli",
+                "forked_from_id": "parent", "cwd": home.path(),
+            }});
+            fs::write(&path, format!("{row}\n")).unwrap();
+            fs::File::open(path).unwrap()
+        };
+        let held = open("first");
+        let pid = std::process::id();
+        let until = Instant::now() + WAIT;
+        let expected = rollout(&record, pid, until).unwrap();
+        for closed_at in [1, 2] {
+            let mut reads = 0;
+            let fresh = rollout_with_stat(&record, pid, until, |fd| {
+                reads += 1;
+                if reads == closed_at {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                fs::metadata(fd)
+            });
+            assert!(fresh.as_ref() == Some(&expected));
+            assert_eq!(reads, closed_at + 2);
+        }
+
+        for (error, attempts) in [
+            (io::ErrorKind::NotFound, 2),
+            (io::ErrorKind::PermissionDenied, 1),
+        ] {
+            let mut reads = 0;
+            assert!(rollout_with_stat(&record, pid, until, |_| {
+                reads += 1;
+                Err(io::Error::from(error))
+            })
+            .is_none());
+            assert_eq!(reads, attempts);
+        }
+        let mut reads = 0;
+        assert!(rollout_with_stat(&record, pid, until, |_| {
+            reads += 1;
+            home.path().metadata()
+        })
+        .is_none());
+        assert_eq!(reads, 1);
+        assert!(rollout(&record, pid, Instant::now()).is_none());
+
+        // Reopening the inventory must still reject two distinct forks.
+        let other = open("other");
+        let mut first = true;
+        assert!(rollout_with_stat(&record, pid, until, |fd| {
+            if std::mem::take(&mut first) {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            fs::metadata(fd)
+        })
+        .is_none());
+        drop((held, other));
+        assert!(rollout(&record, pid, until).is_none());
+    }
 }

@@ -121,15 +121,23 @@ fn action_receipt(state: &Path, plan: &wire::Plan, stdin: &[u8], status: &str) -
 /// `stdin`, bound to [`RESUMED`].
 fn sent_receipt(state: &Path, plan: &wire::Plan, stdin: &[u8]) {
     let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(stdin));
+    let mut submitted = json!({"request_id": plan.send_request_id, "name": plan.session, "run_id": RESUMED,
+        "conversation_id": plan.conversation_id, "digest": digest,
+        "status": "submitted", "transport": "terminal"});
+    if plan.session == SESSION {
+        submitted["attachments"] = json!([]);
+        submitted["delivery_binding"] = json!({"provider":"claude"});
+        submitted["native"] = json!("transcript");
+        submitted["native_input"] = json!({
+            "uuid": "00000000-0000-4000-8000-000000000022",
+            "prompt_id": "00000000-0000-4000-8000-000000000023"
+        });
+    }
     write_receipt(
         state,
         receipt::INPUT_FOLDER,
         &plan.send_request_id,
-        json!({"request_id": plan.send_request_id, "name": plan.session, "run_id": RESUMED,
-            "conversation_id": plan.conversation_id, "digest": digest,
-            "status": "submitted", "transport": "terminal"})
-        .to_string()
-        .as_bytes(),
+        submitted.to_string().as_bytes(),
     );
 }
 /// The process start identity the CLI records for `pid`.
@@ -1210,6 +1218,9 @@ mod actor {
         let (_, _, digest) = row.bound().unwrap();
         let sent = row.receipt.send.outcome.clone().unwrap();
         assert_eq!(sent.input_sha256, digest);
+        let native = sent.claude_native_input.as_ref().unwrap();
+        assert_eq!(native.uuid, "00000000-0000-4000-8000-000000000022");
+        assert_eq!(native.prompt_id, "00000000-0000-4000-8000-000000000023");
         assert_eq!(
             row.receipt.result(&original.plan),
             Some(Settled::Sent(sent))
@@ -3758,12 +3769,15 @@ mod reservation_budget {
         assert_eq!(budget(&store.db), (0, 0, 0));
         let steps = Arc::new(AtomicUsize::new(0));
         let counted = steps.clone();
-        store.db.progress_handler(
-            1,
-            Some(move || counted.fetch_add(1, Ordering::Relaxed) > 2000),
-        );
+        store
+            .db
+            .progress_handler(
+                1,
+                Some(move || counted.fetch_add(1, Ordering::Relaxed) > 2000),
+            )
+            .unwrap();
         ledger::startup(&mut store.db).unwrap();
-        store.db.progress_handler(0, None::<fn() -> bool>);
+        store.db.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert!(
             steps.load(Ordering::Relaxed) < 2000,
             "matching live accounting must not inspect history"
@@ -3896,40 +3910,46 @@ mod reservation_budget {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn held_original_custody_keeps_the_entire_charge_until_its_exact_release() {
-        let (_temp, location, mut store, epoch) = fixture();
-        let v = original(&location.configuration, &epoch);
-        let (record, held, _ticket) = super::running(&mut store, &location, &v, &epoch);
-        let before = budget(&store.db);
-        assert_eq!((before.0, before.2), (1, 1));
-        assert!(matches!(
-            crate::desktop::custody::probe(&location, &record),
-            crate::desktop::custody::Observation::Held
-        ));
-        let row = ledger::load(&store.db, key(&v)).unwrap().unwrap();
-        retired(&mut store, &row);
-        assert_eq!(
-            budget(&store.db),
-            before,
-            "retiring an original is not its physical release"
-        );
-        let row = ledger::load(&store.db, key(&v)).unwrap().unwrap();
-        assert!(!row.receipt.drained);
-        drop(held);
-        let observed = crate::desktop::custody::probe(&location, &record);
-        assert!(matches!(
-            observed,
-            crate::desktop::custody::Observation::Released { .. }
-        ));
-        let tx = store
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        ledger::unheld(tx, row, observed).unwrap();
-        assert_eq!(budget(&store.db), (0, 0, 0));
-        let saved = retained(&store.db);
-        ledger::startup(&mut store.db).unwrap();
-        assert_eq!(retained(&store.db), saved);
-        assert_eq!(budget(&store.db), (0, 0, 0));
+        for delayed_release in [false, true] {
+            let (_temp, location, mut store, epoch) = fixture();
+            let v = original(&location.configuration, &epoch);
+            let (record, held, _ticket) = super::running(&mut store, &location, &v, &epoch);
+            let before = budget(&store.db);
+            assert_eq!((before.0, before.2), (1, 1));
+            assert!(matches!(
+                crate::desktop::custody::probe(&location, &record),
+                crate::desktop::custody::Observation::Held
+            ));
+            let row = ledger::load(&store.db, key(&v)).unwrap().unwrap();
+            retired(&mut store, &row);
+            assert_eq!(
+                budget(&store.db),
+                before,
+                "retiring an original is not its physical release"
+            );
+            let row = ledger::load(&store.db, key(&v)).unwrap().unwrap();
+            assert!(!row.receipt.drained);
+            let observed = crate::desktop::custody::observe_test_release(
+                &location,
+                &record,
+                held,
+                delayed_release,
+                || {
+                    assert_eq!(budget(&store.db), before);
+                    assert!(!ledger::load(&store.db, key(&v)).unwrap().unwrap().receipt.drained);
+                },
+            );
+            let tx = store
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            ledger::unheld(tx, row, observed).unwrap();
+            assert_eq!(budget(&store.db), (0, 0, 0));
+            let saved = retained(&store.db);
+            ledger::startup(&mut store.db).unwrap();
+            assert_eq!(retained(&store.db), saved);
+            assert_eq!(budget(&store.db), (0, 0, 0));
+        }
     }
     #[test]
     fn a_thirty_third_valid_row_is_corruption_not_unbounded_roster_work() {

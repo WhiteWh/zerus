@@ -4,7 +4,7 @@
 //! Indexed mode stamps only non-record inputs and uses metadata revisions for
 //! binding/control namespaces.
 use std::collections::hash_map::DefaultHasher;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -54,6 +54,24 @@ const INDEXED_FOLDERS: [&str; 9] = [
 const PATHS: [&str; 5] = ["coordination/waits.sqlite3", "coordination/waits.sqlite3-wal",
     "coordination/waits.sqlite3-journal", "archives", crate::state::advisor_settings::FILE];
 
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+fn mac_stamp(path: &Path, size: u64, ino: u64, modified: (i64, i64), changed: (i64, i64)) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (path, size, ino, modified, changed).hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(target_os = "macos")]
+fn entry(path: &Path, metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    mac_stamp(path, metadata.len(), metadata.ino(), (metadata.mtime(), metadata.mtime_nsec()),
+        (metadata.ctime(), metadata.ctime_nsec()))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn entry(path: &Path, metadata: &fs::Metadata) -> u64 {
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
@@ -106,11 +124,26 @@ impl Stamp {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Scan {
     pub(super) global: Stamp,
-    pub(super) bindings: BTreeMap<PathBuf, u64>,
+    pub(super) bindings: HashMap<PathBuf, u64>,
 }
 
 impl Scan {
     fn folder(&mut self, folder: &Path, keep: impl Fn(&str) -> bool, bindings: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(page) = macos::folder(folder, &keep, bindings) {
+            self.global.hash = self.global.hash.wrapping_add(page.global.hash);
+            self.global.entries += page.global.entries;
+            if self.bindings.is_empty() {
+                self.bindings = page.bindings;
+            } else {
+                self.bindings.extend(page.bindings);
+            }
+            return;
+        }
+        self.ordinary_folder(folder, keep, bindings);
+    }
+
+    fn ordinary_folder(&mut self, folder: &Path, keep: impl Fn(&str) -> bool, bindings: bool) {
         let Ok(entries) = fs::read_dir(folder) else { return };
         for found in entries.flatten() {
             let name = found.file_name();
@@ -120,24 +153,33 @@ impl Scan {
             }
             let Ok(metadata) = found.metadata() else { continue };
             let path = found.path();
-            if bindings && binding(name) {
-                self.bindings.insert(path.clone(), entry(&path, &metadata));
-            } else {
-                self.global.add(&path, &metadata);
-            }
+            let stamp = entry(&path, &metadata);
+            self.insert(path, stamp, bindings && binding(name));
+        }
+    }
+
+    fn insert(&mut self, path: PathBuf, stamp: u64, bound: bool) {
+        if bound {
+            self.bindings.insert(path, stamp);
+        } else {
+            self.global.hash = self.global.hash.wrapping_add(stamp);
+            self.global.entries += 1;
         }
     }
 
     /// Binding files whose stamp changed or that appeared, and whether any
     /// disappeared, since `before`.
     pub(super) fn changed_bindings(&self, before: &Scan) -> (Vec<PathBuf>, bool) {
-        let changed = self
-            .bindings
-            .iter()
-            .filter(|(path, stamp)| before.bindings.get(*path) != Some(stamp))
-            .map(|(path, _)| path.clone())
-            .collect();
-        let removed = before.bindings.keys().any(|path| !self.bindings.contains_key(path));
+        let mut changed = Vec::new();
+        let mut retained = 0;
+        for (path, stamp) in &self.bindings {
+            let old = before.bindings.get(path);
+            retained += usize::from(old.is_some());
+            if old != Some(stamp) {
+                changed.push(path.clone());
+            }
+        }
+        let removed = retained < before.bindings.len();
         (changed, removed)
     }
 }
@@ -218,7 +260,9 @@ pub(crate) fn digest(root: &Path, config_dir: &Path) -> u64 {
     let scan = scan(root, config_dir);
     let mut hasher = DefaultHasher::new();
     (scan.global.hash, scan.global.entries).hash(&mut hasher);
-    scan.bindings.hash(&mut hasher);
+    let mut bindings: Vec<_> = scan.bindings.iter().collect();
+    bindings.sort();
+    bindings.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -313,6 +357,18 @@ mod tests {
         assert_ne!(session, before);
         fs::write(root.join(format!("labels/{}.json", "b".repeat(64))), "{}").unwrap();
         assert_ne!(scan(root), session);
+    }
+
+    #[test]
+    fn changing_membership_at_constant_size_still_reports_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = root.join(format!("{}.json", "a".repeat(64)));
+        let second = root.join(format!("{}.json", "b".repeat(64)));
+        fs::write(&first, "{}").unwrap();
+        let before = scan(root);
+        fs::rename(first, &second).unwrap();
+        assert_eq!(scan(root).changed_bindings(&before), (vec![second], true));
     }
 
     #[test]

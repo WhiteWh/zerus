@@ -358,8 +358,8 @@ struct Reported {
     commit: String,
 }
 /// A real repository with the integration branch at the team's base, a team
-/// created on that base, and a real task document that a person's legacy
-/// send took In progress and reported In review. Every store row comes from
+/// created on that base, and a real task document whose managed
+/// executor submitted a scoped report. Every store row comes from
 /// the product's writers; the store applied the document's current state.
 /// Without `stages` the default pipeline has none, so the lead decides.
 fn reported_fixture(stages: bool) -> Reported {
@@ -384,25 +384,33 @@ fn reported_fixture(stages: bool) -> Reported {
     }
     h.run(&person(), op).unwrap();
     let lead = h.bind("lead");
-    h.bind("m1");
+    let crate::teams::ops::Actor::Session { session, .. } = h.bind("m1") else {
+        unreachable!()
+    };
     let (node, task) = real_task(&h);
-    h.submit(node, "m1");
-    let home = h.store.team(TEAM).unwrap().unwrap().home;
+    let id = h.submit(node, "m1");
     edit(h.temp.path(), &task, |doc| {
         let session = zerus_replica::SessionKey {
-            machine: home,
+            machine: session.machine,
             session: "codex/example/member".into(),
-            session_id: "run_id:member".into(),
+            session_id: session.session_id,
         };
-        doc.record_send(
+        applied::deliver(
+            doc,
+            &id,
+            zerus_replica::execution::Origin::Send,
             &session,
-            &uuid::Uuid::new_v4().to_string(),
-            &TaskActor::Person,
             2,
-        )
-        .unwrap();
+        );
         let reported = doc
-            .report("Member report", ReportKind::Ready, None, &TaskActor::Person, 3)
+            .report_attempt(
+                &id,
+                "Report",
+                ReportKind::Ready,
+                None,
+                &TaskActor::Agent(session),
+                4,
+            )
             .unwrap();
         assert!(reported.moves, "{reported:?}");
     });

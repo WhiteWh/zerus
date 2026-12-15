@@ -7,7 +7,7 @@ const UNAVAILABLE: &str = "Stop into Saved requires a verified, resumable Claude
 
 pub(in crate::state) fn supported(record: &Value) -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
-        && matches!(string(record, "agent"), "claude" | "codex" | "kimi")
+        && matches!(string(record, "agent"), "claude" | "codex" | "kimi" | "agy")
         && !string(record, "conversation_id").is_empty()
         && string(record, "expected_id").is_empty()
         && record["restore_archive_id"].is_null()

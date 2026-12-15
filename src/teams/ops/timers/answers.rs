@@ -18,9 +18,18 @@ pub(in crate::teams::ops) fn mark_answer(ctx: &Context<'_>, item: u64) -> Result
     let Some((node, generation, Some(member))) = row else {
         return Ok(());
     };
+    mark_holder(ctx, node, generation, &member)
+}
+
+pub(in crate::teams::ops) fn mark_holder(
+    ctx: &Context<'_>,
+    node: u32,
+    generation: u32,
+    member: &str,
+) -> Result<()> {
     // After an accept, a return, a reassignment or a cancel (a stop records
     // one for every node) the attempt is ending: such a reply marks nobody.
-    if ctx.pending(node)?.is_some() || !holds(ctx, node, generation, &member)? {
+    if ctx.pending(node)?.is_some() || !holds(ctx, node, generation, member)? {
         return Ok(());
     }
     // The team's next revision orders every reply of the team.

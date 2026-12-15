@@ -71,18 +71,11 @@ pub fn page(
             "unexpected empty legacy page"
         );
         let stage = old.staged.context("legacy page without staging")?;
-        for item in items {
-            let json = row_json(item)?;
-            tx.execute(
-                "INSERT INTO desktop_catalog_rows(generation,key,json,bytes,approval) VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    stage,
-                    item.key,
-                    json,
-                    charge(&item.key, &json),
-                    super::approvals::approval_phase(&item.row) as i64
-                ],
-            )?;
+        {
+            let mut insert = tx.prepare_cached(INSERT_ROW)?;
+            for item in items {
+                insert_row(&mut insert, stage, &item.key, &item.row)?;
+            }
         }
         let rows: i64 = tx.query_row(
             "SELECT rows FROM desktop_catalog_generations WHERE id=?1",

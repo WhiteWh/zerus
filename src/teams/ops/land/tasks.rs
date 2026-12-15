@@ -13,6 +13,7 @@ pub(super) struct Tasks {
     _project: ProjectStore,
     state: crate::state::repositories::directory::Directory,
     copy: Copy,
+    pub results: Vec<(u32, u32, review::Evidence)>,
     pub stage: TaskWitness,
     pub target: TaskWitness,
     pub copy_sha256: String,
@@ -48,6 +49,7 @@ impl Tasks {
         })?;
         let mut remaining = 32 * 1024 * 1024;
         let mut proofs = Vec::new();
+        let mut results = Vec::new();
         for (scope, stage) in [(&q.stage, true), (&q.target, false)] {
             if Instant::now() >= deadline {
                 return Err(invalid(
@@ -101,6 +103,11 @@ impl Tasks {
                 .attempt(&scope.attempt_id)
                 .map_err(storage)?
                 .ok_or_else(|| invalid("The original Land attempt record is missing."))?;
+            results.push((
+                scope.node,
+                scope.generation,
+                review::Evidence::read(&document, team)?,
+            ));
             proofs.push(TaskWitness {
                 revision: format!("{:x}", Sha256::digest(document.revision().as_bytes())),
                 attempt_sha256: attempt.fingerprint(),
@@ -123,6 +130,7 @@ impl Tasks {
         let stage = proofs.pop().unwrap();
         Ok(Self {
             _project: project,
+            results,
             state: state_pin,
             copy,
             stage,

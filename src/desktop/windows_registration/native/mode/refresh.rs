@@ -3,7 +3,7 @@
 use super::*;
 use policy::mode::refresh::{self as journal, Ready, Scope, Target};
 mod timing;
-use timing::Timing;
+use self::timing::Timing;
 
 const ANCHOR_BYTES: usize = 1024;
 fn anchor_path(config: &Config, location: &Location) -> std::path::PathBuf {

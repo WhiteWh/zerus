@@ -12,13 +12,13 @@ import { For, Show, Suspense, batch, createMemo, createEffect, createSignal, laz
 import { anchoredTop, listViewport } from "./list-viewport";
 import { Icon } from "../lib/icons";
 import { tr, trNoop } from "../../i18n";
-import { listRows, listedSessionIgnoringCollapse, membersByGroup, listParts, shownSummary, machineChoices, projectChoices, filterCounts as counts, pickerCounts, hiddenFormerParentKey, setHiddenFormerParentKey, type Container, type Row } from "./model";
+import { listRows, hasParents, listedSessionIgnoringCollapse, membersByGroup, listParts, shownSummary, machineChoices, projectChoices, filterCounts as counts, pickerCounts, hiddenFormerParentKey, setHiddenFormerParentKey, type Container, type Row } from "./model";
 import { parentBadgeText,
   SessionCard, ChildCard, CompactCard, ContainerCard, teamSummary, AgentBadge, AdvisorMark, StatusBadge, badgeKind, statusCaption, stripCaption,
   emphasis, childStatus, captionText, openCodeAvailabilityCaption, refusalCaption, gitTooltip, paletteIndex, folderOf, ProviderGlyph,
 } from "./SessionCard";
 import { agentKind, catalog, computerConnected, computerFresh, computerOffline, sessionRowId } from "../../store/catalog";
-import { desktopService } from "../../store/desktopService";
+import { desktopService, serviceRepairAvailable } from "../../store/desktopService";
 import { StateRefusalDetail, TakeoverRefusalDetail, servicePausedEmpty, stateRefusal, takeoverRefused } from "../components/DesktopServiceStatus";
 import { CleanupReviewButton } from "../screens/CleanupChip";
 import { visibleUnreadReply } from "../../store/attention";
@@ -257,7 +257,7 @@ export function sessionMenu(s: Session, inspected?: import("../../types").Detail
   const mute = muteEntry(s), mark = markEntry(s), fresh = freshActionEntry(s);
   const archived = s.state === "archived";
   // A retired provider (Antigravity) offers no lifecycle at all.
-  const saved = (s.state === "paused" || s.state === "stopped") && s.cmd !== "agy";
+  const saved = (s.state === "paused" || s.state === "stopped") && s.backend !== "agy" && details?.backend !== "agy";
   const favoriteKey = favoriteIdentity(s), wasFavorite = favorite(s);
   return [
     // Keep attention actions first, with Mark before Mute; Keep cache warm follows Mute (Qt).
@@ -427,25 +427,32 @@ function ScopeButton(props: { icon: string; label: ScopeLabel; selected: string[
   let ownItems: MenuEntry[] | undefined;
   let shown: ScopeChoice[] = [];
   const syncChoices = () => { shown = props.label === "accounts" ? appendAccountChoices(shown as AccountChoice[], props.choices as AccountChoice[]) as ScopeChoice[] : props.choices; };
-  const items = (): MenuEntry[] => [
-    { heading: tr(SCOPE_TEXT[props.label].choose) },
-    { label: `${tr(SCOPE_TEXT[props.label].all)} (${props.total ?? props.choices.reduce((a, c) => a + c.count, 0)})`, action: () => props.set([]) },
-    { separator: true },
-    ...shown.map((c) => {
-      const checked = c.bindings ? bindingState(c as AccountChoice, accountFilterSet()) : props.selected.includes(c.id);
-      const count = c.bindings ? c.bindings.reduce((n, b) => n + (pickerCounts().account.get(b) ?? 0), 0) : c.count;
-      return { label: `${c.label} (${count})`, agent: c.provider ? agentKind(c.provider) : undefined, checked,
-        action: () => c.bindings ? toggleFilterAccount(c as AccountChoice, checked !== true) : props.set(props.selected.includes(c.id) ? props.selected.filter((x) => x !== c.id) : [...props.selected, c.id]) };
-    }),
-  ];
+  const choice = (c: ScopeChoice): MenuEntry => {
+    const checked = c.bindings ? bindingState(c as AccountChoice, accountFilterSet()) : props.selected.includes(c.id);
+    const count = c.bindings ? c.bindings.reduce((n, b) => n + (pickerCounts().account.get(b) ?? 0), 0) : c.count;
+    return { label: `${c.label} (${count})`, agent: c.provider ? agentKind(c.provider) : undefined, checked,
+      action: () => c.bindings ? toggleFilterAccount(c as AccountChoice, checked !== true) : props.set(props.selected.includes(c.id) ? props.selected.filter((x) => x !== c.id) : [...props.selected, c.id]) };
+  };
+  const display = (x: number, y: number) => {
+    const snapshot = shown;
+    const projects = props.label === "projects" && snapshot.length > 12
+      ? { length: snapshot.length, at: (i: number): MenuEntry => snapshot[i] ? choice(snapshot[i]) : { separator: true } } : undefined;
+    ownItems = [
+      { heading: tr(SCOPE_TEXT[props.label].choose) },
+      { label: `${tr(SCOPE_TEXT[props.label].all)} (${props.total ?? snapshot.reduce((a, c) => a + c.count, 0)})`, action: () => props.set([]) },
+      { separator: true },
+      ...(projects ? [] : snapshot.map(choice)),
+    ];
+    setMenu({ x, y, items: ownItems, projects });
+  };
   // Account replies may arrive while the menu is open. on() leaves the menu snapshot untracked.
   createEffect(on(() => [props.choices, props.selected, props.total], () => {
     const m = menu();
-    if (ownItems && m?.items === ownItems) { syncChoices(); ownItems = items(); setMenu({ ...m, items: ownItems }); }
+    if (ownItems && m?.items === ownItems) { syncChoices(); display(m.x, m.y); }
   }));
   return (
     <button class="scope-btn" aria-label={tr(SCOPE_TEXT[props.label].filter)} classList={{ on: props.selected.length > 0 }} data-tip={props.selected.length ? tr(SCOPE_TEXT[props.label].selected, props.selected.length) : tr(SCOPE_TEXT[props.label].any)}
-      onClick={(e) => { props.open?.(); shown = props.choices; ownItems = items(); openMenu(e, ownItems); }}>
+      onClick={(e) => { e.preventDefault(); e.stopPropagation(); props.open?.(); shown = props.choices; display(e.clientX, e.clientY); }}>
       <Icon name={props.icon} size={14} />
       <Show when={props.selected.length}><span class="tabular">{props.selected.length}</span></Show>
     </button>
@@ -532,7 +539,7 @@ function useRows(strip: boolean) {
   const layout = createMemo(on([dimensions, scope], ([next, scope], previous): ReturnType<typeof dimensions> => {
     restoreOffset = undefined;
     play = undefined;
-    if (!previous || previous[1] !== scope) { motion.cancel(); return next; }
+    if (!previous || previous[1] !== scope) { viewport.resetBuffer(); motion.cancel(); return next; }
     const old = previous[0];
     // One owner for row translations, including height-only changes (team
     // summaries, compact rows). A second change can interrupt either kind.
@@ -621,7 +628,7 @@ function slideOpenLater(el: () => HTMLElement | undefined, width: () => number) 
 }
 
 export function SessionList() {
-  compactNewChildren();
+  compactNewChildren(hasParents);
   const refreshAccounts = () => { void openFilterAccounts().catch(() => {}); };
   onCleanup(cancelFilterAccountReads);
   // Account marks need each live computer's account catalog (bindings only, no
@@ -1189,7 +1196,7 @@ function ListPlaceholder() {
     <Show when={!servicePausedEmpty()} fallback={
       <div class="empty sp-empty sp-paused">
         <Icon name="pause" size={30} />
-        <p>{tr("Sessions appear here after background work resumes.")}</p>
+        <p>{serviceRepairAvailable(desktopService.state()) ? tr("Background service unavailable") : tr("Sessions appear here after background work resumes.")}</p>
       </div>
     }>
     <Show when={!waiting()} fallback={

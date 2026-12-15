@@ -364,6 +364,9 @@ pub(super) fn prepare(
         pipeline,
         Some(&task.uuid),
     )?;
+    document
+        .check_team_review()
+        .map_err(|error| Problem::new(code::INVALID_STATE, error.to_string()))?;
     let view = document.view().map_err(storage)?;
     let bound = binding(store, task)?;
     let duplicate = bound.as_ref().is_some_and(|(id, _)| *id == team);
@@ -414,4 +417,122 @@ pub(super) fn prepare(
         )
         .map_err(storage)?;
     Ok((header, who, view))
+}
+
+/// A separate lead-only path. An ordinary send, even a duplicate, cannot
+/// enroll a review or grant authority to a member named in a request.
+pub(crate) fn send_reviewed(
+    caller: &Caller<'_>,
+    task: &TaskRef,
+    team: &str,
+    role: Option<&str>,
+    pipeline: Option<&str>,
+    revision: &str,
+    reviewer: Option<&str>,
+) -> Result<Intake> {
+    let invalid = |message| Problem::new(code::INVALID_STATE, message);
+    if !super::super::enabled(caller.state) {
+        return Err(Problem::new(code::TEAMS_INACTIVE, "Teams preview is off."));
+    }
+    let tasks = ProjectStore::open(&caller.state.join("replica"), &task.project)
+        .map_err(replica_storage)?;
+    let mut doc = load(&tasks, &task.uuid)?;
+    foreign(caller, &doc)?;
+    let mut store = Store::open(caller.state)?;
+    let (header, who) = check(
+        &store,
+        caller,
+        &task.project,
+        team,
+        role,
+        pipeline,
+        Some(&task.uuid),
+    )?;
+    let db = store.db.as_ref().expect("found header");
+    let current = store
+        .team(team)?
+        .ok_or_else(|| invalid("Team disappeared."))?;
+    let link = doc.team_review_link().map_err(storage)?;
+    let key = TaskTeam {
+        team: team.into(),
+        home: header.home.clone(),
+    };
+    let old = doc.team().map_err(storage)?;
+    if !matches!(&who, Actor::Session {member,..} if member==&current.lead)
+        || (link.is_some() && old.as_ref() != Some(&key))
+        || (link.is_none() && old.is_some())
+    {
+        return Err(Problem::new(
+            code::NOT_ALLOWED,
+            "Only the team's lead can enroll an unbound task for review.",
+        ));
+    }
+    let pipe = pipeline.unwrap_or(&current.bundle.template.default_pipeline);
+    let link_id = link
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let binding =
+        ops::linked::Binding::prepare(db, &current, &doc, pipe, reviewer, &link_id, revision)?;
+    let op = Operation::AddReviewedTask {
+        task: task.clone(),
+        role: role.map(str::to_owned),
+        pipeline: Some(pipe.into()),
+        binding: Box::new(binding.clone()),
+    };
+    let add = request(&store, team, op)?;
+    ops::authority(&who, &add.operation, &current)?;
+    if let Some((_, node)) = super::binding(&store, task)? {
+        if link.is_none() || ops::linked::binding(db, team, node)? != Some(binding) {
+            return Err(invalid("The existing task has a different review binding."));
+        }
+        // An identical retry is a read of the original queue identity.
+        return Ok(Intake {
+            queued: true,
+            node: Some(node),
+            refusal: None,
+            observation_pending: None,
+        });
+    }
+    let view = doc.view().map_err(storage)?;
+    if doc.revision() != revision
+        || !view.writable
+        || view.cancelled_at.is_some()
+        || !matches!(view.stage, Stage::Backlog | Stage::Todo)
+        || view.target != Target::Any
+        || view
+            .execution
+            .as_ref()
+            .is_some_and(|e| e.conflict || e.current.is_some())
+    {
+        return Err(invalid(
+            "Refresh the unassigned Backlog or To do task and its queued review.",
+        ));
+    }
+    if link.is_none() {
+        doc.set_team_named(Some(&key), &header.name, &caller.actor, now())
+            .map_err(storage)?;
+        doc.link_team_review(&link_id).map_err(storage)?;
+        tasks.save(&mut doc).map_err(replica_storage)?;
+    }
+    match ops::apply(&mut store, &who, &add, now()) {
+        Ok(reply) => {
+            let node = reply.node.expect("reviewed queue node");
+            Ok(Intake {
+                queued: true,
+                node: Some(node),
+                refusal: None,
+                observation_pending: record(&mut store, team, node, &doc).err(),
+            })
+        }
+        Err(error) => {
+            // Unknown commit keeps the exact link. A retry can recover a
+            // committed node or finish an interrupted send at the new revision.
+            if link.is_none() && error.code != code::STORAGE_FAILED {
+                doc.set_team_named(None, &header.name, &caller.actor, now())
+                    .map_err(storage)?;
+                tasks.save(&mut doc).map_err(replica_storage)?;
+            }
+            Err(error)
+        }
+    }
 }

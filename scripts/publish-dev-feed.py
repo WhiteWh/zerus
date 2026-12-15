@@ -12,7 +12,7 @@ if sys.version_info < (3, 11):
     print('Dev mirror requires Python 3.11 or newer; previous catalogs retained', file=sys.stderr)
     raise SystemExit(1)
 
-from dev_updates import DevGitHub, check_previous, collect, identity, publish, scoped_path, validate
+from dev_updates import PLATFORMS, DevGitHub, check_previous, collect, identity, publish, scoped_path, validate
 from update_feed import MIRROR_FAILURES, check_android_sequence, mirror_lock, require
 
 spec = importlib.util.spec_from_file_location('release_mirror', Path(__file__).with_name('publish-update-feed.py'))
@@ -20,17 +20,25 @@ mirror = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mirror)
 
 
-def synchronize(client, root, platforms, execute=False, max_bytes=20*1024**3):
-    runs = sorted((identity(r) for r in client.runs()), key=lambda r: r['run_number'], reverse=True)
-    require(runs, 'No successful dev build')
-    commit = client.tag_commit('dev')
-    tagged = [r for r in runs if r['head_sha'] == commit]
-    require(tagged, 'Dev tag does not name a successful CI candidate')
-    run = tagged[0]
+def synchronize(client, root, platforms, execute=False, max_bytes=20*1024**3, *, requested_run=None):
     reports = []
-    if execute:
-        collect(root)
     for platform in platforms:
+        require(platform in PLATFORMS, 'Invalid Dev platform')
+        commit = client.tag_commit('dev-' + platform)
+        if requested_run is not None:
+            # The forced command may publish only this exact successful run.
+            # A different platform can already have advanced independently.
+            if commit != requested_run['head_sha']:
+                reports.append({'platform': platform, 'buildId': requested_run['id'], 'mode': 'superseded'})
+                continue
+            run = requested_run
+        else:
+            runs = [identity(r) for r in client.runs(commit)]
+            tagged = [r for r in runs if r['head_sha'] == commit]
+            require(tagged, 'Dev tag does not name a successful CI candidate')
+            run = max(tagged, key=lambda r: r['run_number'])
+        if execute:
+            collect(root, platforms=[platform])
         feed = scoped_path(root, 'updates', 'v2', platform, 'dev.json')
         target = scoped_path(root, 'downloads', f'dev-{platform}-{run["id"]}')
         if feed.exists():
@@ -61,7 +69,7 @@ def synchronize(client, root, platforms, execute=False, max_bytes=20*1024**3):
             require(mirror.mirror_bytes(root) + additional + 256*1024 <= max_bytes, 'Dev mirror disk budget exceeded')
             if execute:
                 publish(root, info, staging)
-                collect(root)
+                collect(root, platforms=[platform])
             reports.append({'platform': platform, 'buildId': run['id'], 'version': info['versionName'],
                             'mode': 'published' if execute else 'dry-run'})
     return reports

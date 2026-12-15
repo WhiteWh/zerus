@@ -19,7 +19,7 @@ import { installedAppName, railVersion } from "../screens/settings/about-version
 
 // The side screen switcher stays on the side (owner decision 2026-10-27).
 // Order follows SessionsWindow: brand -> Overview, New session, Sessions,
-// Projects, Machines, Accounts, then the preview Teams entries; window pin,
+// Projects, Machines, Accounts, Analytics, then the preview Teams entries; window pin,
 // Settings and the version stay at the bottom.
 // Glyphs and the 24px icon size follow tray/src/SessionsWindow.cpp:328-351.
 
@@ -31,6 +31,7 @@ export const ITEMS: { id: Page; icon: string; label: string; tip: string; comman
   { id: "projects", icon: "projects", label: "Projects", tip: "Projects", command: "go.projects" },
   { id: "machines", icon: "machines", label: "Machines", tip: trNoop("Machines and connection status"), command: "go.machines" },
   { id: "accounts", icon: "accounts", label: "Accounts", tip: trNoop("Agent accounts"), command: "go.accounts" },
+  { id: "analytics", icon: "analytics", label: "Analytics", tip: trNoop("Analytics"), command: "go.analytics" },
   // Task 11: what waits for the owner across this computer's teams.
   { id: "waiting", icon: "bell", label: "Waiting for you", tip: trNoop("Waiting for you"), command: "go.waiting" },
   // Task 67: Model servers, shown while this computer has one (SessionsWindow.cpp:2242).

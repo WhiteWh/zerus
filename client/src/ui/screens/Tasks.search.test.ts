@@ -8,7 +8,7 @@ import type { Session } from "../sessions/types";
 import { toSession } from "../../store/catalog";
 
 const f = vi.hoisted(() => ({
-  read: vi.fn(), reviewRead: vi.fn(), write: vi.fn(), project: { id: "example-project", name: "Example", accessible: true },
+  read: vi.fn(), reviewRead: vi.fn(), write: vi.fn(), copy: vi.fn(), project: { id: "example-project", name: "Example", accessible: true },
   setSelected: (_session: Session | undefined) => {}, setOnly: (_only: boolean) => {},
   locale: "en" as "en" | "ru",
 }));
@@ -22,7 +22,7 @@ vi.mock("../../i18n", async (original) => {
 });
 vi.mock("../../bridge", async (original) => {
   const module = await original<typeof import("../../bridge")>();
-  return { ...module, taskBoardAction: f.write, readTaskPage: f.reviewRead };
+  return { ...module, taskBoardAction: f.write, readTaskPage: f.reviewRead, copyText: f.copy };
 });
 vi.mock("../../store/ui", async (original) => {
   const module = await original<typeof import("../../store/ui")>();
@@ -524,6 +524,34 @@ it.each([
   const teamRow = host.querySelector(`[data-task="${d.uuid}"]`)!;
   expect(teamRow.querySelector(".tk-primary")).toBeNull();
   expect(f.write).not.toHaveBeenCalled();
+});
+
+it("copies the short ID without opening the task or starting a card drag", async () => {
+  const { stream } = (await import("./fixtures/task-review-projected.json")).default;
+  const { selectedTask } = await import("../../store/taskNavigation");
+  const { detailTab } = await import("../../store/ui");
+  vi.useFakeTimers();
+  tasks.follow(f.project.id);
+  tasks.apply([stream]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  const card = host.querySelector<HTMLElement>(".tk-card")!;
+  const task = stream.payload.tasks.find(row => row.uuid === card.dataset.task)!;
+  const button = card.querySelector<HTMLButtonElement>("button.tk-id")!;
+  expect(button.getAttribute("aria-label")).toBe(`Copy task ID ${task.id}`);
+  const before = [selectedTask(), detailTab()];
+  const drag = vi.fn();
+  card.addEventListener("pointerdown", drag);
+  button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  button.click(); await tick();
+  expect(drag).not.toHaveBeenCalled();
+  expect(f.copy).toHaveBeenCalledExactlyOnceWith(task.id);
+  expect([selectedTask(), detailTab()]).toEqual(before);
+  expect(button.classList.contains("copied")).toBe(true);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(button.classList.contains("copied")).toBe(false);
+  expect(button.textContent).toBe(task.id);
 });
 
 it("keeps the card nodes across a stage change and opens a pointer menu at the event", async () => {

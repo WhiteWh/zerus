@@ -8,15 +8,20 @@ fn profile_time(at: Instant) -> u128 {
     at.saturating_duration_since(*ORIGIN.get_or_init(|| at)).as_millis()
 }
 
+#[derive(Clone)]
 pub(crate) struct WatchCut {
     cut: coverage::Cut,
     writes: i64,
 }
 
+pub(super) type PageWires = Vec<Option<Box<serde_json::value::RawValue>>>;
+
 pub(crate) struct WatchWalk {
+    pub(super) wires: std::cell::RefCell<PageWires>,
     original: WatchCut,
     pub(super) reader: pages::Reader,
     witnesses: std::cell::RefCell<listing::SourceWitnesses>,
+    row_bytes: std::cell::Cell<usize>,
 }
 
 impl WatchWalk {
@@ -93,6 +98,8 @@ impl WatchWalk {
             original,
             reader: pages::Reader::open_watch(store),
             witnesses: Default::default(),
+            row_bytes: Default::default(),
+            wires: Default::default(),
         })
     }
 
@@ -104,8 +111,17 @@ impl WatchWalk {
         pages::Cursor::after_cut(&self.original.cut, source)
     }
 
-    pub(super) fn retain_witnesses(&self, witnesses: listing::SourceWitnesses) -> anyhow::Result<()> {
-        self.witnesses.borrow_mut().extend(witnesses)
+    // Only the most recent bounded page can be pending assembly.
+    pub(crate) fn take_wires(&self) -> PageWires {
+        self.wires.take()
+    }
+
+    pub(super) fn retain_page(&self, witnesses: listing::SourceWitnesses, bytes: usize) -> anyhow::Result<()> {
+        let total = self.row_bytes.get().saturating_add(bytes);
+        anyhow::ensure!(total <= 512 << 20, "Indexed watch listing exceeds its 512-MiB bound");
+        self.witnesses.borrow_mut().extend(witnesses)?;
+        self.row_bytes.set(total);
+        Ok(())
     }
 
     pub(crate) fn finish(self, root: &Path) -> anyhow::Result<WatchCut> {
@@ -185,6 +201,46 @@ pub(crate) struct SavedRow {
     stamp: String,
 }
 
+/// A bounded set of individually witnessed display rows. This never proves
+/// membership or advances a reader's applied catalog cut or revision cursor.
+#[cfg(target_os = "linux")]
+pub(crate) struct SavedProgress {
+    cut: coverage::Cut,
+    dirs: String,
+    gap: String,
+    writes: i64,
+    pub through: i64,
+    pub rows: Vec<SavedRow>,
+}
+
+#[cfg(target_os = "linux")]
+impl SavedProgress {
+    pub(crate) fn verify(&self, root: &Path) -> anyhow::Result<()> {
+        let store = WatchCut::read(root, Some(self.cut.database), #[cfg(test)] None)?;
+        let current = repair::directories(&store)?;
+        let ready: bool = store.db.query_row(
+            "SELECT ready=1 AND revision=?1 AND writes=?2 FROM meta WHERE id=1",
+            params![self.cut.high_water, self.writes], |r| r.get(0))?;
+        if !ready || store.active_cut()?.as_ref() != Some(&self.cut) || !store.covers_watch(&self.cut, None)?
+            || repair::gap_stamp(&store)? != self.gap
+        {
+            return Err(pending());
+        }
+        for row in &self.rows {
+            let key = Key(row.source.clone());
+            // Only the timestamp of this binding's parent can drift. Its
+            // object, every control directory and the row itself must match.
+            if !repair::same_point_namespace(&self.dirs, &current, &key)?
+                || store.source_stamp(&key)?.as_deref() != Some(&row.stamp)
+            {
+                return Err(pending());
+            }
+        }
+        check_disable_marker(root)?;
+        store.verify()
+    }
+}
+
 impl SavedReplacement {
     pub(crate) fn verify(&self, root: &Path) -> anyhow::Result<()> {
         let store = self.cut.reopen(root)?;
@@ -238,6 +294,64 @@ pub(super) fn require_bound_store<T>(result: anyhow::Result<T>) -> anyhow::Resul
 }
 
 impl WatchCut {
+    /// During sustained writes the next complete walk can be superseded
+    /// indefinitely. Use the retained journal only to find candidates. Read
+    /// their values from the certified snapshot, even after a history gap.
+    /// Missing hints never imply a removal or successful reconciliation.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn saved_progress(&self, root: &Path, after: i64) -> anyhow::Result<Option<SavedProgress>> {
+        let store = Self::read(root, Some(self.cut.database), #[cfg(test)] None)?;
+        let Some(cut) = store.active_cut()? else { return Ok(None) };
+        let since = after.max(self.revision());
+        if cut.high_water <= since || cut.epoch != self.cut.epoch || cut.generation < self.cut.generation {
+            return Ok(None);
+        }
+        let Some((dirs, gap)): Option<(String, String)> = store.db.query_row(
+            "SELECT g.dirs,g.gap FROM meta m JOIN generations g ON m.generation=g.generation
+             WHERE m.id=1 AND m.ready=1 AND m.revision=g.high_water AND m.writes=?1",
+            [self.writes], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()? else { return Ok(None) };
+        if !store.covers_watch(&cut, None)? || gap != repair::gap_stamp(&store)? {
+            return Ok(None);
+        }
+        let mut hints = store.db.prepare(
+            "SELECT revision,substr(source,1,257) FROM source_changes
+             WHERE revision>?1 AND revision<=?2 ORDER BY revision,source LIMIT 128")?;
+        let mut snapshot = store.db.prepare(
+            "SELECT p.seed,p.stamp FROM snapshots p JOIN sources s ON s.source=p.source
+             WHERE p.generation=?1 AND p.source=?2 AND s.revision=?3 AND s.tombstone=0 AND s.issue IS NULL
+             AND length(CAST(p.seed AS BLOB))<=262144 AND length(CAST(p.stamp AS BLOB))<=1024
+             AND s.seed=p.seed AND s.stamp=p.stamp")?;
+        let mut cursor = hints.query(params![since, cut.high_water])?;
+        let mut through = since;
+        let mut bytes = 0;
+        let mut candidates = Vec::new();
+        while let Some(hint) = cursor.next()? {
+            let revision: i64 = hint.get(0)?;
+            let key = Key(hint.get(1)?);
+            key.validate()?;
+            if let Some((seed, stamp)) = snapshot.query_row(params![cut.generation, key.0, revision],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?
+            {
+                bytes += key.0.len() + seed.len() + stamp.len();
+                if bytes > 512 << 10 { break; }
+                let seed = Seed::decode(&key, &seed)?;
+                if repair::saved_prompt_eligible(&key, &seed["record"])
+                    && store.source_stamp(&key)?.as_deref() == Some(&stamp)
+                {
+                    candidates.push((key.0, stamp, seed));
+                }
+            }
+            through = revision;
+        }
+        if through == since { return Ok(None); }
+        let values = listing::project_saved_points(candidates.iter().map(|(_, _, seed)| &seed["record"]))?;
+        let rows = candidates.into_iter().zip(values).map(|((source, stamp, _), row)| {
+            SavedRow { source, stamp, row }
+        }).collect();
+        Ok(Some(SavedProgress { cut, dirs, gap, writes: self.writes, through, rows }))
+    }
+
     /// Resolve one committed batch from the cut Watch applied.
     /// The active proof authenticates the log and the retained predecessor
     /// binds the earlier seed independently of the polling cursor.

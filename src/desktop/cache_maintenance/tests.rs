@@ -869,31 +869,38 @@ fn a_start_commit_veto_after_the_update_never_releases_a_permit() {
     f.execute(&prepare, &operation);
     let updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = Arc::clone(&updates);
-    f.store.db.update_hook(Some(
-        move |action: rusqlite::hooks::Action, _database: &str, table: &str, _row: i64| {
-            if action == rusqlite::hooks::Action::SQLITE_UPDATE
-                && table == "desktop_cache_operations"
-            {
-                observed.fetch_add(1, Ordering::AcqRel);
-            }
-        },
-    ));
+    f.store
+        .db
+        .update_hook(Some(
+            move |action: rusqlite::hooks::Action, _database: &str, table: &str, _row: i64| {
+                if action == rusqlite::hooks::Action::SQLITE_UPDATE
+                    && table == "desktop_cache_operations"
+                {
+                    observed.fetch_add(1, Ordering::AcqRel);
+                }
+            },
+        ))
+        .unwrap();
     let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = Arc::clone(&commits);
-    f.store.db.commit_hook(Some(move || {
-        observed.fetch_add(1, Ordering::AcqRel);
-        true // Roll back at commit, after start_effects completed its UPDATE.
-    }));
+    f.store
+        .db
+        .commit_hook(Some(move || {
+            observed.fetch_add(1, Ordering::AcqRel);
+            true // Roll back at commit, after start_effects completed its UPDATE.
+        }))
+        .unwrap();
     let until = Instant::now() + Duration::from_secs(3);
     while !f.runtime.error {
         f.runtime.poll(&mut f.store);
         assert!(Instant::now() < until, "start commit veto was not observed");
         thread::sleep(Duration::from_millis(1));
     }
-    f.store.db.commit_hook(None::<fn() -> bool>);
+    f.store.db.commit_hook(None::<fn() -> bool>).unwrap();
     f.store
         .db
-        .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>)
+        .unwrap();
     assert_eq!(updates.load(Ordering::Acquire), 1);
     assert_eq!(commits.load(Ordering::Acquire), 1);
     assert!(

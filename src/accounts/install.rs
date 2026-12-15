@@ -31,6 +31,10 @@ pub(crate) fn owns_packaged_claude(image: &Path) -> bool {
     inspection::capture(command, &[], 2).is_ok_and(|output| output.as_slice() == b"claude-code\n")
 }
 
+pub(super) fn supported(provider: &str) -> bool {
+    installer(provider, cfg!(windows)).is_some()
+}
+
 /// The installer of `provider` on Unix or, with `windows`, on Windows; None for
 /// an agent hgs does not install.
 fn installer(provider: &str, windows: bool) -> Option<Installer> {
@@ -38,6 +42,16 @@ fn installer(provider: &str, windows: bool) -> Option<Installer> {
         |unix, windows_script| Installer::Script(if windows { windows_script } else { unix });
     Some(match provider {
         "codex" => Installer::Npm("@openai/codex"),
+        "qwen" => Installer::Npm("@qwen-code/qwen-code"),
+        "opencode" if !windows => Installer::Npm("@opencode/cli@2"),
+        "agy" => script(
+            "https://antigravity.google/cli/install.sh",
+            "https://antigravity.google/cli/install.ps1",
+        ),
+        "hermes" => script(
+            "https://hermes-agent.nousresearch.com/install.sh",
+            "https://hermes-agent.nousresearch.com/install.ps1",
+        ),
         "dsh" => Installer::Npm("@deepseek-ai/dsh@0.2.2-rc.5"),
         "claude" => script(
             "https://claude.ai/install.sh",
@@ -257,7 +271,26 @@ mod tests {
                 installer("dsh", windows),
                 Some(Installer::Npm("@deepseek-ai/dsh@0.2.2-rc.5"))
             );
-            for unknown in ["opencode", "sh", "arbitrary-command", ""] {
+            assert_eq!(
+                installer("qwen", windows),
+                Some(Installer::Npm("@qwen-code/qwen-code"))
+            );
+            assert_eq!(
+                installer("opencode", windows),
+                (!windows).then_some(Installer::Npm("@opencode/cli@2"))
+            );
+            for provider in ["agy", "hermes"] {
+                let Some(Installer::Script(url)) = installer(provider, windows) else {
+                    panic!()
+                };
+                assert!(url.starts_with("https://"));
+                assert!(url.ends_with(if windows {
+                    "/install.ps1"
+                } else {
+                    "/install.sh"
+                }));
+            }
+            for unknown in ["../hermes", "sh", "arbitrary-command", ""] {
                 assert_eq!(installer(unknown, windows), None);
             }
         }

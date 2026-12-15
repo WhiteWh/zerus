@@ -5,6 +5,7 @@ import hashlib
 import hook_caller_fixtures
 import codex_refusal_artifacts
 import input_listing_custody
+import helper_custody
 import json
 import os
 from pathlib import Path
@@ -136,6 +137,20 @@ finally:
 '''
 
 
+def input_helpers(case):
+    """Keep detached indexers inside the private InputTransport lifetime."""
+    if case._input_helpers is None:
+        case._input_helpers = helper_custody.HelperCustody()
+        case.addCleanup(case._input_helpers.close)
+    return case._input_helpers
+
+
+def run_with_helpers(case, *args, **kwargs):
+    if os.name != 'posix' or not hasattr(case, '_input_helpers'):
+        return subprocess.run(*args, **kwargs)
+    return input_helpers(case).run(*args, **kwargs)
+
+
 class InputTransport(unittest.TestCase):
     def setUp(self, *, agent_name="agent.py", root=None):
         # A caller with its own teardown gate can supply a manually managed root.
@@ -159,6 +174,7 @@ class InputTransport(unittest.TestCase):
         self.env.pop('NO_COLOR', None)
         if self._testMethodName.startswith('test_no_color_'):
             self.env['NO_COLOR'] = '1'
+        self._input_helpers = None
         self._listing_worker = None
         if owns_listing:
             self._listing_worker = input_listing_custody.ListingWorker(HGS, self.state, self.env)
@@ -194,6 +210,11 @@ class InputTransport(unittest.TestCase):
         try:
             if worker is not None:
                 worker.settle()
+            # A hook or inspect can return before its archive/receipt worker
+            # even takes a lease. Wait for inherited pipe EOF before rmtree.
+            helpers = getattr(self, "_input_helpers", None)
+            if helpers is not None:
+                helpers.wait_until(time.monotonic() + 30)
             InputTransport._remove_fixture(self)
         finally:
             if worker is not None:
@@ -265,11 +286,11 @@ class InputTransport(unittest.TestCase):
         value.update(updates)
         return value
 
-    def send(self, payload=None, remote=False, success=True):
+    def send(self, payload=None, remote=False, success=True, *, bom=False):
         payload = payload or self.payload()
         result = subprocess.run([str(HGS), *( ["@remote"] if remote else []), "send", self.name, "--json"],
-                                input=json.dumps(payload), text=True, capture_output=True,
-                                env=self.env, timeout=10)
+                                input=("\ufeff" if bom else "") + json.dumps(payload),
+                                text=True, capture_output=True, env=self.env, timeout=10)
         if success:
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -1861,6 +1882,7 @@ os.execv('/bin/sh', ['sh', '-c', sys.argv[-1]])
         self.wait_for(lambda: self.received().endswith(b"\r"))
         before = self.received()
         self.assertEqual(self.send(payload), first)
+        self.assertEqual(self.send(payload, bom=True), first)
         self.assertEqual(self.received(), before)
         altered = dict(payload, text="different")
         self.assertIn("already used", self.send(altered, success=False))
@@ -1895,6 +1917,7 @@ os.execv('/bin/sh', ['sh', '-c', sys.argv[-1]])
         self.wait_for(lambda:self.received().endswith(b'\r'))
         before = self.received()
         self.assertEqual(self.send(payload),receipt)
+        self.assertEqual(self.send(payload, bom=True), receipt)
         self.assertEqual(self.received(),before)
         with sqlite3.connect(ledger) as db:
             events=[json.loads(row[0]) for row in db.execute('SELECT payload FROM sends')]
@@ -1999,24 +2022,53 @@ os.execv('/bin/sh',['sh','-c',sys.argv[-1]])
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(sorted(p.name for p in (self.state / 'input_diagnostics').iterdir()), ['claude.json', 'codex.json'])
 
-    def test_redraw_between_cursor_and_capture_refuses_without_input(self):
+    def redraw_during_capture(self, *, continuous):
         self.record.update(activity='busy', phase='tool')
         self.write_record()
-        # Capture the old empty frame, then let this fixture's native process
-        # move its own cursor before the capture returns to hgs.
-        (self.root / 'screen').write_text('\x1b[1;4H')
-        self.script('tmux', '#!/usr/bin/env python3\n' +
-            f'import os,signal,subprocess,sys,time\nargs=sys.argv[1:]\nbase={[TMUX,"-S",str(self.socket),"-f","/dev/null"]!r}\n' +
-            'r=subprocess.run(base+args,stdout=subprocess.PIPE)\n' +
-            'if args and args[0]=="capture-pane":\n' +
-            f' os.kill({self.record["pid"]},signal.SIGUSR1)\n' +
-            f' for _ in range(100):\n  if subprocess.check_output(base+["display-message","-p","-t",{self.pane!r},"#{{cursor_x}}"]).strip()==b"3":break\n  time.sleep(.01)\n' +
-            'sys.stdout.buffer.write(r.stdout)\nsys.exit(r.returncode)\n')
-        self.assertIn('agent busy:', self.send(success=False))
+        # Move the fixture's real cursor after capture but before hgs can
+        # verify the frame. A single move now settles on the next read.
+        self.script('tmux', f"""#!/usr/bin/env python3
+import os, pathlib, signal, subprocess, sys, time
+args = sys.argv[1:]
+base = {[TMUX, "-S", str(self.socket), "-f", "/dev/null"]!r}
+result = subprocess.run(base + args, stdout=subprocess.PIPE)
+if args and args[0] == "capture-pane":
+    screen = pathlib.Path({str(self.root / 'screen')!r})
+    if {continuous!r} or not screen.exists():
+        def cursor():
+            return int(subprocess.check_output(base + ["display-message", "-p", "-t", {self.pane!r}, "#{{cursor_x}}"]))
+        if {continuous!r}:
+            target = 4 if cursor() == 3 else 3
+            screen.write_text(f"\\x1b[1;{{target + 1}}H")
+        else:
+            target = 7
+            screen.write_text("\\x1b[1;1H› draft")
+        os.kill({self.record["pid"]}, signal.SIGUSR1)
+        for _ in range(100):
+            if cursor() == target:
+                break
+            time.sleep(.01)
+        else:
+            sys.exit("fixture cursor never moved")
+sys.stdout.buffer.write(result.stdout)
+sys.exit(result.returncode)
+""")
+        reason = self.send(success=False)
         self.assertEqual(self.received(), b'')
         sample = json.loads((self.state / 'input_diagnostics/codex.json').read_text())
+        return reason, sample
+
+    def test_redraw_between_cursor_and_capture_refuses_without_input(self):
+        reason, sample = self.redraw_during_capture(continuous=True)
+        self.assertIn('the terminal kept redrawing while its prompt was read; nothing was submitted', reason)
         self.assertFalse(sample['cursor_stable'])
         self.assertEqual(sample['cursor_row'], '')
+
+    def test_single_redraw_rechecks_the_settled_draft_without_input(self):
+        reason, sample = self.redraw_during_capture(continuous=False)
+        self.assertIn('agent busy:', reason)
+        self.assertTrue(sample['cursor_stable'])
+        self.assertEqual(sample['cursor_row'], '› draft')
 
     def test_no_color_refusal_names_the_verified_agents_environment_and_keeps_drafts(self):
         self.record.update(agent='claude', activity='busy', phase='tool', active_tools={'one': {}})

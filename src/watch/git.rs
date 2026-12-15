@@ -21,7 +21,7 @@ pub(super) const SAFETY: Duration = Duration::from_secs(30);
 /// Checks of one folder start at least this far apart, so a burst of changes
 /// checks it once.
 pub(super) const GAP: Duration = Duration::from_secs(1);
-/// P1.7: a folder whose check is slow waits this many times its last
+/// A folder whose check is slow waits this many times its last
 /// check's duration between starts: a large checkout that a session edits
 /// all the time ran `git status` back to back.
 const COST_FACTOR: u32 = 3;
@@ -351,7 +351,7 @@ fn scope(path: &str, value: &Value) -> Vec<PathBuf> {
     scope
 }
 
-/// P1.7: how far apart a folder's checks start after one that took `cost`:
+/// How far apart a folder's checks start after one that took `cost`:
 /// `max(GAP, COST_FACTOR x cost)`, at most `MAX_GAP`.
 fn gap(cost: Duration) -> Duration {
     cost.saturating_mul(COST_FACTOR).clamp(GAP, MAX_GAP)
@@ -701,7 +701,7 @@ mod tests {
         assert_eq!(git.pulse(now + 12 * SECOND, |_| 7).len(), 1);
     }
 
-    /// P1.7: a folder's checks start `max(1 s, 3 x the last check's
+    /// A folder's checks start `max(1 s, 3 x the last check's
     /// duration)` apart, at most 30 s.
     #[test]
     fn a_slow_check_spaces_the_next_by_three_times_its_cost_up_to_thirty_seconds() {

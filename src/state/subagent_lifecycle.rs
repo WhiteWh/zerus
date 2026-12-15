@@ -224,8 +224,8 @@ pub(crate) fn retire(name: &str, bytes: &[u8]) -> Result<Value> {
     if bytes.len() > 8192 {
         return Err("Subagent retirement request exceeds 8 KiB".into());
     }
-    let request: Retire =
-        serde_json::from_slice(bytes).map_err(|_| "Invalid subagent retirement request")?;
+    let request: Retire = serde_json::from_slice(crate::state::without_bom(bytes))
+        .map_err(|_| "Invalid subagent retirement request")?;
     if uuid::Uuid::parse_str(&request.request_id).is_err()
         || request.agent_id.is_empty()
         || request.agent_id.len() > 160

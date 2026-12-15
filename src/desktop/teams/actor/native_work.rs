@@ -223,7 +223,7 @@ impl Native {
                 // revision was read under stays held with the fence until the
                 // ref update has returned (round 5): no task write can come
                 // between this comparison and the Git write.
-                let (task, held, current) = current?;
+                let (task, held, current, evidence) = current?;
                 if !store
                     .applied_task(&plan.team, plan.node)?
                     .is_some_and(|(applied, revision)| {
@@ -234,6 +234,15 @@ impl Native {
                         "The team store has not applied the accepted task's current state",
                     ));
                 }
+                let node = store
+                    .node(&team.id, plan.node)?
+                    .ok_or_else(|| problem("The accepted task disappeared"))?;
+                evidence?.ready(
+                    store.db.as_ref().expect("admitted store"),
+                    &team,
+                    &node,
+                    plan.generation,
+                )?;
                 return Ok(MergeAdmission {
                     _store: store,
                     _task: held,
@@ -258,12 +267,13 @@ impl Native {
         zerus_team_plan::model::TaskRef,
         zerus_replica::ProjectStore,
         String,
+        Result<crate::teams::ops::review::Evidence>,
     )> {
         let task = store
             .applied_task(&plan.team, plan.node)?
             .and_then(|(task, _)| task)
             .ok_or_else(|| problem("The accepted task is missing"))?;
-        let (held, revision) = crate::teams::tasks::held_revision(
+        let (held, revision, document) = crate::teams::tasks::held_revision(
             &self.config.state,
             &task,
             &plan.team,
@@ -276,7 +286,11 @@ impl Native {
                 cut(&error.message, 512)
             ))
         })?;
-        Ok((task, held, revision))
+        let team = store
+            .team(&plan.team)?
+            .ok_or_else(|| problem("Team is missing"))?;
+        let evidence = crate::teams::ops::review::Evidence::read(&document, &team);
+        Ok((task, held, revision, evidence))
     }
 }
 /// A merge admission's boundary (zerus-63rru.37 round 5): the store's writer

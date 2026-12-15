@@ -385,6 +385,15 @@ impl Context {
         self.configuration = "changed".into();
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) fn mutation_draining_for_tests(&self) -> bool {
+        matches!(
+            &self.stage,
+            Stage::Draining { work, resources, .. }
+                if matches!(work.step, Step::Mutation) && resources.strong_count() > 0
+        )
+    }
+
     /// No queued, running or draining call remains for this dialog.
     #[cfg(all(test, unix))]
     pub(super) fn idle_for_tests(&self) -> bool {

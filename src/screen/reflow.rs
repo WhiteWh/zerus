@@ -10,8 +10,8 @@ fn dead() -> Line {
     }
 }
 
-fn target_grid(sx: usize) -> Grid {
-    let mut target = Grid::new(sx, 0, 0);
+fn target_grid(source: &Grid) -> Grid {
+    let mut target = Grid::new(source.sx, 0, 0, source.compat);
     target.lines.clear();
     target
 }
@@ -173,7 +173,7 @@ fn split(target: &mut Grid, gd: &mut Grid, sx: usize, yy: usize, at: usize) {
 
 /// `grid_reflow`: rewrap every line, history included, to a new width.
 pub(super) fn reflow(gd: &mut Grid, sx: usize) {
-    let mut target = target_grid(gd.sx);
+    let mut target = target_grid(gd);
     let total = gd.hsize + gd.sy;
     for yy in 0..total {
         let line = &gd.lines[yy];

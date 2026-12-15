@@ -12,11 +12,15 @@ on:
         required: true
         type: string
       source_commit:
-        description: Exact reviewed main SHA (must equal this workflow revision)
+        description: Exact reviewed main commit SHA with completed full qualification
         required: true
         type: string
       ci_run_id:
-        description: Full Nightly/Release or historical full main CI run for this exact SHA, pending or successful
+        description: Successful full Nightly/Release or historical full main CI run ID for this exact SHA
+        required: true
+        type: string
+      ci_run_attempt:
+        description: Exact successful attempt number of the selected full run
         required: true
         type: string
       signing_cert_sha256:
@@ -39,21 +43,23 @@ jobs:
     if: >-
       !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 185
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Wait for the selected main run before requesting the release environment
+      - name: Check the completed full run before requesting the release environment
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_SOURCE_COMMIT: ${{ inputs.source_commit }}
           REQUESTED_CI_RUN_ID: ${{ inputs.ci_run_id }}
+          REQUESTED_CI_ATTEMPT: ${{ inputs.ci_run_attempt }}
           REQUESTED_VERSION: ${{ inputs.version }}
           REQUESTED_VERSION_CODE: ${{ inputs.version_code }}
           REQUESTED_SIGNING_CERT_SHA256: ${{ inputs.signing_cert_sha256 }}
-        run: python3 -B scripts/android-stable-candidate.py wait
+        run: python3 -B scripts/android-stable-candidate.py qualify
   android:
     needs: qualification
     if: >-
@@ -66,12 +72,14 @@ jobs:
       REQUESTED_VERSION_CODE: ${{ inputs.version_code }}
       REQUESTED_SOURCE_COMMIT: ${{ inputs.source_commit }}
       REQUESTED_CI_RUN_ID: ${{ inputs.ci_run_id }}
+      REQUESTED_CI_ATTEMPT: ${{ inputs.ci_run_attempt }}
       REQUESTED_SIGNING_CERT_SHA256: ${{ inputs.signing_cert_sha256 }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Admit exact stable source and completed full qualification before signing inputs
         id: admission

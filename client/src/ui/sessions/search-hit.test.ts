@@ -23,9 +23,9 @@ describe("a shown search hit", () => {
   });
 
   it("keeps the jump button as Back to latest activity while a search hit shows, even when following", () => {
-    expect(jumpButton({ following: true, unseen: 0, searchShown: false })).toEqual({ visible: false, caption: "Jump to latest activity" });
-    expect(jumpButton({ following: false, unseen: 3, searchShown: false })).toEqual({ visible: true, caption: "Jump to latest activity (3 new)" });
-    expect(jumpButton({ following: true, unseen: 0, searchShown: true })).toEqual({ visible: true, caption: "Back to latest activity" });
-    expect(jumpButton({ following: false, unseen: 2, searchShown: true })).toEqual({ visible: true, caption: "Back to latest activity" });
+    expect(jumpButton({ following: true, unseen: 0, searchShown: false })).toEqual({ enabled: false, caption: "Jump to latest activity" });
+    expect(jumpButton({ following: false, unseen: 3, searchShown: false })).toEqual({ enabled: true, caption: "Jump to latest activity (3 new)" });
+    expect(jumpButton({ following: true, unseen: 0, searchShown: true })).toEqual({ enabled: true, caption: "Back to latest activity" });
+    expect(jumpButton({ following: false, unseen: 2, searchShown: true })).toEqual({ enabled: true, caption: "Back to latest activity" });
   });
 });

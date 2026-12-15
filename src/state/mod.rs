@@ -2,9 +2,15 @@
 //!
 //! Version-one manifests and journal rows deliberately remain compatible with
 //! the original helper: an upgrade must never orphan a saved conversation.
+#[cfg(test)]
+mod stdin_bom_tests;
 mod answer_channel;
 mod agent_hint;
 pub(crate) mod advisor_settings;
+mod agy_approval;
+mod agy_onboarding;
+mod agy_statusline;
+mod agy_trust;
 pub(crate) mod retired_agy;
 mod archive;
 mod native_archive_store;
@@ -128,6 +134,8 @@ pub(crate) use listing_metadata::listing::retry as retry_ordinary_listing;
 pub(crate) use listing_metadata::public_index_error as listing_public_error;
 pub(crate) use listing_metadata::listing::Query as ListingQuery;
 pub(crate) use listing_metadata::listing::WATCH_SAVED_SOURCE;
+#[cfg(target_os = "linux")]
+pub(crate) use listing_metadata::SavedProgress;
 pub(crate) use listing_metadata::SavedChange as WatchSavedChange;
 
 // The guarded `--expect-machine` route records itself for the worktree
@@ -296,6 +304,8 @@ pub(crate) use terminal::acknowledgment as input_acknowledgment;
 mod conversation_history;
 mod usage;
 mod usage_samples;
+pub(crate) use usage::native_usage_path;
+pub(crate) use hermes::hermes_totals;
 mod workspace;
 mod git_status;
 pub(crate) use git_status::project_file_diff;
@@ -439,12 +449,15 @@ pub(crate) fn with_test_state_root<T>(root: &Path, run: impl FnOnce() -> T) -> T
         fn drop(&mut self) {
             storage::set_test_root(None);
             teams::commands::set_test_caller_identities(None);
+            TEST_OWNER.with(|owner| owner.set(false));
         }
     }
     storage::set_test_root(Some(root.to_path_buf()));
     // The test process may itself run inside a session; the command must see
     // no ambient identity so it acts as the owner.
     teams::commands::set_test_caller_identities(Some((None, None, None)));
+    // Upstream: act as the owner whatever session runs the tests.
+    TEST_OWNER.with(|owner| owner.set(true));
     let _restore = Restore;
     run()
 }
@@ -463,7 +476,7 @@ pub(crate) fn state_root() -> PathBuf {
 }
 
 pub(super) type Result<T> = std::result::Result<T, String>;
-pub(super) const AGENTS: &[&str] = &["claude", "codex", "kimi", "qwen", "hermes"];
+pub(super) const AGENTS: &[&str] = &["claude", "codex", "kimi", "qwen", "hermes", "agy"];
 
 /// The entry points other modules call fail first where this computer runs no
 /// local sessions (a Windows control console), as they always have there.
@@ -532,11 +545,7 @@ fn recorded_agent_home(record: &Value) -> PathBuf {
     let provider = string(record, "agent");
     let configured = string(record, "agent_home");
     if configured.is_empty() {
-        home().join(if provider == "kimi" {
-            ".kimi-code".into()
-        } else {
-            format!(".{provider}")
-        })
+        default_agent_home(provider)
     } else {
         PathBuf::from(configured)
     }
@@ -545,6 +554,14 @@ fn recorded_agent_home(record: &Value) -> PathBuf {
 /// Tests that change HGS_STATE_DIR share this lock (they run in one process).
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn default_agent_home(agent: &str) -> PathBuf {
+    match agent {
+        "kimi" => home().join(".kimi-code"),
+        "agy" => home().join(".gemini").join("antigravity-cli"),
+        _ => home().join(format!(".{agent}")),
+    }
+}
 
 pub(super) fn string<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
@@ -558,6 +575,13 @@ pub(super) fn home_var(agent: &str) -> Result<&'static str> {
         "qwen" => Ok("QWEN_HOME"),
         "hermes" => Ok("HERMES_HOME"),
         _ => Err(format!("unsupported agent: {agent}")),
+    }
+}
+
+pub(super) fn optional_home_var(agent: &str) -> Result<Option<&'static str>> {
+    match agent {
+        "agy" => Ok(None),
+        _ => home_var(agent).map(Some),
     }
 }
 
@@ -630,11 +654,23 @@ pub(super) fn with_test_now<T>(at: f64, run: impl FnOnce() -> T) -> T {
     run()
 }
 
-/// H2, N34: JSON piped from PowerShell 5.1 starts with a UTF-8 BOM; every
-/// stdin reader parses the bytes after it.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// A single JSON document piped from Windows PowerShell can start with a
+/// UTF-8 BOM. Count it toward the input limit, then exclude it from both
+/// parsing and receipt digests. Plain text and framed streams stay intact.
 pub(crate) fn without_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
 }
+
+/// For JSON readers that pass ownership of the original request onward.
+pub(crate) fn stdin_json_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.starts_with(UTF8_BOM) {
+        bytes.drain(..UTF8_BOM.len());
+    }
+    bytes
+}
+
 
 /// H2: one JSON request from bytes: a leading UTF-8 BOM is dropped (PowerShell
 /// 5.1 adds one) and input that is not UTF-8 is refused with the hint that
@@ -663,14 +699,24 @@ pub(super) fn nonempty_env(name: &str) -> Option<String> {
 /// (`"by":"human"`). An agent that runs `hgs subagents-confirm set` or
 /// `hgs session-upload-block set` therefore changes nothing, whatever it pipes.
 pub(crate) fn owner_request(input: &Value, what: &str) -> Result<()> {
+    #[cfg(test)]
+    let as_owner = TEST_OWNER.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let as_owner = false;
     let (dsh, session, run) = teams::commands::caller_identities();
-    if session_graph::caller_record().is_some() || dsh.is_some() || session.is_some() || run.is_some() {
+    if !as_owner && (session_graph::caller_record().is_some() || dsh.is_some() || session.is_some() || run.is_some()) {
         return Err(format!("An agent session cannot change {what}"));
     }
     if string(input, "by") != "human" {
         return Err("Add \"by\":\"human\" to act as yourself".into());
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) fn home() -> PathBuf {
@@ -1369,7 +1415,7 @@ pub fn fork_session(
 
 pub(crate) fn reference_details(name: &str, archive: &str, agent: &str) -> Result<Value> {
     local_sessions()?;
-    if archive.is_empty() && retired_agy::named(name) && agent.is_empty() {
+    if archive.is_empty() && retired_agy::exists(name) && agent.is_empty() {
         return retired_agy::inspect(name);
     }
     if archive.is_empty() && opencode::exists(name) {
@@ -1400,9 +1446,19 @@ fn matches_reference(reference: &crate::session_reference::Reference, record: &V
 pub(crate) fn resolve_reference(reference: &crate::session_reference::Reference) -> Result<String> {
     local_sessions()?;
     let _guard = lock(None)?;
-    let mut candidates = if reference.archive.is_empty() { records()? }
-        else if let Some(store) = native_archive_store::named(&reference.name) { store.by_id(&reference.archive)?.into_iter().collect() }
-        else { archive::records()? };
+    let mut candidates = if reference.archive.is_empty() {
+        records()?
+    } else if let Some(store) = native_archive_store::named(&reference.name) {
+        if let Some(row) = store.by_id(&reference.archive)? {
+            vec![row]
+        } else if native_archive_store::is_hybrid_legacy(&reference.name) {
+            archive::records()?
+        } else {
+            Vec::new()
+        }
+    } else {
+        archive::records()?
+    };
     if reference.archive.is_empty() { candidates.extend(dsh::snapshots()?); candidates.extend(opencode::snapshots()?); }
     let mut matching = candidates.iter().filter(|record| matches_reference(reference, record));
     let first = matching.next().ok_or("The referenced conversation is no longer bound to a saved session; it may have been cleared or forgotten")?;
@@ -2497,7 +2553,16 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
         return Err(retired_agy::RETIRED.into());
     }
     if let Some((name, rest)) = args.split_first().filter(|(name, _)| retired_agy::named(name)) {
-        if crate::cli::retired_agy_session_command(command) || matches!(command.as_str(), "inspect" | "exists") {
+        let retired = retired_agy::exists(name)
+            || (command == "inspect"
+                && rest
+                    .windows(2)
+                    .find(|pair| pair[0] == "--archive")
+                    .is_some_and(|pair| retired_agy::archive_exists(name, &pair[1])));
+        if retired
+            && (crate::cli::retired_agy_session_command(command)
+                || matches!(command.as_str(), "inspect" | "exists"))
+        {
             return retired_agy::dispatch(command, name, rest);
         }
     }
@@ -2565,6 +2630,9 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
     }
     if command == "statusline" {
         return claude_statusline::run();
+    }
+    if command == "agy-statusline" {
+        return agy_statusline::run();
     }
     if command == "voice" {
         return voice::dispatch(args);

@@ -1,9 +1,21 @@
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use super::*;
 
-/// Current holder's ready report, bounded to 12,000 UTF-8 bytes. Neither an
-/// old attempt's late report nor a person's acceptance is a holder report.
-#[allow(dead_code)] // Consumed by the service package.
+#[cfg(test)]
 pub(crate) fn report(state: &Path, task: &TaskRef) -> Result<Option<String>> {
+    Ok(preview(state, task)?.map(|p| p.text))
+}
+
+pub(crate) struct ReportPreview {
+    pub text: String,
+    /// Only confirmed ready work needs a worktree read. The writer still
+    /// re-reads the exact document before deciding any outcome.
+    pub needs_commit: bool,
+}
+
+/// Current holder's report, bounded to 12,000 UTF-8 bytes.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+pub(crate) fn preview(state: &Path, task: &TaskRef) -> Result<Option<ReportPreview>> {
     use sha2::{Digest, Sha256};
     let directory = state
         .join("replica")
@@ -49,6 +61,7 @@ pub(crate) fn report(state: &Path, task: &TaskRef) -> Result<Option<String>> {
         .rev()
         .find(|(index, entry)| {
             entry.kind == "report"
+                && entry.report_applied != Some(false)
                 && entry.stale.is_none()
                 && entry.actor == TaskActor::Agent(holder.clone())
                 && if legacy {
@@ -58,13 +71,31 @@ pub(crate) fn report(state: &Path, task: &TaskRef) -> Result<Option<String>> {
                 }
         })
         .map(|(_, entry)| entry);
-    Ok(found.map(|entry| {
-        let mut end = entry.text.len().min(12_000);
-        while !entry.text.is_char_boundary(end) {
-            end -= 1;
-        }
-        entry.text[..end].to_owned()
+    // Competing final reports can have different text. Retain the current
+    // summary for triage, but never read a commit for an ambiguous result.
+    let ambiguous = view.team.is_some()
+        && view.stage == Stage::Review
+        && !legacy
+        && view.team_report_index().is_none();
+    Ok(found.map(|entry| ReportPreview {
+        text: report_text(if ambiguous {
+            &view.summary
+        } else {
+            &entry.text
+        }),
+        needs_commit: !ambiguous
+            && entry.report_applied == Some(true)
+            && entry.report_outcome == Some(zerus_replica::execution::ReportKind::Ready)
+            && (doc.check_team_review().is_ok() || ops::linked::input(&doc).is_some()),
     }))
+}
+
+pub(crate) fn report_text(text: &str) -> String {
+    let mut end = text.len().min(12_000);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 #[cfg(test)]

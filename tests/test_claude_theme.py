@@ -115,9 +115,17 @@ class ClaudeTheme(Base):
         def repaint(frame, marker):
             (self.root/'theme-screen').write_text(frame)
             os.kill(record['pid'], signal.SIGUSR1)
-            self.wait(lambda: marker in subprocess.check_output(
-                [test_pause.TMUX, '-S', self.socket, 'capture-pane', '-p', '-t', record['pane']],
-                env=self.env, text=True, timeout=5))
+
+            def visible():
+                result = subprocess.run(
+                    [test_pause.TMUX, '-S', self.socket, 'capture-pane', '-p', '-t', record['pane']],
+                    env=self.env, capture_output=True, text=True, timeout=5)
+                if result.returncode == 1 and not result.stdout and result.stderr.strip() == 'no current target':
+                    return False
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return marker in result.stdout
+
+            self.wait(visible)
 
         def notice(state):
             return [card for card in state['pending_questions'] if card['questions'][0]['question'] == 'Security notes:']

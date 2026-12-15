@@ -173,20 +173,42 @@ async fn catalog_worker(
     }
 }
 
-fn insert_key(
-    keys: &mut BTreeSet<String>,
-    bytes: &mut usize,
-    key: String,
-) -> Result<(), &'static str> {
-    if keys.contains(&key) {
-        return Ok(());
+// A baseline cursor freezes the insertion boundary. Later pages read
+// current values, so the journal from the first page can contain older
+// versions of a key that has already reached the display. Keep the page
+// revision in the existing bounded membership table for this walk only.
+#[derive(Default)]
+struct Baseline {
+    keys: BTreeMap<String, Option<Revision>>,
+    bytes: usize,
+}
+
+impl Baseline {
+    fn insert(&mut self, key: &str, page: Option<Revision>) -> Result<(), &'static str> {
+        if self.keys.contains_key(key) {
+            return Err("catalog_duplicate");
+        }
+        if self.bytes + key.len() > KEY_BYTES || self.keys.len() >= CATALOG_KEYS {
+            return Err("catalog_capacity");
+        }
+        self.bytes += key.len();
+        self.keys.insert(key.to_owned(), page);
+        Ok(())
     }
-    if *bytes + key.len() > KEY_BYTES || keys.len() >= CATALOG_KEYS {
-        return Err("catalog_capacity");
+
+    fn record_upsert(&mut self, key: &str, revision: Revision) -> Result<bool, &'static str> {
+        if let Some(page) = self.keys.get(key) {
+            return Ok(page.is_some_and(|head| revision <= head));
+        }
+        self.insert(key, None)?;
+        Ok(false)
     }
-    *bytes += key.len();
-    keys.insert(key);
-    Ok(())
+
+    fn remove(&mut self, key: &str) {
+        if self.keys.remove(key).is_some() {
+            self.bytes -= key.len();
+        }
+    }
 }
 
 impl Shared {
@@ -419,8 +441,7 @@ async fn walk(
         if since.is_none() && !refresh {
             row(shared, computer, &source, epoch, &stop, Change::Computer { computer: ComputerId::from(computer), status: ComputerStatus::Reconnecting { attempt: 0 } }).await?;
         }
-        let mut keys = since.is_none().then(BTreeSet::new);
-        let mut key_bytes = 0;
+        let mut baseline = since.is_none().then(Baseline::default);
         let mut start = since;
         // A last-known baseline (its source still stages a snapshot) has no
         // change range yet: the service refuses one until that snapshot is
@@ -443,9 +464,7 @@ async fn walk(
                 }
                 if let Some(head) = page.revision { shared.catalog_head(computer, &source, head); }
                 for item in page.items {
-                    let keys = keys.as_mut().expect("baseline owns membership");
-                    if keys.contains(&item.key) { return Err("catalog_duplicate"); }
-                    insert_key(keys, &mut key_bytes, item.key.clone())?;
+                    baseline.as_mut().expect("baseline owns membership").insert(&item.key, page.revision)?;
                     row(shared, computer, &source, epoch, &stop, Change::Upsert { computer: ComputerId::from(computer),
                         key: item.key, row: project(shared, computer, &source, &item.row) }).await?;
                 }
@@ -478,12 +497,19 @@ async fn walk(
                         if old.revision != item.revision { frame.deliver(shared, computer, &source, epoch, &stop).await?; }
                     }
                     if let Some(value) = &item.row {
-                        if let Some(keys) = keys.as_mut() { insert_key(keys, &mut key_bytes, item.key.clone())?; }
+                        let covered = match baseline.as_mut() {
+                            Some(rows) => rows.record_upsert(&item.key, item.revision)?,
+                            None => false,
+                        };
                         let row = project(shared, computer, &source, value);
                         frame.names.insert(row.name.clone());
-                        frame.upserts.push(Change::Upsert { computer: ComputerId::from(computer), key: item.key.clone(), row });
+                        // Covered changes still participate in ordering and
+                        // same-frame replacement detection on older services.
+                        if !covered {
+                            frame.upserts.push(Change::Upsert { computer: ComputerId::from(computer), key: item.key.clone(), row });
+                        }
                     } else {
-                        if let Some(keys) = keys.as_mut() { if keys.remove(&item.key) { key_bytes -= item.key.len(); } }
+                        if let Some(rows) = baseline.as_mut() { rows.remove(&item.key); }
                         let reason = item.reason.clone().filter(|r| REASONS.contains(&r.as_str()));
                         frame.removals.push((item.key.clone(), reason));
                     }
@@ -496,6 +522,7 @@ async fn walk(
         } else { None };
         relay.close().await?;
         let (done, joined) = oneshot::channel();
+        let keys = baseline.map(|rows| rows.keys);
         deliver(shared, computer, &source, epoch, &stop, CatalogValue::Finish { through, keys, done }).await?;
         tokio::time::timeout(RPC_WAIT, joined).await.map_err(|_| "catalog_view_timeout")?.map_err(|_| "catalog_invalidated")?;
         #[cfg(windows)]

@@ -101,6 +101,7 @@ export const QT_ICONS: Record<string, QtGlyph> = {
   accounts: {
     body: `<circle cx="10" cy="7" r="3.5"/><path d="M3 20C3 11 17 11 17 20"/><circle cx="18" cy="12" r="2"/><path d="M18 14V20M18 18H21"/>`,
   },
+  analytics: { body: `<path d="M3 3v16a2 2 0 0 0 2 2h16M8 16v-5m5 5V5m5 11V8"/>` },
   settings: { body: `<circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2.5"/><path d="${SETTINGS_TEETH}"/>` },
   "context-warning": { body: `<circle cx="12" cy="12" r="9"/><path d="M12 7V12${dot(12, 16)}"/>` },
   question: { body: `<circle cx="12" cy="12" r="9"/>${QUESTION_MARK}` },

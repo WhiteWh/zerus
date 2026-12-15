@@ -29,6 +29,9 @@ pub(crate) fn build_delivery(
         let mut qualified_land = false;
         out.push("", "This is a pipeline stage.");
         if let (Some(db), Some(target)) = (&store.db, node.stage_of) {
+            if ops::linked::binding(db, &team.id, target)?.is_some() {
+                out.push("", "The parent retains a separate Tasks review. Before a passing stage verdict, report this exact stage attempt ready. If the team has not yet recorded it, retry the same verdict with a fresh request ID after the report is observed. The verdict alone cannot release the parent.");
+            }
             if let Some(target_node) = super::super::store::rows::node(db, &team.id, target)? {
                 qualified_land = team
                     .bundle
@@ -55,7 +58,26 @@ pub(crate) fn build_delivery(
         }
     }
     out.push("Goal: ", &team.goal);
-    if let Some(role) = team.bundle.roles.iter().find(|r| r.id == member.role) {
+    let retained = store
+        .db
+        .as_ref()
+        .map(|db| ops::linked::binding(db, &team.id, node.id))
+        .transpose()?
+        .flatten()
+        .is_some();
+    if retained {
+        out.push("", "Report this exact task attempt. The original Tasks review is still required. A team acceptance cannot replace it.");
+    } else if member.id == team.lead {
+        out.push("", "You are the assigned implementer. Report this exact attempt first. You may then accept it only if the team still allows it.");
+    }
+    if node.kind == zerus_team_plan::model::NodeKind::Task
+        && member.id != team.lead
+        && !retained
+        && ops::routine::enabled(team)
+    {
+        out.push("", "For report formatting only, hgs team ask-routine can use an explicit recommended answer after ten minutes. See hgs guide team.");
+    }
+    if let Some(role) = team.bundle.roles.iter().find(|r| r.id == node.role) {
         out.push("Role: ", &role.name);
         out.push("Role instructions: ", &role.prompt);
     }

@@ -18,6 +18,19 @@ use std::{
     process::{Command, Stdio},
 };
 
+fn loopback_port(url: &str) -> Result<u16> {
+    let pattern =
+        regex::Regex::new(r"^http://127\.0\.0\.1:([0-9]+)/\?token=[A-Za-z0-9_%.-]+$").unwrap();
+    let captures = pattern
+        .captures(url)
+        .ok_or_else(|| Error::new(1, "Invalid native loopback URL"))?;
+    captures[1]
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| Error::new(1, "Invalid native UI port"))
+}
+
 /// Another machine's UI needs a tunnel, which relies on OpenSSH connection
 /// sharing (ControlMaster) that the Windows OpenSSH client does not provide.
 /// This computer's own UI is already on its loopback.
@@ -25,9 +38,12 @@ use std::{
 const UNSUPPORTED: &str =
     "The native DeepSeek UI of another machine is not available from Windows yet; open it on that machine.";
 #[cfg(not(unix))]
-pub fn address(config: &Config, target: &str, name: &str, _selector: Option<&str>) -> Result<String> {
+pub fn address(config: &Config, target: &str, name: &str, selector: Option<&str>) -> Result<String> {
     if !target.is_empty() && !config.is_self(target) {
         return Err(Error::new(2, UNSUPPORTED));
+    }
+    if selector.is_some() {
+        return Err(Error::new(1, "A local session ID is resolved before the native UI"));
     }
     if !crate::platform::local_sessions() {
         return Err(Error::new(
@@ -36,11 +52,7 @@ pub fn address(config: &Config, target: &str, name: &str, _selector: Option<&str
         ));
     }
     let url = crate::state::dsh::native_ui_url(name).map_err(|e| Error::new(1, e))?;
-    let pattern =
-        regex::Regex::new(r"^http://127\.0\.0\.1:[0-9]+/\?token=[A-Za-z0-9_%.-]+$").unwrap();
-    if !pattern.is_match(&url) {
-        return Err(Error::new(1, "Invalid native loopback URL"));
-    }
+    loopback_port(&url)?;
     Ok(url)
 }
 #[cfg(not(unix))]
@@ -50,12 +62,17 @@ pub fn open(config: &Config, target: &str, name: &str, selector: Option<&str>, d
         return Ok(0);
     }
     let url = address(config, target, name, selector)?;
-    // Explorer hands the URL to the default browser; its exit code says nothing.
-    std::process::Command::new("explorer.exe")
-        .arg(&url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let url = url.encode_utf16().chain([0]).collect::<Vec<_>>();
+    // SAFETY: the validated loopback URL is NUL terminated and remains live
+    // through this call. No shell command, parameters or file path is accepted.
+    let result = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), url.as_ptr(),
+            std::ptr::null(), std::ptr::null(), 1)
+    };
+    if result as isize <= 32 {
+        return Err(Error::new(1, "Could not open the native DeepSeek UI"));
+    }
     Ok(0)
 }
 
@@ -115,14 +132,7 @@ pub fn address(config: &Config, target: &str, name: &str, selector: Option<&str>
         }
         crate::state::dsh::native_ui_url(name).map_err(|e| Error::new(1, e))?
     };
-    let pattern =
-        regex::Regex::new(r"^http://127\.0\.0\.1:([0-9]+)/\?token=[A-Za-z0-9_%.-]+$").unwrap();
-    let captures = pattern
-        .captures(&url)
-        .ok_or_else(|| Error::new(1, "Invalid native loopback URL"))?;
-    let port = captures[1]
-        .parse::<u16>()
-        .map_err(|_| Error::new(1, "Invalid native UI port"))?;
+    let port = loopback_port(&url)?;
     if remote {
         let dir = config.dir.join("native-tunnels");
         fs::DirBuilder::new()

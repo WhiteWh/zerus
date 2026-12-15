@@ -44,6 +44,28 @@ use zerus_client_core::operation_recovery::deferred_input::{
 const FIRST: f64 = 2.0;
 const LONGEST: f64 = 30.0;
 
+/// Keep the same display evidence as a direct send. The service has already
+/// checked the original's target and digest. A resume supplies the *new* run.
+fn recorded_send(
+    sent: zerus_client_core::desktop::deferred_send::Outcome,
+    run: &str,
+    conversation: &str,
+) -> Outcome {
+    let receipt = match sent.claude_native_input {
+        Some(input) => serde_json::json!({
+            "request_id": sent.request_id, "status": sent.status,
+            "run_id": run, "conversation_id": conversation,
+            "transport": "terminal", "delivery_binding": {"provider": "claude"},
+            "native": "transcript", "native_input": input, "attachments": [],
+        }),
+        None => serde_json::json!({"request_id": sent.request_id}),
+    };
+    Outcome::Done {
+        receipt,
+        cleanup: None,
+    }
+}
+
 type SendFn = dyn Fn(&str, &Checkpoint, &[u8]) -> SendAnswer + Send + Sync;
 type CheckFn = dyn Fn(&Plan) -> Checked + Send + Sync;
 type HandingFn<'a> = dyn Fn(&CompactPlan) -> bool + 'a;
@@ -369,10 +391,9 @@ impl Composers {
     /// The end of an offered send, as `send_now` records it.
     pub(crate) fn offered(&self, delivery: &Delivery, answer: SendAnswer) -> Option<Outcome> {
         Some(match answer {
-            SendAnswer::Recorded(outcome) => Outcome::Done {
-                receipt: serde_json::json!({"request_id": outcome.request_id}),
-                cleanup: None,
-            },
+            SendAnswer::Recorded(sent) => {
+                recorded_send(sent, &delivery.run, &delivery.conversation)
+            }
             SendAnswer::Unsent(detail) => Outcome::Failed { detail },
             SendAnswer::Unconfirmed(detail) => Outcome::Uncertain { detail },
             SendAnswer::Pending(plan) => {
@@ -556,9 +577,12 @@ impl Composers {
             Checked::Unavailable => Outcome::Uncertain {
                 detail: deferred_send::UNCONFIRMED.into(),
             },
-            Checked::Settled(SendAnswer::Recorded(outcome)) => Outcome::Done {
-                receipt: serde_json::json!({"request_id": outcome.request_id}),
-                cleanup: None,
+            Checked::Settled(SendAnswer::Recorded(sent)) => match plan {
+                HandedPlan::Send(p) => recorded_send(sent, &p.run_id, &p.conversation_id),
+                HandedPlan::Compact(p) => recorded_send(sent, &p.run_id, &p.conversation_id),
+                HandedPlan::Resume(p) => {
+                    recorded_send(sent, run.unwrap_or_default(), &p.conversation_id)
+                }
             },
             Checked::Settled(SendAnswer::Unsent(detail)) => Outcome::Failed { detail },
             Checked::Settled(SendAnswer::Unconfirmed(detail)) => Outcome::Uncertain { detail },
@@ -779,10 +803,11 @@ impl Composers {
             Continued::Direct => (None, None),
         };
         let outcome = match answer {
-            Some(SendAnswer::Recorded(outcome)) => Outcome::Done {
-                receipt: serde_json::json!({"request_id": outcome.request_id}),
-                cleanup: None,
-            },
+            Some(SendAnswer::Recorded(sent)) => recorded_send(
+                sent,
+                run.as_deref().unwrap_or(&delivery.run),
+                &delivery.conversation,
+            ),
             Some(SendAnswer::Unsent(detail)) => Outcome::Failed { detail },
             _ => Outcome::Uncertain {
                 detail: deferred_send::UNCONFIRMED.into(),

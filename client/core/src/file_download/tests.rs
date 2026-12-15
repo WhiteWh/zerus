@@ -213,6 +213,10 @@ args=sys.argv[1:]
 assert args[0]=='@example-peer' and args[1]=='download' and args[2]=='--path' and args[4]=='--output'
 remote,output=args[3],args[5]
 mode=os.environ['ZERUS_TEST_DOWNLOAD_MODE']
+if mode=='preview':
+    assert args[6:]==['--preview-max-bytes',os.environ['ZERUS_TEST_LIMIT']]
+else:
+    assert not args[6:]
 if mode=='failure':
     print('hgs: Synthetic remote failure.',file=sys.stderr);sys.exit(1)
 if mode=='oversized':
@@ -259,6 +263,27 @@ print(json.dumps(reply))
             "failure" => assert_eq!(result.unwrap_err(), "Synthetic remote failure."),
             _ => assert_eq!(result.unwrap_err(), UNCONFIRMED),
         }
+    }
+    // A client that ignores its preview ceiling must never publish an
+    // oversize response. Zero must not even start the transfer helper.
+    for limit in [0_u64, 20, 21, 64 * 1024 * 1024 + 1] {
+        let output = scratch.0.join(format!("preview {limit}.png"));
+        let result = download_with_limit(
+            &hgs,
+            &[
+                ("ZERUS_TEST_DOWNLOAD_MODE", "preview"),
+                ("ZERUS_TEST_LIMIT", &limit.to_string()),
+            ],
+            "example-peer",
+            "/work/preview.png",
+            &output,
+            Some(limit),
+        );
+        assert_eq!(result.is_ok(), limit == 21);
+        if limit == 20 {
+            assert_eq!(result.unwrap_err(), UNCONFIRMED);
+        }
+        assert_eq!(output.exists(), matches!(limit, 20 | 21));
     }
 }
 

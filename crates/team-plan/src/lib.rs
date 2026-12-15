@@ -13,6 +13,7 @@
 pub mod accounts;
 pub mod builtin;
 pub mod catalog;
+pub mod choice;
 pub mod draft;
 pub mod graph;
 pub mod land;

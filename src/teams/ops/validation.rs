@@ -26,6 +26,8 @@ pub(super) fn creation_team(request: &Request, actor: &Actor) -> Result<Team, Pr
         return Err(missing());
     };
     let mut settings = bundle.template.settings.clone();
+    // A catalog entry cannot grant a new delegation on the person's behalf.
+    settings.delegations.autonomy = None;
     if let Some(delegations) = delegations {
         settings.delegations = *delegations;
     }

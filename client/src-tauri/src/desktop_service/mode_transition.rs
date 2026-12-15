@@ -17,6 +17,7 @@ const BYTES: usize = 64 << 10;
 pub(super) mod classification;
 mod first;
 pub(super) mod refresh;
+mod repair;
 mod review;
 pub(super) use first::{Prepared as FirstPrepared, View as FirstView};
 pub(super) use review::{Action as ReviewAction, Prepared, View as ReviewView};
@@ -93,6 +94,8 @@ pub(super) struct View {
     pub automatic_blocked: bool,
     pub request_id: Option<String>,
     pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair_available: Option<bool>,
     /// A first explicit background choice offer (Windows, zerus-yfbd.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first: Option<first::View>,
@@ -125,6 +128,7 @@ struct State {
     view: View,
     intent: Option<Intent>,
     selection: Option<Value>,
+    repair: Option<repair::Target>,
     review: Option<review::Target>,
     review_capable: bool,
     choice_capable: bool,
@@ -195,6 +199,7 @@ impl Controller {
     pub fn view(&self) -> View {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut view = state.view.clone();
+        view.repair_available = state.repair_target().map(|_| true);
         // Classification may recover eligibility, but the deferred connection
         // still needs the existing explicit Resume before scheduling work.
         if state.observation_only
@@ -463,6 +468,9 @@ impl Controller {
             }
         }
         self.project(&status, route.windows);
+        if cfg!(target_os = "macos") {
+            self.record_repair(&status, route.clone());
+        }
         if route.windows {
             self.record_first(route, configuration, &status);
         }
@@ -618,6 +626,7 @@ impl Controller {
         state.view.reason.clear();
         // Any failed read closes a first-choice offer until a checked status.
         state.first = None;
+        state.repair = None;
         if code == "activation_platform_manual" {
             // No native activation route on this platform: nothing to resume
             // here. The code stays visible so the client can say where the

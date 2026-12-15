@@ -1,14 +1,13 @@
 import { tr } from "../../i18n";
 import type { Inline, MarkdownBlock } from "./markdown";
 
-// Task 248: pictures, animations and videos an agent names, as Qt shows them
-// (ActivityView.cpp mediaTiles, toolMedia; MediaViewer.h MediaFiles). The
-// native side resolves and reads them (src-tauri session_files/media.rs);
+// Pictures, animations and videos an agent names, previewed under its reply
+// or tool group and opened in the media viewer. The native side resolves and reads them (src-tauri session_files/media.rs);
 // this module only finds the references and words the tiles.
 
 export type MediaKind = "none" | "image" | "animation" | "video";
 
-/** A tile's size, as Qt's ActivityMedia (320 x 180). */
+/** A tile's size (320 x 180). */
 export const MEDIA_TILE = { width: 320, height: 180 } as const;
 
 /** The path a file reference names: no file: scheme, fragment or :line:column. */
@@ -20,7 +19,7 @@ export function referencePath(href: string): string {
   return path;
 }
 
-/** Qt MediaFiles::kind: by the file's extension. */
+/** A file's media kind, by its extension. */
 export function mediaKind(href: string): MediaKind {
   const name = referencePath(href).split(/[\\/]/).pop() ?? "";
   const dot = name.lastIndexOf(".");
@@ -37,14 +36,16 @@ export const mediaName = (href: string) => referencePath(href).split(/[\\/]/).po
 
 function walkInlines(parts: Inline[], out: string[]) {
   for (const part of parts) {
+    if (out.length >= 12) return;
     if (part.kind === "file") { if (mediaKind(part.href) !== "none" && !out.includes(part.href)) out.push(part.href); }
     if ("children" in part) walkInlines(part.children, out);
   }
 }
 
-/** Qt's markdown hook: every file link of a reply that names a picture, animation or video, once each. */
+/** The first twelve distinct media links. All other links remain ordinary links. */
 export function mediaReferences(tree: MarkdownBlock[], out: string[] = []): string[] {
   for (const block of tree) {
+    if (out.length >= 12) break;
     switch (block.kind) {
       case "p": case "text": case "heading": walkInlines(block.inline, out); break;
       case "quote": mediaReferences(block.blocks, out); break;
@@ -61,8 +62,7 @@ const READ = /<path>([^<\r\n]+)<\/path>\s*<type>image<\/type>/g;
 // `//host/a.png`) or of a relative link (`../_static/logo.png`), so the
 // character before it is the start, a space, a quote or an opening bracket.
 const PATH = /(?<=^|[\s"'(<\[=])(?:[A-Za-z]:[\\/]|\/(?!\/))[^\s"'<>|*?()\]]*\.(?:png|jpe?g|gif|webp)/gim;
-// Owner, 2026-11-15: a web page or a search result is someone else's content,
-// not the session's files.
+// Do not treat paths from web fetches or search results as session files.
 const WEB = /^(?:web[_-]?(?:fetch|search)|websearch|webfetch|fetch|web-search-.*)$/i;
 // A path a shell or listing printed counts only on a line that says the
 // command made or saved that picture, not in a plain listing.
@@ -72,7 +72,7 @@ const MADE = /\b(?:sav(?:e|ed|ing)|wr(?:ote|ite|itten)|creat(?:e|ed|ing)|export(
 /** One finished tool's result, with the tool's name when it is known. */
 export type ToolResult = string | { tool?: string; detail: string };
 
-/** Qt toolMedia: the pictures a tool group worked with, from its finished
+/** The pictures a tool group worked with, from its finished
  * tools' results (a DeepSeek read, a written file, an absolute path to a
  * picture that a tool made). Never a video, never from a web tool; at most
  * four. These are guesses: a missing one is not shown (`MediaStrip` `quiet`). */
@@ -83,9 +83,13 @@ export function toolMedia(results: readonly ToolResult[]): string[] {
     const kind = mediaKind(value);
     if (media.length < 4 && value && kind !== "none" && kind !== "video" && !media.includes(value)) media.push(value);
   };
+  let remaining = 128 * 1024;
   for (const result of results) {
-    const { tool = "", detail } = typeof result === "string" ? { detail: result } : result;
+    if (media.length >= 4 || !remaining) break;
+    const { tool = "", detail: output } = typeof result === "string" ? { detail: result } : result;
     if (WEB.test(tool)) continue;
+    const detail = output.slice(0, remaining);
+    remaining -= detail.length;
     for (const match of detail.matchAll(READ)) add(match[1]);
     const lister = LISTERS.test(tool);
     for (const line of detail.split(/\r?\n/)) {
@@ -108,10 +112,10 @@ export interface MediaAnswer {
   name: string;
 }
 
-/** The note a tile shows instead of the picture, in Qt's words; "" when it shows the file. */
-export function mediaNote(answer: Pick<MediaAnswer, "state" | "code" | "detail"> | undefined, machine: string): string {
+/** The note a tile shows instead of the picture; "" when it shows the file. */
+export function mediaNote(answer: Pick<MediaAnswer, "state"> & Partial<Pick<MediaAnswer, "code" | "detail">> | undefined, machine: string): string {
   if (!answer || answer.state === "loading") return tr("Loading…");
-  if (answer.state === "click") return tr("On %1, click to play", machine);
+  if (answer.state === "click") return tr("From %1", machine);
   if (answer.state === "ready") return "";
   switch (answer.code) {
     case "unknown_folder": return tr("The session folder is unknown");
@@ -124,7 +128,7 @@ export function mediaNote(answer: Pick<MediaAnswer, "state" | "code" | "detail">
   }
 }
 
-/** "1:05", as Qt's MediaViewer::clock. */
+/** A media time such as "1:05". */
 export function mediaClock(milliseconds: number): string {
   const seconds = Math.max(0, Math.floor(milliseconds / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;

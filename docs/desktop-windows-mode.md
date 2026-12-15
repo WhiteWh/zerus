@@ -168,7 +168,7 @@ behavior. This operation never toggles mode, updates the unchanged definition,
 reinstalls, revokes, Rearms or creates a Grant. Installed PC qualification
 remains outstanding.
 
-The Service consumer now offers **Settings > About > Service refresh required >
+The Service consumer now offers **Settings > Background service > Service refresh required >
 Refresh background service…** when a bounded native read proves the original
 manual-refresh service and its current identity-current Service Grant. This
 opens a separate native confirmation showing the original epoch and
@@ -663,7 +663,7 @@ and [EnginePID](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-
 
 ### Service Settings review
 
-The Service consumer exposes **Settings > About > Review interrupted mode
+The Service consumer exposes **Settings > Background service > Review interrupted mode
 change** for the displayed original UUID and configuration. Its native dialog
 confirms metadata review only. A reboot barrier requires a real **Restart** and
 another explicit Review. Once reviewed, background or passive selection needs

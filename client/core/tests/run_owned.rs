@@ -29,8 +29,6 @@ fn guard() -> (Arc<dyn Send + Sync>, Arc<AtomicBool>) {
     (Arc::new(Guard(dropped.clone())), dropped)
 }
 fn wait_for_release(dropped: &AtomicBool) {
-    // Inherited-pipe grandchildren sleep 4 s so a slow runner cannot release
-    // them before the "still owns admission" check; allow for that here.
     let until = Instant::now() + Duration::from_secs(10);
     while !dropped.load(Ordering::Acquire) && Instant::now() < until {
         thread::sleep(Duration::from_millis(10));
@@ -282,48 +280,82 @@ fn cancellation_ends_the_owned_child_and_blocked_input_writer() {
     wait_for_release(&dropped);
 }
 
-#[test]
-fn inherited_stdout_keeps_admission_after_bounded_return_without_partial_success() {
+// A successful direct-child exit proves Popen finished and only its
+// descendant owns the selected pipe. Wait for that exit in the spawn hook,
+// before the runner starts its pipe deadline. Keep the descendant alive until
+// the assertion, including on hosts with slow Python startup or scheduling.
+fn check_inherited_pipe(pipe: &str, input: Vec<u8>) {
+    use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+
+    struct Hold(PathBuf);
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("zerus-owned-{}", uuid::Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    let hold = Hold(path);
+    let release = hold.0.clone();
+    let fixture = r#"import os,subprocess,sys
+holder = """
+import os,time
+end = time.monotonic() + 20
+while os.path.isdir(os.environ['OWNED_PIPE_HOLD']) and time.monotonic() < end:
+    time.sleep(0.01)
+"""
+pipe = os.environ['OWNED_PIPE']
+print('{}', flush=True)
+subprocess.Popen([sys.executable, '-c', holder],
+                 stdin=sys.stdin if pipe == 'stdin' else subprocess.DEVNULL,
+                 stdout=sys.stdout if pipe == 'stdout' else subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL)
+"#;
     let (resources, dropped) = guard();
+    let ready = Arc::new(AtomicBool::new(false));
+    let exited = ready.clone();
     let result = run_owned(
         Path::new("python3"),
-        &invocation(
-            "import subprocess,sys;sys.stdin.buffer.read();print('{}',flush=True);subprocess.Popen([sys.executable,'-c','import time;time.sleep(4)'],stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL)",
-            vec![],
-            Duration::from_millis(200),
-        ),
-        &[],
+        &invocation(fixture, input, Duration::from_millis(200)),
+        &[("OWNED_PIPE", pipe)],
         &AtomicBool::new(false),
-        spawn_input,
+        move |command, input| {
+            let mut child = spawn_input(command.env("OWNED_PIPE_HOLD", release), input)?;
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until {
+                // try_wait preserves stdin and caches the exit for the runner.
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited.store(status.success(), Ordering::Release);
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+            Ok(child)
+        },
         resources,
+    );
+    assert!(
+        ready.load(Ordering::Acquire),
+        "the {pipe} holder did not start"
     );
     assert_eq!(result, Err(OwnedError::TimedOut));
     assert!(
         !dropped.load(Ordering::Acquire),
-        "stdout still owns admission"
+        "{pipe} still owns admission"
     );
+    drop(hold);
     wait_for_release(&dropped);
 }
 
 #[test]
+fn inherited_stdout_keeps_admission_after_bounded_return_without_partial_success() {
+    check_inherited_pipe("stdout", vec![]);
+}
+
+#[test]
 fn inherited_stdin_keeps_admission_after_child_and_both_outputs_end() {
-    let (resources, dropped) = guard();
-    let result = run_owned(
-        Path::new("python3"),
-        &invocation(
-            "import subprocess,sys;subprocess.Popen([sys.executable,'-c','import time;time.sleep(4)'],stdin=sys.stdin,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);print('{}',flush=True)",
-            vec![b'x'; 1 << 20],
-            Duration::from_millis(200),
-        ),
-        &[],
-        &AtomicBool::new(false),
-        spawn_input,
-        resources,
-    );
-    assert_eq!(result, Err(OwnedError::TimedOut));
-    assert!(
-        !dropped.load(Ordering::Acquire),
-        "stdin writer still owns admission"
-    );
-    wait_for_release(&dropped);
+    check_inherited_pipe("stdin", vec![b'x'; 1 << 20]);
 }

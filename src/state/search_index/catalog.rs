@@ -5,6 +5,8 @@ use super::*;
 use std::collections::VecDeque;
 
 const BATCH: usize = 256;
+pub(super) const DISCOVERY_BUSY: &str = "Search discovery is already being continued";
+
 // Only this bounded owner retains native directory iterators. A crash drops the
 // census and a new owner starts incomplete; no serialized offset proves absence.
 pub(super) struct Census {
@@ -344,8 +346,13 @@ impl Store {
             let directory =
                 super::super::repositories::directory::Directory::open(&self.directory)?;
             let file = directory.open_private_lock("discovery.lock")?;
-            file.try_lock_exclusive()
-                .map_err(|_| "Search discovery is already being continued")?;
+            if let Err(error) = file.try_lock_exclusive() {
+                return Err(if crate::platform::lock_contended(&error) {
+                    DISCOVERY_BUSY.to_owned()
+                } else {
+                    error.to_string()
+                });
+            }
             *owned = Some(Census {
                 stamp: before.clone(),
                 identity,

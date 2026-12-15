@@ -1,0 +1,13 @@
+// Only the two disposable UI jobs use Google's hosted Maven Central mirror.
+// Keep Google's Android and Gradle's plugin repositories in their declared order.
+gradle.settingsEvaluated { settings ->
+    [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
+        def central = repositories.withType(MavenArtifactRepository).findAll { repo ->
+            repo.url.toString() in ['https://repo.maven.apache.org/maven2', 'https://repo.maven.apache.org/maven2/']
+        }
+        if (central.size() != 1) {
+            throw new GradleException('Expected exactly one Maven Central repository in each Android settings scope')
+        }
+        central.first().setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+    }
+}

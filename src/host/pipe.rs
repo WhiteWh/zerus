@@ -749,6 +749,11 @@ impl PipeListener {
     /// connected one is returned, so a client never finds the name missing while
     /// the host runs.
     pub fn accept(&self) -> io::Result<PipeStream> {
+        self.accept_until(None)
+    }
+
+    /// Keep a one-shot rendezvous bounded even when a client disconnects early.
+    pub(crate) fn accept_until(&self, deadline: Option<Instant>) -> io::Result<PipeStream> {
         let taken = self
             .idle
             .lock()
@@ -761,7 +766,11 @@ impl PipeListener {
         };
         let handle = raw(&instance);
         loop {
-            let outcome = overlapped(handle, &self.closed, None, |overlapped| {
+            let timeout = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            if timeout.is_some_and(|left| left.is_zero()) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let outcome = overlapped(handle, &self.closed, timeout, |overlapped| {
                 // SAFETY: `handle` is a listening instance; `overlapped` waits for
                 // the operation.
                 unsafe { ConnectNamedPipe(handle, overlapped) }

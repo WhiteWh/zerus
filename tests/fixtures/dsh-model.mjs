@@ -28,8 +28,13 @@ class Adapter extends LlmAdapter {
   async *stream(options) {
     if (this.holds) writeFileSync(join(this.holds, 'SETTINGS_MODEL_STREAMS'), '1\n', {flag:'a'});
     await new Promise(resolve => setTimeout(resolve, 120));
-    const prompt = options.messages.filter(m => m.role === 'user' && m.source?.kind === 'user').at(-1);
-    const text = prompt?.content?.filter(b => b.type === 'text').map(b => b.text).join('') ?? '';
+    // DSH 0.3 delivers the initial child task as a relay with a separate
+    // attribution block. Only the fixture model consumes that synthetic task.
+    const prompt = options.messages.findLast(m => m.role === 'user' && (m.source?.kind === 'user'
+      || (m.source?.kind === 'agent-message' && m.source.form === 'relay'
+        && /^(?:Child result fixture|HGS_IDENTITY_CHILD_CALL )/.test(m.content?.[1]?.text))));
+    const content = prompt?.source.kind === 'agent-message' ? prompt.content.slice(1) : prompt?.content;
+    const text = content?.filter(b => b.type === 'text').map(b => b.text).join('') ?? '';
     if (text === 'OUTBOX_HELD_TURN_FIXTURE' && this.holds) {
       writeFileSync(join(this.holds, 'OUTBOX_HELD_TURN_FIXTURE.started'), '');
       for (let step = 0; step < 2400 && !existsSync(join(this.holds, 'OUTBOX_HELD_TURN_FIXTURE.release')); step++) {
@@ -93,7 +98,7 @@ class Adapter extends LlmAdapter {
     }
     // The child's own call: the native harness appends its parent instructions
     // as a later text block, so only the first block is the command.
-    const childCall = prompt?.content?.find(block => block.type === 'text')?.text ?? '';
+    const childCall = content?.find(block => block.type === 'text')?.text ?? '';
     if (childCall.startsWith('HGS_IDENTITY_CHILD_CALL ') && last?.role !== 'tool') {
       const args=JSON.stringify({command:childCall.slice('HGS_IDENTITY_CHILD_CALL '.length),description:'Shell identity child call'});
       yield {type:'block-start',index:0,blockType:'tool-call'};

@@ -8,7 +8,6 @@
   .fb-machine { margin-top: -6px; font-size: var(--fs-sm); }
   .fb-nav .field { min-width: 0; }
   .fb-list { flex: 1 1 auto; min-height: 120px; overflow: auto; padding: 4px; border: 1px solid var(--z-color-border); border-radius: var(--z-radius-md); background: var(--z-color-field); }
-  .fb-list:focus-visible { outline: 2px solid var(--z-color-focus); outline-offset: 1px; }
   .fb-list[aria-disabled="true"] > li:not(.fb-inline) { opacity: .55; }
   .fb-list li { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: var(--z-radius-sm); font-size: var(--fs-sm); cursor: default; }
   .fb-list li[role="option"]:hover { background: var(--z-color-hover); }

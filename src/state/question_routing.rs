@@ -319,7 +319,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if bytes.len() > 4096 {
         return Err("question routing request exceeds limits".into());
     }
-    let request = parse(&bytes)?;
+    let request = parse(crate::state::without_bom(&bytes))?;
     // Refuse an agent's own process tree, the parent or the child itself
     // (zerus-sa9qn.32): a guard against accidental agent use, not a boundary
     // (zerus-sa9qn.49). `hgs @host` refuses before forwarding (cli.rs).

@@ -15,7 +15,7 @@ import type { Session } from "./types";
 import { tr } from "../../i18n";
 
 /** RecoveryUi::Panel and its composer chip. */
-export function RecoveryChip(props: { session: Session; compact: boolean }) {
+export function RecoveryChip(props: { session: Session; compact: boolean; statusLabel?: string }) {
   const now = useNow(1000);
   const [open, setOpen] = createSignal(false);
   const [keyboard, setKeyboard] = createSignal(false);
@@ -30,6 +30,7 @@ export function RecoveryChip(props: { session: Session; compact: boolean }) {
   };
   const notice = () => recoveryUsageNotice(props.session, details(), sessionUsage(), online(), now());
   const view = () => recoveryView(details(), online(), now(), recoveryPending(props.session, jobId()), recoveryError(props.session, jobId()), notice());
+  const repeatsStatus = () => view().failure && props.statusLabel === view().label;
   createEffect(() => { if (!view().active) { setOpen(false); setHistoryOpen(false); } });
   createEffect(() => {
     if (historyOpen() && historyDialog && !historyDialog.open) historyDialog.showModal();
@@ -51,14 +52,14 @@ export function RecoveryChip(props: { session: Session; compact: boolean }) {
   };
   return (
     <Show when={view().active}>
-      <span class="att-anchor">
+      <span class="att-anchor cmp-alert">
         <button ref={chip} type="button" class={`tchip ${view().tone === "danger" ? "danger" : "warn"}`} classList={{ on: open() }} aria-haspopup="dialog" aria-expanded={open()}
-          aria-label={view().label} title={`${view().status}\n${view().detail}`.trim()}
+          aria-label={repeatsStatus() ? `${view().label} — ${tr("Details")}` : view().label} title={`${view().status}\n${view().detail}`.trim()}
           onClick={(event) => { setKeyboard(event.detail === 0); setOpen(!open()); }}>
           <Icon name="rotate-ccw" size={13} />
-          {props.compact ? view().shortLabel : view().label}
+          {repeatsStatus() ? tr("Details") : props.compact ? view().shortLabel : view().label}
         </button>
-        <ChipPopover open={open()} anchor={chip} label={tr("Automatic recovery")} keyboard={keyboard()} class="recovery-pop" width={560} onClose={(focus) => { setOpen(false); if (focus) chip.focus(); }}>
+        <ChipPopover fitComposer open={open()} anchor={chip} label={tr("Automatic recovery")} keyboard={keyboard()} class="recovery-pop" width={560} onClose={(focus) => { setOpen(false); if (focus) chip.focus(); }}>
           <p class="recovery-status">{view().status}</p>
           <Show when={view().detail}><p class="recovery-detail" title={view().detailFull}>{view().detail}</p></Show>
           <Show when={view().help}><p class="recovery-help">{view().help}</p></Show>

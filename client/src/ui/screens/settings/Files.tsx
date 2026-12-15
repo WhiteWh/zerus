@@ -1,5 +1,7 @@
+import { AnalyticsSection } from "./Analytics";
 import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { num, setSetting } from "../../../store/settings";
 import { inTauri } from "../../../bridge";
 import { Icon } from "../../lib/icons";
 import { Group, NumberField, Row, SectionHead, Select, Status } from "./ui";
@@ -70,14 +72,20 @@ export function FilesSection() {
   };
   return (
     <>
-      <SectionHead title={trNoop("Files")} intro={tr("Download and open reuses a verified saved copy from the same machine and path. Show file selects it in your file manager. Download again gets a fresh copy; Download… lets you choose where to save. Existing files are preserved.")} />
-      <Group>
+      <SectionHead title={trNoop("Storage")} />
+      <AnalyticsSection/>
+      <Group anchor="downloads" title={trNoop("Files")} hint={trNoop("Download and open reuses a verified saved copy from the same machine and path. Show file selects it in your file manager. Download again gets a fresh copy; Download… lets you choose where to save. Existing files are preserved.")}>
         <Row label={trNoop("Downloaded files")} for="set-dl-folder">
           <input id="set-dl-folder" class="field mono set-path" readOnly value={view()?.folder ?? ""} />
           <button type="button" class="icon-btn" aria-label={tr("Open folder")} disabled={!view()} onClick={() => void invoke("files_open_folder").catch(failed)}>
             <Icon name="folder" size={15} />
           </button>
         </Row>
+        <Row label={trNoop("Automatic media downloads")} for="set-preview-limit">
+          <NumberField id="set-preview-limit" label={trNoop("Automatic media downloads")} value={num("downloads/previewMiB")}
+            min={0} max={64} step={1} suffix="MiB" onChange={(size) => void setSetting("downloads/previewMiB", size)} />
+        </Row>
+        <p class="set-group-hint">{tr("Activity downloads pictures and videos from other computers up to this size per file. Set 0 to download only on click.")}</p>
         <Row label={trNoop("Keep copies")} for="set-dl-mode">
           <Select id="set-dl-mode" value={mode()} onChange={setMode}
             options={[{ value: "never", label: trNoop("Never clear") }, { value: "limit", label: trNoop("Limit size") }]} />

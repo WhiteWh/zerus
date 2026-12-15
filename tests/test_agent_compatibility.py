@@ -651,6 +651,7 @@ class AgentCompatibility(unittest.TestCase):
         self.assertEqual(launches, {
             'test_project_powershell_wrapper_keeps_existing_tracking_and_exact_messages': ['prime-hooks', 'wrapper'],
             'test_a_tracked_launch_reports_its_hooks_and_send_delivers_exact_messages': ['messages'],
+            'test_a_literal_tab_settles_and_submits_with_one_enter': ['literal-tab'],
             'test_hgs_answers_ask_user_question': ['question'],
             'test_hgs_answers_a_question_taller_than_its_unviewed_pane': ['tall'],
             'test_hgs_approves_a_write_once': ['approval'],

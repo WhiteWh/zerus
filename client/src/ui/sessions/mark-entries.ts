@@ -1,6 +1,6 @@
 import { batch } from "solid-js";
 import { GONE, notify, stillListed } from "../../store/actions";
-import { markAllRead, markNeedsAttention, markRead, markReadUnavailable, unreadReplies } from "../../store/marks";
+import { markAllRead, markNeedsAttention, markRead, markReadUnavailable, unreadReplyCount } from "../../store/marks";
 import { catalog, computerConnected, computerFresh } from "../../store/catalog";
 import { groupOf } from "../../store/organization";
 import { needsAttention, selected, selectedKey, setReadSelectionKey, type MenuEntry } from "../../store/ui";
@@ -15,6 +15,9 @@ import { trNoop, tr } from "../../i18n";
 export const NEW_REPLY = "A new reply or question arrived. Open the menu again to mark it as read.";
 export const REVIEW_HINT = trNoop("Keep a reminder to review this session later");
 export const MARK_ALL_HINT = trNoop("Mark current replies across all machines as read, including hidden sessions. Pending approvals, questions and errors stay highlighted. Sessions you marked as needing attention keep their reply unread.");
+const CLEAR_REVIEW_HINT = trNoop("Marked for later. Mark as read to clear this reminder.");
+const READ_HINT = trNoop("Mark this session's current notification as read. This does not answer a pending question.");
+
 const CHIP_REVIEW = trNoop("Marked for later. Mark as read to clear this reminder.");
 const CHIP_READ = trNoop("Mark this session's current notification as read. This does not answer a pending question.");
 
@@ -47,8 +50,8 @@ export function runMarkNeedsAttention(row: ActionRow): boolean {
 export function markEntry(s: Session): Extract<MenuEntry, { label: string }> | undefined {
   if (s.state === "archived") return undefined;
   const row = snapshotOf(s);
-  return markReadChip(s, computerFresh(s.computer)).active
-    ? { label: tr("Mark as read"), icon: "check-check", action: () => { runMarkRead(row); } }
+  return needsAttention(s, computerFresh(s.computer))
+    ? { label: tr("Mark as read"), icon: "check-check", hint: tr(s.reviewLater ? CLEAR_REVIEW_HINT : READ_HINT), action: () => { runMarkRead(row); } }
     : { label: tr("Mark needs attention"), icon: "bell", hint: tr(REVIEW_HINT), action: () => { runMarkNeedsAttention(row); } };
 }
 
@@ -88,6 +91,6 @@ export function runMarkAll(): number {
 }
 
 export function markAllEntry(): Extract<MenuEntry, { label: string }> {
-  const n = unreadReplies().size; // tracked: the marks store's version
+  const n = unreadReplyCount();
   return { label: markAllLabel(n), icon: "read-all", disabled: n === 0, hint: tr(MARK_ALL_HINT), action: () => { runMarkAll(); } };
 }

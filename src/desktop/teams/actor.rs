@@ -41,6 +41,8 @@ mod timing;
 mod tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use tests::producers::failing_service_passes;
+#[cfg(all(test, unix))]
+pub(crate) use tests::tick_for_test;
 /// The actor ledger of a state directory, created as the service creates
 /// it, and a plain connection to it for a test's own writes.
 #[cfg(test)]
@@ -155,6 +157,22 @@ impl Runtime {
             .team(id)?
             .is_some_and(|t| t.status == TeamStatus::Running)
         {
+            let mut due = ops::choices::due(store, &team, now)?;
+            due.extend(ops::routine::due(store, &team, now)?);
+            for op in due {
+                if ports.stopped() {
+                    return Ok(());
+                }
+                // Recheck each deadline under the same writer as a manual answer.
+                if let Err(error) = write(store, &team.id, op, now) {
+                    match error.code.as_str() {
+                        zerus_team_plan::problem::code::STALE_REVISION => continue,
+                        // Leave the original deadline in place for another pass.
+                        zerus_team_plan::problem::code::STORE_BUSY => break,
+                        _ => return Err(error),
+                    }
+                }
+            }
             self.lead_queue(store, &team, now)?;
             self.integrations(store, ports, &team, now)?;
             if ports.stopped() {

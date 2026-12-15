@@ -117,7 +117,7 @@ fn one(
 /// The service's own words: a count and the command, nothing of an answer.
 pub(super) fn text(count: u32) -> String {
     match count {
-        1 => "1 answer from your lead waits. Read it with: hgs team current".to_owned(),
-        n => format!("{n} answers from your lead wait. Read them with: hgs team current"),
+        1 => "1 team answer waits. Read it with: hgs team current".to_owned(),
+        n => format!("{n} team answers wait. Read them with: hgs team current"),
     }
 }

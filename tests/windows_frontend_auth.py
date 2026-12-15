@@ -146,6 +146,22 @@ def windows_file_users(path):
         dll.RmEndSession(session)
 
 
+def remove_fixture_images(*images):
+    """Unlink only this fixture's copies after child and service cleanup."""
+    deadline = time.monotonic() + 10
+    for image in images:
+        while True:
+            try:
+                image.unlink(missing_ok=True)
+                break
+            except PermissionError as error:
+                # Windows can still deny deletion of an exited image. Retry
+                # only that unlink on a sharing violation, never the command.
+                if getattr(error, 'winerror', None) != 32 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.1)
+
+
 class WindowsFrontend(unittest.TestCase):
     cli = kernel.Desktop.cli
     serve = kernel.Desktop.serve
@@ -173,9 +189,8 @@ class WindowsFrontend(unittest.TestCase):
     def settle_image(self):
         """Wait out a copied hgs.exe image still mapped by a child service.
 
-        Registered right after Desktop.setUp so, with LIFO cleanups, it runs
-        after every fixture stop and just before the TemporaryDirectory
-        cleanup. Observation only: a real leak fails the test and an
+        Runs after every fixture stop and before removing the copies.
+        Observation only: a real leak fails the test and an
         unavailable observation is diagnostic; nothing is killed or retried.
         """
         selected = getattr(self, 'image', None)
@@ -205,14 +220,15 @@ class WindowsFrontend(unittest.TestCase):
         fixture = Path(os.environ['HGS_WINDOWS_FRONTEND_FIXTURE']).resolve(strict=True)
         original_cli = kernel.HGS
         kernel.Desktop.setUp(self)
-        # Runs after every later stop cleanup and immediately before the temp
-        # root's own cleanup (addCleanup is LIFO); the image is set below.
-        self.addCleanup(self.settle_image)
         stage = self.root / 'native'
         stage.mkdir()
         selected = stage / 'hgs.exe'
         self.image = selected
         self.frontend = stage / 'hgs-tray.exe'
+        # LIFO order: join original children, observe the service, remove
+        # private copies, then let TemporaryDirectory remove the root.
+        self.addCleanup(remove_fixture_images, selected, self.frontend, stage / 'codex.exe')
+        self.addCleanup(self.settle_image)
         shutil.copy2(original_cli, selected)
         shutil.copy2(fixture, self.frontend)
         kernel.HGS = selected
@@ -1392,27 +1408,43 @@ class WindowsTaskMode(unittest.TestCase):
         return json.loads(result.stdout)
 
     def powershell_command(self, script, data):
+        return [str(Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+                self.encoded_script(script, data)]
+
+    def encoded_script(self, script, data):
         # Fixture-only native COM observation/cleanup. No task-name-wide Stop,
         # schtasks /End, PID kill or executable-pattern cleanup is used.
         request = self.root / ('sdk-' + str(uuid.uuid4()) + '.json')
         request.write_text(json.dumps(data), encoding='utf-8')
         escaped = str(request).replace("'", "''")
         lookup = r'''
-function Get-OwnInstances($scheduler,$registered) {
- $path=[string]$registered.Path;
- if($path-cne ('\'+[string]$x.task)) {throw 'fixture registered task path changed'};
- $clock=[Diagnostics.Stopwatch]::StartNew();$all=$scheduler.GetRunningTasks(1);$count=$all.Count;
- if($count-lt 0 -or $count-gt 256) {throw 'fixture running inventory exceeds its bound'};
- $items=@();for($index=1;$index-le $count;$index++) {
+function Get-OwnInstances($scheduler,$registered,[switch]$Observe) {
+ $clock=[Diagnostics.Stopwatch]::StartNew();$remaining=256;
+ :scan for($pass=0;$pass-lt 2;$pass++) {
+  $path=[string]$registered.Path;
+  if($path-cne ('\'+[string]$x.task)) {throw 'fixture registered task path changed'};
   if($clock.ElapsedMilliseconds-ge 2000) {throw 'fixture original scan deadline expired'};
-  $candidate=$all.Item($index);$candidatePath=[string]$candidate.Path;
-  if([string]::IsNullOrEmpty($candidatePath)-or $candidatePath.Length-gt 32768) {throw 'fixture task path unavailable'};
-  if($candidatePath-ceq $path) {
-   $items+=@($candidate);if($items.Count-gt 1) {throw 'fixture has multiple exact task instances'}
-  }
+  $all=$scheduler.GetRunningTasks(1);$count=$all.Count;
+  if($count-lt 0 -or $count-gt $remaining) {throw 'fixture running inventory exceeds its bound'};
+  $items=@();for($index=1;$index-le $count;$index++) {
+   if($clock.ElapsedMilliseconds-ge 2000) {throw 'fixture original scan deadline expired'};
+   $remaining--;$candidate=$all.Item($index);$candidatePath=[string]$candidate.Path;
+   # A task may disappear between enumeration and Path. Only a read-only
+   # observation can discard the entire partial scan and take one fresh one.
+   if([string]::IsNullOrEmpty($candidatePath)) {
+    if($Observe -and $pass-eq 0) {continue scan};
+    throw 'fixture task path unavailable'
+   };
+   if($candidatePath.Length-gt 32768) {throw 'fixture task path too long'};
+   if($candidatePath-ceq $path) {
+    $items+=@($candidate);if($items.Count-gt 1) {throw 'fixture has multiple exact task instances'}
+   }
+  };
+  if($clock.ElapsedMilliseconds-ge 2000) {throw 'fixture original scan deadline expired'};
+  return $items
  };
- if($clock.ElapsedMilliseconds-ge 2000) {throw 'fixture original scan deadline expired'};
- return $items
+ throw 'fixture task path unavailable'
 };
 '''
         # Keep the actual failure out of PowerShell's CLIXML error/progress
@@ -1430,14 +1462,12 @@ function Get-OwnInstances($scheduler,$registered) {
  exit 1
 }
 ''')
-        return [str(Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-                '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
-                base64.b64encode(body.encode('utf-16le')).decode('ascii')]
+        return base64.b64encode(body.encode('utf-16le')).decode('ascii')
 
     def observe(self):
         return self.powershell(r'''
 $s=New-Object -ComObject Schedule.Service;$s.Connect();$t=$s.GetFolder('\').GetTask($x.task);
-$items=@();foreach($i in @(Get-OwnInstances $s $t)) {
+$items=@();foreach($i in @(Get-OwnInstances $s $t -Observe)) {
  $p=$null;try {$p=[Diagnostics.Process]::GetProcessById($i.EnginePID).ProcessName} catch {}
  $items+=@{guid=$i.InstanceGuid;engine_pid=$i.EnginePID;engine_image=$p;state=[int]$i.State}
 };@{instances=$items;registered_instances_count=$t.GetInstances(0).Count;hidden=[bool]$t.Definition.Settings.Hidden;state=[int]$t.State;last_task_result=[int64]$t.LastTaskResult;
@@ -2155,6 +2185,63 @@ $later=@{guid=$guid;pid=$q.Id;birth=$q.StartTime.ToFileTimeUtc()};
                     except Exception as error:
                         print('MODE_TASK_OBSERVATION_UNAVAILABLE ' + type(error).__name__, file=sys.stderr)
                 print('MODE_TASK_PRIVATE_ROOT_RETAINED ' + str(self.root), file=sys.stderr)
+
+
+class TaskInventoryObservation(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt' or shutil.which('pwsh'), 'requires PowerShell')
+    def test_partial_inventory_is_discarded_only_for_one_read_only_rescan(self):
+        fixture = WindowsTaskMode()
+        with tempfile.TemporaryDirectory() as root:
+            fixture.root = Path(root)
+            script = r"""
+$t=[pscustomobject]@{Path='\fixture'};
+$old=[pscustomobject]@{Path=$t.Path;InstanceGuid='old'};
+$fresh=[pscustomobject]@{Path=$t.Path;InstanceGuid='fresh'};
+$missing=[pscustomobject]@{Path=''};
+$partial=@($old,$missing);
+function Test-Scan($first,$second,[switch]$Effect) {
+ $s=[pscustomobject]@{Calls=0;First=$first;Second=$second};
+ $s|Add-Member ScriptMethod GetRunningTasks {
+  param($flags)
+  if($flags-ne 1) {throw 'hidden tasks omitted'};
+  $this.Calls++;
+  $rows=$this.First;if($this.Calls-gt 1) {$rows=$this.Second};
+  $all=[pscustomobject]@{Count=$rows.Count;Rows=$rows};
+  $all|Add-Member ScriptMethod Item {param($n) $this.Rows[$n-1]};
+  return $all
+ };
+ try {
+  if($Effect) {$found=@(Get-OwnInstances $s $t)}
+  else {$found=@(Get-OwnInstances $s $t -Observe)};
+  $outcome=($found|ForEach-Object {$_.InstanceGuid}) -join ','
+ } catch {$outcome=$_.Exception.Message};
+ return @($s.Calls,$outcome)
+};
+@{
+ observed=Test-Scan $partial @($fresh);
+ unchanged=Test-Scan @($old) @($fresh);
+ effect=Test-Scan $partial @($fresh) -Effect;
+ unresolved=Test-Scan $partial $partial;
+ duplicate=Test-Scan $partial @($old,$fresh);
+ oversized=Test-Scan @([pscustomobject]@{Path=('x'*32769)}) @($fresh);
+ bounded=Test-Scan $partial (@($fresh)*255)
+}|ConvertTo-Json -Compress -Depth 3
+"""
+            if os.name == 'nt':
+                command = fixture.powershell_command(script, dict(task='fixture'))
+            else:
+                command = ['pwsh', '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+                           fixture.encoded_script(script, dict(task='fixture'))]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr[-1024:]))
+        self.assertEqual(json.loads(result.stdout), {
+            'observed': [2, 'fresh'], 'unchanged': [1, 'old'],
+            'effect': [1, 'fixture task path unavailable'],
+            'unresolved': [2, 'fixture task path unavailable'],
+            'duplicate': [2, 'fixture has multiple exact task instances'],
+            'oversized': [1, 'fixture task path too long'],
+            'bounded': [2, 'fixture running inventory exceeds its bound'],
+        })
 
 
 if __name__ == '__main__':

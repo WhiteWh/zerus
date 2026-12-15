@@ -65,7 +65,8 @@ fn many_sessions_are_counted_in_bounded_ingress_pages_without_status_row_reads()
             } => rusqlite::hooks::Authorization::Deny,
             _ => rusqlite::hooks::Authorization::Allow,
         }
-    }));
+    }))
+    .unwrap();
     assert_eq!(projection(&db, "epoch-1", |_| true, None).unwrap(), counts);
 }
 
@@ -192,7 +193,8 @@ fn schema_nine_migration_does_not_read_existing_rows_or_invent_counts() {
             } => rusqlite::hooks::Authorization::Deny,
             _ => rusqlite::hooks::Authorization::Allow,
         }
-    }));
+    }))
+    .unwrap();
     migrate(&db).unwrap();
     let counts = projection(&db, "epoch-1", |_| true, None).unwrap();
     assert_eq!(counts["aggregate"]["attention"], Value::Null);

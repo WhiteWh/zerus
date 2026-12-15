@@ -1,5 +1,6 @@
 import { For, Show, createContext, createMemo, useContext, type JSX } from "solid-js";
 import { ActivityLink, referenceText } from "./ActivityLink";
+import { linkMenu, selectedLinkText } from "./activity-menu";
 import { parseActivityReference } from "./activity-reference";
 import { Dynamic } from "solid-js/web";
 import { tr } from "../../i18n";
@@ -34,14 +35,27 @@ function inlines(parts: Inline[], session?: () => Session | undefined, query = "
             ? <ActivityLink target={{ name: ref.name, reference: link.href }}>{inlines(link.children, session, query, true)}</ActivityLink>
             : marked(link.href, query);
         }
-        return <a href={link.href} title={link.href} draggable={false} onAuxClick={(event) => event.preventDefault()} onDragStart={(event) => event.preventDefault()} onClick={(event) => {
-          event.preventDefault();
-          if (link.kind === "external") openExternal(link.href, session?.()?.computer ?? "");
-          else {
-            const current = session?.();
-            if (current) openSessionFile(current, link.href);
-          }
-        }}>{inlines(link.children, session, query, true)}</a>;
+        const opener = () => {
+          if (link.kind === "external") return () => openExternal(link.href, session?.()?.computer ?? "");
+          const current = session?.();
+          return current ? () => openSessionFile(current, link.href) : undefined;
+        };
+        return <a href={link.href} title={link.href} draggable={false}
+          onAuxClick={event => event.preventDefault()} onDragStart={event => event.preventDefault()}
+          onMouseDown={event => {
+            if (event.button !== 0 || event.ctrlKey) return;
+            // WebKit won't start text selection inside a live anchor, even
+            // with draggable=false. Only the default mousedown needs plain text.
+            const anchor = event.currentTarget;
+            anchor.removeAttribute("href");
+            // Also restore if the pointer leaves the link before release.
+            setTimeout(() => { if (!anchor.hasAttribute("href")) anchor.setAttribute("href", link.href); }, 0);
+          }}
+          onMouseUp={event => { if (!event.currentTarget.hasAttribute("href")) event.currentTarget.setAttribute("href", link.href); }}
+          onClick={event => { event.preventDefault(); if (!selectedLinkText(event)) opener()?.(); }}
+          onContextMenu={event => linkMenu(event, { kind: link.kind, address: link.href, open: opener() })}>
+          {inlines(link.children, session, query, true)}
+        </a>;
       }
     }
   });

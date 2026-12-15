@@ -1,0 +1,103 @@
+.an-machines, .an-stats {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
+}
+.an-card {
+  min-width: 0;
+  padding: 14px 16px;
+  background: var(--z-color-card);
+  border: 1px solid var(--z-color-card-border);
+  border-radius: var(--z-radius-dialog);
+  font-size: var(--fs-sm);
+}
+.an-head, .an-blank {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 24px;
+  color: var(--z-color-muted);
+}
+.an-head { flex-wrap: wrap; }
+.an-head .mach-label { max-width: 100%; overflow-wrap: anywhere; }
+.an-head .icon-btn, .an-collection, .an-state { margin-left: auto; }
+.an-collection + .an-state { margin-left: 0; }
+.an-head strong, .an-stats h4 { color: var(--z-color-text); font-weight: 600; }
+.an-state {
+  background: var(--z-color-warn-bg);
+  color: var(--z-color-warn);
+  font-size: var(--fs-xs);
+  padding: 3px 8px;
+  border-radius: 6px;
+}
+.an-state.current { color: var(--z-color-accent); background: var(--z-color-segment-on); }
+.an-warn { color: var(--z-color-warn); overflow-wrap: anywhere; }
+.an-card > .an-warn, .an-read > .an-warn { padding-block: 8px; }
+.an-blank { min-height: 92px; justify-content: center; text-align: center; }
+.an-blank .icon { flex: none; }
+.an-stats {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+  gap: 14px 28px;
+}
+.an-head ~ .an-stats { margin-top: 12px; }
+.an-day { background: var(--z-color-tile); }
+.an-reliability { display: contents; }
+.reliability .an-reliability > section { order: -1; }
+.an-stats h4 { margin: 0 0 4px; font-size: var(--fs-md); }
+.an-stats dl, .an-stats dd { margin: 0; }
+.an-stats dl > div {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 6px 0;
+  /* Keep each word in the flex minimum, even beside long coverage notes. */
+  overflow-wrap: break-word;
+}
+.an-stats dl > div + div { border-top: 1px solid color-mix(in srgb, var(--z-color-divider) 60%, transparent); }
+.an-stats dt { color: var(--z-color-text-2); }
+.an-stats dd { color: var(--z-color-text); font-weight: 500; text-align: right; }
+.an-stats small { display: block; font-size: var(--fs-xs); font-weight: 400; }
+.an-stats small:not(.an-warn) { color: var(--z-color-muted); }
+.an-read > .an-card { margin-bottom: 12px; }
+.an-report .tu-kpis { border: 0; }
+.an-report .tu-metric > b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.an-tools { padding: 12px 16px; flex-wrap: wrap; }
+.an-tools h3 { margin-right: auto; }
+.an-tools .tu-pager { min-width: 144px; }
+.an-pending { visibility: hidden; }
+.an-buckets .an-table { border: 0; border-radius: 0; }
+.an-buckets .an-day { margin: 0 12px 12px; }
+.an-report .an-table .set-table-empty td { text-align: center; }
+@container (max-width: 810px) {
+  .tu-page .an-table th, .tu-page .an-table td { padding-inline: 5px; }
+  .tu-page .an-table .tu-inline { gap: 4px; }
+}
+@container (max-width: 620px) {
+  .tu-page .an-heading { flex-direction: column; align-items: flex-start; }
+  .an-report .tu-metric > span { height: 2lh; }
+}
+.an-refresh { display: inline-flex; }
+.an-refresh.su-spin { animation-delay: 160ms; }
+
+/* Delay the pulse for short reads. Text and its placeholder share a line box. */
+.an-skeleton, .tu-initial .tu-metric b::before {
+  content: "";
+  display: inline-block;
+  vertical-align: middle;
+  width: min(96px, 85%);
+  height: 12px;
+  border-radius: 4px;
+  background: var(--z-color-divider);
+}
+.tu-metric .an-skeleton, .tu-initial .tu-metric b::before { height: .75em; }
+.tu-page .tu-initial .tu-metric b { color: transparent; }
+.tu-initial .tu-metric span:last-child, .tu-initial .tu-donut > div > * { visibility: hidden; }
+@keyframes an-pulse { from { opacity: .35; } to { opacity: .95; } }
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduce-motion="1"], [data-motion-unfocused="1"])
+    :is(.an-skeleton, .tu-initial .tu-donut),
+  :root:not([data-reduce-motion="1"], [data-motion-unfocused="1"]) .tu-initial .tu-metric b::before {
+    animation: an-pulse 950ms 160ms ease-in-out infinite alternate backwards;
+  }
+}

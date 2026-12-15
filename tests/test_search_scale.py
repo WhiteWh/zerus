@@ -26,6 +26,16 @@ class SearchScale(unittest.TestCase):
         self.root = Path(temp.name)
         self.state = self.root / 'state'
         (self.state / 'archives').mkdir(parents=True)
+        # Measure the foreground scan against a consistently cold index. The
+        # detached catch-up worker otherwise outlives wait4 and races cleanup.
+        # Its launch and recovery have their own tests in test_search_recovery.
+        import fcntl
+        cache = self.state / 'content-search-v1'
+        cache.mkdir(mode=0o700)
+        launch = (cache / 'launch.lock').open('xb')
+        self.addCleanup(launch.close)
+        os.fchmod(launch.fileno(), 0o600)
+        fcntl.flock(launch, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.env = {k:v for k,v in os.environ.items() if not k.startswith('HGS_') and k not in ('TMUX', 'TMUX_PANE')}
         self.env.update(HOME=str(self.root), HGS_STATE_DIR=str(self.state),
                         HGS_CONFIG_DIR=str(self.root / 'config'), HGS_SELF='example', HGS_PEERS='')
@@ -64,6 +74,7 @@ class SearchScale(unittest.TestCase):
                     process.wait()
             out.seek(0); err.seek(0)
             self.assertEqual(process.returncode, 0, err.read().decode())
+            self.assertFalse((self.state / 'content-search-v1/worker-attempt.json').exists())
             value = json.load(out)
             read = None
             if report.exists():

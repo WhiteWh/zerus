@@ -727,6 +727,8 @@ impl Drop for Runtime {
 ///   (1 to [`RECONNECT_COMPUTERS`], no duplicates; `""` is this computer)
 ///   ends each existing supervisor's restart wait; see [`Runtime::reconnect`].
 /// - `fleet_retry_delays_reload` `{request_id}` re-reads the saved timings.
+/// - `fleet_dashboard` `{request_id, visible, refresh}` adjusts read-only
+///   sampling on existing streams, bound to their current wire generations.
 pub fn request(runtime: &mut Runtime, request: &Value) -> Value {
     let id = request["request_id"].clone();
     let refused = |code: &str| json!({"request_id":id,"accepted":false,"code":code});
@@ -737,6 +739,26 @@ pub fn request(runtime: &mut Runtime, request: &Value) -> Value {
         return refused("invalid_request");
     }
     match request["op"].as_str() {
+        Some("fleet_dashboard") => {
+            let (Some(visible), Some(refresh)) =
+                (request["visible"].as_bool(), request["refresh"].as_bool())
+            else {
+                return refused("invalid_request");
+            };
+            if refresh && !visible {
+                return refused("invalid_request");
+            }
+            let control = [Control::dashboard(visible, refresh)];
+            let sent = runtime
+                .computers
+                .iter()
+                .filter(|(id, source)| {
+                    source.status == ComputerStatus::Live
+                        && runtime.controls(&id.0, source.generation, &control)
+                })
+                .count();
+            json!({"request_id":id,"accepted":true,"sent":sent})
+        }
         Some("fleet_reconnect") => {
             let Some(items) = request["computers"]
                 .as_array()

@@ -334,8 +334,11 @@ fn native_s5_writer_reuses_one_project_custody_and_saved_check_needs_no_task_cop
     let project = task.task.project.clone();
     let checked = Arc::new(AtomicUsize::new(0));
     let observed = checked.clone();
-    h.store.db.as_ref().unwrap().authorizer(Some(
-        move |context: rusqlite::hooks::AuthContext<'_>| {
+    h.store
+        .db
+        .as_mut()
+        .unwrap()
+        .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
             if let rusqlite::hooks::AuthAction::Update {
                 table_name: "phases",
                 ..
@@ -351,8 +354,8 @@ fn native_s5_writer_reuses_one_project_custody_and_saved_check_needs_no_task_cop
                 observed.fetch_add(1, Ordering::Relaxed);
             }
             rusqlite::hooks::Authorization::Allow
-        },
-    ));
+        }))
+        .unwrap();
     let before = task_custody::fixture::reads();
     let admission = Admission::new(
         Validated::fixture(&json!({"op":"team_person_action","intent":reviewed.intent})),
@@ -379,9 +382,10 @@ fn native_s5_writer_reuses_one_project_custody_and_saved_check_needs_no_task_cop
     assert!(checked.load(Ordering::Relaxed) > 0);
     h.store
         .db
-        .as_ref()
+        .as_mut()
         .unwrap()
-        .authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>);
+        .authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>)
+        .unwrap();
     let replica = runtime.config.state.join("replica");
     let retained = runtime.config.state.join("retained-native-s5-replica");
     std::fs::rename(&replica, &retained).unwrap();

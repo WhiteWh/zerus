@@ -51,6 +51,21 @@ TOOL_PROVISIONING_PATCH = ROOT / "tests/fixtures/android-ui-reviewed-tools-20261
 TOOL_PROVISIONING_PATCH_SHA = "37bbdada4bfe5d61e0013db4c9ac6c36f92b621048fe101e8e0a8d6702705c90"
 
 
+def without_reviewed_20261129_runner(source):
+    """Reverse the exact hosted image, Noble runtime changes and CI-only Maven mirror argument."""
+    for line, current, previous in (
+        ('HOSTED_IMAGES = frozenset({"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1", "20261122.23.1", "20261129.29.1"})\n',
+         ', "20261129.29.1"', ''),
+        ('    "libexpat1": "2.6.1-2ubuntu0.9",\n', '2.6.1-2ubuntu0.9', '2.6.1-2ubuntu0.7'),
+        ('    "libxi6": "2:1.8.1-1ubuntu0.2",\n', '2:1.8.1-1ubuntu0.2', '2:1.8.1-1ubuntu0.1'),
+        ('            "--init-script", project / "scripts/ci/android-project-ui-maven.gradle",\n',
+         '            "--init-script", project / "scripts/ci/android-project-ui-maven.gradle",\n', ''),
+    ):
+        assert source.count(line) == 1
+        source = source.replace(line, line.replace(current, previous), 1)
+    return source
+
+
 def without_reviewed_20261122_image(source):
     """Reverse the exact new image row before the older provisioning context."""
     reviewed = 'HOSTED_IMAGES = frozenset({"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1", "20261122.23.1"})\n'
@@ -1374,8 +1389,18 @@ class ApprovalHarnessTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 _focus_projection.reverse_scroll_idle(altered)
 
-    def test_android_focus_diagnostics_project_to_exact_reviewed_driver_and_unchanged_ui(self):
+    def test_runner_projection_requires_one_exact_image_and_each_runtime_update(self):
         source = (ROOT / "scripts/ci/android-project-ui.py").read_text()
+        original = without_reviewed_20261129_runner(source)
+        for version in ("20261129.29.1", "2.6.1-2ubuntu0.9", "2:1.8.1-1ubuntu0.2", "android-project-ui-maven.gradle"):
+            line = next(row for row in source.splitlines(keepends=True) if version in row)
+            self.assertNotIn(version, original)
+            for changed in ("", line + line, line.replace(version, version + "0")):
+                with self.subTest(version=version, changed=changed), self.assertRaises(AssertionError):
+                    without_reviewed_20261129_runner(source.replace(line, changed))
+
+    def test_android_focus_diagnostics_project_to_exact_reviewed_driver_and_unchanged_ui(self):
+        source = without_reviewed_20261129_runner((ROOT / "scripts/ci/android-project-ui.py").read_text())
         source = without_reviewed_tool_provisioning(source)
         source = without_reviewed_libxi_security_update(source)
         source = without_reviewed_expat_security_update(source)
@@ -1402,7 +1427,7 @@ class ApprovalHarnessTests(unittest.TestCase):
         self.assertEqual(ast.unparse(handler.body[-1]), "raise")
 
     def test_hosted_image_projection_refuses_changed_missing_or_duplicate_identity(self):
-        source = without_reviewed_20261122_image((ROOT / "scripts/ci/android-project-ui.py").read_text())
+        source = without_reviewed_20261122_image(without_reviewed_20261129_runner((ROOT / "scripts/ci/android-project-ui.py").read_text()))
         line = next(line + "\n" for line in source.splitlines() if line.startswith("HOSTED_IMAGES = "))
         original = without_reviewed_hosted_image_update(source)
         self.assertNotIn('"20261111.370.1"', original)
@@ -1411,7 +1436,7 @@ class ApprovalHarnessTests(unittest.TestCase):
                 without_reviewed_hosted_image_update(source.replace(line, replacement))
 
     def test_new_hosted_image_projection_refuses_changed_missing_or_duplicate_identity(self):
-        source = (ROOT / "scripts/ci/android-project-ui.py").read_text()
+        source = without_reviewed_20261129_runner((ROOT / "scripts/ci/android-project-ui.py").read_text())
         line = next(line + "\n" for line in source.splitlines() if line.startswith("HOSTED_IMAGES = "))
         original = without_reviewed_20261122_image(source)
         self.assertNotIn('"20261122.23.1"', original)
@@ -1421,7 +1446,7 @@ class ApprovalHarnessTests(unittest.TestCase):
                 without_reviewed_20261122_image(source.replace(line, replacement))
 
     def test_emulator_provisioning_projection_refuses_changed_missing_or_duplicate_hunks(self):
-        source = without_reviewed_tool_provisioning((ROOT / "scripts/ci/android-project-ui.py").read_text())
+        source = without_reviewed_tool_provisioning(without_reviewed_20261129_runner((ROOT / "scripts/ci/android-project-ui.py").read_text()))
         source = without_reviewed_libxi_security_update(source)
         source = without_reviewed_expat_security_update(source)
         source = without_reviewed_20261122_image(source)
@@ -1436,7 +1461,7 @@ class ApprovalHarnessTests(unittest.TestCase):
                     without_pinned_emulator_provisioning(source.replace(new, altered, 1))
 
     def test_tool_sweep_projection_refuses_changed_missing_or_duplicate_hunks(self):
-        source = (ROOT / "scripts/ci/android-project-ui.py").read_text()
+        source = without_reviewed_20261129_runner((ROOT / "scripts/ci/android-project-ui.py").read_text())
         original = without_reviewed_tool_provisioning(source)
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(), "fdeab113716dd7861882c5294cb7671b8ecd387d8dad91a69056bcf5425d1ff0")
         hunks = re.split(r"(?m)^@@[^\n]*\n", TOOL_PROVISIONING_PATCH.read_text())[1:]
@@ -1449,7 +1474,7 @@ class ApprovalHarnessTests(unittest.TestCase):
                     without_reviewed_tool_provisioning(source.replace(new, altered, 1))
 
     def test_expat_security_projection_refuses_changed_missing_or_duplicate_version(self):
-        source = (ROOT / "scripts/ci/android-project-ui.py").read_text()
+        source = without_reviewed_20261129_runner((ROOT / "scripts/ci/android-project-ui.py").read_text())
         reviewed = '    "libexpat1": "2.6.1-2ubuntu0.7",\n'
         original = without_reviewed_expat_security_update(source)
         self.assertIn('    "libexpat1": "2.6.1-2ubuntu0.6",\n', original)
@@ -1458,7 +1483,7 @@ class ApprovalHarnessTests(unittest.TestCase):
                 without_reviewed_expat_security_update(source.replace(reviewed, replacement))
 
     def test_libxi_security_projection_refuses_changed_missing_or_duplicate_version(self):
-        source = (ROOT / "scripts/ci/android-project-ui.py").read_text()
+        source = without_reviewed_20261129_runner((ROOT / "scripts/ci/android-project-ui.py").read_text())
         reviewed = '    "libxi6": "2:1.8.1-1ubuntu0.1",\n'
         original = without_reviewed_libxi_security_update(source)
         self.assertIn('    "libxi6": "2:1.8.1-1build1",\n', original)

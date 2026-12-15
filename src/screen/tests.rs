@@ -215,12 +215,18 @@ fn pane_facts_follow_the_modes() {
 
 #[test]
 fn resize_reflows_like_tmux() {
-    // tmux counts a padding cell as one column when it reflows, so this line
+    // Before 3.8a, tmux counts a compact padding cell as one column, so this line
     // of width 8 splits at width 9 and its first part goes to history.
     let mut screen = model(3, 10, "中文中文".as_bytes());
     screen.resize(3, 9);
     assert_eq!(plain(&screen), "文\n\n\n");
     assert_eq!((screen.info().cursor_x, screen.info().cursor_y), (2, 0));
+    // 3.8a preserves the zero width of the padding after each wide glyph.
+    let mut current = ScreenModel::with_compat(3, 10, Compat::Tmux38a);
+    current.process("中文中文".as_bytes());
+    current.resize(3, 9);
+    assert_eq!(plain(&current), "中文中文\n\n\n");
+    assert_eq!((current.info().cursor_x, current.info().cursor_y), (8, 0));
     // Growing pulls lines back from history.
     let mut screen = model(3, 10, b"1\r\n2\r\n3\r\n4\r\n5");
     screen.resize(5, 10);

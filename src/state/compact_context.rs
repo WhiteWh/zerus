@@ -78,7 +78,9 @@ pub(super) fn submit(name: &str, request: Request, prepared: Option<&Value>) -> 
             return Err("Cache-expiry inputs changed before compaction; no compact keys were typed".into());
         }
     }
-    if !clear_context::available(&record, true) || record["pending_settings"].is_object() {
+    if !clear_context::available(&record, true)
+        || (record["pending_settings"].is_object() && string(&record, "agent") != "agy")
+    {
         return Err("Wait for the agent to become idle before compacting context".into());
     }
     input::checked_terminal(&record, true)?;

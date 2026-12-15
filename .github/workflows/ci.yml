@@ -88,24 +88,26 @@ permissions:
 cache-mode: read
 
 concurrency:
-  group: ${{ (github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true') && format('ci-dev-run-{0}', github.run_id) || format('ci-{0}-{1}', github.workflow, inputs.ref || github.ref) }}
+  group: ${{ (github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && (vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' || vars.DEV_ANDROID_UPDATES_ENABLED == 'true')) && format('ci-dev-run-{0}', github.run_id) || format('ci-{0}-{1}', github.workflow, inputs.ref || github.ref) }}
   # Dev main uses independent build and signing/sealing job locks.
-  # Keep PR/manual and pre-rollout whole-run cancellation unchanged.
-  cancel-in-progress: ${{ !(github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true') }}
+  # Fast push checks are replaceable only when both Dev channels are paused.
+  cancel-in-progress: ${{ !(github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && (vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' || vars.DEV_ANDROID_UPDATES_ENABLED == 'true')) }}
 
 jobs:
   automatic:
     name: Trusted main checks
     if: >-
       github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') && (!inputs.ref || inputs.ref == github.sha) &&
-      !(github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true')
+      !(github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true')
     cache-mode: write
     uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ inputs.ref || github.sha }}
-      run_linux: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.run_linux }}
-      run_arch: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.run_arch }}
-      run_macos: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.run_macos }}
+      # The independent regression queue owns the full matrix even with Dev paused.
+      fast_only: ${{ github.event_name == 'push' && github.event.repository.private == false }}
+      run_linux: ${{ github.event_name != 'push' || github.event.repository.private != false }}
+      run_arch: ${{ github.event_name != 'push' || github.event.repository.private != false }}
+      run_macos: ${{ github.event_name != 'push' || github.event.repository.private != false }}
       run_windows: false
       run_ios: false
       save_caches: true
@@ -118,9 +120,9 @@ jobs:
     uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ inputs.ref || github.sha }}
-      run_linux: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.run_linux }}
-      run_arch: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.run_arch }}
-      run_macos: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || inputs.run_macos }}
+      run_linux: ${{ inputs.run_linux || false }}
+      run_arch: ${{ inputs.run_arch || false }}
+      run_macos: ${{ inputs.run_macos || false }}
       run_windows: ${{ inputs.run_windows || false }}
       windows_installer_version: ${{ inputs.windows_installer_version || '' }}
       windows_flake_rounds: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('{0}', inputs.windows_flake_rounds || 0)) || 0 }}
@@ -128,6 +130,7 @@ jobs:
       run_ios: ${{ inputs.run_ios || false }}
       filter_pr_platforms: ${{ github.event_name == 'pull_request' }}
       arch_check_in_source: ${{ inputs.release_rehearsal || false }}
+      parallel_cli_tests: ${{ inputs.release_rehearsal || false }}
   windows-start-refusal:
     name: Windows Start-refusal qualification
     if: github.event_name == 'workflow_dispatch' && inputs.qualify_start_refusal
@@ -138,7 +141,7 @@ jobs:
   qualification:
     name: Credential-free Dev builds
     if: >-
-      !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' &&
+      !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' &&
       (!inputs.ref || inputs.ref == github.sha)
     cache-mode: write
     concurrency:
@@ -221,10 +224,13 @@ jobs:
           PY
   dev-tail:
     name: CI Dev signing and sealing
-    needs: [gate, qualification]
+    # Android alone uses the fast main checks. Desktop requires its package gate.
+    needs: [gate, qualification, automatic]
     if: >-
-      !cancelled() && needs.gate.result == 'success' && needs.qualification.result == 'success' &&
-      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true'
+      !cancelled() && needs.gate.result == 'success' &&
+      ((vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' && needs.qualification.result == 'success') ||
+       (vars.DEV_DESKTOP_UPDATES_ENABLED != 'true' && vars.DEV_ANDROID_UPDATES_ENABLED == 'true' && needs.automatic.result == 'success')) &&
+      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.repository.private == false
     permissions:
       contents: write
     cache-mode: none
@@ -248,9 +254,10 @@ jobs:
   cache-trim:
     name: Trim superseded caches
     needs: [automatic, qualification]
-    # Housekeeping only: a failure never fails the run or holds back Dev.
+    # Do not keep a superseded push in the shared slot waiting for a runner.
+    # A failed check still allows housekeeping when the run was not cancelled.
     if: >-
-      always() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') && (!inputs.ref || inputs.ref == github.sha)
+      !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') && (!inputs.ref || inputs.ref == github.sha)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true

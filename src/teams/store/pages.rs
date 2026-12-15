@@ -369,6 +369,26 @@ impl Store {
             "seq,kind,node,generation,actor,text,notes,state,reply,reply_actor,created_ms",
         )
     }
+    pub fn choices(
+        &self,
+        team: &str,
+        limit: u32,
+        cursor: Option<&Cursor>,
+        pending: bool,
+    ) -> Result<Page<zerus_team_plan::choice::View>> {
+        self.seq_page(
+            team,
+            if pending {
+                "pending_choices"
+            } else {
+                "implementation_choices"
+            },
+            limit,
+            cursor,
+            |row| choices::read(row).map(|stored| stored.view),
+            choices::COLUMNS,
+        )
+    }
     pub fn cards(&self, team: &str, limit: u32, cursor: Option<&Cursor>) -> Result<Page<Card>> {
         self.seq_page(
             team,

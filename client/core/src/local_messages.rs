@@ -37,6 +37,7 @@ pub enum Status {
 
 /// The identities witnessed in a direct Claude terminal receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClaudeNativeInput {
     pub uuid: String,
     pub prompt_id: String,
@@ -617,8 +618,9 @@ impl LocalMessages {
                     event["run_id"] == row.run_id
                         && event["conversation_id"] == row.conversation_id
                         && ((event["type"] == "UserPromptSubmit"
-                            && event["source"] == "hgs_delivery"
-                            && event["message_id"] == row.id)
+                            && ((event["source"] == "hgs_delivery"
+                                && event["message_id"] == row.id)
+                                || event["agy_terminal_request_id"] == row.id))
                             || (event["type"] == "TurnStarted"
                                 && event["turn_origin"] == "user"
                                 && event["kimi_request_id"] == row.id

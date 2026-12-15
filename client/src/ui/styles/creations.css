@@ -15,7 +15,7 @@
     /* Auto margins center both axes and collapse when the open log needs scrolling. */
     flex: none; width: min(100%, 630px); margin: auto; min-width: 0; --inset: 24px;
     background: var(--z-color-card); border: 1px solid var(--z-color-border);
-    border-radius: 14px; overflow-wrap: anywhere; user-select: text;
+    border-radius: 14px; overflow-wrap: anywhere;
     box-shadow: 0 8px 26px color-mix(in srgb, var(--z-color-page) 45%, transparent);
   }
   .cr-head {

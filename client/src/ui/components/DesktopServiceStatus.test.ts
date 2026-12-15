@@ -55,7 +55,7 @@ describe("passive service", () => {
     const fs = (await import(/* @vite-ignore */ ["node", "fs"].join(":"))) as { readFileSync(path: URL, encoding: "utf8"): string };
     const read = (path: string) => fs.readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n");
     const component = read("./DesktopServiceStatus.tsx");
-    expect(component).toContain("(!!servicePaused(desktopService.state()) || firstChoicePending(desktopService.state()))\n  && !Object.keys(catalog.computers).length");
+    expect(component).toContain("(!!servicePaused(desktopService.state()) || firstChoicePending(desktopService.state()) || repairOffered())\n  && !Object.keys(catalog.computers).length");
     const detail = component.match(/export function PausedServiceDetail[\s\S]*?\n}\n/)?.[0] ?? "";
     expect(detail).toContain('tr("Background work is paused")');
     expect(detail).toContain('servicePaused(desktopService.state()) === "settings"');
@@ -63,14 +63,14 @@ describe("passive service", () => {
     expect(detail).toMatch(/class="btn primary" disabled=\{resumeBlocked\(\)\} onClick=\{resume\}>\{tr\("Resume background work"\)\}/);
     expect(detail).toContain("<p>{pausedSettingsBody(desktopService.state())}</p>");
     expect(detail).toMatch(/class="btn primary" onClick=\{openServiceSettings\}>\{tr\("Open background service settings"\)\}/);
-    expect(component).toContain('const openServiceSettings = () => void import("../screens/settings/sections").then(({ openSettings }) => openSettings("about"));');
+    expect(component).toContain('const openServiceSettings = () => void import("../screens/settings/sections").then(({ openSettings }) => openSettings("service"));');
     expect(component).toContain("const resume = () => void ownershipActions.rearm()");
     expect(component).toContain("ownershipActions.busy() || !!desktopService.state()?.notification_ownership?.running");
     expect(read("../sessions/SessionDetail.tsx")).toMatch(/function EmptyDetail\(\) \{\s*return \(\s*<Show when=\{!servicePausedEmpty\(\)\} fallback=\{<PausedServiceDetail \/>\}>/);
     const list = read("../sessions/SessionList.tsx").match(/function ListPlaceholder\(\)[\s\S]*?\n}\n/)?.[0] ?? "";
     expect(list.indexOf("<Show when={!servicePausedEmpty()}")).toBeGreaterThan(-1);
     expect(list.indexOf("<Show when={!servicePausedEmpty()}")).toBeLessThan(list.indexOf("skel-card"));
-    expect(read("./MachinesStatus.tsx")).toContain('fallback={<Show when={!servicePaused(desktopService.state()) && !firstChoicePending(desktopService.state())}><span>{props.mode() === "starting" ? tr("Starting…") : tr("Connecting…")}</span></Show>}');
+    expect(read("./MachinesStatus.tsx")).toContain('fallback={<Show when={!servicePaused(desktopService.state()) && !firstChoicePending(desktopService.state()) && !serviceRepairAvailable(desktopService.state())}><span>{props.mode() === "starting" ? tr("Starting…") : tr("Connecting…")}</span></Show>}');
   });
 });
 
@@ -179,8 +179,8 @@ describe("Windows first background choice (zerus-yfbd.1)", () => {
     expect(group).toContain('tr("Turn on background mode to let Zerus run your sessions through the background service on this computer.")');
     expect(group).toMatch(/<Show when=\{offer\(\) && !pending\(\)\}>\s*<button type="button" class="btn" disabled=\{busy\(\)\} onClick=\{choose\}>\{tr\("Use background mode…"\)\}/);
     expect(group).toContain("ownershipActions.check()");
-    const about = read("../screens/settings/About.tsx");
-    expect(about.indexOf("<ServiceModeReview />")).toBeLessThan(about.indexOf("<ServiceFirstChoice />"));
+    const service = read("../screens/settings/Service.tsx");
+    expect(service.indexOf("<ServiceModeReview />")).toBeLessThan(service.indexOf("<ServiceFirstChoice />"));
     expect(read("../../store/desktopService.ts")).toContain('invoke("desktop_service_first_choice", { display })');
   });
 });
@@ -244,7 +244,7 @@ describe("service status in the title bar (task 409)", () => {
       executable_upgrade: { state: "manual_refresh_required" }, notification_ownership: rearm });
     expect(serviceStatus(manual)).toMatchObject({ healthy: false, manualRefresh: true,
       label: "Service refresh required", retry: false, ownership: undefined });
-    expect(serviceStatus(manual)?.details).toContain("Settings > About");
+    expect(serviceStatus(manual)?.details).toContain("Settings > Background service");
     expect(serviceStatus(manual)?.details).not.toContain("Resume");
     expect(serviceStatus({ ...manual, notification_ownership: { ...rearm, pending: true } })).toMatchObject({ ownership: "check", retry: false });
     expect(serviceStatus(healthy({ executable_upgrade: { state: "draining" } }))?.manualRefresh).toBe(false);

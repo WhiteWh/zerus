@@ -125,7 +125,7 @@ describe("accounts page", () => {
     const fs = await import(/* @vite-ignore */ ["node", "fs"].join(":")) as { readFileSync(path: URL, encoding: "utf8"): string };
     const screen = fs.readFileSync(new URL("./Accounts.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
     expect(screen).toContain('aria-label={tr("Sign-in state")}');
-    expect(screen).toContain("visibleAccounts(view(), accountMachine(), { query: query(), provider: provider(), sort: sort(), sign: signFilter() })");
+    expect(screen).toContain("visibleAccounts({ ...view(), accounts: accounts() }, accountMachine(), { query: query(), provider: provider(), sort: sort(), sign: signFilter() })");
     expect(screen).toContain("<SignPill state={sign()} />");
     expect(screen).toContain('filtered() && noAccountsMatch(view()) ? tr("No accounts match these filters.")');
     expect(screen).toContain('setSignFilter("all"); setAccountMachine("*")');

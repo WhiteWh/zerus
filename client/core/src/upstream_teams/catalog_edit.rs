@@ -44,7 +44,7 @@ fn list(name: &str, label: &str, fields: Vec<Value>) -> Value {
 pub fn schema() -> Value {
     json!({
         "roles":[text("id","ID"),text("name","Name"),multiline("prompt","Prompt"),agent(),account(),text("model","Model"),text("effort","Effort"),text("pipeline","Pipeline"),choice("context","Context",&["keep","fresh"])],
-        "pipelines":[text("id","ID"),text("name","Name"),text("implementer","Implementer"),list("stages","Stages",vec![choice("kind","Kind",&["review","test","land"]),text("role","Role")]),number("max_rounds","Maximum rounds",0),choice("accept","Final acceptance",&["lead","person","pipeline"])],
+        "pipelines":[text("id","ID"),text("name","Name"),text("implementer","Implementer"),list("stages","Stages",vec![choice("kind","Kind",&["review","test","land","land_v1"]),text("role","Role")]),number("max_rounds","Maximum rounds",0),choice("accept","Final acceptance",&["lead","person","pipeline"])],
         "templates":[text("id","ID"),text("name","Name"),text("description","Description"),group("lead","Lead",vec![agent(),account(),text("model","Model"),text("effort","Effort"),multiline("rules","Lead rules")]),list("roster","Roster",vec![text("role","Role"),number("count","Count",1),boolean("optional","Optional",false)]),text("default_pipeline","Default pipeline"),settings()]
     })
 }

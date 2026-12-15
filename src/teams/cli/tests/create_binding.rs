@@ -314,3 +314,33 @@ fn a_null_or_empty_expected_template_is_its_own_refusal() {
         assert!(!h.state().join("teams/teams-v1.sqlite3").exists());
     }
 }
+
+#[test]
+fn autonomy_is_explicit_and_partial_edits_cannot_restore_other_permissions() {
+    let h = Harness::new();
+    let mut request = input(1);
+    request["delegations"] = json!({"accept_results":true,"answer_members":true,"confirm_trust":false,
+        "resume_exited":false,"merge_accepted":true,"autonomy":{"lead_self_accept":true,"answer_recommended":true,"choice_minutes":10}});
+    let (result, exit) = create(&h, "bugfix", &request);
+    assert_eq!(exit, 0, "{result}");
+    let team = h.store().team(TEAM).unwrap().unwrap();
+    assert_eq!(
+        team.settings.delegations.autonomy,
+        Some(zerus_team_plan::model::Autonomy::NEW_TEAM)
+    );
+    let mut edit = json!({"team":TEAM,"request_id":uuid::Uuid::new_v4().to_string(),
+        "expected_revision":team.revision,"settings":team.settings});
+    edit["settings"]["delegations"]["autonomy"]["lead_self_accept"] = json!(false);
+    let mut partial = edit.clone();
+    partial["settings"]["delegations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("confirm_trust");
+    let (refused, exit) = h.cli(&Caller::Person, "settings", &edit.to_string());
+    assert_eq!((exit, code(&refused)), (1, "person_gesture_required"));
+    assert_eq!(h.native_command("settings", &partial.to_string()).1, 1);
+    let (reply, exit) = h.native_command("settings", &edit.to_string());
+    assert_eq!(exit, 0, "{reply}");
+    let updated = h.store().team(TEAM).unwrap().unwrap().settings.delegations;
+    assert!(!updated.confirm_trust && !updated.autonomy.unwrap().lead_self_accept);
+}

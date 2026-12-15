@@ -332,8 +332,9 @@ hides the Clear session icon and offers
 place. **Restore session** follows the computer's restore decision, as batch
 Restore does; a computer that reports no actions keeps the earlier rule.
 
-Google Antigravity integration has been retired. Existing Zerus sessions and
-archives remain available for reading their saved Activity and identifiers.
+The old Google Antigravity ACP integration has been retired. Its sessions and
+archives remain readable, including saved Activity and identifiers.
+New terminal sessions use the [Antigravity preview](#google-antigravity-preview).
 Zerus leaves existing account files and running programs in place, and retained
 session and archive records still protect their working folders.
 
@@ -371,6 +372,13 @@ Offline, paused, unidentified and unsupported adapters show a disabled reason;
 DeepSeek's Native UI remains in Session actions. Copy session ID copies the
 native conversation ID shown as Session ID in the header and Details, rather
 than its name or run ID. Rows without this identity show a disabled reason.
+
+Desktop pop-up notices close automatically after 3 seconds for information
+and success, 5 seconds for warnings and 6 seconds for errors. Notices with
+actions get 8 seconds regardless of severity. A thin bar shows time remaining.
+The timer and bar start when the notice appears and pause on hover or keyboard
+focus. Expiry only hides the notice. It never confirms an action, changes
+the Undo deadline or retries an operation.
 
 The session window's top-right Session actions menu retains Expand all collapsed,
 Open folder, Open shell in session folder, Pause, Fork, Set parent (and Detach),
@@ -595,7 +603,13 @@ grant no graceful, signal or cleanup authority; owned-mode records refuse the
 legacy root-only finalizer.
 
 Restore uses `claude --resume ID`, `codex resume ID`, `kimi --session ID`,
-`qwen --resume ID` or the supported native DeepSeek operation. It preserves the original folder, account
+`qwen --resume ID`, `hermes --resume NATIVE_ID` or the supported native DeepSeek
+operation. The [Qwen and Hermes previews](local-models.md#qwen-code-and-hermes-agent-previews)
+must be enabled on the owning computer for new tracked launches. Choose
+**Settings → Agents** there. The legacy `HGS_PROVIDER_PREVIEW` setting applies
+until the first saved choice for that agent.
+Hermes requires the matching native ID in the saved transcript header.
+Restore preserves the original folder, account
 and project wrapper. There is no fallback to the latest conversation or a new
 conversation when exact restore fails. `resume -d` and `resume --all` run in the
 background; use `hgs a ...` when native startup needs input. A normal launch with a
@@ -1147,11 +1161,13 @@ read-only retention and never authorize replay of a mutation.
 At launch, `hgs` adds handlers to Claude `settings.json`, Codex `hooks.json`,
 Kimi `config.toml` and Qwen Code `settings.json`, preserving other hooks and making
 a `.pre-hgs` backup before the first edit. It respects `CLAUDE_CONFIG_DIR`,
-`CODEX_HOME`, `KIMI_CODE_HOME` and `QWEN_HOME`. Qwen Code (verified with 0.27.4)
-runs Claude Code's hook events with the same payloads. On Windows its handler is
+`CODEX_HOME`, `KIMI_CODE_HOME` and `QWEN_HOME`. Qwen Code uses Claude-compatible
+hook payloads. On Windows its handler is
 the PowerShell form with `"shell": "powershell"`: Qwen Code's default hook shell,
 `cmd /d /s /c`, receives the command from Node.js with its quotes escaped, so no
 quoted hgs path runs there.
+Hermes uses a separate managed layer with native hook consent and preserves
+the person's own configuration and allowlist.
 Handlers do nothing outside an `hgs` run. `HGS_TRACKING=0` disables registration for
 new launches. Native hook trust still requires an explicit user choice in Codex.
 Claude Code's `PostModelSwitch` is registered only once `claude --version` reports
@@ -1319,9 +1335,16 @@ are presentation and attention routing only: they never authorize a send,
 answer, approval, stop or removal, and never change project membership.
 `hgs wait` dependencies, native subagents, names and folders never create one.
 
-On the desktop the session menu offers **Set parent…** (a searchable list of
-the computer's other Claude, Codex, Kimi, DeepSeek and OpenCode sessions, never
-the session's own descendants) and, for a child, **Detach from PARENT…**. Dragging a session card
+On the desktop, select the child and open **Session actions** in the top
+right. **Set parent…** uses the same session picker as Advisor. It shows the
+current parent and offers the computer's other Claude, Codex, Kimi, DeepSeek
+and OpenCode sessions, excluding the child's own descendants. Search by
+title, full name or ID, or page through the results. For a child, **Detach**
+in the picker and **Detach from PARENT…** in Session actions both open the
+same confirmation. Detaching returns the session to the top level of its
+project.
+
+Dragging a session card
 onto the middle of another card on the same computer frames it and asks to
 make the dragged session its child; the upper and lower parts of a card still
 reorder. Every change is confirmed in a dialog, which names a parent it
@@ -1788,6 +1811,38 @@ in the color that computer keeps for the account (the row's `account_mark`),
 else the label's default palette color. See
 `docs/superpowers/specs/2026-11-07-account-labels-child-sessions-design.md`.
 
+### Delegating to another model
+
+`hgs delegate [--agent claude|codex|kimi] [--to SESSION] [--file PATH]...
+[--edit PATH]... [--timeout SECONDS] -- TASK` hands a task to an agent from
+another provider working in the caller's folder; `hgs review [--agent A]
+[--to SESSION] [--focus TEXT] [--timeout SECONDS] PATH...` is its read-only
+variant that asks for findings with severity, location, problem and
+suggested fix. Both run only in the calling session's own computer, reject
+`--dry-run`, and require a live calling session with a conversation.
+
+Without `--to`, the command launches the worker as the caller's child with a
+fixed first prompt; the provider is Codex for a Claude caller and Claude for
+a Codex or Kimi caller, and other callers pass `--agent`. `--to` reuses an
+existing worker instead and cannot be combined with `--agent`. The command
+waits up to `--timeout` (default 600, at most 3600 seconds) for the worker to
+be idle with a conversation, reporting any trust, hook or update screen the
+person must answer; it never answers one. It refuses a worker on another
+computer or in another folder, pins the worker reference to the inspected
+run and conversation, declares an [explicit wait](agent-coordination.md)
+(passing a claimed caller's own reference as `waiter_reference`) and sends a
+self-contained assignment with the reply ticket. Every step runs the public
+`hgs` command of the same build, so each keeps its own checks. A failure
+after the wait is declared leaves it open and says to inspect the worker; it
+never resends.
+
+Name existing files relative to the current folder. Paths outside it are refused. The worker is read-only unless `--edit` names the
+only files it may change; both rules are instructions in the assignment, not
+a sandbox. The command prints one JSON object with `worker`, `wait_id`,
+`send_request_id`, `send_status`, `edit` and `next`. The result arrives as an
+ordinary guarded message; `hgs guide delegate` gives agents the follow-up
+steps.
+
 ### Rename, Saved and Archive
 
 **Rename…** changes the label after the project name without replacing the process
@@ -2226,8 +2281,25 @@ notifications.
 **Sessions**, **Projects**, **Machines** and **Accounts** share the navigation rail;
 click the logo for **Overview**. Overview shows attention, work in progress,
 online machines, CPU, memory and load, plus account limits. Counts open the matching
-filter, sessions open Activity, and machine settings lead to Machines. Native
-account quotas are grouped by verified identity instead of adding machine usage.
+filter and machine settings lead to Machines. Selecting a session on Overview
+or in **View all** opens the conversation. The Sessions list centers and
+highlights its row just like **Show in session list**. Native account quotas
+are grouped by verified identity instead of adding machine usage.
+
+On Overview, the refresh icon beside the title, F5 and Ctrl+R (Command+R on Mac) request new
+machine readings, session listings and account limits and retry unavailable
+connections. The refresh button beside **Account limits** checks accounts
+alone. While Overview or Accounts is visible, Zerus checks the account list
+every 30 seconds and limits every five minutes. Provider limits on requests
+still apply.
+
+While Overview is visible, updated hosts send CPU, RAM, GPU and video memory
+readings about every two seconds. Percentages show the latest reading
+immediately while the bars move smoothly. Hover over a reading to see its sample
+time. A clock marks a delayed or failed update. Fast readings turn grey
+after ten seconds without a new sample. Older hosts keep their usual cadence
+and a one-minute grace period. Account limits get a minute beyond their
+five-minute interval before the clock appears.
 
 **About** is the final Settings section, after **Voice input**.
 
@@ -2295,9 +2367,14 @@ Clients recover interrupted requests by the original message UUID without blindl
 uploading or sending again. Hiding the composer stops unsubmitted capture.
 See [persistent voice messages](voice-messages.md) for storage and delivery details.
 Voice settings also show the selected computer's
-90-day counters. Desktop Settings > Private analytics and Android Settings > Computer analytics
-show bounded per-computer and fleet summaries with explicit coverage. Agent collection
-starts disabled; local desktop controls distinguish enablement, retention and purge.
+90-day counters. Desktop Analytics and Android Settings > Computer analytics
+show bounded per-computer and fleet summaries with explicit coverage. Installed
+desktop apps enable agent collection by default and respect existing opt-outs.
+**Analytics** (Ctrl+6 or ⌘6) includes Tokens, Activity, Reliability and Voice.
+Tokens starts on this computer for all accounts over the last 24 hours.
+Choose one configured peer or all computers to request read-only reports.
+Manage local collection, retention, the 1–1,024 MiB detail allowance and
+clearing in **Settings > Storage**.
 See [analytics](analytics.md) for the private storage and read contracts.
 
 If microphone access is denied, Voice shows a permission explanation with
@@ -2777,6 +2854,9 @@ with an explicit notice.
 When the open session is terminated or removed, the conversation pane returns
 to **Select a session**. Polling, new sessions and filter changes keep this
 selection empty until you choose a session. Unsent drafts remain in **Saved drafts**.
+During **Stop and archive**, the list keeps a nearby session in place even
+if a child moves to a distant position when its parent is archived. At the
+bottom, the list scrolls back just enough to fill the space left by removed rows.
 
 A desktop draft belongs to its session, not to the session's name. Since
 zerus-ucck P2c, a live or saved session that lists a durable session ID keeps
@@ -2861,20 +2941,24 @@ coverage and cursor contract. Discovery bytes also reduce the existing total
 history-read budget. This display-only scan never replaces a complete canonical
 inventory used for lifecycle, cleanup, caller proof or other authority decisions.
 
-**New reply** stays unread until its latest result is visible in an active window
-or an attached Terminal at the bottom. Background windows and old search results
-do not clear it. Read state is kept on the session's host: a reply or request
-read on any desktop or phone is read everywhere after the next poll and its
-notification is withdrawn; it survives rename and resume. Hosts with an older
-`hgs` keep read state on each device. Viewing never answers an approval. **Mark
-as read** clears the current reminder without answering the agent; **Mark needs
-attention** creates a local review reminder.
-Opening the conversation does not clear an explicit review reminder.
+**New reply** clears after about a second at the latest reply in Activity or
+at the bottom of the attached Terminal. The window must be active. Background
+windows and old search results do not clear it. The session's host keeps read
+state across renames and resumes. Reading a reply or request on any desktop
+or phone clears the notification everywhere after the next poll. Hosts with
+an older `hgs` keep read state on each device. Viewing never answers an approval.
+
+In the session menu, **Mark as read** clears the current reminder without
+answering the agent. **Mark needs attention** creates a local review reminder
+that stays until explicitly cleared.
 **Mark all as read** (right-click the Sessions icon in the rail, the icon beside
 Saved drafts, or the project and machine action menus) marks current replies on
 every machine as read, including hidden sessions. Sessions marked as needing
 attention keep their reply unread; pending approvals, questions and errors stay
 highlighted.
+
+Provider error details, recovery controls and account limit warnings appear
+beside cache and context usage above the message field.
 
 Ctrl/Command-click selects multiple sessions while preserving the open conversation
 and draft. Shift-click selects the visible range from the last selection anchor;
@@ -5298,18 +5382,26 @@ This display repair adds no row,
 sends no input and never confirms delivery or native acceptance.
 The copy button at the right of a
 reply's header puts its Markdown source on the clipboard; a text selection still
-copies the visible text. Claude's recorded thinking appears in
+copies the visible text. Right-click a message link to open it, copy its address
+or copy its visible text when that differs. Web links open in the default browser,
+file links use the session's file reference dialog and session links open in Zerus.
+Right-clicking keeps the selected text highlighted. With a selection, the link
+menu offers **Copy selection** first. Ctrl+C (Command+C on Mac) copies that
+selection while the menu is open.
+Claude's recorded thinking appears in
 full as a quieter **Thinking** card: the same Markdown at the same size, without
 the card fill and with dimmer text. Adjacent tool events collapse into groups.
-Reading older history preserves scroll and selection; **Jump to latest** returns
-to live events without resizing the timeline. Its double-down-arrow icon sits beside
-Voice in the composer toolbar, outside the messages; the tooltip includes the
-number of new events. Subagents use the same icon in their own toolbar.
+Reading older history preserves scroll and selection. Sessions and subagents
+keep four Activity controls centered above the message field. The eye toggles
+**Detailed output**. The double arrow **Jump to latest** returns to live events
+without resizing the timeline. Its tooltip includes the number of new events.
+It stays visible but disabled while following the latest activity. A search
+preview enables it to return to the live conversation.
 The adjacent up/down buttons jump between this session's messages from you,
 including phone text and recordings, and briefly outline the destination.
 They skip agent replies, tools, system notices, peer messages and inherited
 history. Previous reads older pages one at a time until it finds your message
-or reaches the end, showing a spinner while reading. A direction is disabled
+or reaches the end, showing progress inside the button. A direction is disabled
 when no matching message remains. The default shortcuts are
 **Ctrl+Alt+Shift+Up/Down** (**Command+Option+Shift+Up/Down** on macOS);
 Settings > Keyboard shortcuts can change them without changing composer keys.
@@ -5832,6 +5924,14 @@ views identify one original, it counts once. Plan & agents still links to
 the original waiting messages. Delivered messages and their files remain
 in Activity.
 
+When Claude is idle and the first queued message is ready but the prompt
+cache has expired, open that session to choose how to proceed. **Send with full
+context** applies only to that message. **Compact and continue** waits for
+successful compaction of the same conversation before sending it. **Clear
+context** asks for confirmation and keeps the original message for review.
+**Cancel** leaves it queued. Choose **Review cold cache** on the message to
+open the choices again. These actions preserve any separate editor draft.
+
 For **Queued in Zerus**, use **Edit** to change the text in place, the arrows
 to swap adjacent waiting entries, or the trash button to review a removal.
 Editing keeps the files, enqueue time and position, assigns the changed text
@@ -5839,6 +5939,17 @@ a fresh request ID and leaves the composer draft untouched. Zerus checks the
 original session, queue revision, order and delivery states before saving a
 change. A delivery reservation locks the queue. An unconfirmed entry keeps
 its review actions and cannot be edited or moved.
+
+If a stopped session still has messages in its local queue, choose **Open
+Queue** beside the editor. Check Activity for a reply when delivery is
+unconfirmed. **Copy text** keeps a message on the clipboard without changing
+your draft. You can remove messages in any order, even after the terminal
+has closed. Review the selected text and filenames before confirming each
+removal. Escape returns to the same message. Confirming removes only the local
+queue entry and preserves the conversation, editor text and draft attachments.
+Once the queue is empty, **Send** asks how to continue the session. If the
+same session has already resumed, messages bound to the previous run can
+also be removed. They never transfer to the new run.
 
 Provider controls depend on the current native snapshot. OpenCode can offer
 **Remove** for a message marked **Not delivered**. A supported terminal
@@ -5853,7 +5964,11 @@ row and its files. A native queue hook can reuse the active prompt ID, so it
 keeps its own Activity row.
 For Kimi, the original terminal receipt proves delivery to its terminal. The
 next offer still waits for Kimi's native input acknowledgement, and Activity
-uses native history to identify the turn.
+uses native history to identify the turn. When a single complete Kimi user
+input matches a single text-only submission in the same run and conversation
+within two seconds, Activity shows the text once. Hover over **Sent** for the
+input time or expand the Kimi input in **Detailed output**. This display
+match never changes delivery status. Ambiguous repeats stay separate.
 For DeepSeek, the original request and native message ID bind the Activity row
 and files. Desktop can recover a lost acknowledgement after the same native
 host reconnects when its durable log proves the original queued or delivered
@@ -5944,7 +6059,9 @@ settles and its native transcript confirms the message. The same pinned Root
 object must be reacquired within the original budget before the single Enter
 and before receipt publication. The request-bound typing marker blocks other
 input and Clear input meanwhile. Both waits share one eight-second window after
-paste, clamped to the original deadline; neither renews it. Only a new typed
+paste, clamped to the original deadline. After Enter, transcript polling leaves
+up to one second of the original 25 seconds for checked lock reacquisition and
+receipt publication. An immediate proof can still be read. Only a new typed
 user row or queue enqueue with exactly the significant message lines, stamped
 no earlier than paste, proves submission. Missing proof keeps the original
 receipt uncertain, with a bounded composer preview when its source still permits
@@ -6073,6 +6190,18 @@ the status and briefly shows that outcome. Other failures retain the diagnostic
 and ask you to refresh status or check Terminal before trying again. The status
 bar's **Dismiss notification** button clears a notice without changing the session.
 
+When a Claude or Codex terminal redraws while Zerus checks for an empty
+prompt, Zerus reads the screen up to five times, with 20 ms between reads.
+Only the check repeats. If the cursor keeps moving, Zerus reports the
+redraw and leaves the input untouched. A visible draft still blocks input.
+
+Claude updates appear under **Progress** in both Activity views. They do
+not trigger unread reply badges or notifications. Ordinary thinking stays
+collapsed in detailed output and hidden in the concise view. An identical
+adjacent answer can replace the progress line when both come from the same
+native row or the same visible turn. Activity also joins a delayed Claude
+Stop with a unique, complete final reply up to 60 seconds later in that turn.
+
 When Claude suggests your next message after a turn, Activity shows it as the
 empty message field's placeholder, as Claude's terminal does; Tab inserts it.
 Sending a message, a new turn or a new conversation removes the suggestion.
@@ -6101,6 +6230,14 @@ by older versions without a recorded source are not guessed from their names.
 Fresh downloads preserve existing names with numbered suffixes such as
 `report (1).pdf`; simultaneous requests for the same source in one window share
 one transfer.
+Activity shows pictures and videos linked by the agent and image files named in tool results.
+Visible previews reuse saved copies. **Settings → Storage → Files → Automatic media downloads**
+sets a per-file limit on this computer (10 MiB by default, up to 64 MiB).
+Set it to 0 for manual downloads only. Zerus checks the size over SFTP before
+reading remote content. A larger file or an unverified size offers **Download**.
+That action retrieves the complete file into the same cache and opens the viewer.
+An existing local copy needs no network transfer.
+
 Downloads use that machine's configured SSH profile and SFTP, stream directly to
 disk and publish the destination only after a successful transfer. Errors remain
 in the dialog; a saved copy can be opened with **Open local copy**. Offline or
@@ -6231,6 +6368,9 @@ estimated lifetime has expired. Resuming with the full conversation can increase
 token usage, cost or subscription usage. **Cancel** keeps the form answers.
 Compaction or clearing can invalidate the pending question, so this confirmation
 offers neither action. A changed question, session or draft cancels consent.
+Claude's native **Make auto mode your default permission mode?** chooser only
+sets a local preference. It still requires a manual answer and skips the cache
+warning. That answer grants no consent to send a queued message.
 Kimi's native cold-cache chooser already provides the explicit cost and context
 choices. Its selected row is submitted directly, without a second full-context
 confirmation; the same identity and durable delivery checks still apply.
@@ -6280,7 +6420,9 @@ everywhere. Kimi question dialogs and Kimi 2.1's startup folder trust prompt
 can lose their title the same way when their disclosure is long. Kimi 2.2
 pages its trust disclosure, or asks for a larger terminal, when its pane is
 short; Zerus offers the trust choice only once the whole disclosure shows on
-one page, and never chooses for you. A session no client views keeps tmux's
+one page. Kimi 2.10 calls this **Trust this project?**. Activity shows the
+project path, disclosure and both choices. A change to the project or the
+disclosure requires a fresh decision. A session no client views keeps tmux's
 default 80x24 size, and so does a pane of the Windows session host. While a
 recorded question or permission request waits and such a pane shows a clipped
 panel, Zerus makes that pane taller, doubling its height up to 192 rows without
@@ -6492,9 +6634,10 @@ Claude's workspace-trust panel is recognized with or without its blank rows.
 The workspace-trust, usage-limit and resume panels read their key hint in any
 letter case; Claude Code 2.1.341 prints it lowercase. The same trust text shown
 in a roomy and in a compact terminal is one request.
-Before the first conversation, a prompt Claude Code prints at the bottom of
-Terminal that no reviewed parser reads is one universal card (source
-`native_prompt`) with the agent's own title, text and options, read by layout.
+Before the first conversation, Activity reads startup choices from Claude
+Code, Codex and Kimi by layout when no dedicated parser recognizes them.
+The universal card (source `native_prompt`) carries the agent's own title,
+text and options. OpenCode and DeepSeek use their native question APIs.
 A reworded or re-wrapped prompt is still recognized, and so is one that begins
 with a rule, such as the workspace-trust panel, with artwork or unrelated output
 above it. One that begins with its own header at the top of the screen, such as
@@ -6504,7 +6647,7 @@ notice. The card is answerable when the panel is complete, the session waits for
 its first message, the agent owns its Terminal and one Enter confirms the
 choice: a `Press Enter to continue` notice, or a list that is not divided by a
 rule, not a multi-select and not offered with an edit key, with a key hint or
-without. Answering sends only the arrows that move Claude's own highlight and
+without. Answering sends only the arrows that move the agent's highlight and
 one Enter, after the pane is read again and shows the same words. A divided
 list, the `/model` picker and a panel of a session that is not waiting for its
 first message appear read-only with **Open Terminal**; messages wait until they
@@ -6513,17 +6656,23 @@ prompt yield no card. Claude Code 2.1.346 shows the theme chooser first. Without
 an API key it then offers the login chooser; with an API key the profile has not
 approved it asks about that key first; then come the security notice and last
 the workspace-trust panel, which keeps its reviewed card. The custom-key prompt,
-the security notice and the login chooser are universal cards. Codex and Kimi
-keep the read-only fallback for a chooser no reviewed parser reads, such as a
-renamed option or an unreviewed update command: it appears with its visible text
-and **Open Terminal**, and Zerus never answers it.
+the security notice and the login chooser are universal cards.
+
+Codex shows numbered options. Kimi encloses a choice between two rules and
+can put descriptions below each option. When a label changes, a complete
+single-choice panel can still be answered manually in Activity. The previous
+card cannot submit a choice for the changed panel. Ambiguous or clipped
+panels may show only **Open Terminal**. Codex sandbox setup keeps its
+dedicated person-only checks. Universal choices have no automatic answer.
 
 Before the first turn, Claude's auto-mode prompt accepts absolute workspace paths
 and native `~/…` abbreviations that match the verified launch directory, also
 after the initial conversation is bound. Under a finished or stopped reply, the
-bound conversation and that turn identify it instead. The offer must be the
-complete panel at the bottom of Terminal: panel text quoted in the conversation is
-never answered, and messages wait until the offer is answered.
+bound conversation and that turn identify it instead. A message sent from
+Activity no longer blocks the offer once Claude has accepted the message and
+the corresponding turn has finished. A newer send still blocks the old offer.
+Only the complete panel at the bottom of Terminal accepts an explicit choice.
+Zerus ignores quoted panels and holds messages until the offer is answered.
 Claude's **Resume this conversation?** chooser also appears in Activity when a
 long conversation has gone cold, including between turns in a resident session.
 The card preserves the inactivity, context size and five-hour usage warning.
@@ -6610,6 +6759,16 @@ account's native catalog. Before the first message, verified empty native input
 can allow selection without creating a conversation. Startup prompts, drafts,
 unconfirmed resume and an already submitted first message block that operation.
 Unverified states fall back to Terminal with an explanation.
+
+An unverified prompt can be empty. For example, Codex can draw horizontal
+rules above and below its dim input placeholder. The Mac CLI bundled with
+Zerus 0.48.3 refused this layout even with the cursor at the start of an
+empty input. If Terminal shows this layout, check the CLI version in **About**
+on the computer running the session. Update that installation to a build
+with the bordered prompt fix (verified with Dev 5356) and check **Current**
+and **Pending** before applying a remaining change. Keep any typed text.
+The same placeholder typed as a draft still blocks the change.
+
 A choice that the agent's status line already shows is confirmed without typing
 anything into Terminal. A change that fails after the agent visibly read every
 typed key and returned to its empty prompt leaves nothing unconfirmed, so another
@@ -8134,6 +8293,21 @@ the folder, changed files or ownership, and all other protections. An incomplete
 inventory remains blocked. Automatic cleanup never uses this exception. Process
 names, PIDs and access details remain available under **Details**.
 
+If Git marks a linked worktree as prunable and Zerus verifies that the folder
+is gone, the same manual check is available when hidden process paths are
+the only blocker. Select the unchecked row and confirm that the worktree
+is no longer in use. **Forget Git record** keeps the branch. Zerus checks
+the path again before removing the registration. A folder that reappears,
+a locked record or a session using the path prevents the operation.
+
+On macOS, a program can keep running after an update removes its executable.
+If macOS reports that the executable is missing, Zerus checks the kernel's
+memory mappings. Two bounded scans must agree on the executable files and
+show an unlinked executable at the start of the map. All reported executable
+paths still protect their worktrees, as do working directories and open files.
+If the scans disagree or a path cannot be verified, cleanup remains blocked.
+A missing executable never counts as a permission denial.
+
 The original native **Terminate** with **Remove working folder** also ignores
 actual permission-denied cwd or open-file reads after that exact termination
 succeeds, for its verified generated checkout and unchanged launch ownership.
@@ -8201,13 +8375,25 @@ proof, never renderer, manual or background requests. If the selected route
 cannot support this pipeline, removal remains available through the existing
 separately guarded folder review rather than an alternate CLI selection.
 
-When the program stop is unconfirmed, **Check again** in **Remove working
-folders** reads the recorded stop result if its exact request is still
-available. It also checks which programs and sessions currently use the
-recorded checkout on its original computer. This inspection leaves the
-folder and its cleanup records in place. A recovered stop result remains
-informational. No stop, Force, removal, Restore or consent follows from
-this check.
+If the stop reply is lost, the original worker checks the exact stop journal
+once through its retained CLI after the original call and armed stop have
+physically settled. Only a matching Complete result with the original
+confirmation still live can continue to the first cleanup attempt. This
+check never repeats a stop, enables Force or retries a removal.
+
+If the stop remains unconfirmed, Zerus retires its own folder holder as soon
+as the workers drain. It waits for the holder to exit before inspecting the
+folder, so the holder's open descriptor does not appear as a running program.
+Zerus checks the recorded outcome and current occupants automatically.
+**Check again** in **Remove working folders** refreshes this information.
+Neither inspection can resume the original operation.
+
+For a retained launch-owned checkout, **Remove folder…** in the notification
+or the folder review opens a new, single-folder confirmation. Zerus checks
+the original computer, folder ownership, archive restore support, sessions,
+programs and files again. The branch and conversation stay. Even a clean
+folder requires this new confirmation once the original one has lapsed.
+An unknown removal never offers this action.
 
 A checkout with uncommitted or untracked files can also have such access
 denials. Its review then offers both consents (`discardable_with_process_consent`
@@ -8475,11 +8661,45 @@ recreate an automatically removed checkout on explicit **Restore**; a changed
 branch or occupied destination is refused. Browsing and dry runs never recreate
 a folder. Plain Pause never cleans up.
 
-Desktop **Terminate** separately offers **Stop programs using the folder and remove it** when other programs are present,
-including for a selection of sessions. The choice is remembered on this desktop.
-The choice is bound to the checkout ownership recorded at that session's launch.
-A replacement checkout at the same path or branch is kept for manual review;
-older sessions without a launch ownership record also require review.
+Desktop **Terminate** shows **Keep working folder** and **Remove working
+folder** as soon as the dialog opens for a potential worktree. The initial
+choice comes from this desktop's saved preference. You can change it during
+verification. The check never changes your choice or confirms an action.
+The folder shown is the worktree root even when the session started in a
+subdirectory.
+
+**Keep working folder** excludes the launch checkout from automatic cleanup
+after archive and during later sweeps. This protection follows the ownership
+nonce. A new checkout at the same path does not inherit it. Explicit reviewed
+removal stays available. Undo cancels termination before the protection is
+written. If stopping fails after the checkout is protected, protection remains.
+The guarded session action carries the folder choice in the same request as
+Terminate. An older CLI that cannot accept the choice must be updated before
+the action can proceed.
+
+**Stop and remove folder** stays disabled until verification succeeds.
+**View programs…** opens the full list of other programs that will be asked
+to stop. Search it by name or PID. Searching only changes the display. Force
+still shows every freshly verified survivor directly in its own confirmation.
+If the program list expires, use **Check again** and confirm the new list.
+A replacement checkout stays for manual review.
+
+Terminate and the final folder review share a compact summary of changed,
+untracked and ignored entries. Git can count a whole directory as one entry.
+Only a verified set of generated files gets the **Generated** label. **View
+files…** opens a separate read-only inspector. Browse folders, search paths
+within the current folder, filter by Git status or sort by name or size. **Show
+all files** lists individual paths across subfolders. Unknown sizes appear as
+a dash. A folder size covers the matching entries. The inspector loads 100
+entries per page and asks for a refresh if the matching list or its sizes
+change between pages. Closing it returns to the original confirmation.
+Inspecting files never grants permission to discard them or extends a review.
+
+When Zerus cannot verify ownership at launch, a registered unowned linked
+worktree can still be selected for removal. **Stop and review removal…**
+archives the session first. A matching archive receipt opens a fresh manual
+review, even when automatic cleanup is disabled. Neither the preview nor
+the stop grants permission to discard files or stop other programs.
 For a retained **Not created by Zerus** linked worktree, **Remove anyway…**
 opens a separate explicit manual confirmation. It shows the native-selected path,
 computer, kept branch, size, changed/untracked counts and local data, and requires
@@ -8542,9 +8762,9 @@ an unknown result. **Check again**, **View files**, **Details** and **Keep** pro
 explicit next actions. Review opens only when requested and does not block the
 rest of Zerus. Pending work and retained results are bounded to 64 folders, and
 background batches run sequentially. Closing the review does not cancel an
-accepted removal. The notice remains visible through the confirmed action and
-the actual folder-checking/removal phases. Result notices use the normal notice
-timeout; dismissing one does not discard the retained result. The status bar's
+accepted removal. Each checking or removal phase shows a timed progress
+notice. Closing a notice or letting it expire leaves the operation and its
+retained result intact. The status bar's
 working-folder entry still opens its review. While a folder is being checked,
 removed or restored, the status bar also shows **Background tasks** with a count.
 Its list names each folder and its current state, and offers the same review.
@@ -8587,8 +8807,15 @@ The CLI is `hgs [@host] worktrees review --path PATH
 [--discard-fingerprint HASH] [--process-fingerprint HASH]
 [--preserve-archive-restore] [--delete-branch]
 --json`. Explicit inspection is `hgs [@host] worktrees inspect --path WORKTREE
---common-dir DIR [--file RELATIVE_PATH [--offset N]] --json`. Machines with an
-older `hgs` must be updated before cleanup is available there.
+--common-dir DIR [--file RELATIVE_PATH [--offset N]] --json`. For paged local
+data, replace the file arguments with `--local-data QUERY`. The JSON query
+`{"folder":"","search":"","kind":"all","sort":"name","flat":false,"offset":0}`
+starts at the root. The folder is a relative Git path prefix. Kinds include
+`changed`, `untracked` and `ignored`. Size sorts are `largest` and `smallest`.
+Subsequent pages use the same query with the returned `stamp` and an offset
+in steps of 100. The metadata scan stops at 200,000 entries, 16 MiB of Git
+status output or the inspection deadline. A failed scan never presents a
+partial list as complete. Older peers need an updated `hgs` for this view.
 
 ## Project tasks
 
@@ -8999,7 +9226,13 @@ the normal technical review route after the agent's report.
 The shared **In review** stage contains results awaiting a decision.
 Choose **In review** on the desktop board to filter by outcome or reviewer. Counts cover the whole selected project, or the current session and
 search when those filters are on. Use **In review** for the combined queue.
-Team-routed tasks follow the team's own review policy. Older entries without
+An explicit personal or technical reviewer blocks ordinary transfer to a
+team. For an eligible queued task, the verified lead can instead
+[retain the original review](team-task-contract.md) with
+`hgs task target REF team TEAM --retain-review REV` and, for technical
+review, `--team-reviewer MEMBER`. A later review assignment still blocks
+team completion.
+Older entries without
 an assignment and cancelled, conflicting or unconfirmed results remain in
 coordinator triage.
 
@@ -9126,8 +9359,9 @@ existing conflict, phase and unknown-delivery guards still apply. A successful
 agent report (default or `--ready`) closes an ordinary task in the same save
 as the report. The report stays available under Done. Required personal and
 technical reviews, an explicit `--blocked` result, and a mismatched declared
-requirement revision leave the result In review. Team tasks retain their own
-policy. Existing results are never closed by refresh or migration.
+requirement revision leave the result In review. Final history entries carry
+`report_outcome` and `report_applied`. A blocked team report stops the pipeline.
+The lead can Return or Reassign the task for a new attempt. Existing results are never closed by refresh or migration.
 Use `--progress` for ongoing work. The JSON fields `moved_to_done` and
 `moved_to_review` identify the final destination. The report retains its declared
 origin as optional `reported_attempt` log metadata. A stale origin records
@@ -9230,6 +9464,47 @@ and `reason`. It checks the exact active execution while holding the project loc
 including after forwarding or offline fallback, and returns a compact task plus
 `cancel_message`. Peers without this command refuse it; no legacy cancellation
 fallback is attempted. `hgs task cancel` retains its existing full response.
+
+Desktop **Active** orders In review, Interrupted, then the remaining In progress
+tasks. Interrupted is a live presentation of an unfinished assignment. It never
+changes replicated task state by itself. A paused or stopped executor, an exact
+archive match or an unresolved local launch can explain the interruption. An
+idle agent, a disconnected computer and uncertain delivery remain distinct.
+Only observed work shows a spinner. **Reconcile tasks** filters the loaded
+window and keeps paging available. Archive lookup checks a bounded page by
+name and requires a unique match on the original computer and typed launch
+or run ID before offering Restore.
+
+Review the task history and latest report before choosing a disposition.
+Resume or Restore uses the existing session action without resending the task.
+Reassign and Back to To do preserve files and history and require a separate
+Start. Mark done records a person decision. Cancel closes with a cancellation
+record. An interrupted task accepts notes without delivery. Single-session
+Stop session, Archive and Terminate confirmations check up to ten project
+tasks for that executor. They keep assignments by default. A complete eligible
+selection may return to To do after a confirmed session end. Each task is
+checked independently. Partial pages, child sessions and uncertain outcomes
+never trigger a batch change.
+
+`hgs task recover-execution REF --project P --json` takes
+schema 1 JSON on stdin with `history_revision`, `dispatch_id`, `stage_at`,
+`machine`, `session_id` and a `decision` of `requeue`, `done` or `cancel`.
+Only `requeue` accepts an optional `target` with `host`, `machine`, `session`,
+`session_id` and `mode` (empty for an existing session, or `new_session`).
+It validates the original execution under the project lock and returns a
+compact task. This explicit decision sends no agent input and makes no
+claim about process exit. Conflicting or uncertain execution evidence,
+Teams and subagent assignments require their own workflows.
+
+The person can delegate Mark done for a reviewed ordinary task whose local
+executor is missing. The agent needs a current direct person request in its
+own session. Reconcile checks the exact launch or run against complete local
+bindings at admission and again under the person authority lock before saving.
+It records the acting agent and request on both the report and the stage change.
+An assigned review, a remote or still registered executor, or a revoked request
+blocks delegated completion. Requeue, reassignment and cancellation in Reconcile
+remain person actions. An ordinary report from a different agent still cannot
+finish the execution.
 
 The desktop's explicit Start for an existing executor uses two schema 1 JSON
 commands: `hgs task start-plan REF --project P --json` prepares an immutable
@@ -9338,9 +9613,11 @@ empty array to remove them. Listings contain file metadata and omit history;
 Choose **New task** on the desktop Tasks board. Enter a title and optional
 description, attach or paste files and choose To do or Backlog. New tasks
 default to **Unassigned**. Choose the session marked **Activity** or another
-tracked, non-archived project session with a verified identity. Longer lists
-support search by title, session name or computer and show 32 sessions per
-page in addition to the current session.
+tracked, non-archived project session with a verified identity. The session picker
+supports search by title, session name, ID or computer and shows 32 sessions
+per page in addition to the current session. **Specific session** when
+reassigning a task uses the same picker. **Assign check** limits the picker
+to uniquely identified project sessions on this computer.
 
 Choosing a session sets the executor for this task. Subsequent new tasks
 suggest the session open in Activity. Choose **Unassigned** to keep new tasks
@@ -9870,6 +10147,7 @@ hgs team list [--limit 1..200] [--after CURSOR]
 hgs team waiting [--limit 1..200] [--after CURSOR]
 hgs team status [--team TEAM] [--bundle]
 hgs team inbox|queue|cards|journal [--team TEAM] [--limit 1..200] [--after CURSOR]
+hgs team choices [--team TEAM] [--pending] [--limit 1..200] [--after CURSOR]
 hgs team journal [--team TEAM] [--limit 1..200] [--after CURSOR] --recorded-timings
 hgs team evidence [--team TEAM] --node N
 hgs team land-ready --team TEAM --receipt UUID
@@ -9878,9 +10156,16 @@ hgs team settings|pause|resume|stop|archive|decide < request.json
 hgs team admit|route|accept|return|reassign|hold|release|cancel|reply < request.json
 hgs team pause-member|resume-member|stop-member|archive-member < request.json
 hgs team add-member|swap-member|rename-team|set-goal < request.json
-hgs team ask|verdict < request.json
+hgs team ask|ask-owner|ask-routine|review-verdict|verdict < request.json
 hgs team record-land|land-verdict < request.json
 ```
+
+A lead can use `ask-owner` on an active task. Read `active_attempt` from
+`evidence` and use the exact generation and attempt UUID. The lead and
+person can page `choices` or restrict that page to pending decisions.
+`current` shows up to eight choices to the holder. See
+[the decision contract](team-task-contract.md#task-bound-design-choices)
+and `hgs guide team-choices` for the typed options and policy limits.
 
 `evidence --node N` reads the evidence beside one task's decision: the task's
 latest report (`generation`; as `member`, the member that generation was handed
@@ -9894,6 +10179,8 @@ returned; `more_stages` says whether older ones exist. `revision` is the
 team's revision in the same read as the evidence. A stage node is refused
 with `invalid_state` (its verdict is read with its task) and an unknown task
 with `not_found`. The desktop's task inspector reads it for the task it shows.
+Reports add `attempt` and `outcome`. Older reports without proof are
+`unresolved`. Stages add nullable `task_uuid` for opening the ordinary task.
 Legacy `land` rows carry `legacy_land:true`. Versioned `land_v1` rows can carry
 `land_receipt`: the immutable qualification, original member session, explicit
 `reported_by` provenance and local main observation time. A passing versioned
@@ -10026,6 +10313,9 @@ its operation: `op`, `actor` and any other foreign field are refused.
 | `rename-team` | yes | | | `name` |
 | `set-goal` | yes | | | `goal` |
 | `ask` | | | the attempt's holder | `node`, `generation`, `text` |
+| `ask-owner` | | yes | | `node`, `generation`, `attempt`, `question` |
+| `ask-routine` | | | current non-lead task holder | `node`, `generation`, `attempt`, `recommended` |
+| `review-verdict` | | | the pinned technical reviewer | `node`, `generation`, `attempt`, `commit`, `digest`, `pass`, `findings` |
 | `verdict` | | | the stage's holder | `node`, `generation`, `pass`, `text` |
 | `record-land` | | | original qualified Land holder | `qualification` |
 | `land-verdict` | | | original receipt's Land holder | `node`, `generation`, `receipt_id`, `text` |
@@ -10252,8 +10542,13 @@ desktop service launches the members. `expected_template` is the template's
 has another digest, `create` is refused with `template_changed` before anything
 is written. `delegations` names all five booleans (`accept_results`,
 `answer_members`, `confirm_trust`, `resume_exited`, `merge_accepted`), which
-the team gets in place of the template's. Without the two fields the team takes
-the template as the catalog holds it.
+the team gets in place of the template's. The optional nested `autonomy`
+object requires `lead_self_accept` and `answer_recommended`. Both default
+off when absent. Only the person's explicit choices can enable them.
+Timed owner choices also require explicit `choice_minutes` (5, 10, 15, 30
+or 60 minutes). A policy without that field retains its original scope.
+See the [Teams and Tasks contract](team-task-contract.md) for eligibility,
+the ten-minute proposal for new teams and stale question handling.
 
 **Replies.** The read shapes are pinned in `crates/team-plan/fixtures/`:
 `cli-list.json` (`list`: `{ok, actor, rows, next}`, each row
@@ -11420,17 +11715,30 @@ session without a recorded account binding, or whose profile is not in the loade
 catalog, shows no mark. The session list reads each live computer's account
 catalog once, without profile inspects, to resolve labels.
 
-**Add account** creates a separate profile on the selected host and starts native
-sign-in. Default/native profiles retain existing authorization. Its agents use New
-session's rows: a large colored provider logo, the agent and what adding does.
-A removed profile can be added again with its saved sign-in. Choosing another agent
-never resizes the dialog or moves its fields: **Account** and **Account name** stay
-in place and are disabled when they do not apply, and the hint keeps room for its
-longest text. OpenCode has one native configuration per machine: **Rename…**
-changes only its name in Zerus, **Remove from…** takes it out of Accounts and New
-session there, keeping its configuration, credentials and sessions, and Add
-account brings it back. Its row is unavailable while it is listed or not
-installed. **New session**
+**Accounts → Add agent account** shows the agents supported by the selected
+computer, including missing CLIs and disabled previews. Selecting an agent
+does not install it or change a preview. **Install** opens a terminal on the
+chosen computer. Finish installation there, then refresh Accounts. The
+installer uses a fixed package or vendor script for that platform. For
+OpenCode it selects the supported 2.x line on Unix. An existing executable
+with an unsupported version remains visible for manual correction.
+
+**Settings → Agents** controls Qwen Code, Google Antigravity and Hermes Agent
+on this computer. Each preview starts off by default. **Enable preview** in
+the local Add dialog refreshes the catalog and returns to the selected agent.
+Only the person at the owning computer can change a preview. For a remote
+computer, open Settings there or run its local `hgs preview PROVIDER on` in
+a terminal outside an agent session.
+
+Codex, Claude, Kimi and Qwen Code support separate named profiles with their own
+sign-in. In Qwen Code use `/auth`. DeepSeek uses an API key. OpenCode, Antigravity
+and Hermes use one native configuration per computer. **View account** opens
+the existing entry, where **Set up Hermes** opens `hermes setup` and Antigravity
+offers terminal sign-in. Configure OpenCode providers in OpenCode. A removed
+profile can be added again with its saved sign-in. The dialog keeps the
+selected computer and checks the account catalog again before acting.
+
+**New session**
 shows one list of **Account and agent** pairs for the chosen computer on desktop
 (including macOS) and Android. A large colored provider logo spans two text lines: the
 account's configured name from **Agent accounts** and compact cached limits, or
@@ -11474,11 +11782,18 @@ hgs @mac codex /path/to/project --new --account work
 hgs account copy native-codex --from @local --to mac --as codex-work --label Work
 ```
 
-`account ls --provider P` (P is `codex`, `claude`, `kimi`, `dsh` or `opencode`)
+`account ls --provider P` (P is `codex`, `claude`, `kimi`, `dsh`, `opencode`,
+`qwen`, `agy` or `hermes`)
 lists only that provider's current and removed accounts, with the whole
 catalog's `revision`. It runs and asks no other provider: Teams' member model
 choices use it so that OpenCode's service is never contacted for them. An older
 `hgs` ignores the option and lists every account.
+
+Only the full `account ls` response includes `agent_setup`, keyed by provider.
+Each entry reports executable presence (`installed`), opt-in state (`enabled`)
+and platform installer support (`installable`). These values can change without
+a catalog revision. The desktop rechecks them before applying the selected
+action. Older peers keep the profile-based setup flow.
 
 `account ls` advertises `setup_revision: true` when terminal setup accepts an
 optional `--revision REV` on `account login`, `account install` and `account start`.
@@ -12160,12 +12475,21 @@ stopped (`opencode service stop`) and Zerus starts it again, and a launch on an
 ## Official DeepSeek Harness
 
 The native adapter starts every `@deepseek-ai/dsh` release (owner, 2026-11-04).
-Zerus reviewed `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1` and `0.2.2-rc.5`; any other release starts with a
-note naming them and `harness-unreviewed` in the host's folder, since the bridge
-uses harness internals and a feature may fail there. Only a harness that reports
-no version is refused, before any session exists. Install a reviewed release on the agent host,
-apply its reviewed security overrides (docs/installation.md#agents), sign in and
-choose **DeepSeek Harness** in New session:
+Zerus reviewed `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.5`, `0.3.0-rc.1`
+and `0.3.0-rc.2`; any other release starts with a note naming them and
+`harness-unreviewed` in the host's folder, since the bridge uses harness internals
+and a feature may fail there. Only a harness that reports no version is refused,
+before any session exists. Both 0.3 releases expose the model catalog through the
+model controller. Existing session controllers keep their original read path.
+Neither path initializes or saves the account default when listing models.
+Version `0.3.0-rc.2` migrates the retired computer-use bundle in profiles
+that reference it and ignores the deprecated agent-loop startup list.
+Both reviewed 0.3 releases can return a failed input claim to the native
+queue. Zerus keeps tracking the original message without resending it.
+
+The Accounts installer still selects `0.2.2-rc.5`. To install the same release
+on the agent host, apply its reviewed overrides (docs/installation.md#agents) and
+sign in, run
 
 ```sh
 npm install -g @deepseek-ai/dsh@0.2.2-rc.5
@@ -12176,13 +12500,20 @@ hgs account login native-dsh
 hgs dsh /path/to/project --new -n work
 ```
 
-Current upstream still pins MCP client 2.2.0 and nested fflate 0.8.2. The two
+The installer target pins MCP client 2.2.0 and nested fflate 0.8.2. The two
 overrides fix their cross-origin redirect and malformed-ZIP64 issues without
 changing other agents in the npm prefix; a bare global install retains those
 risks. Other dependency advisories remain subject to normal review.
 
 Zerus launches the official native engine and its tools, access rules and history.
-A versioned adapter connects its Session Controller through a private Unix socket.
+A versioned adapter connects its Session Controller through a private Unix socket
+or a local, user-only named pipe on Windows. Windows requires local sessions
+and a private state folder on a local disk. Each RPC uses a new pipe and a
+single deadline for connection, writing and reading. A random challenge
+announced by an empty temporary file identifies the pipe. Zerus verifies
+the user, integrity level, process ID and creation time before sending data.
+The bridge checks the challenge before acting. A lost acknowledgement after a
+possible submission remains uncertain and is never replayed automatically.
 The official web host uses a separate `hgs` profile through `--patch`; sign-in and
 secrets stay in `DSH_HOME`. The web endpoint is loopback-only; remote access uses
 SSH. `~/.npm-global/bin` is discoverable from service and SSH launches.
@@ -12200,8 +12531,13 @@ with `outcome: unknown` and its error; existing desktop and phone readers keep
 that original pending.
 
 If the adapter endpoint disappears while the recorded original host is still
-alive, Zerus refuses another launch and leaves the original running. New
-launches record the kernel boot identity along with the native PID and birth,
+alive, Zerus refuses another launch and leaves the original running. On
+Windows, the host inherits a private log handle that excludes a second writer
+even if the launcher exits before recording the new PID and creation time.
+Windows recognizes hosted tool calls for refusal only. They cannot prove an
+individual session identity.
+
+On Linux and macOS, new launches record the kernel boot identity along with the native PID and birth,
 so an older boot cannot identify a reused PID and birth ticks as its live host.
 A dead original or a verified reused PID permits normal startup. Fresh legacy
 PID-file evidence still protects a live or unverifiable process.
@@ -12647,9 +12983,13 @@ no receipt is `NotOffered{host_refused}`, and a receipt is `Unknown{pending}`.
 - `NotOffered{host_disposed}`: the queued input was canceled while the adapter
   disposed of the agent itself (Pause or Forget). `NotOffered{canceled}`: it was
   canceled by anyone else, which the log does not name.
-- `NotOffered{dropped_after_claim}`: a turn claimed the input and ended without
-  recording it. A claimed input is never queued again, after a later turn,
-  Forget and resume, or a host restart.
+- `NotOffered{dropped_after_claim}` means the turn ended without recording
+  the claimed input or returning it to the queue. An interrupted claim that
+  could be restored remains unresolved. DeepSeek 0.3 can return a failed
+  claim to the head of the next turn before recording the error. Zerus keeps
+  tracking that original message and request, including in a returned batch.
+  Only a later matching durable user message proves delivery. Zerus never
+  offers the input again.
 - `Unknown{pending}`: still queued, claimed or not yet durable at the caller's
   deadline. `Unknown{changed}`: recorded with other content, for example after
   an edit in the native UI.
@@ -12683,7 +13023,8 @@ reports facts only:
 
 HGS pages forward from `through` and classifies the events. A receipt, a
 changed message or a cancellation is concluded only from a complete slice.
-`dropped_after_claim` may be concluded from any prefix. The deadline is the
+A definitive drop requires the end of the claiming turn without an
+intervening return, a pending queue entry or an interrupted ending. The deadline is the
 caller's: about 20 seconds for a Teams hand-out and about 90 seconds for a
 person's send. A foreground bash step alone can last 60 seconds, so a hand-out
 during a long tool call often ends `Unknown{pending}`. The deadline budgets the
@@ -12818,6 +13159,46 @@ contract verification; updates never restart live hosts or agents automatically.
 `python3 tests/test_dsh_native.py -v` exercises the official engine with a local
 keyless model, covering history, lifecycle, questions, settings, fork, search,
 schedules and browser login.
+
+<a id="antigravity"></a>
+
+## Google Antigravity (preview)
+
+Google Antigravity CLI (`agy`) integration is a per-computer preview that is off by
+default. Enable **Google Antigravity** in **Settings → Agents**, or
+run `hgs preview agy on` (`off` / `status` also supported) from a terminal outside any
+agent session. The marker is stored at `<state>/agy/preview`. Turning the preview off
+keeps already-live `agy` sessions running while hiding Antigravity launch and account
+controls and refusing new launches, resumes and restores; existing archives remain
+readable. Legacy ACP records (`backend == "agy"`) remain read-only.
+
+The single native account (`native-agy`) inspects quota via `agy usage --json` (Gemini
+and Claude/GPT 5h and 7d windows), loads available models and efforts via `agy models`,
+reads `bypass` (`--dangerously-skip-permissions`) or `provider`
+(`~/.gemini/antigravity-cli/settings.json`) permission modes, and signs in through an
+interactive terminal (`hgs account login native-agy`).
+
+Sessions run `agy` inside the standard PTY supervisor (`conpty` on Windows, `tmux` on
+Unix). Hook tracking installs under `"zerus-session-tracking"` in
+`~/.gemini/config/hooks.json`, while live context-window capacity and turn state flow
+through a session-only `--settings` `statusLine` file and `transcript.jsonl`.
+Zerus keeps any existing custom status line in place. In this case status line
+telemetry may be unavailable. The default permission policy follows the native
+agent unless you explicitly select bypass in the account settings. Interactive
+Activity cards handle folder trust (`agy_trust`) and tool approval
+(`agy_tool_approval`). The first-run color scheme picker and the sign-in
+method picker each have a distinct read-only notice (`agy_onboarding`).
+Complete the displayed step in Terminal. Zerus never selects a sign-in
+method or sends a message into either picker.
+
+Supported controls cover Terminal attach, Activity send, Pause/Resume (`--resume`),
+Archive/Restore, Interrupt (`Escape`), Clear/Compact context and resume-time model and
+effort changes (**Save for resume**, applied via `--model` and `--effort`). Current
+limits:
+
+- Live in-TUI `/model` and `/effort` pickers are not driven automatically because `agy 1.5.25` overwrites `~/.gemini/antigravity-cli/settings.json` with no session-only option.
+- CLI session fork is unavailable because `agy 1.5.25` offers no non-interactive fork flag.
+- Mobile connector/relay allowlists, Agent Teams member support and mid-turn busy-queue sending (`--when-native-accepts`) are not yet implemented.
 
 ## Automatic recovery
 
@@ -13525,7 +13906,9 @@ service's GUI and opens the workspace there. It starts its own GUI only when
 the service stops or does not answer in time. A GUI that a launch started while
 the service was stopped keeps the socket, and a later service start then exits
 without a GUI of its own.
-The desktop version in the rail opens **About**; its tooltip shows the complete
+The [desktop settings catalog](settings.md) lists the sections, search shortcuts
+and the scope of common settings. The desktop version in the rail opens **About**.
+Its tooltip shows the complete
 installed version, including the Dev build number or local source identity.
 **Settings → About** also
 shows the configured `hgs` CLI version, read when About opens; an unavailable or
@@ -13580,7 +13963,10 @@ is checked before dispatch; large request bodies belong on stdin. POSIX peers
 keep their existing `~/.local/bin/hgs` commands and quoting. `machine check`
 uses the Windows local-session marker instead of requiring tmux; POSIX source
 bootstrap is refused for Windows. Remote downloads also accept absolute drive
-paths such as `C:\work\report.txt` through SFTP.
+paths such as `C:\work\report.txt` through SFTP. On Windows, Zerus reads
+both previews and manual downloads through the SSH SFTP subsystem into an
+open temporary file. The SSH client receives no local destination path.
+Manual downloads allow empty files and keep the two-minute transfer timeout.
 
 **Commands.** Commands for another machine (`hgs @host …`) work as on Linux. Until local sessions
 are enabled, `ls`, `machine`, `project`, `swarm`, `presence` and `session-host`
@@ -13595,10 +13981,11 @@ hgs: Local sessions are not enabled on this computer; enable them on the Machine
 
 With local sessions enabled, local session commands run this computer's sessions
 in the session host. `paste`, `clip` and `notify` still exit with code 2
-(`hgs: clip is not supported on Windows`), DeepSeek sessions and voice messages are
-refused with their own messages, and OpenCode is not supported there. The DeepSeek
-Native UI commands (`native-ui`, `account login native-dsh`, `a dsh/…`) and the
-mobile-peer commands exit with code 2 in both cases, each with its own message.
+(`hgs: clip is not supported on Windows`). Voice messages and OpenCode are
+unavailable locally. DeepSeek runs in a separate local host. The DeepSeek
+Native UI commands (`native-ui`, `account login native-dsh`, `a dsh/…`) can open
+the local UI. A remote UI requires SSH connection sharing and is unavailable
+from Windows. Mobile-peer commands exit with code 2 in both cases.
 
 **Listing.** Until local sessions are enabled, the local element of `hgs ls --json`
 and `hgs ls --json --local` is a control-only box with `"local_sessions": false`,
@@ -15077,7 +15464,7 @@ catalog is complete. While a publication is pending, watch keeps the stream
 open for the complete catalog. Explicit disable uses the legacy watch path.
 Enabled stale or unavailable coverage never falls back to whole-record rescue. The listing's
 other fields arrive as one `catalog.meta` snapshot: at
-once when a lasting field changes, and at most every 10 s when only `metrics` or
+once when a lasting field changes, and by default at most every 10 s when only `metrics` or
 `desktop_presence` changed. Archives stay outside the stream; page them with
 `archives --json`. A row retains its `launch_id` when it has one. For launch
 binding, `catalog.meta` always includes `ended_launches`, including an empty
@@ -15085,6 +15472,16 @@ array when no launch has ended; its newest-first, 32-entry shape is the same as
 `ls --json`. This is additive watch-v1 data. A client treats a missing field on
 an older peer as a reason to retain its bounded `ls --json` binding poll, and an
 explicit empty array as supported with no results.
+
+On the existing watch stream, `{"op":"subscribe","topic":"catalog.meta","interval_ms":2000}`
+requests fast machine readings for 30 seconds. Overview renews every ten
+seconds. The matching `unsubscribe` releases the request immediately.
+Fast samples carry `metrics.dashboard_interval_ms` and leave session probe
+timing unchanged. Adding `"refresh":true` requests an early sample and a
+fresh catalog listing, coalescing manual requests within two seconds.
+Older watch-v1 hosts ignore the subscription. The desktop service forwards
+`fleet_dashboard` with `request_id`, `visible` and `refresh` to existing live
+streams only. Its `sent` count reports controls queued for those streams.
 
 While the local desktop service is connected, Active and Needs attention use
 the last published session state throughout a pending refresh. Activity
@@ -15168,6 +15565,9 @@ SHA-256 of its `detail`) when that is empty. A changed message with the same
 `state` by type and native identity, falling back to matching text within 3 s
 when an ID is missing. Distinct message IDs survive identical text. Replies
 and user body candidates have independent windows of up to 100 messages.
+For Claude transcript rows marked `thinkingDisplay: "updates"`, the
+nonempty `AgentThinking` event carries `display: "updates"`. The event type
+remains unchanged so clients can distinguish progress from a reply.
 
 The private `activity-offsets-v1` cache stores positions and fingerprints
 of eligible native lines. It contains no message text or image data. Inspection

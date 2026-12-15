@@ -13,12 +13,15 @@ import { EARLIER_INPUT_UNOBSERVED } from "./send-error";
 // (Qt's setDefaultButton(cancel), setEscapeButton(cancel)). Texts are plain
 // text: reported names stay literal.
 
-function ColdDialog(props: { prompt: ColdPrompt }) {
+function ColdDialog(props: { prompt: ColdPrompt; queued?: { preview: string } }) {
   return (
     <>
-      <div class="dlg-head"><Icon name="triangle-alert" size={18} class="accent" /><h2 id="composer-dlg-title">{props.prompt.title}</h2></div>
+      <div class="dlg-head"><Icon name="triangle-alert" size={18} class="accent" /><h2 id="composer-dlg-title">{tr(props.prompt.title)}</h2></div>
       <div class="dlg-body">
-        <div class="confirm-body" id="composer-dlg-body" style={{ "white-space": "pre-wrap" }}>{props.prompt.text}</div>
+        <Show when={props.queued}>{(item) =>
+          <div class="dlg-detail ell" title={item().preview}>{item().preview || tr("Message with files")}</div>
+        }</Show>
+        <div class="confirm-body" id="composer-dlg-body" style={{ "white-space": "pre-wrap" }}>{props.prompt.text.split("\n\n").map(line => tr(line)).join("\n\n")}</div>
         <Show when={props.prompt.informative}><div class="dlg-detail" style={{ "white-space": "pre-wrap" }}>{props.prompt.informative}</div></Show>
         <Show when={composer.ordinaryInputHeld() && composer.view()?.previous_message_pending !== true}>
           <div class="dlg-detail" role="status">{tr(EARLIER_INPUT_UNOBSERVED)}</div>
@@ -29,7 +32,7 @@ function ColdDialog(props: { prompt: ColdPrompt }) {
         <For each={props.prompt.choices}>{(choice) => (
           <button type="button" class="btn" disabled={!choice.enabled || ((choice.action === "send" || choice.action === "compact") && composer.ordinaryInputHeld())}
             title={choice.tooltip || undefined}
-            onClick={() => { void composer.answer({ kind: "cold", action: choice.action }); }}>{choice.label}</button>
+            onClick={() => { void composer.answer({ kind: "cold", action: choice.action }); }}>{tr(choice.label)}</button>
         )}</For>
         <button type="button" class="btn primary" data-initial onClick={() => composer.closeDialog()}>{tr("Cancel")}</button>
       </div>
@@ -87,7 +90,7 @@ export function ComposerDialogs(props: { onClosed?: () => void }) {
     if (!el.open) el.showModal();
     queueMicrotask(() => el?.querySelector<HTMLElement>("[data-initial]")?.focus());
   });
-  const body = (d: Dialog) => (d.kind === "cold" ? <ColdDialog prompt={d.prompt} /> : d.kind === "start" ? <StartDialog question={d.question} /> : <ClearDialog control={d.control} />);
+  const body = (d: Dialog) => (d.kind === "cold" ? <ColdDialog prompt={d.prompt} queued={d.queued} /> : d.kind === "start" ? <StartDialog question={d.question} /> : <ClearDialog control={d.control} />);
   return (
     <dialog class="dlg" ref={el} role="alertdialog" aria-labelledby="composer-dlg-title" aria-describedby="composer-dlg-body" style={{ width: "520px" }}
       onCancel={(e) => { e.preventDefault(); composer.closeDialog(); }}

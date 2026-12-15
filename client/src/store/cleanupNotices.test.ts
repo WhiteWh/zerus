@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Outcome } from "../types";
-const calls = vi.hoisted(() => ({ view: vi.fn(), restore: vi.fn(), check: vi.fn(), remove: vi.fn(), overflow: vi.fn() }));
-vi.mock("../bridge", () => ({ inTauri: () => false, terminationCleanupView: calls.view, terminationCleanupRestore: calls.restore,
+const calls = vi.hoisted(() => ({ view: vi.fn(), inspect: vi.fn(), restore: vi.fn(), check: vi.fn(), remove: vi.fn(), overflow: vi.fn() }));
+vi.mock("../bridge", () => ({ inTauri: () => false, terminationCleanupView: calls.view, terminationCleanupInspect: calls.inspect, terminationCleanupRestore: calls.restore,
   terminationCleanupCheck: calls.check, terminationCleanupRemove: calls.remove }));
 vi.mock("./worktreeCleanup", () => ({ openWorktreeReview: calls.overflow }));
-import { bus, MAX_NOTICES, NOTICE_MS, sessionNoticeKey } from "./notices";
+import { bus, MAX_NOTICES, ACTION_NOTICE_MS, NOTICE_MS, sessionNoticeKey } from "./notices";
 import { applyCleanup, cleanup, cleanupDialog, closeCleanup, openCleanup, emptyCleanup, type CleanupRow, type RestoreSource } from "./terminationCleanup";
 import { clearCleanupNotices, cleanupRestoring, reportCleanup, restoreCleanup, syncCleanupNotices } from "./cleanupNotices";
 
@@ -36,6 +36,22 @@ beforeEach(async () => {
 afterEach(() => { clearCleanupNotices(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe("archive cleanup recovery notices", () => {
+  it("opens only the exact requested unowned archive for a fresh review, with no deletion or retry", async () => {
+    const saved: CleanupRow = { ...row(), status: "review", can_check: false, can_remove_anyway: true };
+    const outcome = { outcome: "done" as const, receipt: null, cleanup: { path: saved.path, common_dir: "/srv/example/.git", status: "kept" },
+      cleanup_capture: { id: saved.id, notice: "Review", restore: null } };
+    const session = { ...target, runId: target.run_id, conversationId: target.conversation_id };
+    calls.view.mockImplementation(async () => ({ ...emptyCleanup(), revision: ++revision, rows: [saved] }));
+    await reportCleanup(outcome, session, true, "/other");
+    await reportCleanup(outcome, { ...session, runId: "replacement" }, true, saved.path);
+    await reportCleanup({ ...outcome, cleanup: { ...outcome.cleanup, status: "unconfirmed" } }, session, true, saved.path);
+    expect(cleanupDialog()).toBeUndefined();
+    await reportCleanup(outcome, session, true, saved.path);
+    expect(cleanupDialog()?.manual).toBe(saved.id);
+    expect(calls.check).not.toHaveBeenCalled();
+    expect(calls.remove).not.toHaveBeenCalled();
+  });
+
   it("shows only native counts, selects the recorded row and performs no new check or restore", async () => {
     const warning = show(); await flush();
     expect(warning).toMatchObject({ title: "Session archived", tone: "warn", sticky: false, text: "Working folder kept for review: 2 changed files." });
@@ -46,10 +62,41 @@ describe("archive cleanup recovery notices", () => {
     expect(calls.check).not.toHaveBeenCalled(); expect(calls.remove).not.toHaveBeenCalled(); expect(calls.restore).not.toHaveBeenCalled();
   });
 
+  it("checks a released stop once while closed and opens only a fresh folder review", async () => {
+    const saved = { ...row(), can_check: false, program_stop_check: { has_request: true, can_check: true, can_review: true } };
+    calls.inspect.mockResolvedValue({ path: saved.path, review: {}, program_stop_result: "complete" });
+    show({ ...saved, program_stop_check: { has_request: true, can_check: false, releasing: true } });
+    await flush();
+    expect(calls.inspect).not.toHaveBeenCalled();
+    show(saved); await flush(); syncCleanupNotices();
+    expect(calls.inspect).toHaveBeenCalledExactlyOnceWith(saved.id, "", 0, true);
+    expect(cleanupDialog()).toBeUndefined();
+    const [warning] = bus.notices();
+    expect(warning.text).toBe("The original program stop completed. The folder was kept.");
+    expect(warning.actions?.map(a => a.label)).toEqual(["Remove folder…", "Restore session"]);
+    await warning.actions![0].run();
+    expect(cleanupDialog()?.manual).toBe(saved.id);
+    vi.advanceTimersByTime(8000);
+    expect(bus.notices()).toEqual([]);
+    expect(cleanupDialog()?.manual).toBe(saved.id);
+    expect(calls.check).not.toHaveBeenCalled(); expect(calls.remove).not.toHaveBeenCalled();
+  });
+
+  it("drops a late stop check when an unknown removal supersedes it", async () => {
+    const saved = { ...row(), can_check: false, program_stop_check: { has_request: false, can_check: true, can_review: true } };
+    let finish!: (result: unknown) => void;
+    calls.inspect.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    show(saved); await flush();
+    show({ ...row(), status: "unknown", notice: "Removal unknown" });
+    finish({ path: saved.path, review: {} }); await flush();
+    expect(bus.notices().map(n => n.text)).toEqual(["Removal unknown"]);
+    expect(bus.notices()[0].actions![0].label).toBe("Review…");
+  });
+
   it("expires the result while retaining its kept row and independent Review", async () => {
     const retained = row(), warning = show(retained); await flush();
     expect(warning.sticky).toBe(false);
-    vi.advanceTimersByTime(NOTICE_MS); await flush();
+    vi.advanceTimersByTime(ACTION_NOTICE_MS); await flush();
     expect(bus.notices().some((n) => n.key === warning.key)).toBe(false);
     expect(cleanup().rows).toEqual([retained]);
     syncCleanupNotices(); expect(bus.notices().some((n) => n.key === warning.key)).toBe(false);
@@ -64,12 +111,13 @@ describe("archive cleanup recovery notices", () => {
     step("checking"); await flush();
     const progress = bus.notices()[0];
     expect(progress).toMatchObject({ title: "Checking working folder…", text: "work", busy: true, sticky: true, dismissible: false });
-    vi.advanceTimersByTime(NOTICE_MS * 2); expect(bus.notices()).toContain(progress);
+    vi.advanceTimersByTime(NOTICE_MS); expect(bus.notices()).toEqual([]);
+    syncCleanupNotices(); expect(bus.notices()).toEqual([]);
     step("removing"); await flush();
     expect(bus.notices()).toHaveLength(1); expect(bus.notices()[0]).toMatchObject({ title: "Removing working folder…", busy: true });
     const warning = show(); await flush();
     expect(bus.notices()).toHaveLength(1); expect(warning).toMatchObject({ title: "Session archived", sticky: false });
-    vi.advanceTimersByTime(NOTICE_MS); expect(bus.notices()).toEqual([]);
+    vi.advanceTimersByTime(ACTION_NOTICE_MS); expect(bus.notices()).toEqual([]);
     expect(cleanup().rows[0].status).toBe("kept");
     expect(calls.check).not.toHaveBeenCalled(); expect(calls.remove).not.toHaveBeenCalled();
   });

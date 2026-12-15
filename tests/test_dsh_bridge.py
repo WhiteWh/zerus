@@ -18,7 +18,7 @@ class ModelSelection(unittest.TestCase):
     def run_js(self, body):
         script = """
 import assert from 'node:assert/strict';
-const { modelSelectionAdapter: adapt, completedForkCut, matchesForkCut,
+const { modelSelectionAdapter: adapt, readModelCatalog, completedForkCut, matchesForkCut,
         scheduleSession, manageSchedule, compactAvailable, compactCommand, blockingQuestion, requireTopLevelAgent } = await import(process.argv[2]);
 const route = { provider: 'fixture', model: 'selected', reasoningEffort: 'off' };
 const control = () => ({
@@ -31,6 +31,21 @@ const control = () => ({
         result = subprocess.run(['node', '--input-type=module', '-', BRIDGE.as_uri()],
                                 input=script, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_catalog_uses_the_host_controller_without_changing_defaults_or_retrying_errors(self):
+        self.run_js("""
+const catalog = { default: route, groups: [] };
+const legacy = { modelCatalog() { assert.equal(this, legacy); return catalog; } };
+const modern = { catalog() { assert.equal(this, modern); return catalog; },
+  initializeDefaultModel() { assert.fail('default changed'); } };
+const old = { sessionController: legacy, get() { assert.fail('second controller queried'); } };
+const fresh = { sessionController: {}, get(key) { assert.equal(key, 'modelController'); return modern; } };
+assert.equal(await readModelCatalog(old), catalog);
+assert.equal(await readModelCatalog(fresh), catalog);
+legacy.modelCatalog = async () => { throw Error('provider failed'); };
+await assert.rejects(readModelCatalog(old), /provider failed/);
+assert.throws(() => readModelCatalog({ sessionController: {}, get() {} }), /catalog is unavailable/);
+""")
 
     def test_root_membership_uses_exact_native_objects_on_both_apis(self):
         self.run_js("""
@@ -319,10 +334,11 @@ process.exit(0);
 class ListJobs(unittest.TestCase):
     """zerus-yj7ef: the list rows' bounded `listJobs` summary (docs/reference.md)."""
 
-    def answers(self, registry=True):
+    def answers(self, registry=True, shell="bash"):
         with tempfile.TemporaryDirectory(prefix='hgs-dsh-list-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp')) as root:
             result = subprocess.run(['node', '--input-type=module', '-', BRIDGE.as_uri(), str(Path(root) / 'host.sock'),
-                                     '1' if registry else '0'], input=LIST_HARNESS, text=True, capture_output=True, timeout=20)
+                                     '1' if registry else '0'], input=LIST_HARNESS.replace("kind: 'bash'", f"kind: '{shell}'"),
+                                    text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         answers = json.loads(result.stdout)
         for answer in answers.values():
@@ -344,6 +360,13 @@ class ListJobs(unittest.TestCase):
         self.assertEqual(rows['session-many'], {'complete': False, 'count': None, 'jobs': []})
         bare = self.answers(registry=False)
         self.assertEqual({row['listJobs']['complete'] for row in bare['list']['items']}, {False})
+
+    def test_windows_powershell_jobs_count_as_work(self):
+        rows = {row['sessionId']: row['listJobs'] for row in self.answers(shell='pwsh')['list']['items']}
+        self.assertEqual([job['id'] for job in rows['session-busy']['jobs']], ['job-1', 'job-4'])
+        self.assertEqual(rows['session-child']['count'], 1)
+        self.assertEqual(rows['session-idle']['count'], 0)
+        self.assertFalse(rows['session-many']['complete'])
 
     def test_list_answer_matches_the_committed_capture(self):
         answers = self.answers()

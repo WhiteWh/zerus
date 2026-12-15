@@ -25,6 +25,15 @@ fn take(directory: &Directory, name: &str) -> anyhow::Result<Option<storage::Gua
         Err(e) => Err(e.into()),
     }
 }
+
+// Both status and launch probes briefly take the worker's lease. A child
+// racing one of them must still be able to start. Only the detached worker
+// waits, on the same validated file. All callers keep their nonblocking probes.
+fn claim_lease(coverage: &Directory, until: Instant) -> anyhow::Result<Option<storage::Guard>> {
+    let file = checked(coverage.open_private_lock(COVERAGE_LEASE))?;
+    checked(storage::lock_open_until(file, until))
+}
+
 pub(super) fn running(root: &Path) -> bool {
     let inspect = || -> anyhow::Result<bool> {
         let root = checked(Directory::open(&crate::platform::canonical(root)?))?;
@@ -139,7 +148,8 @@ pub(in crate::state) fn entry() -> Result<i32> {
         let selected = root();
         let root = checked(Directory::open(&crate::platform::canonical(&selected)?))?;
         let coverage = coverage::directory(&root, true)?;
-        let Some(_lease) = take(&coverage, COVERAGE_LEASE)? else {
+        let until = Instant::now() + Duration::from_millis(250);
+        let Some(_lease) = claim_lease(&coverage, until)? else {
             return Ok(0);
         };
         let executable = std::env::current_exe()?;
@@ -233,4 +243,26 @@ pub(in crate::state) fn entry() -> Result<i32> {
         }
     };
     run().map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_status_probe_does_not_cost_the_worker_its_only_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Directory::open(&temp.path().canonicalize().unwrap()).unwrap();
+    let coverage = coverage::directory(&root, true).unwrap();
+    drop(coverage.open_private_lock(COVERAGE_LEASE).unwrap());
+    // Match running(): a read-only descriptor briefly owns the exclusive lock.
+    let probe = coverage.read_private(COVERAGE_LEASE).unwrap();
+    probe.try_lock_exclusive().unwrap();
+    assert!(claim_lease(&coverage, Instant::now()).unwrap().is_none());
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        FileExt::unlock(&probe).unwrap();
+    });
+    let lease = claim_lease(&coverage, Instant::now() + Duration::from_secs(2)).unwrap();
+    release.join().unwrap();
+    let _worker = lease.expect("the first worker must survive a short status probe");
+    assert!(running(&root.path));
+    assert!(claim_lease(&coverage, Instant::now()).unwrap().is_none());
 }

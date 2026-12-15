@@ -1,5 +1,7 @@
 import { For, Show, createMemo, createSignal, onCleanup, lazy, Suspense } from "solid-js";
 import { windowLayer, setWindowLayer } from "../../../store/windowLayer";
+import { columnSize, pageWidths } from "../../components/CenteredPage";
+import { motionReduced } from "../../motion";
 import { Icon } from "../../lib/icons";
 import { setContentScale, toast } from "../../../store/ui";
 import { activityDetails, previewColumn, setActivityDetails } from "../../sessions/Activity";
@@ -7,7 +9,7 @@ import { flag, num, setSetting, settingsLoaded, text } from "../../../store/sett
 import { appearanceFor, chooseSkin, chooseTheme, chosenSkin, skin, skinList, skins, systemLight, theme, type Theme } from "../../../skin/runtime";
 import type { ResolvedSkin } from "../../../skin/skin";
 import { previewLayout } from "../../../skin/choice";
-import { Group, Row, SectionHead, Select, Slider, Check, Actions } from "./ui";
+import { Group, Row, SectionHead, Select, Slider, Check, Actions, ToggleRow } from "./ui";
 import { tr, trNoop } from "../../../i18n";
 
 // Settings > Appearance (tray/src/SettingsPage.h:46-95, UiLanguage.h,
@@ -173,15 +175,30 @@ function liveSetting(key: string, preview?: (value: number | undefined) => void)
   };
 }
 
+function PageWidth(props: { page: keyof typeof pageWidths; slider: string; full: string; hint?: string }) {
+  const keys = pageWidths[props.page];
+  const width = liveSetting(keys.width);
+  return (
+    <Row label={keys.label} wide hint={props.hint}>
+      <div class="col" style={{ gap: "8px", "align-items": "stretch" }}>
+        <Slider label={props.slider} resetLabel={trNoop("Reset to 1200 px")} value={width.value()}
+          min={columnSize.min} max={columnSize.max} step={20} defaultValue={columnSize.fallback} format={(v) => `${v} px`}
+          disabled={flag(keys.full)} onInput={width.input} onCommit={width.commit} onEnd={width.end} />
+        <Check label={props.full} checked={flag(keys.full)} onChange={(v) => void setSetting(keys.full, v)} />
+      </div>
+    </Row>
+  );
+}
+
 const SkinImportDialog=lazy(()=>import("./SkinImportDialog"));
 
 export function AppearanceSection() {
+  const systemOnly = () => motionReduced() && !flag("workspace/reduceMotion");
   const [importOrigin,setImportOrigin]=createSignal<HTMLElement>();
   const openFolder=async()=>{try{await (await import("../../../skin/user")).openSkinsFolder();}catch(error){(await import("../../../store/actions")).notify("error",String(error),true);}};
   const dark = createMemo(() => skinList().filter((s) => s.appearance === "dark"));
   const light = createMemo(() => skinList().filter((s) => s.appearance === "light"));
   const scale = liveSetting("workspace/contentScale", (v) => setContentScale(v ?? num("workspace/contentScale")));
-  const overview = liveSetting("client/overviewWidth");
   const activity = liveSetting("workspace/activityWidth", previewColumn);
   const appearanceHint = (a: "dark" | "light") =>
     theme() === "system" ? (systemLight() === (a === "light") ? tr("In use with your system appearance") : a === "dark" ? tr("Used when your system appearance is dark") : tr("Used when your system appearance is light"))
@@ -189,15 +206,25 @@ export function AppearanceSection() {
   return (
     <>
       <SectionHead title={trNoop("Appearance")} />
-      <Group>
-        <Row label={trNoop("Theme")} for="set-theme" hint={trNoop("Each theme uses one skin. Follow system appearance switches between your dark and light skin.")}>
+      <Group anchor="interface" title={trNoop("Language and window")}>
+        <Row label={trNoop("Interface language")} for="set-lang" hint={<>{tr("Restart Zerus to apply the interface language. Agent sessions keep running.")}<Show when={text("workspace/language") === "ru"}><br />{tr("Russian is a preview. Untranslated text stays in English.")}</Show></>}>
+          <Select id="set-lang" value={text("workspace/language")} disabled={!settingsLoaded()} onChange={(v) => void setSetting("workspace/language", v)}
+            options={[{ value: "en", label: trNoop("English") }, { value: "ru", label: trNoop("Russian (preview)") }]} />
+        </Row>
+        <Row label={trNoop("Window")} hint={windowLayer().hint}>
+          <Check label={trNoop("Keep Zerus above other windows")} checked={windowLayer().on} disabled={!windowLayer().supported}
+            onChange={(v) => void setWindowLayer(v)} />
+        </Row>
+      </Group>
+      <Group anchor="theme" title={trNoop("Theme and skins")}>
+        <Row label={trNoop("Theme")} for="set-theme" hint={trNoop("System mode switches between your light and dark skins.")}>
           <Select id="set-theme" value={theme()} onChange={(v) => chooseTheme(v as Theme)}
             options={[{ value: "system", label: trNoop("Follow system appearance") }, { value: "dark", label: trNoop("Dark") }, { value: "light", label: trNoop("Light") }]} />
         </Row>
         <div class="set-row stack">
           <div class="set-row-text">
             <span class="set-label">{tr("Skin")}</span>
-            <div class="set-hint">{tr("A skin sets colors, fonts, radii, density and motion, and chooses variants of existing components and layouts. It never contains CSS or code.")}</div>
+            <div class="set-hint">{tr("Skins define colors, fonts, spacing and motion. They contain no code.")}</div>
           </div>
           <div class="skin-groups">
             <For each={[["dark", dark()], ["light", light()]] as const}>
@@ -213,46 +240,40 @@ export function AppearanceSection() {
         </div>
       </Group>
       <Show when={importOrigin()}>{origin=><Suspense><SkinImportDialog origin={origin()} close={()=>setImportOrigin(undefined)}/></Suspense>}</Show>
-
-      <Group>
-        <Row label={trNoop("Interface language")} for="set-lang" hint={<>{tr("Restart Zerus to apply the interface language. Agent sessions keep running.")}<br />{tr("Russian is a preview. Untranslated text stays in English.")}</>}>
-          <Select id="set-lang" value={text("workspace/language")} disabled={!settingsLoaded()} onChange={(v) => void setSetting("workspace/language", v)}
-            options={[{ value: "en", label: trNoop("English") }, { value: "ru", label: trNoop("Russian (preview)") }]} />
-        </Row>
-        <Row label={trNoop("Usage limit indicator")} for="set-usage" hint={trNoop("Compares used quota with the elapsed part of each limit window. The bars show usage above elapsed time; the marker shows elapsed time on the usage bar. Colors warn when the current pace would use up the limit before it resets.")}>
-          <Select id="set-usage" value={text("workspace/usageIndicator")} onChange={(v) => void setSetting("workspace/usageIndicator", v)}
-            options={[{ value: "rails", label: trNoop("Usage and elapsed time bars") }, { value: "marker", label: trNoop("Pace marker") }, { value: "marker-countdown", label: trNoop("Pace marker and reset countdown") }]} />
-        </Row>
-      </Group>
-
-      <Group>
+      <Group anchor="layout" title={trNoop("Scale and width")}>
         <Row label={trNoop("Content scale")} wide hint={trNoop("Adjusts Activity, the message field and Terminal from 75% to 200%. The session list and the side panel keep their size.")}>
           <Slider label={trNoop("Content scale")} resetLabel={trNoop("Reset to 100%")} value={Math.round(scale.value() * 100)} min={75} max={200} step={5} defaultValue={100} format={(v) => `${v}%`}
             onInput={(v) => scale.input(v / 100)} onCommit={(v) => scale.commit(v / 100)} onEnd={scale.end} />
         </Row>
-        <Row label={trNoop("Activity width")} wide hint={trNoop("In a wide window, Activity, questions and the message field stay centered at this width, which grows with content scale. Drag the column edges in Activity to adjust it, or double-click an edge to restore 900 px. Full-width Activity fills the whole pane.")}>
+        <Row label={trNoop("Activity width")} wide hint={trNoop("The column scales with the text. Drag its edges in Activity to resize it, or double-click to restore 900 px.")}>
           <div class="col" style={{ gap: "8px", "align-items": "stretch" }}>
             <Slider label={trNoop("Maximum Activity width")} resetLabel={trNoop("Reset to 900 px")} value={activity.value()} min={480} max={2400} step={10} defaultValue={900} format={(v) => `${v} px`}
               disabled={flag("workspace/activityFullWidth")} onInput={activity.input} onCommit={activity.commit} onEnd={activity.end} />
             <Check label={trNoop("Full-width Activity")} checked={flag("workspace/activityFullWidth")} onChange={(v) => void setSetting("workspace/activityFullWidth", v)} />
           </div>
         </Row>
+        <PageWidth page="overview" slider={trNoop("Default Overview width")} full={trNoop("Full-width Overview")}
+          hint={trNoop("Drag the edges in Overview to resize it. Double-click an edge to return to this width.")} />
+        <PageWidth page="analytics" slider={trNoop("Default Analytics width")} full={trNoop("Full-width Analytics")} />
+      </Group>
+      <Group anchor="activity" title={trNoop("Activity and usage")}>
         <Row label={trNoop("Activity display")} hint={trNoop("Show tool activity and collapsed reasoning alongside messages.")}>
           <Check label={trNoop("Detailed output")} checked={activityDetails()} onChange={setActivityDetails} />
         </Row>
-        <Row label={trNoop("Overview width")} wide hint={trNoop("In a wide window, Overview stays centered at this width. Drag its edges to adjust it; double-click an edge to return to this width. Full-width Overview fills the whole page.")}>
-          <div class="col" style={{ gap: "8px", "align-items": "stretch" }}>
-            <Slider label={trNoop("Default Overview width")} resetLabel={trNoop("Reset to 1200 px")} value={overview.value()} min={720} max={2400} step={20} defaultValue={1200} format={(v) => `${v} px`}
-              disabled={flag("client/overviewFullWidth")} onInput={overview.input} onCommit={overview.commit} onEnd={overview.end} />
-            <Check label={trNoop("Full-width Overview")} checked={flag("client/overviewFullWidth")} onChange={(v) => void setSetting("client/overviewFullWidth", v)} />
-          </div>
-        </Row>
-        <Row label={trNoop("Window")} hint={windowLayer().hint}>
-          <Check label={trNoop("Keep Zerus above other windows")} checked={windowLayer().on} disabled={!windowLayer().supported}
-            onChange={(v) => void setWindowLayer(v)} />
+        <Row label={trNoop("Usage limit indicator")} for="set-usage" hint={trNoop("Compares usage with elapsed time and warns if the quota may run out before reset.")}>
+          <Select id="set-usage" value={text("workspace/usageIndicator")} onChange={(v) => void setSetting("workspace/usageIndicator", v)}
+            options={[{ value: "rails", label: trNoop("Usage and elapsed time bars") }, { value: "marker", label: trNoop("Pace marker") }, { value: "marker-countdown", label: trNoop("Pace marker and reset countdown") }]} />
         </Row>
       </Group>
-      <p class="set-foot">{tr("Appearance and session list preferences apply to this Zerus.")}</p>
+      <Group anchor="motion" title={trNoop("Motion")}>
+        <ToggleRow label={trNoop("Reduce motion")} checked={flag("workspace/reduceMotion")} onChange={on => void setSetting("workspace/reduceMotion", on)}
+          hint={<>
+            {tr("Stops looping animations and opens panels and menus without motion.")}
+            <Show when={systemOnly()}><br />{tr("The system asks for reduced motion, so Zerus reduces it whatever this setting says.")}</Show>
+          </>} />
+        <ToggleRow label={trNoop("Animate working sessions")} checked={flag("workspace/animateActivity")} onChange={on => void setSetting("workspace/animateActivity", on)}
+          hint={motionReduced() ? tr("Reduce motion is on, so working sessions hold still.") : undefined} />
+      </Group>
     </>
   );
 }

@@ -9,6 +9,13 @@ use super::*;
 const COMPUTERS: usize = 64;
 
 impl Service {
+    /// Renew or release the Dashboard feed on the service's live sources.
+    pub async fn dashboard_watch(&self, visible: bool, refresh: bool) -> Result<(), &'static str> {
+        self.fleet_request(json!({"op":"fleet_dashboard","visible":visible,"refresh":refresh}))
+            .await?;
+        Ok(())
+    }
+
     /// Ends `computer`'s restart wait in the service's existing supervisor;
     /// `""` is this computer. `incarnation` binds it to the source the
     /// person saw. Returns the service's code (`requested`, `pending`,

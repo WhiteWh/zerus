@@ -13,19 +13,22 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        LocalFree, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE,
+        LocalFree, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE,
+        HANDLE, INVALID_HANDLE_VALUE,
     },
     Security::{
+        AclSizeInformation,
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             GetSecurityInfo, SE_FILE_OBJECT,
         },
-        GetAce, GetLengthSid, GetTokenInformation, IsWellKnownSid, TokenUser,
+        DeleteAce, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorControl,
+        GetTokenInformation, InitializeSecurityDescriptor, IsWellKnownSid, SetKernelObjectSecurity,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TokenUser,
         WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinLocalSystemSid,
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-        TOKEN_USER,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        INHERITED_ACE, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::*,
     System::Threading::{GetCurrentProcess, OpenProcessToken},
@@ -34,6 +37,8 @@ use zerus_desktop_migration::sha256;
 
 pub(crate) const READ_CONTROL: u32 = 0x0002_0000;
 const DELETE: u32 = 0x0001_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const WRITE_OWNER: u32 = 0x0008_0000;
 
 pub(crate) struct Allocation(pub(crate) PSECURITY_DESCRIPTOR);
 impl Drop for Allocation {
@@ -90,7 +95,7 @@ unsafe fn sid_bytes<'a>(sid: PSID) -> &'a [u8] {
     // SAFETY: caller supplies a SID from a successful native security query.
     unsafe { std::slice::from_raw_parts(sid.cast(), GetLengthSid(sid) as usize) }
 }
-fn descriptor(directory: bool) -> io::Result<Allocation> {
+pub(super) fn user_sid_string() -> io::Result<String> {
     let sid = user()?;
     let mut text = std::ptr::null_mut();
     if unsafe { ConvertSidToStringSidW(sid.as_ptr() as PSID, &mut text) } == 0 {
@@ -104,8 +109,11 @@ fn descriptor(directory: bool) -> io::Result<Allocation> {
     if length == 256 {
         return Err(refused("checkpoint SID exceeds bound"));
     }
-    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(text, length) })
-        .map_err(|_| refused("checkpoint SID is invalid"))?;
+    String::from_utf16(unsafe { std::slice::from_raw_parts(text, length) })
+        .map_err(|_| refused("checkpoint SID is invalid"))
+}
+fn descriptor(directory: bool) -> io::Result<Allocation> {
+    let sid = user_sid_string()?;
     // New directories protect and inherit the same user/SYSTEM/Admin policy as
     // managed Windows state. Files inherit that validated ACL, with explicit
     // individual ownership even when created by an elevated token.
@@ -207,6 +215,11 @@ pub(crate) struct Parents {
 }
 impl Parents {
     pub(crate) fn open(path: &Path, create: bool) -> io::Result<Self> {
+        Ok(Self {
+            _handles: Self::open_handles(path, create, true)?,
+        })
+    }
+    fn open_handles(path: &Path, create: bool, verify_leaf: bool) -> io::Result<Vec<File>> {
         // No UNC/device/remote namespace, ADS, traversal or unbounded walk.
         if !path.is_absolute()
             || !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))
@@ -275,7 +288,7 @@ impl Parents {
                     "checkpoint parent is a reparse point or non-directory",
                 ));
             }
-            if current == path {
+            if verify_leaf && current == path {
                 verify(&file, true)?;
             }
             handles.push(file);
@@ -283,8 +296,240 @@ impl Parents {
         if handles.is_empty() {
             return Err(refused("checkpoint parent is unavailable"));
         }
-        Ok(Self { _handles: handles })
+        Ok(handles)
     }
+}
+
+struct SecuritySnapshot {
+    owner: Option<Vec<u8>>,
+    dacl: *mut ACL,
+    descriptor: Allocation,
+}
+
+#[cfg(test)]
+pub(super) fn dacl_for_test(file: &File) -> io::Result<(Vec<u8>, bool)> {
+    let snapshot = security_snapshot(file)?;
+    Ok((
+        snapshot.ace_bytes()?.to_vec(),
+        snapshot.dacl_is_protected()?,
+    ))
+}
+
+fn security_snapshot(file: &File) -> io::Result<SecuritySnapshot> {
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut raw: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let code = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    let descriptor = Allocation(raw);
+    let owner = (!owner.is_null()).then(|| unsafe { sid_bytes(owner) }.to_vec());
+    Ok(SecuritySnapshot {
+        owner,
+        dacl,
+        descriptor,
+    })
+}
+
+impl SecuritySnapshot {
+    fn dacl_is_protected(&self) -> io::Result<bool> {
+        let mut control = 0;
+        let mut revision = 0;
+        if unsafe { GetSecurityDescriptorControl(self.descriptor.0, &mut control, &mut revision) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(control & SE_DACL_PROTECTED != 0)
+    }
+
+    fn ace_bytes(&self) -> io::Result<&[u8]> {
+        if self.dacl.is_null() {
+            return Err(refused("directory has a missing DACL"));
+        }
+        let mut size = ACL_SIZE_INFORMATION::default();
+        let header = std::mem::size_of::<ACL>();
+        if unsafe {
+            GetAclInformation(
+                self.dacl,
+                std::ptr::addr_of_mut!(size).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let used = size.AclBytesInUse as usize;
+        if used < header || used > unsafe { (*self.dacl).AclSize as usize } {
+            return Err(refused("directory ACL size is invalid"));
+        }
+        Ok(
+            unsafe {
+                std::slice::from_raw_parts(self.dacl.cast::<u8>().add(header), used - header)
+            },
+        )
+    }
+
+    /// Indices of inherited foreign allowing ACEs on a directory owned by `sid`.
+    /// Explicit foreign grants, security-writer grants (WRITE_DAC/WRITE_OWNER/
+    /// GENERIC_ALL), unknown ACE types, and missing DACLs are refused untouched.
+    fn inherited_foreign_grants(&self, sid: &[u8]) -> io::Result<Vec<u32>> {
+        if self.dacl.is_null() {
+            return Err(refused("directory has a missing DACL"));
+        }
+        let mut remove = Vec::new();
+        for index in 0..u32::from(unsafe { (*self.dacl).AceCount }) {
+            let mut ace = std::ptr::null_mut();
+            if unsafe { GetAce(self.dacl, index, &mut ace) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let header = unsafe { &*(ace as *const ACE_HEADER) };
+            if header.AceType == 1 {
+                continue;
+            }
+            if header.AceType != 0 {
+                return Err(refused("directory ACL kind refused"));
+            }
+            let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+            let recipient = std::ptr::addr_of!(allowed.SidStart) as PSID;
+            let trusted = unsafe {
+                sid_bytes(recipient) == sid
+                    || IsWellKnownSid(recipient, WinLocalSystemSid) != 0
+                    || IsWellKnownSid(recipient, WinBuiltinAdministratorsSid) != 0
+                    || IsWellKnownSid(recipient, WinCreatorOwnerRightsSid) != 0
+            };
+            if !trusted {
+                if u32::from(header.AceFlags) & INHERITED_ACE == 0 {
+                    return Err(refused("directory has an explicit foreign ACL grant"));
+                }
+                if allowed.Mask & (WRITE_DAC | WRITE_OWNER | GENERIC_ALL) != 0 {
+                    return Err(refused(
+                        "directory grants another account ownership or ACL write access",
+                    ));
+                }
+                remove.push(index);
+            }
+        }
+        Ok(remove)
+    }
+}
+
+fn clear_inherited_flags(dacl: *mut ACL) -> io::Result<()> {
+    for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
+        let mut ace = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let header = unsafe { &mut *(ace as *mut ACE_HEADER) };
+        header.AceFlags &= !(INHERITED_ACE as u8);
+    }
+    Ok(())
+}
+
+fn set_protected_dacl(file: &File, dacl: *mut ACL) -> io::Result<()> {
+    let mut sd = SECURITY_DESCRIPTOR::default();
+    let sd_ptr: PSECURITY_DESCRIPTOR = std::ptr::addr_of_mut!(sd).cast();
+    // SetKernelObjectSecurity updates only this directory handle's DACL without
+    // propagating ACL rewrites to existing children.
+    let ok = unsafe {
+        InitializeSecurityDescriptor(sd_ptr, 1) != 0
+            && SetSecurityDescriptorDacl(sd_ptr, 1, dacl, 0) != 0
+            && SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
+            && SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd_ptr) != 0
+    };
+    if !ok {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Ensure `path` exists as a private protected directory of this user.
+///
+/// Missing directories are created directly with a protected private DACL
+/// (`D:P` granting only this user, SYSTEM and Administrators). If `path`
+/// already exists, is owned by this user, is not a reparse point, and only
+/// inherited foreign access rules from a parent such as `%APPDATA%` (for
+/// example Codex Windows Sandbox grants on `AppData\Roaming`), those inherited
+/// foreign rules are stripped in place on the pinned directory handle and the
+/// DACL is marked protected without rewriting existing children.
+pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    filename(path)?;
+    let handles = Parents::open_handles(path, true, false)?;
+    let leaf = handles
+        .last()
+        .ok_or_else(|| refused("checkpoint parent is unavailable"))?;
+    let sid = user()?;
+    let leaf_info = info(leaf)?;
+    let initial = security_snapshot(leaf)?;
+    if initial.owner.as_deref() != Some(sid.as_slice()) {
+        return Err(refused("directory is not owned by this user"));
+    }
+    let initial_foreign = initial.inherited_foreign_grants(&sid)?;
+    // A private but inheriting ACL can still acquire new grants when a
+    // parent changes. Freeze its current safe entries on first use.
+    if initial_foreign.is_empty() && initial.dacl_is_protected()? {
+        return verify(leaf, true);
+    }
+    let writer = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let writer_info = info(&writer)?;
+    if (
+        writer_info.dwVolumeSerialNumber,
+        writer_info.nFileIndexHigh,
+        writer_info.nFileIndexLow,
+    ) != (
+        leaf_info.dwVolumeSerialNumber,
+        leaf_info.nFileIndexHigh,
+        leaf_info.nFileIndexLow,
+    ) || writer_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || writer_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return Err(refused("directory identity changed during private repair"));
+    }
+    let current = security_snapshot(&writer)?;
+    if current.owner.as_deref() != Some(sid.as_slice()) {
+        return Err(refused("directory owner changed during private repair"));
+    }
+    let remove = current.inherited_foreign_grants(&sid)?;
+    if remove.is_empty() && current.dacl_is_protected()? {
+        return verify(&writer, true);
+    }
+    for index in remove.into_iter().rev() {
+        if unsafe { DeleteAce(current.dacl, index) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    clear_inherited_flags(current.dacl)?;
+    let intended = current.ace_bytes()?.to_vec();
+    set_protected_dacl(&writer, current.dacl)?;
+    verify(&writer, true)?;
+    let written = security_snapshot(&writer)?;
+    if written.owner.as_deref() != Some(sid.as_slice())
+        || written.dacl.is_null()
+        || !written.dacl_is_protected()?
+        || written.ace_bytes()? != intended.as_slice()
+    {
+        return Err(refused(
+            "directory permissions could not be verified after repair",
+        ));
+    }
+    Ok(())
 }
 fn filename(path: &Path) -> io::Result<()> {
     let name = path

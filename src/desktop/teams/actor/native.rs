@@ -278,8 +278,8 @@ impl Ports for Native {
     ) -> Result<Option<crate::teams::tasks::timing::TimingRead>> {
         crate::teams::tasks::timing::observe(&self.config.state, task, epoch, generation, offset)
     }
-    fn report(&mut self, task: &TaskRef) -> Result<Option<String>> {
-        crate::teams::tasks::report(&self.config.state, task)
+    fn report(&mut self, task: &TaskRef) -> Result<Option<crate::teams::tasks::ReportPreview>> {
+        crate::teams::tasks::preview(&self.config.state, task)
     }
     fn free(&mut self, team: &Team, m: &Member) -> Result<bool> {
         Ok(self.availability(team, m)? == ports::Availability::Free)

@@ -98,6 +98,18 @@ fn text(value: &str, limit: usize) -> bool {
 }
 
 impl Plan {
+    pub fn requires_autonomy_review(&self) -> bool {
+        let Action::Team { change } = &self.action else {
+            return false;
+        };
+        match change.as_ref() {
+            TeamAction::Create { delegations, .. }
+            | TeamAction::StartPlanning { delegations, .. } => delegations.autonomy.is_some(),
+            TeamAction::Settings { settings } => settings.delegations.autonomy.is_some(),
+            _ => false,
+        }
+    }
+
     fn lead_contact(&self) -> bool {
         matches!(&self.action, Action::Team { change } if matches!(
             change.as_ref(),

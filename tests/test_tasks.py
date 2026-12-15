@@ -129,8 +129,9 @@ class Fixture(unittest.TestCase):
         if session:
             # An agent: its session and its run, which this test process owns.
             env.update(HGS_SESSION=session, HGS_RUN_ID=self.agent(session))
-        result = subprocess.run([str(HGS), "task", *args], input=text, env=env, text=True,
-                                capture_output=True, timeout=30)
+        run = getattr(self, "run_fixture", subprocess.run)
+        result = run([str(HGS), "task", *args], input=text, env=env, text=True,
+                     capture_output=True, timeout=30)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -156,7 +157,58 @@ class Fixture(unittest.TestCase):
         return [task["id"] for task in listing["tasks"]]
 
 
+def recovery_request(task, decision):
+    return dict(schema=1, dispatch_id=task["dispatch_id"], stage_at=task["stage_at"],
+                history_revision=task["history_revision"], machine=task["session"]["machine"],
+                session_id=task["session"]["session_id"], decision=decision)
+
+
 class TaskCommands(Fixture):
+    def test_recover_execution_requires_a_current_person_decision(self):
+        for decision in ("requeue", "done", "cancel"):
+            image = dict(name="screen.png", mime="image/png", reference="[Image #1]",
+                         data_base64=base64.b64encode(b"preserved").decode())
+            task = self.add(json.dumps(dict(text="Check [Image #1]", attachments=[image])),
+                            "--content-json", "--start", session="codex/worker")
+            ref = task["ref"]
+            command = ("recover-execution", ref, "--json")
+            data = recovery_request(task, decision)
+            self.hgs(*command, text=json.dumps(data), session="codex/worker", ok=False)
+            if decision == "done":
+                forged = dict(data, person_request={"request_id": str(uuid.uuid4()), "origin": "desktop"})
+                self.hgs(*command, text=json.dumps(forged), ok=False)
+                self.hgs(*command, "--agent", f"{data['machine']}/codex/worker",
+                         text=json.dumps(data), ok=False)
+            self.hgs("comment", ref, text="Evidence added after the dialog opened")
+            self.hgs(*command, text=json.dumps(data), ok=False)
+            fresh = self.hgs("get", ref)["task"]
+            self.assertEqual(fresh["stage"], "active")
+            data = recovery_request(fresh, decision)
+            for key, value in (("stage_at", 1), ("dispatch_id", "other"), ("machine", "peer"),
+                               ("session_id", "run_id:other"), ("history_revision", "old"), ("schema", 2)):
+                self.hgs(*command, text=json.dumps(dict(data, **{key: value})), ok=False)
+            if decision == "requeue":
+                self.agent("codex/new")
+                data["target"] = dict(machine=data["machine"], host="", session="codex/new", mode="",
+                                      session_id="run_id:stale")
+                self.hgs(*command, text=json.dumps(data), ok=False)
+                data["target"]["session_id"] = "run_id:" + self.runs["codex/new"]
+            row = self.hgs(*command, text=json.dumps(data))["task"]
+            self.assertNotIn("log", row)
+            self.assertNotIn("data_base64", row["attachments"][0])
+            self.assertEqual(self.hgs("get", ref)["task"]["attachments"], [image])
+            self.assertEqual(row["stage"], "todo" if decision == "requeue" else "done")
+            self.assertEqual(bool(row["cancelled_at"]), decision == "cancel")
+            if decision == "requeue":
+                self.assertEqual(row["target"]["session_id"], data["target"]["session_id"])
+            self.hgs(*command, text=json.dumps(data), ok=False)
+            if decision == "requeue":
+                self.hgs("report", ref, "--json", text="Late original report", session="codex/worker")
+                self.assertEqual(self.hgs("get", ref)["task"]["stage"], "todo")
+            self.assertIn("Evidence added after the dialog opened",
+                          [e.get("text") for e in self.hgs("get", ref)["task"]["log"]])
+
+
     def test_task_identity_survives_rename_and_name_reuse(self):
         launch = str(uuid.uuid4())
         old = agent_record(self.state, self.env, "codex/api", "run-1", launch_id=launch)
@@ -844,13 +896,14 @@ class TechnicalReviewDelivery(DeliveryFixture):
         self.eventually(ready)
         return service
 
-    def eventually(self, check):
+    def eventually(self, check, describe=None):
         until = time.monotonic() + 18
         while time.monotonic() < until:
             if value := check():
                 return value
             time.sleep(0.08)
-        self.fail("The ordinary technical review operation did not settle.")
+        detail = " " + describe() if describe else ""
+        self.fail("The ordinary technical review operation did not settle." + detail)
 
     def detail(self, task):
         return self.hgs("get", task["ref"], "--history-limit", "30", "--attachments", "metadata")["task"]
@@ -873,13 +926,23 @@ class TechnicalReviewDelivery(DeliveryFixture):
         report = json.loads(self.as_reporter("report", task["ref"], "--ready", "--json",
                            text="The exact request passed its native check."))
         self.assertTrue(report["moved_to_review"])
-        return self.detail(task)
+        return report["task"]
 
     def audits(self, task):
         return [entry["technical_review"] for entry in self.detail(task)["log"] if "technical_review" in entry]
 
-    def wait_action(self, task, action):
-        return self.eventually(lambda: next((a for a in self.audits(task) if a["action"] == action), None))
+    def wait_action(self, task, action, *, marker=None):
+        def observed():
+            if marker and marker not in self.received():
+                return None
+            return next((a for a in self.audits(task) if a["action"] == action), None)
+
+        def describe():
+            actions = [audit["action"] for audit in self.audits(task)]
+            notices = self.received().count(marker) if marker else 0
+            return f"Expected {action}, observed {actions}, matching notices {notices}."
+
+        return self.eventually(observed, describe)
 
     def test_report_notifies_enrolled_reviewer_then_verifies_once_after_restart(self):
         legacy = self.submit_report("technical")
@@ -900,6 +963,7 @@ class TechnicalReviewDelivery(DeliveryFixture):
         self.assertEqual(settled_legacy["decision_id"], grant["decision_id"])
         self.assertEqual(self.detail(legacy)["stage"], "done")
 
+        personal = self.submit_report("person")
         criterion = "The exact fixture completes after the background service restarts."
         args = ("add-technical", "--project", "orchard", "--start", "--json",
                 "--title", "Check the original fixture", "--request-id", str(uuid.uuid4()))
@@ -914,10 +978,14 @@ class TechnicalReviewDelivery(DeliveryFixture):
         self.assertIn("another input", self.as_reporter(
             *args, "--criterion", "A different criterion.", text=body, ok=False))
         task = self.report_started_task(task)
-        personal = self.submit_report("person")
         self.assertEqual(task["stage"], "review")
         self.assertEqual(task["review_lane"], "technical")
-        notice = self.wait_action(task, "notified")
+        # A task get takes the same exclusive project lock the worker needs
+        # between reserving this notice and its one admission. Observe the
+        # reviewer pane first, without competing for that lock. A lost
+        # reservation must stay lost, including across restart.
+        marker = f'[Zerus technical review {task["project"]}/{task["id"]}]'
+        notice = self.wait_action(task, "notified", marker=marker)
         self.assertEqual(notice["report_id"], task["review_report_id"])
         self.assertEqual(self.received().count("[Zerus technical review "), 1)
         self.assertEqual(self.detail(personal)["quick_review_status"], "unclassified")
@@ -2368,6 +2436,19 @@ class TaskDelivery(DeliveryFixture):
         self.assertEqual(sent["state"], "submitted")
         self.wait_received("Floored, then held again")
 
+    def test_requeue_managed_execution_never_sends_or_replays(self):
+        task = self.add("Check the schema", "--target", self.name)
+        ref = task["ref"]
+        self.hgs("send", ref)
+        self.confirm()
+        sent = self.hgs("get", ref)["task"]
+        request = json.dumps(recovery_request(sent, "requeue"))
+        before = self.received()
+        row = self.hgs("recover-execution", ref, "--json", text=request)["task"]
+        self.assertEqual((row["stage"], row["target"]["kind"]), ("todo", "any"))
+        self.hgs("recover-execution", ref, "--json", text=request, ok=False)
+        self.assertEqual(self.received(), before)
+
     def test_cancel_execution_pins_dispatch_and_executor_and_keeps_reason_literal(self):
         task = self.add("Refactor the parser", "--target", self.name)
         sent = self.hgs("send", task["ref"])["task"]
@@ -2589,6 +2670,10 @@ class AdvisorConsultation(DeliveryFixture):
             conversation_id=str(uuid.uuid4()), run_id=str(uuid.uuid4()), paused=True, created=time.time())))
 
     def test_scoped_replies_reach_the_managed_task_and_composer_turn(self):
+        import helper_custody
+        # The advisor listing can start a resident helper. Settle its writes
+        # before retiring the private fixture state, even on assertion failure.
+        self.run_fixture = helper_custody.fixture_runner(self, HGS)
         requester = json.loads(self.record_path.read_text())
         requester_id = str(uuid.uuid4())
         requester["session_id"] = requester_id
@@ -2613,8 +2698,8 @@ class AdvisorConsultation(DeliveryFixture):
                             pid=advisor_pid, pane=pane, session_id=advisor_id)
 
         def cli(*args, body=None):
-            result = subprocess.run([str(HGS), *args], input=json.dumps(body) if body else None,
-                                    env=self.env, text=True, capture_output=True, timeout=30)
+            result = self.run_fixture([str(HGS), *args], input=json.dumps(body) if body else None,
+                                      env=self.env, text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
 

@@ -18,6 +18,9 @@ spec = importlib.util.spec_from_file_location('kimi_auth_control', ROOT / 'scrip
 kimi = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(kimi)
 discovery = kimi.discovery
+spec = importlib.util.spec_from_file_location('qwen_hermes_auth', ROOT / 'scripts/ci/qwen-hermes.py')
+hermes = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hermes)
 RECORDED = json.loads((ROOT / 'tests/fixtures/github-native-discovery.json').read_text())
 URL = RECORDED['url']
 CREDENTIAL = 'synthetic-discovery-credential'
@@ -190,3 +193,72 @@ class GitHubDiscovery(unittest.TestCase):
             self.assertEqual(text.count('GITHUB_TOKEN:'), len(re.findall(
                 r'python -s -B scripts/ci/kimi-(?:native|approvals)\.py --', text)))
         self.assertEqual(found, 4)
+
+
+class HermesDiscovery(unittest.TestCase):
+    def test_only_the_two_official_metadata_reads_have_the_workflow_token(self):
+        text = (ROOT / '.github/workflows/checks.yml').read_text()
+        self.assertIn('permissions:\n  contents: read', text)
+        steps = re.split(r'(?m)^      - ', text.split('\n  cli:\n', 1)[1].split('\n  cli-', 1)[0])
+        resolver, = [step for step in steps if 'GITHUB_TOKEN:' in step]
+        self.assertIn('id: hermes\n', resolver)
+        self.assertIn('GITHUB_TOKEN: ${{ github.token }}', resolver)
+        self.assertEqual(resolver.split('run: ', 1)[1].strip(),
+                         'python3 -I -B scripts/ci/qwen-hermes.py --resolve-hermes >> "$GITHUB_OUTPUT"')
+        contract, = [step for step in steps if 'qwen-hermes.py --hgs' in step]
+        self.assertIn('ZERUS_CI_HERMES_RELEASE: ${{ steps.hermes.outputs.release }}', contract)
+        self.assertNotIn('github.token', contract)
+        self.assertLess(steps.index(resolver), steps.index(contract))
+
+        release = dict(draft=False, prerelease=False, tag_name='v1.2.3')
+        commit = 'a' * 40
+        replies = [(json.dumps(v).encode(), {}) for v in [release, dict(sha=commit)]]
+        output = io.StringIO()
+        with patch.object(hermes.discovery, 'fetch_metadata', side_effect=replies) as read, \
+                patch.object(hermes.sys, 'argv', ['runner', '--resolve-hermes']), \
+                patch.dict(os.environ, GITHUB_TOKEN=CREDENTIAL), contextlib.redirect_stdout(output):
+            hermes.main()
+        self.assertEqual(output.getvalue(), f'release=v1.2.3@{commit}\n')
+        self.assertEqual(read.call_args_list, [
+            call(hermes.HERMES + '/' + route, 4 << 20, policy='no-redirect', stage='official Hermes Agent metadata')
+            for route in ('releases/latest', 'commits/v1.2.3')])
+
+    def test_keyless_step_never_resolves_again_or_falls_back_on_invalid_output(self):
+        with patch.object(hermes, 'resolve_hermes') as resolve, patch.dict(os.environ, clear=True):
+            tag, commit = 'v1.2.3', 'b' * 40
+            os.environ['ZERUS_CI_HERMES_RELEASE'] = f'{tag}@{commit}'
+            self.assertEqual(hermes.selected_hermes(), (tag, commit))
+            for invalid in ('', tag, tag + '@short', f'{tag}-rc@{commit}', f'{tag}@{commit}\nextra=x'):
+                os.environ['ZERUS_CI_HERMES_RELEASE'] = invalid
+                with self.assertRaises(ValueError):
+                    hermes.selected_hermes()
+            resolve.assert_not_called()
+            del os.environ['ZERUS_CI_HERMES_RELEASE']
+            self.assertIs(hermes.selected_hermes(), resolve.return_value)
+            resolve.assert_called_once_with()
+
+    def test_reject_invalid_latest_before_resolving_a_commit(self):
+        for change in (dict(draft=True), dict(prerelease=True), dict(tag_name='v1.2.3/extra')):
+            release = dict(draft=False, prerelease=False, tag_name='v1.2.3')
+            with patch.object(hermes.discovery, 'fetch_metadata',
+                              return_value=(json.dumps(release | change).encode(), {})) as read:
+                with self.assertRaises(ValueError):
+                    hermes.resolve_hermes()
+                read.assert_called_once()
+
+    def test_archive_wait_requires_explicit_reset_and_keeps_the_same_commit(self):
+        url = 'https://codeload.github.com/NousResearch/hermes-agent/tar.gz/' + 'a' * 40
+        for fields, retry in [([], False), ([('Retry-After', '95')], False), ([('Retry-After', '3')], True)]:
+            limited = urllib.error.HTTPError(url, 429, 'limited', headers(fields), io.BytesIO())
+            with self.subTest(fields=fields), patch.object(hermes.time, 'sleep') as sleep, \
+                    patch.object(hermes.time, 'monotonic', side_effect=[0, 0, 3]), \
+                    patch.object(hermes.urllib.request, 'urlopen', side_effect=[limited, 'ready']) as get:
+                if retry:
+                    self.assertEqual(hermes.archive_response(url), 'ready')
+                    sleep.assert_called_once_with(3)
+                    self.assertEqual(get.call_args_list, [call(url, timeout=90), call(url, timeout=87)])
+                else:
+                    with self.assertRaises(urllib.error.HTTPError):
+                        hermes.archive_response(url)
+                    get.assert_called_once_with(url, timeout=90)
+                    sleep.assert_not_called()

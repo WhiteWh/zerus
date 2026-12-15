@@ -21,11 +21,27 @@ import time
 WORKER_ACCOUNTING = b"ZERUS_LISTING_ACCOUNTING="
 
 
+DARWIN_METRICS = None
+
+
 def generator(repo):
     spec = importlib.util.spec_from_file_location("search_scale", repo / "scripts/bench/search-scale.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def compile_darwin_metrics(parent):
+    global DARWIN_METRICS
+    if sys.platform != "darwin":
+        return
+    repo = Path(__file__).resolve().parents[2]
+    output = parent / "darwin-process-metrics"
+    subprocess.run(
+        ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(repo / "scripts/bench/darwin-process-metrics.c"), "-o", str(output)],
+        check=True,
+    )
+    DARWIN_METRICS = output
 
 
 def io_values(path):
@@ -38,6 +54,19 @@ def io_values(path):
 
 
 def sample(process):
+    if sys.platform == "darwin":
+        result = subprocess.run(
+            [str(DARWIN_METRICS), str(process.pid)],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        read, peak = map(int, result.stdout.split())
+        return {
+            "process": {"rchar": None, "read_bytes": read, "syscr": None},
+            "main_thread": {"rchar": None, "read_bytes": None, "syscr": None},
+            "peak_rss_bytes": peak,
+        }
     root = Path(f"/proc/{process.pid}")
     io = io_values(root / "io")
     main = io_values(root / "task" / str(process.pid) / "io")
@@ -54,7 +83,7 @@ def difference(before, after):
     result = {}
     for scope in ("process", "main_thread"):
         result[scope] = {
-            key: after[scope][key] - before[scope][key]
+            key: None if before[scope][key] is None or after[scope][key] is None else after[scope][key] - before[scope][key]
             for key in ("rchar", "read_bytes", "syscr")
         }
     result["peak_rss_bytes"] = after["peak_rss_bytes"]
@@ -111,7 +140,10 @@ def evict(paths):
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             os.fsync(descriptor)
-            os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+            # F_NOCACHE on our descriptor cannot bypass the cache in a later
+            # process opening its own descriptor. Darwin has no eviction claim.
+            if sys.platform != "darwin":
+                os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(descriptor)
 
@@ -132,24 +164,27 @@ def disable_worker(hgs, env, root):
         root / "state/listing-metadata/worker.lock",
     ]
     while time.monotonic() < deadline:
-        try:
-            for path in leases:
+        for path in leases:
+            try:
                 with path.open("rb") as handle:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except FileNotFoundError:
+                continue
+            except BlockingIOError:
+                break
+        else:
             return
-        except FileNotFoundError:
-            continue
-        except BlockingIOError:
-            time.sleep(0.02)
+        time.sleep(0.02)
     raise TimeoutError("private metadata worker did not release its lease")
 
 
 @contextmanager
-def counted_worker(hgs, env, root, timeout):
+def counted_worker(hgs, env, root, timeout, *, prepared=False):
     # Start the production worker in the foreground so its counters and I/O
     # belong to one known process. Its held lease excludes detached workers.
     metadata = root / "state/listing-metadata"
-    metadata.mkdir(mode=0o700)
+    if not prepared:
+        metadata.mkdir(mode=0o700)
     marker = metadata / "enabled"
     marker.touch(mode=0o600, exist_ok=False)
     marker.write_text("1\n")
@@ -179,11 +214,11 @@ def counted_worker(hgs, env, root, timeout):
 
 
 class Watch:
-    def __init__(self, hgs, env, root, timeout, *, private_log=False):
+    def __init__(self, hgs, env, root, timeout, *, private_log=False, max_frames=0):
         self.process = None
         self.root = root
         self.timeout = timeout
-        self.frames = queue.Queue()
+        self.frames = queue.Queue(maxsize=max_frames)
         self.output_bytes = 0
         self.listing_failures = 0
         profile_log = None if private_log else os.environ.get("ZERUS_WATCH_PROFILE_LOG")
@@ -532,7 +567,8 @@ def measure(hgs, root, count, timeout, idle_seconds, check_point_upsert, qualify
     watch = None
     try:
         evict(records)
-        for mode in ("canonical-files-evicted", "warm"):
+        cold = "canonical-files-first-pass" if sys.platform == "darwin" else "canonical-files-evicted"
+        for mode in (cold, "warm"):
             watch = Watch(hgs, env, root, timeout)
             started = sample(watch.process)
             first = watch.first_catalog()
@@ -541,7 +577,7 @@ def measure(hgs, root, count, timeout, idle_seconds, check_point_upsert, qualify
             assert len(first["cursors"]) == 1
             first["io"] = difference(started, complete)
             result[mode] = {"first_catalog": first}
-            if mode == "canonical-files-evicted":
+            if mode == cold:
                 watch.close()
                 watch = None
                 continue
@@ -586,22 +622,28 @@ def main():
     parser.add_argument("--timeout", type=float, default=300)
     parser.add_argument("--idle-seconds", type=float, default=2.0)
     args = parser.parse_args()
-    if not sys.platform.startswith("linux"):
-        parser.error("watch scale accounting requires Linux")
+    if not sys.platform.startswith("linux") and sys.platform != "darwin":
+        parser.error("watch scale accounting requires Linux or Darwin")
+    if sys.platform == "darwin" and (args.check_point_upsert or args.qualify_point_upserts):
+        parser.error("point-upsert checks require the qualified Linux worker and logical read counters")
     args.scratch_parent.mkdir(parents=True, exist_ok=True)
     counts = (64, 128) if args.small else (20000, 50000)
     required = 100 << 20 if args.small else 18 << 30
     if shutil.disk_usage(args.scratch_parent).free < required:
         parser.error("insufficient space for the private fixture and cleanup margin")
+    accounting = "Linux /proc process and main-thread rchar/read_bytes/syscr; VmHWM; private per-file fsync/fadvise only"
+    if sys.platform == "darwin":
+        accounting = "Darwin proc_pid_rusage ri_diskio_bytesread and interval_max_phys_footprint; first pass without eviction; logical reads/read calls unavailable; no thread split"
     report = {
         "source": args.source,
         "hgs_sha256": hashlib.sha256(args.hgs.read_bytes()).hexdigest(),
-        "accounting": "Linux /proc process and main-thread rchar/read_bytes/syscr; VmHWM; private per-file fsync/fadvise only",
+        "accounting": accounting,
         "results": [],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     for count in counts:
         with tempfile.TemporaryDirectory(prefix="zerus-watch-scale-", dir=args.scratch_parent) as temporary:
+            compile_darwin_metrics(Path(temporary))
             result = measure(args.hgs.resolve(), Path(temporary), count, args.timeout, args.idle_seconds,
                              args.check_point_upsert, args.qualify_point_upserts)
             report["results"].append(result)

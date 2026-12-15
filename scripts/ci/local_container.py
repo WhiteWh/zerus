@@ -1,6 +1,9 @@
 """Execute the Arch package job in its pinned, disposable CI container."""
 import json
+import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 import uuid
 
@@ -21,19 +24,36 @@ class Container:
     def docker(self, *args):
         return subprocess.check_output(["docker", *args], env=self.env, text=True, timeout=300).strip()
 
-    def start(self):
-        self.docker("network", "create", "--label", "dev.zerus.local-ci=" + self.token, self.network)
-        wrapper = self.metadata / "cargo"
-        wrapper.write_text('''#!/bin/bash
+    @staticmethod
+    def cargo_wrapper():
+        # makepkg extracts a separate tree after the container starts. Keep
+        # target itself real for fixtures that pin their full directory path.
+        return '''#!/bin/bash
 set -euo pipefail
 selected="${CARGO_TARGET_DIR:-$PWD/target}"
+if [ "$(realpath -m "$selected")" != "$selected" ]; then echo 'Unrecognized local target' >&2; exit 2; fi
+# The previous-version verifier builds its own frozen sources. Keep its fresh
+# target inside the container's temporary directory, outside the shared cache.
+if [[ "$selected" =~ ^/tmp/[^/]+/target$ && -d "${selected%/*}" && -O "${selected%/*}" ]]; then
+    exec /usr/bin/cargo "$@"
+fi
 case "$selected" in /mnt/workspace/*/target|/mnt/workspace/target) ;; *) echo 'Cargo target escaped the private checkout' >&2; exit 2 ;; esac
-if [ ! -e "$selected" ] && [ ! -L "$selected" ]; then ln -s /mnt/build "$selected"; fi
-if [ "$(readlink "$selected")" != /mnt/build ]; then echo 'Unrecognized local target' >&2; exit 2; fi
+if [ ! -d "$selected" ]; then mkdir "$selected"; fi
+for profile in debug release; do
+    link="$selected/$profile"
+    if [ ! -L "$link" ]; then ln -sT "/mnt/build/$profile" "$link"; fi
+    if [ "$(readlink "$link")" != "/mnt/build/$profile" ]; then echo 'Unrecognized Cargo profile' >&2; exit 2; fi
+done
 exec env CARGO_TARGET_DIR=/mnt/build /usr/bin/cargo "$@"
-''')
+'''
+
+    def start(self, subnet=None):
+        wrapper = self.metadata / "cargo"
+        wrapper.write_text(self.cargo_wrapper())
         wrapper.chmod(0o755)
         objects = Path(self.runner.workspace / ".git/objects/info/alternates").read_text().strip()
+        options = ["--subnet", subnet] if subnet else []
+        self.docker("network", "create", *options, "--label", "dev.zerus.local-ci=" + self.token, self.network)
         try:
             self.identity = self.docker(
                 "run", "--detach", "--rm", "--init", "--network", self.network,
@@ -51,6 +71,21 @@ exec env CARGO_TARGET_DIR=/mnt/build /usr/bin/cargo "$@"
         except BaseException:
             self.finish()
             raise
+
+    def ccache_start(self):
+        # The container writes this file. Never follow it into the host or wait on a pipe.
+        try:
+            with open(self.metadata / "output", "rb", opener=lambda path, flags:
+                      os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return None
+                data = stream.read(4097)
+        except OSError:
+            return None
+        times = [line[8:] for line in data.splitlines() if line.startswith(b"started=")]
+        if len(data) <= 4096 and len(times) == 1 and re.fullmatch(rb"[0-9]{1,12}", times[0]):
+            return times[0].decode("ascii")
+        return None
 
     def command(self, script, directory, environment):
         destination = self.metadata / script.name

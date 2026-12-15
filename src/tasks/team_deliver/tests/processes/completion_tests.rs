@@ -1,6 +1,6 @@
 use super::*;
 
-fn call(f: &Fixture, action: &str) -> Value {
+pub(super) fn call(f: &Fixture, action: &str) -> Value {
     let body = json!({"schema":1,"team":TEAM,"node":f.body.node});
     let (child, path) = f.spawn(action, &f.args(false), &body.to_string(), false);
     f.finish(child, path)
@@ -21,6 +21,9 @@ pub(super) fn reported_text(f: &mut Fixture, text: &str) {
     )
     .unwrap();
     crate::teams::tasks::observe(&f.config.state, &f.task).unwrap();
+    finish_report(f, text);
+}
+pub(super) fn finish_report(f: &mut Fixture, text: &str) {
     let store = crate::tasks::store(&f.config, &f.task.project).unwrap();
     let mut doc = store.load(&f.task.uuid).unwrap();
     let holder = doc.attempt(&f.body.id).unwrap().unwrap().executor;
@@ -42,7 +45,7 @@ pub(super) fn reported_text(f: &mut Fixture, text: &str) {
         ops::Operation::RecordReport {
             node: f.body.node,
             generation,
-            member: "m1".into(),
+            member: f.body.member.clone(),
             text: text.into(),
             commit: ops::tests::COMMIT.into(),
             notes: Vec::new(),
@@ -285,4 +288,246 @@ fn the_real_task_dispatch_finishes_the_stored_accepted_generation() {
     assert_eq!(out["reply"]["state"], "done", "{out}");
     assert_eq!(out["exit"], 0);
     assert_eq!(f.document().stage().unwrap(), Stage::Done);
+}
+
+pub(super) fn report_from_cli(f: &mut Fixture, text: &str, blocked: bool) {
+    assert_eq!(f.run("submitted", false)["reply"]["state"], "submitted");
+    f.h.run(
+        &ops::tests::service(),
+        ops::Operation::HandoutOutcome {
+            effect_request_id: f.body.id.clone(),
+            outcome: ops::HandoutOutcome::Submitted {
+                receipt: "fixture".into(),
+            },
+        },
+    )
+    .unwrap();
+    crate::teams::tasks::observe(&f.config.state, &f.task).unwrap();
+    let mut args = vec![
+        "report-attempt".into(),
+        f.task.uuid.clone(),
+        "--attempt".into(),
+        f.body.id.clone(),
+        "--project".into(),
+        f.task.project.clone(),
+        "--json".into(),
+    ];
+    if blocked {
+        args.push("--blocked".into());
+    }
+    let (child, path) = f.spawn("old-holder", &args, text, false);
+    let response = f.finish(child, path);
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(
+        response["reply"]["report"],
+        if blocked { "blocked" } else { "ready" }
+    );
+    assert_eq!(response["reply"]["moved_to_review"], true);
+    if blocked {
+        args.pop();
+        let (child, path) = f.spawn("old-holder", &args, "History only", false);
+        let retry = f.finish(child, path);
+        assert_eq!(retry["reply"]["outcome"], "not_applied", "{retry}");
+    }
+    crate::teams::tasks::observe(&f.config.state, &f.task).unwrap();
+    let actual = crate::teams::tasks::report(&f.config.state, &f.task)
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual, text);
+    let generation = f.h.store.generation(TEAM, f.body.node).unwrap().unwrap();
+    f.h.run(
+        &ops::tests::service(),
+        ops::Operation::RecordReport {
+            node: f.body.node,
+            generation,
+            member: "m1".into(),
+            text: actual,
+            commit: if blocked {
+                String::new()
+            } else {
+                ops::tests::COMMIT.into()
+            },
+            notes: Vec::new(),
+        },
+    )
+    .unwrap();
+}
+
+pub(super) fn lead(f: &Fixture) -> ops::Actor {
+    ops::Actor::Session {
+        person: "local".into(),
+        team: TEAM.into(),
+        member: "lead".into(),
+        session: zerus_team_plan::model::SessionKey {
+            machine: f.lead.machine.clone(),
+            session_id: f.lead.session_id.clone(),
+        },
+    }
+}
+
+#[test]
+fn explicit_reviews_survive_refused_native_and_session_intake() {
+    use zerus_replica::ReviewOwner::*;
+    for owner in [Person, Technical] {
+        for native in [true, false] {
+            let f = Fixture::with_review_probe("codex", native, Some(owner), true);
+            let task = f.document().view().unwrap();
+            assert!(task.team.is_none());
+            assert_eq!(task.stage, Stage::Todo);
+            let review = task.review_assignment.unwrap();
+            assert_eq!(review.owner, owner);
+            assert_eq!(review.criterion, "Check proof");
+            assert!(f.h.store.queue(TEAM, 200, None).unwrap().rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn blocked_cli_report_and_ready_retry_cannot_start_stages_or_finish_after_restart() {
+    for lead_only in [true, false] {
+        let mut f = Fixture::with_review_probe("codex", true, None, lead_only);
+        report_from_cli(&mut f, "Deliberately neutral text", true);
+        f.h.store = Store::open(&f.config.state).unwrap();
+        let node = f.body.node;
+        let view = f.document().view().unwrap();
+        let report = &view.log[view.team_report_index().unwrap()];
+        assert_eq!(
+            report.report_outcome,
+            Some(zerus_replica::execution::ReportKind::Blocked)
+        );
+        let evidence = f.h.store.task_evidence(TEAM, node).unwrap();
+        assert!(evidence.stages.is_empty());
+        assert_eq!(evidence.report.unwrap().outcome, "blocked");
+        let items = f.h.store.inbox(TEAM, 200, None).unwrap().rows;
+        assert!(items
+            .iter()
+            .any(|i| i.notes.iter().any(|n| n.code == "report_blocked")));
+        for actor in [lead(&f), person()] {
+            assert!(f.h.run(&actor, ops::Operation::Accept { node }).is_err());
+        }
+        assert_eq!(f.h.accept_decision(node), 0);
+        assert_eq!(call(&f, "team-done")["reply"]["state"], "refused");
+        assert_eq!(f.document().stage().unwrap(), Stage::Review);
+        f.h.run(
+            &lead(&f),
+            ops::Operation::Return {
+                node,
+                reason: "Blocker resolved".into(),
+            },
+        )
+        .unwrap();
+        let next = f.h.reopen(node, "m1");
+        assert_ne!(next, f.body.id);
+    }
+}
+
+#[test]
+fn a_changed_result_or_missing_pre_upgrade_proof_cannot_authorize_accept_or_done() {
+    for after_accept in [false, true] {
+        for legacy in [false, true] {
+            let mut f = Fixture::with_review_probe("codex", true, None, true);
+            report_from_cli(&mut f, "Ready", false);
+            let node = f.body.node;
+            if after_accept {
+                f.h.run(&lead(&f), ops::Operation::Accept { node }).unwrap();
+                let decision = f.h.accept_decision(node);
+                f.h.run(
+                    &ops::tests::service(),
+                    ops::Operation::RecordIntegration {
+                        node,
+                        decision,
+                        commit: ops::tests::COMMIT.into(),
+                    },
+                )
+                .unwrap();
+            }
+            if legacy {
+                f.h.store
+                    .db
+                    .as_ref()
+                    .unwrap()
+                    .execute("DELETE FROM task_results", [])
+                    .unwrap();
+            } else {
+                let tasks = crate::tasks::store(&f.config, &f.task.project).unwrap();
+                let mut doc = tasks.load(&f.task.uuid).unwrap();
+                doc.set_title("Changed scope", &Actor::Person, now())
+                    .unwrap();
+                tasks.save(&mut doc).unwrap();
+            }
+            if !after_accept {
+                assert!(f.h.run(&lead(&f), ops::Operation::Accept { node }).is_err());
+            }
+            assert_eq!(call(&f, "team-done")["reply"]["state"], "refused");
+            assert_eq!(f.document().stage().unwrap(), Stage::Review);
+        }
+    }
+}
+
+#[test]
+fn concurrent_review_assignments_are_visible_and_block_each_remaining_transition() {
+    use zerus_replica::{Document, ReviewAssignment, ReviewOwner::*, Update};
+    for owner in [Person, Technical] {
+        for boundary in ["before_delivery", "before_accept", "before_done"] {
+            let mut f = Fixture::with_review_probe("codex", true, None, true);
+            let mut peer = TaskDoc::from_bytes(&f.document().snapshot().unwrap()).unwrap();
+            let key = peer.team().unwrap().unwrap();
+            peer.set_team(None, &Actor::Person, now()).unwrap();
+            let review = ReviewAssignment::new(owner, "Check this independently".into()).unwrap();
+            peer.set_review_assignment(Some(&review), &Actor::Person, now())
+                .unwrap();
+            peer.set_team(Some(&key), &Actor::Person, now()).unwrap();
+            match boundary {
+                "before_done" => accepted(&mut f),
+                "before_accept" => reported(&mut f),
+                _ => {}
+            }
+            let tasks = crate::tasks::store(&f.config, &f.task.project).unwrap();
+            tasks
+                .import_updates(vec![Update {
+                    document: Document::Task(f.task.uuid.clone()),
+                    bytes: peer.snapshot().unwrap(),
+                }])
+                .unwrap();
+            drop(tasks);
+            let task = f.document().view().unwrap();
+            assert_eq!(task.team, Some(key));
+            assert_eq!(task.review_assignment, Some(review));
+            let node = f.body.node;
+            match boundary {
+                "before_delivery" => {
+                    let out = f.run("submitted", false);
+                    assert_ne!(out["reply"]["state"], "submitted", "{out}");
+                    assert!(!f.config.state.join("submissions").exists());
+                }
+                "before_accept" => {
+                    assert!(f.h.run(&lead(&f), ops::Operation::Accept { node }).is_err())
+                }
+                _ => assert_eq!(call(&f, "team-done")["reply"]["state"], "refused"),
+            }
+            assert_ne!(f.document().stage().unwrap(), Stage::Done);
+        }
+    }
+}
+
+#[test]
+fn a_persons_classification_on_a_detached_copy_still_protects_the_exact_report() {
+    use zerus_replica::{ReviewAssignment, ReviewOwner};
+    let mut f = Fixture::with_review_probe("codex", true, None, true);
+    reported(&mut f);
+    let tasks = crate::tasks::store(&f.config, &f.task.project).unwrap();
+    let mut doc = tasks.load(&f.task.uuid).unwrap();
+    let key = doc.team().unwrap().unwrap();
+    doc.set_team(None, &Actor::Person, now()).unwrap();
+    let policy = ReviewAssignment::new(ReviewOwner::Technical, "Retest".into()).unwrap();
+    doc.classify_review(&doc.revision(), Some(&policy), &Actor::Person, now())
+        .unwrap();
+    doc.set_team(Some(&key), &Actor::Person, now()).unwrap();
+    tasks.save(&mut doc).unwrap();
+    drop(tasks);
+    assert_eq!(f.document().view().unwrap().review_assignment, Some(policy));
+    assert!(f
+        .h
+        .run(&lead(&f), ops::Operation::Accept { node: f.body.node })
+        .is_err());
 }

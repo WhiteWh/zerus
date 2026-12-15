@@ -25,7 +25,7 @@ concurrency:
 jobs:
   publish:
     if: >-
-      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' &&
+      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event.repository.private == false && (vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' || vars.DEV_ANDROID_UPDATES_ENABLED == 'true') &&
       (github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
@@ -33,9 +33,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
+    outputs:
+      desktop: ${{ steps.mirror.outputs.desktop }}
     steps:
       - name: Verify and publish through the existing mirror with a temporary read token
+        id: mirror
         env:
+          DESKTOP: ${{ vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' }}
+          ANDROID: ${{ vars.DEV_ANDROID_UPDATES_ENABLED == 'true' }}
           CI_RUN_ID: ${{ inputs.ci_run_id || github.event.workflow_run.id }}
           GH_TOKEN: ${{ github.token }}
           DEV_MIRROR_SSH_KEY: ${{ secrets.DEV_MIRROR_SSH_KEY }}
@@ -55,7 +60,8 @@ jobs:
           print('::add-mask::' + target.split('@', 1)[1], flush=True)
           # SSH and the forced command receive only data. No candidate code or
           # caller-controlled remote command is sent to the production server.
-          payload = json.dumps({'runId': int(run_id), 'token': os.environ['GH_TOKEN']})
+          platforms = [p for p in ('desktop', 'android') if os.environ[p.upper()] == 'true']
+          payload = json.dumps({'runId': int(run_id), 'token': os.environ['GH_TOKEN'], 'platforms': platforms})
           with tempfile.TemporaryDirectory(prefix='zerus-dev-publish-', dir=os.environ['RUNNER_TEMP']) as temp:
               root = pathlib.Path(temp)
               for name, value in (('key', os.environ['DEV_MIRROR_SSH_KEY']), ('known_hosts', os.environ['DEV_MIRROR_KNOWN_HOSTS'])):
@@ -67,18 +73,25 @@ jobs:
                          '-o', 'ServerAliveCountMax=2', '-o', 'UserKnownHostsFile=' + str(root / 'known_hosts'),
                          '-i', str(root / 'key'), target]
               for attempt in range(8):
-                  result = subprocess.run(command, input=payload, text=True)
+                  result = subprocess.run(command, input=payload, text=True, stdout=subprocess.PIPE)
                   if result.returncode != 75:
                       break
                   if attempt < 7:
                       time.sleep(30)
               if result.returncode:
                   raise SystemExit('Dev mirror publication failed; retry the same CI candidate.')
+              reports = json.loads(result.stdout)['results']
+              desktop = 'desktop' in platforms and any(
+                  row.get('platform') == 'desktop' and row.get('buildId') == int(run_id)
+                  and row.get('mode') in ('published', 'unchanged') for row in reports)
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                  print('desktop=' + str(desktop).lower(), file=output)
           PY
 
   homebrew:
     name: Publish verified macOS Dev cask
     needs: publish
+    if: needs.publish.outputs.desktop == 'true' && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' && vars.MACOS_CASKS_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release

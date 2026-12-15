@@ -265,7 +265,7 @@ mod tests {
                 .unwrap();
         h.store
             .db
-            .as_ref()
+            .as_mut()
             .unwrap()
             .authorizer(Some(|c: AuthContext<'_>| match c.action {
                 AuthAction::CreateTable { table_name, .. }
@@ -274,7 +274,8 @@ mod tests {
                     Authorization::Deny
                 }
                 _ => Authorization::Allow,
-            }));
+            }))
+            .unwrap();
         let before = h.store.team(TEAM).unwrap().unwrap().revision;
         assert!(runtime
             .timing_read(&mut h.store, &read, 1_700_000_000_000)
@@ -293,7 +294,7 @@ mod tests {
         let attempts = starts.clone();
         h.store
             .db
-            .as_ref()
+            .as_mut()
             .unwrap()
             .authorizer(Some(move |c: AuthContext<'_>| match c.action {
                 AuthAction::Read {
@@ -305,7 +306,8 @@ mod tests {
                     Authorization::Allow
                 }
                 _ => Authorization::Allow,
-            }));
+            }))
+            .unwrap();
         assert!(runtime
             .timing_read(&mut h.store, &read, 1_700_000_000_001)
             .is_err());
@@ -317,9 +319,10 @@ mod tests {
         assert_eq!(runtime.ledger.get(TEAM, &row.key).unwrap().unwrap(), row);
         h.store
             .db
-            .as_ref()
+            .as_mut()
             .unwrap()
-            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
         runtime
             .timing_read(&mut h.store, &read, 1_700_000_000_002)
             .unwrap();

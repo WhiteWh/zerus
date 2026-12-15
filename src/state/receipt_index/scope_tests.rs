@@ -196,7 +196,7 @@ fn a_changed_original_binding_or_first_prompt_pin_is_never_adopted_by_repair() {
 #[test]
 fn a_cache_trigger_that_undoes_repair_cannot_have_its_discrepancy_cleared() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     let value = receipt(Source::Terminal, false);
     let path = put(&catalog, Source::Terminal, &value);
     let before = (fs::read(&path).unwrap(), file_stamp(&path).unwrap());

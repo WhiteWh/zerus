@@ -297,11 +297,7 @@ pub fn rows(path: &Path) -> Vec<Value> {
     let mut statement = db
         .prepare("SELECT * FROM requests ORDER BY request_id")
         .unwrap();
-    let names: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
     statement
         .query_map([], |row| {
             Ok(Value::Object(

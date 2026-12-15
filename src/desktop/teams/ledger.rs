@@ -279,6 +279,10 @@ impl Ledger {
     pub fn connection(&self) -> &Connection {
         &self.0
     }
+    #[cfg(test)]
+    pub(super) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.0
+    }
     pub fn write_health(&mut self, code: Option<i64>, now: i64) -> Result<()> {
         let at = code.map(|_| now.max(0));
         if self

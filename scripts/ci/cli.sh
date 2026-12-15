@@ -3,7 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 phase=${1:-all}
-case "$phase" in all|debug|remaining) ;; *) echo "Unknown CLI phase" >&2; exit 2 ;; esac
+case "$phase:${2:-inline}" in
+    all:inline|debug:inline|remaining:inline|units:inline) separate=false ;;
+    all:separate|debug:separate) separate=true ;;
+    *) echo "Unknown CLI phase or unit test mode" >&2; exit 2 ;;
+esac
 mkdir -p artifacts/test-results
 # Apple's TMPDIR has a /var alias and can exceed native Unix socket limits.
 # Allocate one short private canonical fixture root. Never remove retained
@@ -34,11 +38,18 @@ if [ "$(uname -s)" = Linux ]; then
     # there never hides it.
     cargo build --locked
     cargo build --locked --example fake_agent
-    HGS_TEST_BIN="$PWD/target/debug/hgs" cargo test --locked --bin hgs \
-        desktop::session_resume::tests::actor::real_cli::real_cli_resume_from_the_pinned_image_starts_its_supervisor_and_sends \
-        -- --ignored --exact --test-threads=1 2>&1 | tee artifacts/test-results/session-resume-real.log
+    if [ "$phase" != units ]; then
+        HGS_TEST_BIN="$PWD/target/debug/hgs" cargo test --locked --bin hgs \
+            desktop::session_resume::tests::actor::real_cli::real_cli_resume_from_the_pinned_image_starts_its_supervisor_and_sends \
+            -- --ignored --exact --test-threads=1 2>&1 | tee artifacts/test-results/session-resume-real.log
+    fi
 fi
-cargo test --locked 2>&1 | tee artifacts/test-results/rust.log
+# Separate only the ordinary Rust suite. Keep the one-shot cases with the
+# actual debug executables passed on to the integration and native suites.
+if [ "$separate" = false ]; then
+    cargo test --locked 2>&1 | tee artifacts/test-results/rust.log
+fi
+if [ "$phase" = units ]; then exit 0; fi
 cargo build --locked
 # These exact, one-shot tests use the separately built CLI for metadata
 # reconciliation. Never run the libtest image as an hgs helper or run the

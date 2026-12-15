@@ -84,6 +84,18 @@ async function run() {
   render(() => <SessionList />, document.getElementById("root")!);
   await sleep(400);
   check(card(3) && card(1) && band("beta") && band("alpha"), "the list did not render its rows");
+  // Synthetic pointer events do not start a browser text selection. Check
+  // the actual WebKit styles in the gaps as well as over rendered cards.
+  const selectionStyle = (node: Element) => {
+    const style = getComputedStyle(node);
+    return style.userSelect || style.getPropertyValue("-webkit-user-select");
+  };
+  for (const selector of [".sessions-pane", ".sp-scroll", ".sp-rows", ".sp-filters .tabular", ".sp-foot"]) {
+    const node = document.querySelector(selector);
+    check(node && selectionStyle(node) === "none", `text selectable in ${selector}`);
+  }
+  const search = document.querySelector<HTMLInputElement>(".sp-search input")!;
+  check(selectionStyle(search) === "text", "the search field lost text selection");
   if (html5) {
     check(card(3)?.getAttribute("draggable") === "true" && band("beta")?.getAttribute("draggable") === "true", "the Linux rows lost their HTML5 drag");
     await drag(card(3)!, centre(card(1)!, -8));

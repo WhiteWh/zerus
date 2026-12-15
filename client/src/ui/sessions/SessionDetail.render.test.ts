@@ -1025,9 +1025,15 @@ it.skip("keeps live Activity concise until detailed output is enabled", async ()
   ]);
   const scroller = host.querySelector<HTMLDivElement>(".act-scroll")!;
   const copied = () => activityTexts.get(scroller)?.();
-  const details = host.querySelector<HTMLButtonElement>('.cmp-toolbar button[aria-label="Detailed output"]')!;
-  expect(details.previousElementSibling?.getAttribute("aria-label")).toBe("Switch to video recording");
-  expect(details.nextElementSibling?.getAttribute("aria-label")).toBe("Previous message from you");
+  const controls = host.querySelector(".cmp-status-row .cmp-activity-controls")!;
+  const buttons = [...controls.querySelectorAll("button")];
+  const [details, , , latest] = buttons;
+  expect(buttons.map(b => b.getAttribute("aria-label"))).toEqual([
+    "Detailed output", "Previous message from you", "Next message from you", "Jump to latest activity",
+  ]);
+  expect(latest.disabled).toBe(true);
+  expect(host.querySelector(".cmp-toolbar .cmp-activity-controls")).toBeNull();
+  expect(host.querySelector(".cmp-status-row")?.previousElementSibling).toBe(host.querySelector(".cmp-resize"));
   expect(details.getAttribute("aria-pressed")).toBe("false");
   await vi.waitFor(() => {
     expect(scroller.textContent).toContain("Operator prompt");
@@ -1275,8 +1281,10 @@ it("keeps the moved row actions in the real session header menu", async () => {
 describe("Set parent across projects", () => {
   const computer = "00000000-0000-4000-8000-000000000099";
 
-  async function openChoices() {
+  async function openChoices(linked = false) {
     const child = fixtureRow("Child"), parent = fixtureRow("Actual supervisor");
+    if (linked) child.parent = { machine: computer, name: parent.name, session_id: parent.session_id!,
+      run_id: parent.run_id!, conversation_id: parent.conversation_id!, state: "live" };
     const childKey = await open(child), parentKey = put(parent);
     const header = (id: string, name: string) => ({ id, name, color: null, accessible: true, collapsed: false, is_default: id === "alpha", palette: 0 });
     receive({ ...emptyBatch(), machines: [{ computer: "", machine: { machine_id: computer } as never }],
@@ -1298,6 +1306,39 @@ describe("Set parent across projects", () => {
     transport.parent.mockImplementation(async (...args) => ({
       project_status: (args[1] as { project?: { choice?: string } }).project?.choice === "move" ? "moved" : "kept",
     }));
+  });
+
+  it("uses the Advisor picker and clears project consent when searching for another parent", async () => {
+    const { dialog, parent } = await openChoices();
+    const rows = dialog.querySelectorAll<HTMLButtonElement>(".session-picker-row");
+    expect([...rows].map(row => row.title)).toEqual([parent.name]);
+    expect(rows[0].querySelector(".agent-tile")).toBeTruthy();
+    expect(rows[0].querySelector(".sbadge")).toBeTruthy();
+    projectOption(dialog, "Move to parent’s project")!.click();
+    const search = dialog.querySelector<HTMLInputElement>('.session-picker [role="combobox"]')!;
+    search.value = "not-a-session";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(dialog.querySelector('[type="submit"]:disabled')).toBeTruthy();
+    expect(dialog.querySelector(".parent-project-choices")).toBeNull();
+    search.value = parent.conversation_id!;
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(projectOption(dialog, "Move to parent’s project")!.checked).toBe(false);
+    expect(dialog.querySelector('[type="submit"]:disabled')).toBeTruthy();
+    expect(transport.parent).not.toHaveBeenCalled();
+    dialog.querySelector<HTMLButtonElement>(".dlg-foot button")!.click();
+  });
+
+  it("marks the current parent and asks for confirmation before detaching in the picker", async () => {
+    const { dialog } = await openChoices(true);
+    expect(dialog.querySelector(".session-picker-row")?.textContent).toContain("Current");
+    const detach = () => [...dialog.querySelectorAll("button")].find(button => button.textContent === "Detach")!;
+    detach().click(); await flush();
+    expect(dialog.querySelector(".session-picker")).toBeNull();
+    expect(dialog.open).toBe(true);
+    expect(transport.parent).not.toHaveBeenCalled();
+    detach().click(); await flush();
+    expect(transport.parent).toHaveBeenCalledExactlyOnceWith(expect.anything(), { kind: "clear" });
+    expect(dialog.open).toBe(false);
   });
 
   it.each(["Keep current project", "Move to parent’s project"])("writes the explicit %s choice once", async (choice) => {
@@ -1441,6 +1482,28 @@ describe("a shown tool search hit (zerus-tso9j, zerus-2r73y)", () => {
   };
   afterEach(() => clearSearchPreview());
 
+  // WhiteWh fork: upstream's Activity composer redesign is not adopted yet.
+  it.skip("keeps all four Activity buttons mounted when returning from search to the live end", async () => {
+    const row = fixtureRow();
+    const key = await open(row);
+    const buttons = () => [...host.querySelectorAll<HTMLButtonElement>(".cmp-activity-controls button")];
+    const initial = buttons();
+    expect(initial).toHaveLength(4);
+    const latest = initial[3];
+    expect(latest.disabled).toBe(true);
+    setSearchPreview({ key, run: row.run_id!, conversation: row.conversation_id!, query: "needle", hit: toolHit(row, "needle") });
+    await flush();
+    expect(latest.disabled).toBe(false);
+    expect(latest.title).toBe("Back to latest activity");
+    latest.click();
+    await flush();
+    expect(searchPreview()).toBeFalsy();
+    expect(latest.disabled).toBe(true);
+    expect(latest.title).toBe("Jump to latest activity");
+    expect(buttons()).toHaveLength(4);
+    buttons().forEach((button, i) => expect(button).toBe(initial[i]));
+  });
+
   it("keeps a search hit while the selected session hydrates a saved queue", async () => {
     const row = fixtureRow();
     const key = put(row);
@@ -1557,7 +1620,7 @@ function sessionComposer(row: ViewRow): ComposerView {
     loaded: true, rev: 1, text_epoch: 1, text: "Private Antigravity draft", position: 0, anchor: 0,
     attachments: [], removed: null, attaching: false, sending: false, waiting: null, uncertain: false,
     status: "", status_error: false, can_send: false, send_label: { source: "Send" }, available: false,
-    unavailable_reason: "Antigravity integration has been retired from Zerus.",
+    unavailable_reason: "Legacy Antigravity sessions are read-only.",
     block_reason: null, attachments_available: false, attachments_reason: "", session_status: "", session_status_error: false,
     session_blocks_input: false, inspect_error: false, local: [], compacting: false, cancel_send: false, input_visible: true,
     question: null, queue: null, cache: { visible: false, tone: "quiet", label: "", short_label: "" },
@@ -2210,6 +2273,39 @@ it.each(["Resume", "Switch"])("keeps a proven Claude send reconciled across %s",
   expect(matchingRows()).toEqual([`item-local-${id}`]);
 });
 
+it("renders one Kimi message through an empty prompt hook, native turn and failure", async () => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); });
+  await setSetting("workspace/activityDetailedOutput", false, { persist: false });
+  const row: ViewRow = { ...fixtureRow(), name: "kimi/example/session", agent: "kimi" };
+  const scope = { run_id: row.run_id!, conversation_id: row.conversation_id! };
+  const id = uuid(99200), text = "Check again";
+  const sent: LocalMessage = { ...scope, id, text, status: "sent", attachments: [], submitted_at: 100,
+    error: "", uncertain: false, message_id: id, submitted_text: text, source: null, voice: null };
+  vi.mocked(bridge.composerOpen).mockResolvedValue({ ...sessionComposer(row), local: [sent] });
+  const key = (await open(row)).slice(1);
+  const article = () => host.querySelector(`#item-local-${id}`);
+  await vi.waitFor(() => expect(article()?.textContent).toContain(text));
+  const original = article();
+  const hook = { run_id: row.run_id, type: "UserPromptSubmit", seq: 10, at: 100.3, detail: "" };
+  const turn = { run_id: row.run_id, type: "TurnStarted", turn_origin: "user", seq: 11, at: 100.63, detail: text,
+    message_text: text, message_text_truncated: false, kimi_turn_id: 58, kimi_conversation_id: row.conversation_id };
+  const failure = { run_id: row.run_id, type: "StopFailure", seq: 12, at: 103, detail: "Example failure" };
+  activity.applyActivity([{ computer: "", key, kind: "replace", payload: { events: [hook, turn, failure], cursor: 12 } }]);
+  await vi.waitFor(() => expect(article()?.querySelector(".act-stamp")?.getAttribute("title")).toContain("Kimi input at"));
+  expect(article()).toBe(original);
+  expect(host.querySelectorAll(".act-msg.k-user")).toHaveLength(1);
+  expect(host.querySelector(".act-scroll")?.textContent).not.toContain("UserPromptSubmit");
+  expect(host.querySelector(".act-scroll")?.textContent).toContain("Example failure");
+  await setSetting("workspace/activityDetailedOutput", true, { persist: false });
+  const toggle = () => host.querySelector<HTMLButtonElement>("#item-s11 button");
+  await vi.waitFor(() => expect(toggle()?.textContent).toContain("Kimi input at"));
+  expect(host.querySelector("#item-s11")?.textContent).not.toContain(text);
+  toggle()!.click();
+  expect(host.querySelector("#item-s11")?.textContent).toContain(text);
+});
+
 it("keeps busy Codex matching evidence in the outgoing status tooltip", async () => {
   const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
     return this.matches(".act-scroll") ? 24_000 : 400;
@@ -2597,13 +2693,14 @@ it.skip("manages the selected Activity queue without borrowing the draft or coun
   await flush();
   expect(order()).toEqual(["Edited", "Second", "Third"]);
   button("Remove from Zerus queue…").click();
-  const stale = button("Remove queued message");
+  const stale = button("Remove");
+  expect(pop().querySelector(".queue-review-file")?.textContent).toContain("queue.txt");
   revision++;
   receive({ ...emptyBatch(), composer: snapshot() });
   stale.click();
   expect(changes).toEqual(["edit", "later", "earlier"]);
   button("Remove from Zerus queue…").click();
-  button("Remove queued message").click();
+  button("Remove").click();
   await flush();
   expect(order()).toEqual(["Second", "Third"]);
   expect(changes).toEqual(["edit", "later", "earlier", "remove"]);

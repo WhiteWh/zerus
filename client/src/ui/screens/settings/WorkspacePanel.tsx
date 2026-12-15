@@ -20,7 +20,7 @@ export default function WorkspacePanel(props:{view?:View;refresh:(afterAction?:b
  const [notice,setNotice]=createSignal("");
  const [login,setLogin]=createSignal<LoginEntry>();
  onMount(()=>void invoke<LoginEntry>("login_entry_view").then(setLogin,()=>{}));
- const openLoginSetting=()=>void import("./sections").then(({openSettings})=>openSettings("about"));
+ const openLoginSetting=()=>void import("./sections").then(({openSettings})=>openSettings("service"));
  const autostart=()=>autostartStatus(props.view?.autostart);
  createEffect(()=>{actions.busy();setNotice(actions.notice());});createEffect(()=>{connector.busy();setNotice(connector.notice());});
  createEffect(()=>{actions.observe(read());connector.observe(read());});onCleanup(()=>connector.dispose());

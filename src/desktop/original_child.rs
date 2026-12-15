@@ -628,7 +628,7 @@ fn start<T>(
             }
             break Ended::Unknown(codes.retained);
         }
-        std::thread::sleep(Duration::from_millis(5));
+        wait_for_io(stdin.as_ref(), &pipes, deadline);
     };
     // The loop has really ended, including on early exit or deadline. Never
     // let an inherited alias keep this input live after its writer is done.
@@ -652,6 +652,53 @@ fn start<T>(
             Ended::Unknown(unwritten)
         }
         ended => ended,
+    }
+}
+
+/// Wake when either side of a backpressured transfer can progress. A fixed
+/// sleep after every short buffer can consume the deadline on Darwin. Poll
+/// is only a wake-up hint: the original reads, writes and wait decide the
+/// outcome, including EOF and errors.
+fn wait_for_io(
+    stdin: Option<&std::process::ChildStdin>,
+    pipes: &[Option<Box<dyn Pipe>>; 2],
+    deadline: Instant,
+) {
+    // Still check child status at least as often as the old idle loop, even
+    // when it has closed its streams but has not exited.
+    let wait = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(5));
+    if wait.as_millis() == 0 {
+        std::thread::sleep(wait);
+        return;
+    }
+    let mut fds = [libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; 3];
+    if let Some(writer) = stdin {
+        fds[0].fd = writer.as_raw_fd();
+        fds[0].events = libc::POLLOUT;
+    }
+    for (fd, pipe) in fds[1..].iter_mut().zip(pipes) {
+        if let Some(reader) = pipe {
+            fd.fd = reader.as_raw_fd();
+            fd.events = libc::POLLIN;
+        }
+    }
+    // SAFETY: all nonnegative descriptors are borrowed for this call and
+    // the array stays live. poll ignores the absent (-1) entries.
+    let ready = unsafe {
+        libc::poll(
+            fds.as_mut_ptr(),
+            fds.len() as libc::nfds_t,
+            wait.as_millis() as libc::c_int,
+        )
+    };
+    if ready < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+        std::thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 

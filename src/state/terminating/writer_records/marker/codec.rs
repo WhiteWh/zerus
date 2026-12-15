@@ -74,7 +74,7 @@ fn target(record: &Value) -> Result<serde_json::Map<String, Value>> {
         }
     }
     let agent = text(record, "agent", 64)?;
-    if !matches!(agent, "claude" | "codex" | "kimi")
+    if !matches!(agent, "claude" | "codex" | "kimi" | "agy")
         || !text(record, "name", 512)?.starts_with(&format!("{agent}/"))
     {
         return Err(refuse());

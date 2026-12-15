@@ -79,7 +79,8 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     }
     let _signals = crate::platform::ShutdownGuard::install().map_err(fail)?;
     let bytes = read(Instant::now() + Duration::from_secs(5))?;
-    let envelope: Envelope = serde_json::from_slice(&bytes).map_err(fail)?;
+    let envelope: Envelope =
+        serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(fail)?;
     if !envelope.valid() {
         return Err(INVALID.into());
     }
@@ -108,7 +109,11 @@ pub(super) fn status(args: &[String]) -> Result<Value> {
         );
     }
     let _signals = crate::platform::ShutdownGuard::install().map_err(fail)?;
-    let input = Input::decode(&read(Instant::now() + Duration::from_secs(5))?).map_err(fail)?;
+    let bytes = read(Instant::now() + Duration::from_secs(5))?;
+    if bytes.len() > wire::stop::INPUT_LIMIT {
+        return Err("program_stop_input_oversized".into());
+    }
+    let input = Input::decode(crate::state::without_bom(&bytes)).map_err(fail)?;
     let config = selected_config()?;
     if super::super::session_action::status_machine(&config)? != input.manifest.capture.machine
         || zerus_desktop_migration::configuration(&config.state, &config.dir).map_err(fail)?

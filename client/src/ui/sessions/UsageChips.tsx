@@ -177,7 +177,7 @@ export function UsageLimitChip(props: { session: Session; compact: boolean }) {
       </span>
     }>
     <Show when={show()}>
-      <span class="att-anchor">
+      <span class="att-anchor cmp-alert">
         <button ref={chip} type="button" class={`tchip usage-chip ${warning() ? exhaustedText() ? "danger" : "warn" : ""}`} classList={{ on: open() }} aria-haspopup="dialog" aria-expanded={open()}
           aria-label={label()} title={tooltip()}
           onClick={(event) => { setKeyboard(event.detail === 0); setOpen(!open()); }}>
@@ -189,7 +189,7 @@ export function UsageLimitChip(props: { session: Session; compact: boolean }) {
             <span class="usage-balance">{view().balance ?? tr("Balance unknown")}</span>
           </Show>
         </button>
-        <ChipPopover open={open()} anchor={chip} label={tr("Account usage limit")} keyboard={keyboard()} class="usage-limit-pop" onClose={(focus) => { setOpen(false); if (focus) chip.focus(); }}>
+        <ChipPopover fitComposer open={open()} anchor={chip} label={tr("Account usage limit")} keyboard={keyboard()} class="usage-limit-pop" onClose={(focus) => { setOpen(false); if (focus) chip.focus(); }}>
           <p class="usage-warning">{warning() || label()}</p>
           <Show when={view().reason}><p class="muted">{view().reason}</p></Show>
           <div class="cache-actions"><button type="button" class="btn small" disabled={computerOffline(props.session.computer) || u().refreshing} onClick={() => void refreshSessionUsage(true)}>{tr("Refresh usage")}</button></div>

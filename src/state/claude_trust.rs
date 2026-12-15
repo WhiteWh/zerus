@@ -63,10 +63,17 @@ fn parse(screen: &str) -> Option<Panel> {
         if label != *expected { return None; }
     }
     let guide = previous(rows, first).filter(|&i| i > 1)?;
-    if rows[guide] != GUIDE { return None; }
     // The folder and at least one row of disclosure stand under the title.
     if rows[2..guide].iter().filter(|row| !row.is_empty()).count() < 2 { return None; }
-    Some(Panel { rows: rows[2..guide].iter().map(|row| row.to_string()).collect(), selected: selected? })
+    let mut disclosure: Vec<_> = rows[2..guide].iter().map(|row| row.to_string()).collect();
+    if rows[guide] != GUIDE {
+        // Claude Code 2.1.347 puts the guide directly after this warning.
+        // Keep the warning in both the displayed disclosure and its identity.
+        let warning = rows[guide].strip_suffix(GUIDE)?.strip_suffix(' ')?;
+        if warning != "Files here can run code and change settings without asking." { return None; }
+        disclosure.push(warning.to_owned());
+    }
+    Some(Panel { rows: disclosure, selected: selected? })
 }
 
 /// The disclosure, once the launch directory names the folder. The folder starts
@@ -234,6 +241,27 @@ mod tests {
         }
         assert!(parse(&SCREEN_2_1_341.replace("Accessing workspace:", "Accessing:")).is_none());
     }
+    #[test]
+    fn claude_2_1_347_keeps_the_inline_warning_in_the_reviewed_disclosure() {
+        let warning = "Files here can run code and change settings without asking.";
+        for screen in [SCREEN_2_1_341, COMPACT] {
+            let inline = screen.replace(GUIDE, &format!("{warning} {GUIDE}"));
+            let wrapped = screen.replace(GUIDE, &format!("{warning}\n {GUIDE}"));
+            let card = produced(&record(), &inline).unwrap();
+            assert!(string(&card["questions"][0], "body").ends_with(warning));
+            assert_eq!(snapshot(&record(), &inline), snapshot(&record(), &wrapped));
+            assert_ne!(snapshot(&record(), &inline), snapshot(&record(), screen));
+            for invalid in [
+                inline.replace(warning, "Unknown warning."),
+                inline.replace(GUIDE, "Security"),
+                inline.replace("Yes, I trust this folder", "Continue"),
+                format!("Quoted text:\n{inline}"),
+            ] {
+                assert!(parse(&invalid).is_none());
+            }
+        }
+    }
+
     #[test]
     fn blank_rows_do_not_change_the_request() {
         let hash = |screen: &str| {

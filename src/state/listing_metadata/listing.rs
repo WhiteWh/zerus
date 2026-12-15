@@ -226,18 +226,24 @@ impl Canonical {
                 Instant::now() < until,
                 "Session listing verification timed out"
             );
-            let file = crate::platform::no_follow(std::fs::OpenOptions::new().read(true))
-                .open(self.root.path.join(&key.0))?;
-            if store::version(&file)? != *stamp {
+            let observed = match crate::platform::no_follow(std::fs::OpenOptions::new().read(true))
+                .open(self.root.path.join(&key.0))
+            {
+                Ok(file) => Some(store::version(&file)?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if observed.as_ref() != Some(stamp) {
                 return Err(PublicationPending::Canonical(
                     "Session listing changed before publication",
                 ).into());
             }
         }
-        anyhow::ensure!(
-            repair::directories_at(&self.root)? == self.dirs,
-            "Session listing membership changed before publication"
-        );
+        if repair::directories_at(&self.root)? != self.dirs {
+            return Err(PublicationPending::Canonical(
+                "Session listing membership changed before publication",
+            ).into());
+        }
         checked(self.root.verify())
     }
 }
@@ -340,8 +346,12 @@ fn selected_record_at(
     let path = directory.path.join(Path::new(source).file_name().unwrap());
     #[cfg(test)]
     super::watch::pause("overlay", None)?;
-    let mut file =
-        crate::platform::no_follow(std::fs::OpenOptions::new().read(true)).open(&path)?;
+    // Archive can retire a binding after its row was selected. Invalidate the
+    // observation just as for a changed stamp. Never publish a partial page.
+    let mut file = match crate::platform::no_follow(std::fs::OpenOptions::new().read(true)).open(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(OverlaySourceChanged.into()),
+        opened => opened?,
+    };
     anyhow::ensure!(
         file.metadata()?.is_file(),
         "Selected listing source is not regular"
@@ -582,20 +592,14 @@ fn saved_row(record: &Value, shared: &Shared<'_>, counts: bool) -> Value {
     let name = string(record, "name");
     let parts: Vec<_> = name.splitn(3, '/').collect();
     let mut row = json!({"name":name,"cmd":record["agent"],"project":parts.get(1),"tag":parts.get(2),"attached":0,"clients":[],"created":record["created"],"state":if record["paused"]==true {"paused"}else{"stopped"},"resumable":true});
-    if counts {
-        row.as_object_mut().unwrap().extend(
-            journal::normalized_activity(record, false)
-                .as_object()
-                .unwrap()
-                .clone(),
-        );
+    let summary = if counts {
+        journal::normalized_activity(record, false)
     } else {
-        row.as_object_mut().unwrap().extend(
-            journal::listing_summary(record, false, None, shared.replies)
-                .as_object()
-                .unwrap()
-                .clone(),
-        );
+        journal::listing_summary(record, false, None, shared.replies)
+    };
+    let Value::Object(fields) = summary else { unreachable!("listing summary is an object") };
+    row.as_object_mut().unwrap().extend(fields);
+    if !counts {
         read_marks::enrich_listing(
             &mut row,
             shared.marks,
@@ -614,13 +618,17 @@ fn saved_row(record: &Value, shared: &Shared<'_>, counts: bool) -> Value {
 }
 
 pub(super) fn project_saved_point(record: &Value) -> anyhow::Result<Value> {
+    Ok(project_saved_points([record])?.pop().expect("one saved row"))
+}
+
+pub(super) fn project_saved_points<'a>(records: impl IntoIterator<Item = &'a Value>) -> anyhow::Result<Vec<Value>> {
     let until = Instant::now() + Duration::from_millis(250);
     let observation = storage::listing_scope::Scope::enter(until);
     let marks = read_marks::load();
     let preferences = notifications::load();
     let warm = keep_warm::load();
     let routing = question_routing::load();
-    let mut row = saved_row(record, &Shared {
+    let shared = Shared {
         replies: &ListingReplies::default(),
         marks: &marks,
         preferences: preferences.as_ref(),
@@ -630,10 +638,11 @@ pub(super) fn project_saved_point(record: &Value) -> anyhow::Result<Value> {
         budget: until,
         #[cfg(target_os = "linux")]
         readiness_until: until,
-    }, false);
-    finish_rows(std::slice::from_mut(&mut row), &marks, &BTreeMap::new());
+    };
+    let mut rows: Vec<_> = records.into_iter().map(|record| saved_row(record, &shared, false)).collect();
+    finish_rows(&mut rows, &marks, &BTreeMap::new());
     observation.verify().map_err(anyhow::Error::msg)?;
-    Ok(row)
+    Ok(rows)
 }
 
 fn push_row(rows: &mut Vec<Value>, counts: &mut crate::status::Counts, query: &Query<'_>, row: Value) {
@@ -841,7 +850,7 @@ pub(in crate::state) fn merge(
                     }
                     continue;
                 }
-                let mut record = seed["record"].clone();
+                let mut record = std::borrow::Cow::Borrowed(&seed["record"]);
                 let witness = if let Some(reader) = reader {
                     let stamp = seed["native_stamp"].as_str().ok_or_else(|| {
                         anyhow::anyhow!(source!("Missing public native version"))
@@ -854,7 +863,7 @@ pub(in crate::state) fn merge(
                         match selected_record_at(&root, source, seed, (&mut canonical_bytes, &mut canonical_files), overlay_files, until, allow_newer)
                         {
                             Ok((current, stamp)) => {
-                                record = current;
+                                record = std::borrow::Cow::Owned(current);
                                 Some(witnesses.push(source, &stamp, Some(&seed["record"]), witness_limit)?)
                             }
                             Err(error) => {
@@ -867,11 +876,11 @@ pub(in crate::state) fn merge(
                     None
                 };
                 if source.starts_with("dsh/") {
-                    deepseek.push(record);
+                    deepseek.push(record.into_owned());
                     continue;
                 }
                 if source.starts_with("opencode/") {
-                    opencode.push(record);
+                    opencode.push(record.into_owned());
                     continue;
                 }
                 if record["backend"] == "agy" {
@@ -912,7 +921,7 @@ pub(in crate::state) fn merge(
                                     until,
                                     allow_newer,
                                 )?;
-                                record = current;
+                                record = std::borrow::Cow::Owned(current);
                                 witnesses.canonical(witness.unwrap(), stamp, &seed["record"], witness_limit)?;
                                 if !matches(&record, panes_of(&snapshot, &record)) {
                                     return Err(OverlaySourceChanged.into());
@@ -934,15 +943,15 @@ pub(in crate::state) fn merge(
                                 observe_until(until, || {
                                     checked(live_display_row(
                                         &mut row,
-                                        record,
+                                        record.into_owned(),
                                         &shared,
                                         &mut process_work,
                                     ))
                                 })?;
                             } else if query.counts {
-                                checked(count_live_row(&mut row, record))?;
+                                checked(count_live_row(&mut row, record.into_owned()))?;
                             } else {
-                                checked(live_row(&mut row, record, &shared, &mut process_work))?;
+                                checked(live_row(&mut row, record.into_owned(), &shared, &mut process_work))?;
                             }
                             push_row(&mut rows, &mut counts, query, row);
                             Ok(())
@@ -973,7 +982,7 @@ pub(in crate::state) fn merge(
                         allow_newer,
                     ) {
                         Ok((current, stamp)) => {
-                            record = current;
+                            record = std::borrow::Cow::Owned(current);
                             witnesses.canonical(witness.unwrap(), stamp, &seed["record"], witness_limit)?;
                         }
                         Err(error) => {
@@ -1064,13 +1073,17 @@ pub(in crate::state) fn merge(
             }
             extend_rows(&mut rows, &mut counts, query, checked(dsh::listing_records(&deepseek, native_until))?);
             extend_rows(&mut rows, &mut counts, query, checked(opencode::listing_records(&opencode, native_until))?);
-            for row in &rows[start_count..] {
-                total_bytes += serde_json::to_vec(row)?.len();
+            // Watch returns one bounded page per call and checks the exact
+            // assembled response below. Only ordinary listings accumulate.
+            if query.watch.is_none() {
+                for row in &rows[start_count..] {
+                    total_bytes += serde_json::to_vec(row)?.len();
+                }
+                anyhow::ensure!(
+                    total_bytes <= if query.paged { query.page_bytes() } else { BODY_BYTES },
+                    "Session listing response exceeds its bound; choose a smaller --page-size"
+                );
             }
-            anyhow::ensure!(
-                total_bytes <= if query.paged { query.page_bytes() } else { BODY_BYTES },
-                "Session listing response exceeds its bound; choose a smaller --page-size"
-            );
             cursor = next;
             if query.paged || cursor.is_none() {
                 break;
@@ -1183,13 +1196,18 @@ pub(in crate::state) fn merge(
         if query.paged {
             value["listing_page"] = json!({"abi":control::MARKER,"complete":cursor.is_none(),"coverage":"ready","generation":reader.as_ref().unwrap().generation()?,"next_cursor":cursor.as_ref().map(pages::Cursor::encode).transpose()?});
         }
+        let (body_bytes, rows_bytes) = if let Some(walk) = query.watch {
+            watch_page_bytes(&mut value, &mut walk.wires.borrow_mut())?
+        } else {
+            (serde_json::to_vec(&value)?.len(), 0)
+        };
         anyhow::ensure!(
-            serde_json::to_vec(&value)?.len() <= if query.paged { query.page_bytes() } else { BODY_BYTES },
+            body_bytes <= if query.paged { query.page_bytes() } else { BODY_BYTES },
             "Complete session listing exceeds its response bound"
         );
         observation.verify().map_err(anyhow::Error::msg)?;
         if let Some(walk) = query.watch {
-            walk.retain_witnesses(witnesses)?;
+            walk.retain_page(witnesses, rows_bytes)?;
         } else if let Some((reader, cut)) = owned_reader.as_ref().zip(cut.as_ref()) {
             #[cfg(test)]
             watch::pause("indexed-final", Some(cut.high_water))?;
@@ -1238,9 +1256,56 @@ pub(in crate::state) fn merge(
     })
 }
 
+// Account for the exact internal array including its private source
+// markers. Preserve each saved row's public JSON for the packer instead
+// of encoding it again when assembling a large cold catalog.
+fn watch_page_bytes(value: &mut Value, wires: &mut watch::PageWires) -> anyhow::Result<(usize, usize)> {
+    let rows = std::mem::replace(&mut value["sessions"], Value::Array(Vec::new()));
+    let envelope = serde_json::to_vec(&value);
+    value["sessions"] = rows;
+    let rows = value["sessions"].as_array_mut().ok_or_else(|| anyhow::anyhow!("Invalid watch page"))?;
+    wires.clear();
+    let mut bytes = 2 + rows.len().saturating_sub(1); // brackets and commas
+    for row in rows {
+        if row[WATCH_SAVED_SOURCE].is_string() {
+            let source = row.as_object_mut().unwrap().remove(WATCH_SAVED_SOURCE).unwrap();
+            let wire = serde_json::value::to_raw_value(&*row)?;
+            // Quoted field name, colon, quoted/escaped source, and a
+            // separator when the public object has at least one field.
+            bytes += wire.get().len() + WATCH_SAVED_SOURCE.len() + 3 + serde_json::to_vec(&source)?.len()
+                + usize::from(wire.get() != "{}");
+            row[WATCH_SAVED_SOURCE] = source;
+            wires.push(Some(wire));
+        } else {
+            bytes += serde_json::to_vec(&row)?.len();
+            wires.push(None);
+        }
+    }
+    Ok((envelope?.len() - b"[]".len() + bytes, bytes))
+}
+
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn watch_byte_budgets_include_escaping_separators_and_empty_arrays() {
+        for rows in [json!([]), json!([{WATCH_SAVED_SOURCE: "only"}, {"name": "a", WATCH_SAVED_SOURCE: "x\\y\n🚀"}, {"id": 2}]), json!([{"name":"a\\b"}, {"text":"\"\n🚀"}])] {
+            let original = json!({"sessions":rows, "listing_page":{"complete":true}, "other":[1]});
+            let mut page = original.clone();
+            let mut wires = Vec::new();
+            let (body, array) = watch_page_bytes(&mut page, &mut wires).unwrap();
+            assert_eq!(wires.len(), rows.as_array().unwrap().len());
+            for (row, wire) in rows.as_array().unwrap().iter().zip(wires) {
+                let mut public = row.clone();
+                let saved = public.as_object_mut().unwrap().remove(WATCH_SAVED_SOURCE).is_some();
+                assert_eq!(wire.map(|w| w.get().to_owned()), saved.then(|| public.to_string()));
+            }
+            assert_eq!(page, original);
+            assert_eq!(body, original.to_string().len());
+            assert_eq!(array, rows.to_string().len());
+        }
+    }
 
     #[test]
     fn public_listings_retry_transient_cuts_with_one_deadline() {

@@ -10,6 +10,7 @@ vi.mock("./ActionDialogs", async (importOriginal) => ({
 
 import { applyBatch } from "../../store/catalog";
 import { composer } from "../../store/composer";
+import * as dashboard from "../../store/dashboard";
 import { machineEditor } from "../../store/machineEditor";
 import { notices } from "../../store/notices";
 import { installShortcutRouter, handlerFor } from "../../store/shortcuts";
@@ -230,6 +231,17 @@ describe("window commands from the keyboard", () => {
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(choose).toHaveBeenCalledWith(machineEditor.selected(), true);
     refresh.mockRestore(); choose.mockRestore();
+  });
+
+  it("routes F5 and Ctrl+R on the Dashboard to the same action as the header", () => {
+    const refresh = vi.spyOn(dashboard, "refreshDashboard").mockResolvedValue();
+    try {
+      setPage("dashboard");
+      press({ key: "F5", code: "F5" });
+      press({ key: "r", code: "KeyR", ctrl: true });
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(spies.fleetRefresh).not.toHaveBeenCalled();
+    } finally { refresh.mockRestore(); }
   });
 
   it("Ctrl+Tab shows the next tab and focuses its view, wrapping", () => {

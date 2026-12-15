@@ -324,7 +324,7 @@ then only reads its result. The task editor is its only caller.
   (`TOO_LARGE_REFERENCE`); the inline-only text names the 48 KiB limit only
   for a service without reference support.
 - **Held copies review.** While status reports `review` above zero, the
-  service status (status bar and Settings > About) says that held copies need
+  service status (status bar and Settings > Background service) says that held copies need
   review, or that large task messages are paused when `full`. Only a ready,
   running service offers Review message copies: a paused, not-ready or
   handoff-waiting one cannot list them, so its status names the copies in its

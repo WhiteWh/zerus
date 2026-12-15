@@ -48,7 +48,7 @@ pub(super) struct Defaults {
     effort: String,
 }
 fn supported(provider: &str) -> bool {
-    ["codex", "claude", "kimi", "dsh"].contains(&provider)
+    ["codex", "claude", "kimi", "dsh", "agy"].contains(&provider)
 }
 /// DeepSeek's native reasoning efforts. Saving narrows them to the chosen
 /// model's catalog entry; an unknown stored value fails closed.
@@ -61,6 +61,7 @@ fn valid_effort(provider: &str, effort: &str) -> bool {
             ]
             .contains(&effort),
             "dsh" => DSH_EFFORTS.contains(&effort),
+            "agy" => ["low", "medium", "high", "xhigh", "max"].contains(&effort),
             _ => false,
         }
 }
@@ -132,7 +133,7 @@ pub(super) fn describe(row: &mut Value, catalog: &Catalog) {
 }
 fn native(provider: &str, home: &Path) -> Defaults {
     let mut text = String::new();
-    let name = if provider == "claude" {
+    let name = if matches!(provider, "claude" | "agy") {
         "settings.json"
     } else {
         "config.toml"
@@ -144,7 +145,7 @@ fn native(provider: &str, home: &Path) -> Defaults {
     {
         return Defaults::default();
     }
-    if provider == "claude" {
+    if matches!(provider, "claude" | "agy") {
         let data: Value = serde_json::from_str(&text).unwrap_or_default();
         return Defaults {
             model: data["model"]
@@ -195,7 +196,11 @@ pub(super) fn inspect(config: &Config, id: &str) -> Result<Value> {
             "This agent manages model defaults in its native settings.",
         ));
     }
-    let mut result = models(&profile.provider, &home);
+    let mut result = if profile.provider == "agy" {
+        super::agy_catalog::models(config)
+    } else {
+        models(&profile.provider, &home)
+    };
     // WhiteWh fork: a host that lists no models yet falls back to what the
     // account's own files show.
     if profile.provider == "dsh" && result["models"].as_array().is_some_and(|models| models.is_empty()) {
@@ -250,7 +255,11 @@ pub(super) fn set(config: &Config, args: &[String], dry: bool) -> Result<Value> 
         validate(&profile.provider, &defaults)?;
         // Reject an uneditable catalog before starting an on-demand native refresh.
         let entries = catalog.model_defaults.editable()?;
-        let mut models = models(&profile.provider, &home);
+        let mut models = if profile.provider == "agy" {
+            super::agy_catalog::models(config)
+        } else {
+            models(&profile.provider, &home)
+        };
         if profile.provider == "codex" && !has_model(&models, model) {
             models = codex_catalog::refresh_missing(config, id, &profile, &home, native_account, model, dry)?;
         }
@@ -282,7 +291,7 @@ pub(super) fn set(config: &Config, args: &[String], dry: bool) -> Result<Value> 
     list(config)
 }
 fn effort_supported(provider: &str) -> bool {
-    ["codex", "claude", "dsh"].contains(&provider)
+    ["codex", "claude", "dsh", "agy"].contains(&provider)
 }
 /// The account's model catalog. DeepSeek's comes from the resident host's
 /// read-only catalog method; reading Accounts never starts a host.
@@ -328,6 +337,20 @@ pub(super) fn apply(
     if provider_for(&catalog, &id) != Some(provider) {
         return Err(Error::new(1, "The account belongs to another provider."));
     }
+    if provider == "agy" {
+        let agy_models = super::agy_catalog::models(config);
+        let resolved = super::agy_catalog::resolve_cli_model(
+            &choice.defaults.model,
+            &choice.defaults.effort,
+            Some(&agy_models),
+        );
+        let resolved_defaults = Defaults {
+            model: resolved,
+            effort: choice.defaults.effort,
+        };
+        apply_argv(provider, &resolved_defaults, argv);
+        return Ok(());
+    }
     apply_argv(provider, &choice.defaults, argv);
     Ok(())
 }
@@ -370,7 +393,7 @@ fn apply_argv(provider: &str, defaults: &Defaults, argv: &mut Vec<String>) {
                 "-c".into(),
                 format!("model_reasoning_effort=\"{}\"", defaults.effort),
             ]);
-        } else if provider == "claude" {
+        } else if matches!(provider, "claude" | "agy") {
             values.extend(["--effort".into(), defaults.effort.clone()]);
         }
     }

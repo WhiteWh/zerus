@@ -2,7 +2,21 @@
 use crate::problem::code;
 use crate::{Acceptance, Problem, Settings};
 
+pub fn validate_autonomy(policy: crate::model::Autonomy) -> Result<(), Problem> {
+    if policy.choice_minutes.is_some() && policy.choice_delay_ms().is_none() {
+        return Err(Problem::new(
+            code::INVALID_STATE,
+            "Choose a recommendation delay of 5, 10, 15, 30 or 60 minutes.",
+        )
+        .with_field("settings.delegations.autonomy.choice_minutes"));
+    }
+    Ok(())
+}
+
 pub fn validate_settings(settings: &Settings) -> Result<(), Problem> {
+    if let Some(policy) = settings.delegations.autonomy {
+        validate_autonomy(policy)?;
+    }
     if settings.phase_acceptance == Acceptance::Pipeline {
         return Err(Problem::new(
             code::INVALID_STATE,

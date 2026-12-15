@@ -30,7 +30,7 @@ class ParallelClientCore(unittest.TestCase):
         self.assertEqual(security.field(core, "runs-on"), "ubuntu-24.04")
         self.assertGreater(int(security.field(core, "timeout-minutes")), 0)
         self.assertLessEqual(int(security.field(core, "timeout-minutes")), 30)
-        self.assertNotRegex(core, r"(?m)^    if:")
+        self.assertEqual(security.field(core, "if"), "needs.source.outputs.run_client_core == 'true'")
         self.assertIn("ref: ${{ needs.source.outputs.commit }}", core)
         self.assertIn("persist-credentials: false", core)
         install = "rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy"
@@ -70,6 +70,7 @@ class ParallelClientCore(unittest.TestCase):
         for choices in product((False, True), repeat=len(platforms)):
             selected = dict(zip(platforms, choices))
             base = {name: {"result": "success"} for name in names}
+            base["cli-parallel"] = {"result": "skipped"}
             for flag, enabled in selected.items():
                 if not enabled:
                     for name in platforms[flag]:
@@ -77,6 +78,7 @@ class ParallelClientCore(unittest.TestCase):
             for result in ("success", "failure", "cancelled", "skipped"):
                 statuses = dict(base, **{"client-core": {"result": result}})
                 environment = {key: str(value).lower() for key, value in selected.items()}
+                environment.update(security.FULL_COMPONENTS)
                 environment["RESULTS"] = json.dumps(statuses)
                 with self.subTest(platforms=selected, client_core=result), patch.dict(os.environ, environment), \
                         contextlib.redirect_stdout(io.StringIO()):

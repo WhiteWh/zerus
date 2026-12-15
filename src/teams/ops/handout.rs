@@ -103,12 +103,12 @@ fn eligible(db: &Connection, team: &Team, node: &Node, id: &str) -> Result<()> {
     } else {
         false
     };
-    if m.state != MemberState::Active
-        || m.session.is_none()
-        || m.id == team.lead
-        || m.role != node.role
-        || earlier
-    {
+    let allowed = if m.id == team.lead {
+        store::phase_controls::lead_work(db, team, node)?
+    } else {
+        m.role == node.role
+    };
+    if m.state != MemberState::Active || m.session.is_none() || !allowed || earlier {
         return Err(invalid("Member cannot take this task."));
     }
     Ok(())
@@ -502,7 +502,8 @@ pub(super) fn report(ctx: &mut Context<'_>) -> Result<()> {
     if ctx.reopening(*node)? {
         ctx.settle(*node)?;
     }
-    pipeline::reported(ctx, &n, body)
+    let hold = review::record(ctx, &n, body, commit)?;
+    pipeline::reported(ctx, &n, body, hold)
 }
 /// A report the removed member wrote after its removal took the task back
 /// (zerus-63rru.77). The team does not record it: the lead is told once per

@@ -101,10 +101,29 @@ impl Location {
         Ok(())
     }
     pub fn lock(&self) -> Result<platform::FileLock> {
+        self.lock_for_start(Duration::ZERO)
+    }
+
+    /// An offline ownership query can briefly hold the same exclusion between
+    /// service generations. Only managed startup waits for this exact flock.
+    pub(super) fn lock_for_start(&self, budget: Duration) -> Result<platform::FileLock> {
         let file = private_file(&self.root.join("owner.lock"), true)?;
-        fs2::FileExt::try_lock_exclusive(&file)
-            .context("another desktop service owns this state")?;
-        Ok(platform::FileLock::held(file))
+        let started = std::time::Instant::now();
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(platform::FileLock::held(file)),
+                Err(error) => {
+                    let left = budget.saturating_sub(started.elapsed());
+                    if error.kind() != std::io::ErrorKind::WouldBlock
+                        || left.is_zero()
+                        || platform::shutdown_signal() != 0
+                    {
+                        return Err(error).context("another desktop service owns this state");
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(25)));
+                }
+            }
+        }
     }
     /// Read-only preflight must not create desktop state on a never-used host.
     /// An existing owner still has to be excluded before returning a no-op.

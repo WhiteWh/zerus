@@ -86,10 +86,11 @@ pub const LAUNCH_ANYWAY: &str = "Launch anyway";
 
 /// The agents New session offers, in Qt's order; a session's own agent
 /// joins them.
-pub const AGENTS: [&str; 7] = ["codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode"];
+pub const AGENTS: [&str; 8] = [
+    "codex", "claude", "kimi", "qwen", "hermes", "agy", "dsh", "opencode",
+];
 
-pub const ANTIGRAVITY_RETIRED: &str =
-    crate::source!("Antigravity integration has been retired from Zerus.");
+pub const ANTIGRAVITY_RETIRED: &str = crate::source!("Legacy Antigravity sessions are read-only.");
 
 /// Whether the agent starts detached (`-d`): every one but DeepSeek, which
 /// opens in Native UI, and OpenCode, which runs through its server.
@@ -1141,9 +1142,7 @@ pub fn shown(form: &Form) -> Shown {
                 && !(automatic && form.creation_failed)
         }
     };
-    let retired = form.agent == "agy";
     let start_enabled = !form.no_machine
-        && !retired
         && form.account_selected
         && (!form.account_loading || form.agent == "sh")
         && !busy
@@ -1188,8 +1187,6 @@ pub fn shown(form: &Form) -> Shown {
         } else {
             MISSING_ACCOUNT
         })
-    } else if retired {
-        Some(ANTIGRAVITY_RETIRED)
     } else if form.account_count == 0 {
         Some(NO_ACCOUNT)
     } else if repository.is_none() && !form.path.is_empty() && !form.folder_online {

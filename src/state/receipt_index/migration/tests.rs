@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 struct CountOnlySlice(bool);
 impl CountOnlySlice {
@@ -68,18 +69,23 @@ fn a_finishing_step_does_constant_sql_work_at_twelve_thousand_rows() {
     finishing(&mut migration, 12_000);
     let operations = Arc::new(AtomicUsize::new(0));
     let observed = operations.clone();
-    migration.catalog.db.progress_handler(
-        1,
-        Some(move || {
-            observed.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    );
+    migration
+        .catalog
+        .db
+        .progress_handler(
+            1,
+            Some(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
     assert!(migration.step().unwrap());
     migration
         .catalog
         .db
-        .progress_handler(0, None::<fn() -> bool>);
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
     let work = operations.load(Ordering::Relaxed);
     eprintln!("FINAL_COUNT rows=12000 sqlite_vm_operations={work}");
     assert!(
@@ -192,21 +198,26 @@ fn delayed_sql_cannot_turn_finalization_into_a_source_scan() {
     finishing(&mut migration, 12_000);
     let callbacks = Arc::new(AtomicUsize::new(0));
     let observed = callbacks.clone();
-    migration.catalog.db.progress_handler(
-        1_000,
-        Some(move || {
-            observed.fetch_add(1, Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(1));
-            false
-        }),
-    );
+    migration
+        .catalog
+        .db
+        .progress_handler(
+            1_000,
+            Some(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(1));
+                false
+            }),
+        )
+        .unwrap();
     let started = Instant::now();
     assert!(migration.step().unwrap());
     let elapsed = started.elapsed();
     migration
         .catalog
         .db
-        .progress_handler(0, None::<fn() -> bool>);
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
     let callbacks = callbacks.load(Ordering::Relaxed);
     eprintln!(
         "FINAL_COUNT_DELAY rows=12000 callbacks={callbacks} elapsed_us={} slice_us={}",

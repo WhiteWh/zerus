@@ -71,21 +71,44 @@ export function cpuFigure(meta: MachineMeta | undefined, loading = false): Figur
 export function memoryFigure(meta: MachineMeta | undefined, loading = false): Figure {
   const m = meta?.metrics;
   const total = m?.memory_total_bytes ?? 0;
-  const used = m?.memory_used_bytes ?? 0;
+  const used = m?.memory_used_bytes;
   const tip = meta?.platform === "macos"
     ? tr("App, wired and compressed memory. Reclaimable file cache is excluded.")
     : tr("Total memory minus available memory, including reclaimable cache.");
-  if (total <= 0) return { value: "—", detail: loading ? tr("Reading metrics…") : tr("Memory unavailable"), tip };
+  if (total <= 0 || used == null || used > total || used < 0) return { value: "—", detail: loading ? tr("Reading metrics…") : tr("Memory unavailable"), tip };
   const percent = (100 * used) / total;
   return { value: `${Math.round(percent)}%`, percent, detail: tr("%1 of %2", bytes(used), bytes(total)), tip };
 }
 
-/** The sample time when it is not current; a live stream with a sample under 60 s old is current. */
+export function machineFigures(meta?: MachineMeta): Array<Figure & { label: string }> {
+  const m = meta?.metrics;
+  const gpu = m?.gpu_percent;
+  const total = m?.vram_total_bytes, used = m?.vram_used_bytes;
+  const vram = !m?.gpu_shared_memory && total && total > 0 && used != null && used >= 0 && used <= total ? 100 * used / total : undefined;
+  const percent = gpu != null && gpu >= 0 && gpu <= 100 ? gpu : undefined;
+  const text = (value?: number) => value === undefined ? "—" : Math.round(value) + "%";
+  return [
+    { label: "CPU", ...cpuFigure(meta) },
+    { label: tr("RAM"), ...memoryFigure(meta) },
+    { label: "GPU", value: text(percent), percent, detail: "", tip: percent === undefined ? tr("No sample available") : tr("GPU utilization") },
+    { label: "VRAM", value: m?.gpu_shared_memory ? tr("Shared") : text(vram), percent: vram,
+      detail: vram === undefined ? "" : tr("%1 of %2", bytes(used!), bytes(total!)),
+      tip: m?.gpu_shared_memory ? tr("This GPU shares system memory. See RAM.") : vram === undefined ? tr("No sample available") : tr("Video memory") },
+  ];
+}
+
+export function sampleTime(meta?: MachineMeta) {
+  const at = meta?.metrics.sampled_at;
+  return at && at > 0 ? tr("Last sample %1", dayTime(at, true)) : tr("No sample yet");
+}
+
+/** Allow five missed fast samples. Older hosts retain their 60 s grace period. */
 export function sampleNote(meta: MachineMeta | undefined, c: Connection, now: number): string {
   const at = meta?.metrics.sampled_at ?? null;
   if (metricsLoading(meta, c)) return "";
-  if (c.fresh && at !== null && now - at < 60) return "";
-  return at !== null && at > 0 ? tr("Last sample %1", dayTime(at)) : tr("No sample yet");
+  const expiry = meta?.metrics.dashboard_interval_ms === 2000 ? 10 : 60;
+  if (c.fresh && at !== null && at > 0 && now - at < expiry) return "";
+  return sampleTime(meta);
 }
 
 export const sampleTip = (c: Connection) =>
@@ -103,8 +126,8 @@ export function accountIdentity(a: Account): string {
 }
 
 /** The stripe: the pace tone of the current windows (AccountUsage::severest), grey without one. */
-export function accountTone(a: Account, now: number): Tone | "none" {
-  return severest(windowsAt(a.usage.windows, now)) ?? "none";
+export function accountTone(a: Account, now: number, windows = windowsAt(a.usage.windows, now)): Tone | "none" {
+  return severest(windows) ?? "none";
 }
 
 /** The Accounts section's text when it shows no card (DashboardPage.cpp:314, 360). */

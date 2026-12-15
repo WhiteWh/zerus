@@ -152,6 +152,29 @@ thread_local! {
     static TEST_ONE_SHOT_EXPIRY: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
+/// Simulate a peer exhausting its entire assigned probe. Darwin background
+/// timers can coalesce a sleep by another 200 ms each time, stealing the
+/// final healthy peer's turn. A descriptor-free poll waits for a real I/O
+/// timeout. Recheck the same absolute deadline even after interruption.
+#[cfg(test)]
+fn wait_for_probe_timeout(deadline: Instant) {
+    #[cfg(target_os = "macos")]
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let millis = i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap();
+        // SAFETY: zero descriptors means poll does not access the array.
+        if unsafe { libc::poll(std::ptr::null_mut(), 0, millis) } < 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::thread::sleep(left(deadline));
+}
+
 /// A route from here: its nodes, the first reached through `alias`, and the
 /// store each node's fresh hello over it showed (none before that hello).
 #[derive(Clone, Copy)]
@@ -2531,7 +2554,7 @@ printf '{{"node_id":"{PEER}"}}'
                     if route.nodes.last()==Some(&self.0.members.ids["z"]) {
                         return Ok(self.1.clone());
                     }
-                    std::thread::sleep(left(deadline));
+                    wait_for_probe_timeout(deadline);
                     anyhow::bail!("the absent route actually exhausted its supplied probe deadline");
                 }
                 self.0.call(swarm,route,command,input,deadline)

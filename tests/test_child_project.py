@@ -214,7 +214,7 @@ class LifecycleChild(Placement, Base):
 class NativeChild(Placement, unittest.TestCase):
     def setUp(self):
         # A short root keeps the dsh host socket under the macOS sun_path limit (104).
-        self.temp = tempfile.TemporaryDirectory(prefix='zc-', dir='/tmp')
+        self.temp = tempfile.TemporaryDirectory(prefix='zc-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp'))
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.state = self.root / 'state'

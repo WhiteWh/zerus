@@ -4,14 +4,13 @@ import json
 import os
 from pathlib import Path
 import socket
-import subprocess
 import tempfile
 import threading
 import time
 import unittest
 import uuid
 
-import receipt_locator
+import helper_custody
 
 HGS = Path(os.environ.get("HGS_TEST_BIN", "target/debug/hgs")).resolve()
 
@@ -20,7 +19,9 @@ class DeepSeekScopedActions(unittest.TestCase):
     def setUp(self):
         # macOS TMPDIR can exceed the Unix socket path limit; keep the private root short.
         self.temp = tempfile.TemporaryDirectory(prefix="hgs-scoped-dsh-", dir=os.environ.get("ZERUS_TEST_SHORT_TMPDIR", "/tmp"))
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.state = self.root / "state"
         self.name = "dsh/example/session"
         self.record = {"name": self.name, "backend": "dsh", "agent": "dsh", "session_id": str(uuid.uuid4()), "run_id": "run", "conversation_id": "session-synthetic", "agent_home": str(self.root / "native"), "cwd": str(self.root)}
         self.binding = self.root / "state/dsh/bindings" / (hashlib.sha256(self.name.encode()).hexdigest() + ".json")
@@ -45,12 +46,12 @@ class DeepSeekScopedActions(unittest.TestCase):
         self.env.pop("TMUX", None)
         self.env.update(TMUX_TMPDIR=str(self.root / "tmux"), HOME=str(self.root), HGS_STATE_DIR=str(self.root / "state"), HGS_CONFIG_DIR=str(self.root / "config"), HGS_SELF="fixture", HGS_PEERS="")
 
+        # A local listing can start both the listing and the receipt worker.
+        # Drain even helpers still starting up before deleting private state.
+        self.run_fixture = helper_custody.fixture_runner(self, HGS)
+
     def tearDown(self):
         self.stop.set(); self.thread.join(timeout=2); self.server.close()
-        # An inspection may have started the receipt locator's detached worker;
-        # it must finish before its state directory is removed (zerus-a4mub.11).
-        receipt_locator.idle(self.root / "state")
-        self.temp.cleanup()
 
     def serve(self):
         while not self.stop.is_set():
@@ -101,7 +102,7 @@ class DeepSeekScopedActions(unittest.TestCase):
 
     def run_action(self, action, **extra):
         request = {"request_id": str(uuid.uuid4()), "action": action, "expected_run_id": "run", "expected_conversation_id": "session-synthetic", **extra}
-        result = subprocess.run([str(HGS), "session-action", self.name, "--json"], env=self.env, input=json.dumps(request), capture_output=True, text=True, timeout=10)
+        result = self.run_fixture([str(HGS), "session-action", self.name, "--json"], env=self.env, input=json.dumps(request), capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return request, json.loads(result.stdout)
 
@@ -119,7 +120,7 @@ class DeepSeekScopedActions(unittest.TestCase):
 
         def listed(row):
             self.list_items = [row]
-            result = subprocess.run([str(HGS), "ls", "--json", "--local"], env=self.env, capture_output=True, text=True, timeout=20)
+            result = self.run_fixture([str(HGS), "ls", "--json", "--local"], env=self.env, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             rows = [session for session in json.loads(result.stdout)["sessions"] if session["name"] == self.name]
             self.assertEqual(len(rows), 1, result.stdout)
@@ -160,7 +161,7 @@ class DeepSeekScopedActions(unittest.TestCase):
             self.assertEqual(result["status"], status)
             self.assertEqual(json.loads(self.binding.read_text()), self.record)
             before = len(self.calls)
-            duplicate = subprocess.run([str(HGS), "session-action", self.name, "--json"], env=self.env, input=json.dumps(request), capture_output=True, text=True, timeout=10)
+            duplicate = self.run_fixture([str(HGS), "session-action", self.name, "--json"], env=self.env, input=json.dumps(request), capture_output=True, text=True, timeout=10)
             self.assertEqual(json.loads(duplicate.stdout), result)
             self.assertEqual(len(self.calls), before)
 
@@ -196,7 +197,7 @@ class DeepSeekScopedActions(unittest.TestCase):
         # The reviewed native release has no context reset; a clear must never reach the host.
         state = sorted(path.relative_to(self.root) for path in (self.root / "state").rglob("*"))
         request = {"request_id": str(uuid.uuid4()), "expected_run_id": "run", "expected_conversation_id": "session-synthetic"}
-        result = subprocess.run([str(HGS), "clear-context", self.name, "--json"], env=self.env, input=json.dumps(request), capture_output=True, text=True, timeout=10)
+        result = self.run_fixture([str(HGS), "clear-context", self.name, "--json"], env=self.env, input=json.dumps(request), capture_output=True, text=True, timeout=10)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("This DeepSeek harness does not expose a native context reset. Use its native UI.", result.stderr)
         self.assertEqual(self.calls, [])
@@ -204,7 +205,7 @@ class DeepSeekScopedActions(unittest.TestCase):
         self.assertEqual(sorted(path.relative_to(self.root) for path in (self.root / "state").rglob("*")), state)
 
     def hgs(self, *args, request=None):
-        return subprocess.run([str(HGS), *args], env=self.env, input=json.dumps(request) if request else None,
+        return self.run_fixture([str(HGS), *args], env=self.env, input=json.dumps(request) if request else None,
                               capture_output=True, text=True, timeout=10)
 
     def bindings(self):
@@ -279,7 +280,7 @@ class DeepSeekScopedActions(unittest.TestCase):
             silent.append(server)
         try:
             started = time.monotonic()
-            result = subprocess.run([str(HGS), "search", "--query", "needle"], env=self.env,
+            result = self.run_fixture([str(HGS), "search", "--query", "needle"], env=self.env,
                                     capture_output=True, text=True, timeout=120)
             elapsed = time.monotonic() - started
         finally:

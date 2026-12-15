@@ -17,6 +17,20 @@ fn team_finish_history_is_readable_without_the_team_reader() {
     assert_eq!(string(&doc.fields(), "team").unwrap(), team);
 }
 
+#[cfg(feature = "test-without-team")]
+#[test]
+fn legacy_reader_sees_the_review_document_but_cannot_write_it() {
+    let mut doc =
+        TaskDoc::from_bytes(include_bytes!("../tests/vectors/task-team-finished.loro")).unwrap();
+    doc.meta().insert(TEAM_REVIEW, 1_i64).unwrap();
+    doc.meta().insert("schema", TEAM_REVIEW_SCHEMA).unwrap();
+    doc.doc.commit();
+    let before = doc.revision();
+    assert!(!doc.view().unwrap().writable);
+    assert!(doc.comment("Older client", &Actor::Person, 80).is_err());
+    assert_eq!(doc.revision(), before);
+}
+
 #[cfg(not(feature = "test-without-team"))]
 mod writer {
     use super::*;
@@ -53,6 +67,82 @@ mod writer {
         .unwrap();
         doc
     }
+    #[test]
+    fn only_enrolled_tasks_have_a_review_floor_and_release_preserves_the_assignment() {
+        let mut doc = task();
+        let team = doc.team().unwrap();
+        doc.clear_team_silent().unwrap();
+        let assignment = ReviewAssignment::new(
+            crate::ReviewOwner::Person,
+            "Review the checkout copy".into(),
+        )
+        .unwrap();
+        doc.set_review_assignment(Some(&assignment), &Actor::Person, 3)
+            .unwrap();
+        doc.set_team_named(team.as_ref(), "Example team", &actor("lead"), 3)
+            .unwrap();
+        assert!(doc.stored_schema() <= TASK_SCHEMA);
+        let link = uuid::Uuid::new_v4().to_string();
+        doc.link_team_review(&link).unwrap();
+        let mut doc = TaskDoc::from_bytes(&doc.snapshot().unwrap()).unwrap();
+        assert_eq!(doc.stored_schema(), TEAM_REVIEW_SCHEMA);
+        assert!(doc.stored_schema() > TASK_SCHEMA);
+        assert!(doc.view().unwrap().writable);
+        let before = doc.revision();
+        assert_eq!(
+            doc.team_review_link().unwrap().as_deref(),
+            Some(link.as_str())
+        );
+        assert!(doc.set_review_assignment(None, &Actor::Person, 4).is_err());
+        assert!(doc.link_team_review(&link).is_err());
+        assert_eq!(before, doc.revision());
+        doc.meta().insert("schema", TASK_SCHEMA).unwrap();
+        assert!(doc.needs_schema_repair());
+        assert!(doc.team_review_link().is_err());
+        doc.repair_schema().unwrap();
+        doc.set_team_named(None, "Example team", &Actor::Person, 5)
+            .unwrap();
+        assert!(doc.team_review_link().unwrap().is_none());
+        assert_eq!(doc.stored_schema(), TEAM_REVIEW_SCHEMA);
+        assert_eq!(doc.queued_team_review().unwrap().0, assignment);
+        doc.set_review_assignment(None, &Actor::Person, 6).unwrap();
+    }
+    #[test]
+    fn linked_and_released_reviews_allow_rank_rebalancing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::ProjectStore::open(root.path(), "example-project").unwrap();
+        let mut doc = task();
+        let team = doc.team().unwrap();
+        doc.clear_team_silent().unwrap();
+        let assignment =
+            ReviewAssignment::new(crate::ReviewOwner::Person, "Check the result".into()).unwrap();
+        doc.set_review_assignment(Some(&assignment), &Actor::Person, 3)
+            .unwrap();
+        doc.set_team_named(team.as_ref(), "Example team", &actor("lead"), 4)
+            .unwrap();
+        let link = uuid::Uuid::new_v4().to_string();
+        doc.link_team_review(&link).unwrap();
+        for released in [false, true] {
+            if released {
+                doc.set_team_named(None, "Example team", &Actor::Person, 5)
+                    .unwrap();
+            }
+            doc.set_rank(&format!("{}1", "0".repeat(63))).unwrap();
+            store.save(&mut doc).unwrap();
+            let top = store
+                .rank_for(Stage::Todo, &crate::Position::Top, None)
+                .unwrap();
+            doc = store.ordered(Stage::Todo).unwrap().pop().unwrap();
+            assert!(top.len() <= 5 && top < doc.rank());
+            assert_eq!(doc.stored_schema(), TEAM_REVIEW_SCHEMA);
+            assert_eq!(
+                doc.team_review_link().unwrap().as_ref(),
+                (!released).then_some(&link)
+            );
+            assert_eq!(doc.queued_team_review().unwrap().0, assignment);
+        }
+    }
+
     fn sent(doc: &mut TaskDoc, submitted: bool) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         let Actor::Agent(holder) = actor("holder") else {

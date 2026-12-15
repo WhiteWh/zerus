@@ -23,6 +23,12 @@ pub(super) fn named(name: &str) -> Option<Store> {
     }
 }
 
+/// PTY `agy` sessions archive as ordinary JSON files in `archives/<id>.json`,
+/// while retired ACP `agy` archives remain in `RETIRED_AGY`.
+pub(super) fn is_hybrid_legacy(name: &str) -> bool {
+    name.split_once('/').is_some_and(|(provider, _)| provider == "agy")
+}
+
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS archive_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS archive_rows (
@@ -205,9 +211,9 @@ impl Store {
         let Some(path) = self.existing_path()? else {
             return Ok((0, 0));
         };
-        let db = open(&path, false)?;
+        let mut db = open(&path, false)?;
         sql(db.busy_timeout(until.saturating_duration_since(Instant::now())))?;
-        db.progress_handler(1000, Some(move || Instant::now() >= until));
+        sql(db.progress_handler(1000, Some(move || Instant::now() >= until)))?;
         let mut query = sql(db.prepare(
             "SELECT substr(CAST(id AS BLOB),1,37), substr(CAST(body AS BLOB),1,?1),
          CASE WHEN length(CAST(body AS BLOB)) < ?1 AND json_valid(body)

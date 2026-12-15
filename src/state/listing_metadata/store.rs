@@ -512,7 +512,7 @@ impl Store {
     }
     pub fn source_parent(&self, key: &Key) -> anyhow::Result<(Directory, String)> {
         key.validate()?;
-        let mut parent = checked(Directory::open(&self.root.path))?;
+        let mut parent = checked(Directory::open_listing(&self.root.path))?;
         let path = Path::new(&key.0);
         for part in path.parent().unwrap().components() {
             parent = checked(
@@ -534,13 +534,17 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        checked(parent.verify())?;
+        checked(parent.verify_listing())?;
         Ok(stamp)
     }
 }
 pub(super) fn version(file: &File) -> anyhow::Result<String> {
+    Ok(version_and_length(file)?.0)
+}
+
+pub(super) fn version_and_length(file: &File) -> anyhow::Result<(String, u64)> {
     let (id, m) = crate::platform::FileIdentity::with_metadata(file)?;
-    stamp(&id, &m)
+    Ok((stamp(&id, &m)?, m.len()))
 }
 
 type NativeStamp = (u64, u64, i64, i64, u64, (i64, i64));

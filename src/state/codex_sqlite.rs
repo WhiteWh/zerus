@@ -408,13 +408,13 @@ mod snapshot {
         if let Some(wal) = wal {
             write_copy(&catalog.file(directory.path(), "-wal"), wal, until)?;
         }
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             &main_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(failed)?;
         db.busy_timeout(Duration::ZERO).map_err(failed)?;
-        db.progress_handler(1000, Some(move || Instant::now() >= until));
+        db.progress_handler(1000, Some(move || Instant::now() >= until)).map_err(failed)?;
         unsafe {
             rusqlite::ffi::sqlite3_limit(
                 db.handle(),

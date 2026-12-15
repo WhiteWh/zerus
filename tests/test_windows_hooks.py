@@ -25,8 +25,8 @@ agent homes, launches tracked sessions of native fake agents named `claude`,
 `codex`, `kimi` and `qwen`. hgs installs its hooks into
 their homes (Claude Code's exec form, with its answer channel beside the
 PermissionRequest hook, Codex's shell form as `command` and PowerShell form as
-`commandWindows`, Kimi's block); each fake reads them and runs
-them as its agent does
+`commandWindows`, Kimi's block and Qwen's explicit PowerShell form). Each
+fake reads and runs the hooks as its agent does
 (`examples/fake_agent.rs`), and the hooks move the session's state: the
 conversation is confirmed, a prompt and its reply appear in `hgs inspect`, and a
 Claude session pauses and resumes its conversation. A Claude Code whose version
@@ -150,6 +150,7 @@ class TrackedHooks(LifecycleCase):
 
     def setUp(self):
         super().setUp()
+        self.env["HGS_PROVIDER_PREVIEW"] = "qwen"
         self.homes = {}
         for agent, variable in HOMES.items():
             shutil.copy2(FAKE_AGENT, self.bin / f"{agent}.exe")

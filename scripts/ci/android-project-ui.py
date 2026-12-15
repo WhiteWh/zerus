@@ -23,15 +23,15 @@ APP_CLASSES = {"Lapp/zerus/mobile/SessionProjectController;", "Lapp/zerus/mobile
 IMAGE = "system-images;android-35;google_apis;x86_64"
 SERIAL = "emulator-5554"
 REVISIONS = {"emulator": "37.2.12", IMAGE: "9.0.0"}
-HOSTED_IMAGES = frozenset({"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1", "20261122.23.1"})
+HOSTED_IMAGES = frozenset({"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1", "20261122.23.1", "20261129.29.1"})
 RUNTIME_PACKAGES = {
     "libpulse0": "1:16.1+dfsg1-2ubuntu10.1",
     "libnss3": "2:3.98-1ubuntu0.3",
     "libnspr4": "2:4.35-1.1build1",
     "libpng16-16t64": "1.6.43-5ubuntu0.7",
-    "libexpat1": "2.6.1-2ubuntu0.7",
+    "libexpat1": "2.6.1-2ubuntu0.9",
     "libdrm2": "2.4.125-1ubuntu0.1~24.04.2",
-    "libxi6": "2:1.8.1-1ubuntu0.1",
+    "libxi6": "2:1.8.1-1ubuntu0.2",
     "libxext6": "2:1.3.4-1build2",
     "libxkbfile1": "1:1.1.0-1build4"
 }
@@ -596,6 +596,7 @@ def main():
         assert not missing.exists()
         gradle = project / "mobile/android/gradlew"
         run("apk-build", [gradle, "-p", project / "mobile/android", "--no-daemon", "--max-workers=2",
+            "--init-script", project / "scripts/ci/android-project-ui-maven.gradle",
             "-PzerusSigningProperties=" + str(missing), "-PzerusInstrumentationRunner=" + RUNNER,
             "assembleDebug", "assembleDebugAndroidTest"], 600)
         stores = [Path(env["ANDROID_USER_HOME"]) / "debug.keystore", Path(env["HOME"]) / ".android/debug.keystore"]

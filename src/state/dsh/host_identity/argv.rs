@@ -191,7 +191,7 @@ pub(super) fn read(pid: u32) -> Option<Vec<Vec<u8>>> {
     Some(tokens)
 }
 
-/// Windows starts no DeepSeek host, so there is nothing to recognize.
+/// No argument reader is available on other Unix systems.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn read(_pid: u32) -> Option<Vec<Vec<u8>>> {
     None

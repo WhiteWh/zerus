@@ -53,6 +53,35 @@ class Downloads(unittest.TestCase):
         self.assertEqual(result.returncode == 0, success, result.stderr)
         return result
 
+    @unittest.skipUnless(os.name == "posix", "uses the OpenSSH server fixture")
+    def test_preview_uses_sftp_only_within_the_limit_and_keeps_the_destination(self):
+        server = next((p for p in ("/usr/lib/ssh/sftp-server", "/usr/lib/openssh/sftp-server",
+                                   "/usr/libexec/sftp-server") if Path(p).is_file()), None)
+        if not server:
+            self.skipTest("local sftp-server unavailable")
+        self.env["FIXTURE_SERVER"] = server
+        ssh = self.root / "ssh"
+        ssh.write_text("""#!/usr/bin/env python3
+import os, sys
+assert sys.argv[-3:] == ['-s', 'fixture-remote', 'sftp']
+assert 'BatchMode=yes' in sys.argv and 'StrictHostKeyChecking=yes' in sys.argv
+assert 'HostName=files.example' in sys.argv and '2222' in sys.argv
+server = os.environ['FIXTURE_SERVER']
+os.chdir(os.environ['DOWNLOAD_FIXTURE'])
+os.execv(server, [server, '-R'])
+""")
+        ssh.chmod(0o700)
+        path = self.root / 'clip [01].mp4'
+        content = bytes(range(256)) * 700
+        path.write_bytes(content)
+        self.destination.write_bytes(b'old')
+        for limit in [0, len(content) - 1, (64 << 20) + 1]:
+            self.invoke(str(path), False, extra=('--preview-max-bytes', str(limit)))
+            self.assertEqual(self.destination.read_bytes(), b'old')
+        self.invoke('~/' + path.name, extra=('--preview-max-bytes', str(len(content))))
+        self.assertEqual(self.destination.read_bytes(), content)
+        self.assertFalse((self.root / 'arguments.json').exists(), 'no fallback to unrestricted scp')
+
     def test_literal_path_and_configured_ssh_profile_with_binary_file(self):
         path = "/remote/project/résumé ' $(literal); image.png"
         receipt = json.loads(self.invoke(path).stdout)

@@ -23,7 +23,7 @@ pub(super) fn first_start(record: &Value, parent: &str) -> bool {
     let query = || -> Option<bool> {
         #[cfg(unix)]
         let identity = crate::sqlite_file::existing(&root().join("events.sqlite3")).ok()?;
-        let db = rusqlite::Connection::open_with_flags(
+        let mut db = rusqlite::Connection::open_with_flags(
             root().join("events.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -41,7 +41,7 @@ pub(super) fn first_start(record: &Value, parent: &str) -> bool {
                 steps += 100;
                 steps > 10_000 || Instant::now() >= until
             }),
-        );
+        ).ok()?;
         let name = if string(record, "journal_name").is_empty() {
             string(record, "name")
         } else {

@@ -1,4 +1,5 @@
 """Indexed archive pages on private synthetic records; no agent or live mark is touched."""
+from contextlib import closing
 import json
 import hashlib
 import helper_custody
@@ -171,6 +172,23 @@ class ArchivePages(unittest.TestCase):
         self.assertEqual(complete.returncode,0,complete.stderr)
         self.assertIsInstance(json.loads(complete.stdout)['sessions'],list)
         remaining()
+        if initial['qualified']:
+            # The first full ls can still add files in the state root. If
+            # the certified stamp predates that write, ls pays for a directory
+            # census unrelated to archive size. Observe the worker's commit
+            # before tracing either size, within the original warmup deadline.
+            path=self.state/'listing-metadata/certified/index.sqlite3'
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                while True:
+                    remaining()
+                    row=db.execute('SELECT g.dirs FROM meta m JOIN generations g '
+                                   'ON m.generation=g.generation WHERE m.ready=1 AND g.complete=1').fetchone()
+                    native=self.state.stat()
+                    stamp=[native.st_dev,native.st_ino,*divmod(native.st_mtime_ns,10**9),
+                           native.st_size,list(divmod(native.st_ctime_ns,10**9))]
+                    if row and json.loads(row[0])[0]==stamp:
+                        break
+                    time.sleep(.025)
     def cleanup_fixture(self):
         try:
             if self.cleanup_ready:

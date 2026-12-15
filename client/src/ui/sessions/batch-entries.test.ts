@@ -8,6 +8,7 @@ vi.hoisted(() => {
   // The dialogs module registers Solid's delegated events when it loads; nothing renders here.
   vi.stubGlobal("window", { document: { addEventListener: () => {} } });
 });
+vi.mock("./SessionPicker", () => ({ SessionPicker: () => null }));
 vi.mock("../../bridge", () => ({
   // The session entry points also initialize the bounded creation-card store.
   onCreations: vi.fn(async () => () => {}), creationsView: vi.fn(async () => []),

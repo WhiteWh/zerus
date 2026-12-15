@@ -74,7 +74,7 @@ impl Runtime {
         let Some(task) = node.task.as_ref() else {
             return Ok(());
         };
-        let Some(text) = ports.report(task)? else {
+        let Some(preview) = ports.report(task)? else {
             return self.cooldown(
                 store,
                 team,
@@ -92,7 +92,11 @@ impl Runtime {
         let member = store
             .member(&team.id, &effect.member)?
             .ok_or_else(|| problem("Report holder disappeared"))?;
-        let head = ports.reported(team, &member)?;
+        let head = preview
+            .needs_commit
+            .then(|| ports.reported(team, &member))
+            .transpose()?;
+        let text = preview.text;
         boundary("read");
         // The member's own words: they keep their line feeds and tabs and lose
         // every other control character before they are bounded and recorded.
@@ -104,7 +108,7 @@ impl Runtime {
         if bounded.len() < text.len() {
             notes.push(crate::teams::ops::ReportNote::new("text_shortened"));
         }
-        if head.dirty {
+        if head.as_ref().is_some_and(|h| h.dirty) {
             notes.push(crate::teams::ops::ReportNote::new("worktree_dirty"));
         }
         // The report and its receipt share the store transaction and the
@@ -118,7 +122,7 @@ impl Runtime {
                 generation,
                 member: effect.member,
                 text: bounded,
-                commit: head.commit,
+                commit: head.map_or_else(String::new, |h| h.commit),
                 notes,
             },
             now,

@@ -4,6 +4,7 @@
 mod apply;
 mod authority;
 mod base;
+pub(crate) mod choices;
 mod common;
 mod decisions;
 mod delegation;
@@ -17,6 +18,7 @@ mod integration;
 mod journal;
 pub(crate) mod land;
 pub(crate) mod lead_queue;
+pub(crate) mod linked;
 mod members;
 pub(crate) mod observed_timing;
 mod phase_controls;
@@ -34,9 +36,11 @@ pub(crate) use provider_stop::CHANGED as PROVIDER_STOP_CHANGED;
 pub(crate) use provider_stop::{ProviderConfirmation, ProviderStopProof, CONFIRMATION_CLOSED};
 pub(crate) mod publication;
 mod queue;
+pub(crate) mod routine;
 #[cfg(test)]
 pub(crate) use queue::injected;
 mod readiness;
+pub(crate) mod review;
 pub(crate) mod rework;
 mod stage_task;
 mod talk;

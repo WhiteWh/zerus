@@ -350,7 +350,7 @@ fn identity(s: &Value) -> Value {
 // composer's generic ability to send text or from arbitrary tool output.
 fn adapter(s: &Value) -> Option<&'static str> {
     match string(s, "agent") {
-        "claude" | "kimi" | "codex" => Some("continue_message"),
+        "claude" | "kimi" | "codex" | "agy" => Some("continue_message"),
         "dsh" if s["native_recovery"].is_object() => Some("retry_request"),
         "dsh" => Some("continue_message"),
         _ => None,

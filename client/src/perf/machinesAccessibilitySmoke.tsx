@@ -3,6 +3,7 @@
 //   --url http://127.0.0.1:1420/scripts/machines-accessibility-smoke.html
 //   --title "Zerus Machines accessibility regression (synthetic)"
 import { render } from "solid-js/web";
+import { catalogScrollClearance } from "./catalogScroll";
 import { machinesPage, setMachinesPage } from "../store/machines";
 import { emptyMachines, type MachinesView } from "../types";
 import "../ui/styles/base.css";
@@ -17,7 +18,8 @@ const report = (value: unknown) => (window as unknown as { webkit: { messageHand
 const view: MachinesView = { ...emptyMachines(), loaded: true, local: "fixture-local", connection_revision: "synthetic-revision", machines: [
   { alias: "fixture-peer", enabled: true, source: "local", inherited: false, transport: "ssh", wsl: null, test_runner: "", hostname: "peer.example.invalid", user: "fixture", port: null, identity_file: "", origin: "Synthetic machine" },
 ] };
-Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string, args: { alias?: string } = {}) => {
+Object.assign(window, { __TAURI_INTERNALS__: { transformCallback: () => 1, invoke: async (command: string, args: { alias?: string } = {}) => {
+  if (command === "plugin:event|listen") return 1;
   calls.push(command);
   if (command === "pending_read_marks") return [];
   if (command === "attention_marks") return { marks: {}, replies: {} };
@@ -38,6 +40,8 @@ async function run() {
     const button = (text: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((row) => row.textContent?.trim() === text)!;
     const initial = cards();
     check(initial.length === 2, "local and saved peer are listed");
+    const list = document.querySelector<HTMLElement>(".mach-list")!;
+    check(catalogScrollClearance(list, initial[0]) >= 12, "scrollbar clears the selected machine");
     check(!document.querySelector("#mach-host") && !button("Remove from Zerus"), "local computer has no SSH form or removal action");
     for (const [index, name] of ["fixture-local", "fixture-peer"].entries()) {
       initial[index].focus(); initial[index].click(); await frame();

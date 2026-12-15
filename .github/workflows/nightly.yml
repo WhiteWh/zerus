@@ -45,6 +45,12 @@ jobs:
     needs: version
     if: github.event_name == 'schedule' && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event.repository.private == false
     cache-mode: write
+    # Close the race between source observation and a new candidate. Keep
+    # every admitted release gate, even when three callers arrive together.
+    concurrency:
+      group: verify-source-${{ github.sha }}
+      cancel-in-progress: false
+      queue: max
     uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ github.sha }}
@@ -59,6 +65,12 @@ jobs:
     needs: version
     if: github.event_name == 'workflow_dispatch' && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event.repository.private == false
     cache-mode: read
+    # Close the race between source observation and a new candidate. Keep
+    # every admitted release gate, even when three callers arrive together.
+    concurrency:
+      group: verify-source-${{ github.sha }}
+      cancel-in-progress: false
+      queue: max
     uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ github.sha }}
@@ -151,7 +163,7 @@ jobs:
           path: artifacts/macos-signed
       - name: Arch packaging dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git python webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh curl procps-ng hicolor-icon-theme namcap desktop-file-utils
+          bash scripts/ci/install-arch-deps.sh base-devel git python webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh curl procps-ng hicolor-icon-theme namcap desktop-file-utils
           useradd -m user
           chown -R user:user "$GITHUB_WORKSPACE"
       - name: Assemble and check exact verified nightly

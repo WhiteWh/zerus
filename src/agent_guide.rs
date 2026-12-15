@@ -33,6 +33,7 @@ const TOPICS: &[(&str, &str)] = &[
     ("designer", include_str!("agent_guide/designer.md")),
     ("advisor", include_str!("agent_guide/advisor.md")),
     ("launch", include_str!("agent_guide/launch.md")),
+    ("delegate", include_str!("agent_guide/delegate.md")),
     ("stop", include_str!("agent_guide/stop.md")),
     ("tasks", include_str!("agent_guide/tasks.md")),
     ("team", include_str!("agent_guide/team.md")),
@@ -47,7 +48,7 @@ const TOPICS: &[(&str, &str)] = &[
 const LEAD_LIMIT: usize = 6000;
 #[cfg(test)]
 const LEAD_MIN: usize = 4000;
-const USAGE: &str = "usage: hgs guide [send|wait|team|team-tests|team-lead|team-custom|team-draft|team-input|team-tree|team-run|team-safe|team-propose|team-lore|code|team-park|team-broker|team-cpp|run|tests|designer|advisor|launch|stop|tasks]";
+const USAGE: &str = "usage: hgs guide [send|wait|team|team-tests|team-lead|team-custom|team-draft|team-input|team-tree|team-run|team-safe|team-propose|team-lore|code|team-park|team-broker|team-cpp|run|tests|designer|advisor|launch|delegate|stop|tasks]";
 
 pub(crate) fn dispatch(args: &[String]) -> Result<i32> {
     let text = match args {

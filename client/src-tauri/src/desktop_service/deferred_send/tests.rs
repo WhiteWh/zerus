@@ -137,6 +137,7 @@ fn receipt(
             request_id: verified.plan.request_id.clone(),
             status: wire::SUBMITTED.into(),
             input_sha256: verified.plan.input_sha256.clone(),
+            claude_native_input: None,
         }),
     }
 }
@@ -262,6 +263,7 @@ fn a_refusal_is_visible_only_on_the_exact_drained_unknown_and_never_means_unsent
         request_id: v.plan.request_id.clone(),
         status: wire::SUBMITTED.into(),
         input_sha256: v.plan.input_sha256.clone(),
+        claude_native_input: None,
     });
     assert_eq!(
         settled(&r, &v.plan),

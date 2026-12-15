@@ -50,7 +50,9 @@ describe("chords as Qt writes them", () => {
 describe("commands and defaults (Shortcuts.cpp)", () => {
   it("keeps the existing command order and adds own-message navigation", () => {
     // WhiteWh fork: upstream's New team command is not wired here.
-    expect(COMMANDS).toHaveLength(30);
+    expect(COMMANDS).toHaveLength(31);
+    expect(portableDefaults("go.analytics", "linux")).toEqual(["Ctrl+6"]);
+    expect(nativeText(seq("Ctrl+6"), "macos")).toBe("⌘6");
     expect(COMMANDS[0].id).toBe("go.overview");
     expect(COMMANDS.filter((c) => c.scope === "composer").map((c) => c.id)).toEqual(["message.send", "message.push"]);
   });

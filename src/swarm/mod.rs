@@ -676,6 +676,7 @@ fn adoption_input(cap: usize) -> Result<Vec<u8>> {
         .take(cap as u64 + 1)
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= cap, "adoption request is too large");
+    let bytes = crate::state::stdin_json_bytes(bytes);
     adoption::unique_bytes(&bytes, "adoption request")?;
     Ok(bytes)
 }

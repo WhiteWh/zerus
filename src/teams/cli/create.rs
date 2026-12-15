@@ -136,7 +136,8 @@ fn complete_delegations(fields: &Map<String, Value>) -> Result<(), Problem> {
     let shape = serde_json::to_value(Delegations::default()).map_err(storage)?;
     let required = shape.as_object().expect("delegations are an object");
     let complete = value.as_object().is_some_and(|object| {
-        object.len() == required.len()
+        object.len() == required.len() + usize::from(object.contains_key("autonomy"))
+            && object.get("autonomy").is_none_or(Value::is_object)
             && required
                 .keys()
                 .all(|key| object.get(key).is_some_and(Value::is_boolean))

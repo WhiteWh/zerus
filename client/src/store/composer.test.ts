@@ -540,6 +540,72 @@ describe("composer store", () => {
     });
   });
 
+  const coldQueue = (id = "original", token = 81) => view({
+    waiting_in_zerus: [{ request_id: id, preview: "Queued text", state: "waiting" }],
+    cold_queue: { token, request_id: id, prompt: { title: "Cold", text: "Cost", informative: "", choices: [] } },
+  });
+  it("asks once per ready cold head, allows reopening and keeps the editor separate", async () => {
+    const f = fakes();
+    await createRoot(async () => {
+      const c = createComposer(f.port, f.timers);
+      c.apply(view());
+      c.input("independent draft", 0, 0);
+      c.apply(coldQueue());
+      const first = c.dialog();
+      expect(first).toMatchObject({ kind: "cold", token: 81, queued: { id: "original", preview: "Queued text" } });
+      c.apply(coldQueue());
+      expect(c.dialog()).toBe(first);
+      c.closeDialog();
+      c.apply(coldQueue());
+      expect(c.dialog()).toBeUndefined();
+      c.reviewColdQueue("another");
+      expect(c.dialog()).toBeUndefined();
+      c.reviewColdQueue("original");
+      f.answerWith({ kind: "busy" });
+      await c.answer({ kind: "cold", action: "compact" });
+      expect(f.calls.at(-1)).toBe('answer 81 {"kind":"cold","action":"compact"}');
+      expect(c.text()).toBe("independent draft");
+      c.apply(coldQueue("next", 82));
+      expect(c.dialog()).toMatchObject({ kind: "cold", token: 82 });
+      c.apply(view());
+      expect(c.dialog()).toBeUndefined();
+      expect(f.calls.at(-1)).toBe('answer 82 {"kind":"cancel"}');
+    });
+  });
+
+  it("waits for the local chooser and uses a separate clear confirmation", async () => {
+    const f = fakes();
+    await createRoot(async () => {
+      const c = createComposer(f.port, f.timers);
+      c.apply({ ...coldQueue(), input_visible: false });
+      expect(c.dialog()).toBeUndefined();
+      c.apply({ ...coldQueue(), previous_message_pending: true });
+      expect(c.dialog()).toBeUndefined();
+      c.apply(coldQueue());
+      f.answerWith({ kind: "clear_context", token: 81 });
+      await c.answer({ kind: "cold", action: "clear" });
+      expect(c.dialog()?.kind).toBe("clear");
+      c.closeDialog();
+      c.apply(coldQueue());
+      expect(c.dialog()).toBeUndefined();
+      expect(f.calls).toEqual(['answer 81 {"kind":"cold","action":"clear"}']);
+    });
+  });
+
+  it("does not transfer a queued clear to a replacement conversation", async () => {
+    const f = fakes();
+    await createRoot(async () => {
+      const c = createComposer(f.port, f.timers);
+      c.apply(coldQueue());
+      f.port.answer = async () => {
+        c.apply({ ...coldQueue(), clear: { ...view().clear, conversation: "replacement" } });
+        return { kind: "clear_context", token: 81 };
+      };
+      await c.answer({ kind: "cold", action: "clear" });
+      expect(c.dialog()).toBeUndefined();
+    });
+  });
+
   it("a cold reply opens the question and its answer goes back with the token", async () => {
     const f = fakes({ kind: "cold", token: 9, prompt: { title: "Continue with a cold cache?", text: "t", informative: "", choices: [] } });
     await createRoot(async () => {

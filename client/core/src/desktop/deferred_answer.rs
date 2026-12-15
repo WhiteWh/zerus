@@ -105,6 +105,8 @@ pub const SOURCES: &[&str] = &[
     "kimi_plan_review",
     "kimi_tool_approval",
     "kimi_wire",
+    "agy_trust",
+    "agy_tool_approval",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -300,12 +302,12 @@ fn local_name(value: &str) -> bool {
     super::creation_launch::session_name(value) && !value.contains('@')
 }
 /// Whether the session's agent is a terminal agent
-/// ([`super::creation_launch::AGENTS`]: Codex, Claude, Kimi).
+/// (Codex, Claude, Kimi).
 fn terminal_agent(value: &str) -> bool {
     value
         .split('/')
         .next()
-        .is_some_and(|agent| super::creation_launch::AGENTS.contains(&agent))
+        .is_some_and(|agent| matches!(agent, "codex" | "claude" | "kimi"))
 }
 /// A local terminal agent's session: the only target of v1.
 fn local_session(value: &str) -> bool {
@@ -335,6 +337,7 @@ fn startup_question_id(question_id: &str) -> bool {
         "codex-goal-resume:",
         "codex-trust:",
         "kimi-trust:",
+        "agy-trust:",
         "claude-trust:",
         "claude-permissions:",
         "claude-resume:",

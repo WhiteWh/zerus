@@ -199,7 +199,15 @@ fn facts(db: &Connection, plan: &wire::Plan) -> Result<(Team, store::Card, Strin
     }
     let team = rows::team(db, &plan.team)?.ok_or_else(required)?;
     let card = rows::card(db, &plan.team, plan.card)?.ok_or_else(required)?;
-    let digest = wire::digest(&(&team, &card)).ok_or_else(required)?;
+    let digest = if matches!(card.kind.as_str(), "implementation_choice" | "task_review") {
+        // The labels include the attempt and generation. Bind the exact
+        // structured packet shown in the dialog in addition to the card.
+        let labels = super::confirmation_labels::card_labels(db, &team, &card, "")?;
+        wire::digest(&(&team, &card, labels))
+    } else {
+        wire::digest(&(&team, &card))
+    }
+    .ok_or_else(required)?;
     Ok((team, card, digest))
 }
 
@@ -405,3 +413,5 @@ pub(in crate::desktop) fn frontend(
 
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, unix))]
+pub(crate) use tests::fixture_card_prompt;

@@ -36,6 +36,14 @@ text in English; conversations may use the user's preferred language.
 
 Product lead and coordinator reviews follow the [product lead operating agreement](docs/superpowers/specs/2026-11-25-product-lead.md).
 
+For GitHub PR triage, follow the [pull request queue](CONTRIBUTING.md#pull-request-queue).
+Keep at most one hold on an open PR. Use `deferred` for parked work,
+`needs-decision` for a product decision, `waiting-on-author` for an author
+response or `blocked` for a dependency. Update holds as decisions change
+and preserve unrelated labels. Only explicit reprioritization lifts
+`deferred`. When closing a contribution integrated separately, record
+[how it was adopted](CONTRIBUTING.md#scope-and-adoption).
+
 ## Work tracking and memory
 
 Use one primary card for each deliverable. Use `hgs task` for direct requests
@@ -389,13 +397,16 @@ confirmations on other external PRs opened from the owner's account are already
 authorized; substantive package questions still go to the owner.
 The Homebrew casks `zerus` (stable), `zerus@nightly` and `zerus@dev` (tap
 `ufna/homebrew-zerus`) ship signed, notarized Apple Silicon `Zerus.app` once
-`MACOS_CASKS_ENABLED` is set. Dev also requires `DEV_UPDATES_ENABLED`, follows
+`MACOS_CASKS_ENABLED` is set. Dev also requires `DEV_DESKTOP_UPDATES_ENABLED`, follows
 successful main CI and uses the existing bounded mirror; it creates no GitHub
 Release per push. Publish its cask only after verifying the exact public catalog
 and signed ZIP/DMG hashes against that CI candidate. Apple credentials stay in the main-only
 `macos-signing` environment and the tap deploy key in `release`. Casks never quit
 the GUI, unload LaunchAgents or write to user homes; `zerus-setup` stays explicit.
 See `docs/macos-distribution.md`.
+Android Dev uses `DEV_ANDROID_UPDATES_ENABLED` independently. Pause and drain
+only Android Dev for an Android Stable release. Restore it after publicly
+verifying the Stable catalog and assets. See `docs/public-distribution.md`.
 
 Run checks appropriate to the change; see `CONTRIBUTING.md`. Update Beads status
 and export with `bd export -o .beads/issues.jsonl` before staging tracker changes.

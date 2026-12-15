@@ -21,7 +21,7 @@ import { CreationPanel } from "./ui/sessions/CreationPanel";
 import { selectedCreation } from "./store/creations";
 import { applySkin, skin } from "./skin/runtime";
 import { catalog } from "./store/catalog";
-import { contentScale, page, selectedKey, sessionsWidth, setContentScale, setPage, setUnifiedChrome, stripMode, STRIP_WIDTH, toast } from "./store/ui";
+import { analyticsProfile, contentScale, page, selectedKey, sessionsWidth, setContentScale, setPage, setUnifiedChrome, stripMode, STRIP_WIDTH, toast } from "./store/ui";
 import { num, setSetting } from "./store/settings";
 import { installShortcutRouter, onCommand } from "./store/shortcuts";
 import { openGoTo, openShortcutHelp, goToOrigin, shortcutHelpOrigin } from "./store/goTo";
@@ -37,6 +37,7 @@ import { BuildBrokersScreen } from "./ui/screens/BuildBrokers";
 import { TeamConfirmDialog } from "./ui/teams/TeamConfirmDialog";
 import { SandboxWarning } from "./ui/SandboxWarning";
 import { BootSplash } from "./ui/BootSplash";
+import { agyPreview } from "./store/agyPreview";
 import { lazyView } from "./ui/lazy-view";
 import { LazyBoundary } from "./ui/lazy-boundary";
 const SessionList = lazyView(() => import("./ui/sessions/SessionList"), (m) => m.SessionList);
@@ -56,6 +57,7 @@ const WorktreeReviewDialog = lazy(() => import("./ui/screens/WorktreeReviewDialo
 const OverviewScreen = lazy(() => import("./ui/screens/Overview").then((m) => ({ default: m.OverviewScreen })));
 const MachinesScreen = lazy(() => import("./ui/screens/Machines").then((m) => ({ default: m.MachinesScreen })));
 const AccountsScreen = lazy(() => import("./ui/screens/Accounts").then((m) => ({ default: m.AccountsScreen })));
+const AnalyticsScreen = lazy(() => import("./ui/usage/TokenUsage"));
 const ProjectsScreen = lazy(() => import("./ui/screens/Projects").then((m) => ({ default: m.ProjectsScreen })));
 // Settings and its sections load the first time Settings opens; their
 // state lives in their modules, so it stays once loaded.
@@ -130,6 +132,7 @@ export function App(props: { mode: () => BridgeMode | "starting" }) {
     ["go.projects", () => setPage("projects")],
     ["go.machines", () => setPage("machines")],
     ["go.accounts", () => setPage("accounts")],
+    ["go.analytics", () => setPage("analytics")],
     ["go.settings", () => setPage("settings")],
     ["go.anywhere", openGoTo],
     ["help.shortcuts", openShortcutHelp],
@@ -140,6 +143,7 @@ export function App(props: { mode: () => BridgeMode | "starting" }) {
     ["zoom.reset", () => zoom(1)],
   ];
   onMount(() => {
+    void agyPreview.probe();
     const off = [installShortcutRouter(), ...commands.map(([id, run]) => onCommand(id, run)), installWindowCommands()];
     onCleanup(() => off.forEach((undo) => undo()));
   });
@@ -164,6 +168,7 @@ export function App(props: { mode: () => BridgeMode | "starting" }) {
           <Match when={page() === "dashboard"}><Suspense><OverviewScreen /></Suspense></Match>
           <Match when={page() === "machines"}><MachinesScreen /></Match>
           <Match when={page() === "accounts"}><Suspense><AccountsScreen /></Suspense></Match>
+          <Match when={page() === "analytics"}><Suspense><AnalyticsScreen profile={analyticsProfile()} /></Suspense></Match>
           <Match when={page() === "projects"}><Suspense><ProjectsScreen /></Suspense></Match>
           <Match when={page() === "settings"}><Suspense><SettingsScreen /></Suspense></Match>
           <Match when={page() === "waiting"}><LazyBoundary><WaitingPage /></LazyBoundary></Match>

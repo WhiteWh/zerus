@@ -5,14 +5,17 @@
     "person": "local",
     "team": "00000000-0000-4000-8000-00000000beef"
   },
+  "generation": 1,
   "more_stages": false,
   "node": 1,
   "ok": true,
   "report": {
+    "attempt": null,
     "commit": "0123456789abcdef0123456789abcdef01234567",
     "generation": 1,
     "member": "m1",
     "notes": [],
+    "outcome": "unresolved",
     "text": "Trimmed the label and added a case for an empty one."
   },
   "revision": 19,
@@ -22,6 +25,7 @@
       "node": 2,
       "round": 1,
       "state": "in_progress",
+      "task_uuid": "00000000-0000-4000-8000-000000000064",
       "verdict": {
         "generation": 1,
         "member": "m3",

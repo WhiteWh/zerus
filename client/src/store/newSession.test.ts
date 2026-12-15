@@ -1212,17 +1212,14 @@ describe("task executor admission", () => {
   });
 });
 
-it("omits retired Antigravity accounts and starts only a supported replacement", async () => {
+it("selects and launches an advertised native Antigravity account", async () => {
   const t = setup((w) => w.flags.add("retired-provider"));
   await t.open({ computer: "mac", agent: "agy", account: "native-agy", path: "/workspace/example" });
-  expect(t.world.of("launchAccounts").at(-1)?.args).toEqual(["mac", false, null]);
-  expect(t.state().agent).toBe("codex");
-  expect(t.state().accounts.some((row) => row.provider === "agy")).toBe(false);
-  expect(t.state()).toMatchObject({ account: -1, accountId: "", form: { start_enabled: false } });
-  await t.start();
-  expect(t.world.count("creationSubmit")).toBe(0);
-  await t.choose("work");
+  expect(t.world.of("launchAccounts").at(-1)?.args).toEqual(["mac", false, "agy"]);
+  expect(t.state().agent).toBe("agy");
+  expect(t.state().accounts.some((row) => row.provider === "agy")).toBe(true);
+  expect(t.state()).toMatchObject({ accountId: "native-agy", form: { start_enabled: true } });
   await t.start();
   expect(t.world.count("creationSubmit")).toBe(1);
-  expect(t.choices()).toMatchObject({ host: "mac", agent: "codex", account: "work" });
+  expect(t.choices()).toMatchObject({ host: "mac", agent: "agy", account: "native-agy" });
 });

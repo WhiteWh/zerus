@@ -94,3 +94,70 @@ it("separates saved profiles from new ones, preserves the name and clears a key 
     expect(host.querySelector<HTMLInputElement>("#ak-key")!.value).toBe("");
   } finally { dispose(); }
 });
+
+function setupHost(key = ""): AccountSetupHost {
+  const providers = ["codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes"];
+  return {
+    key, label: key || "Desk", machine: key || "Desk", online: true, providers,
+    listed: ["native-opencode", "native-agy"], saved: [], deepseek_installed: true,
+    agent_setup: Object.fromEntries(providers.map(p => [p, {
+      installed: p !== "hermes", installable: true, enabled: !["qwen", "hermes"].includes(p),
+    }])),
+  };
+}
+
+function showSetup(machine: AccountSetupHost, provider: string) {
+  const host = document.body.appendChild(document.createElement("div"));
+  const confirm = vi.fn();
+  const dispose = render(() => createComponent(AccountSetupDialog, {
+    prompt: { handle: "plan", kind: "add", host: "", provider, label: "", origin: host,
+      preferredHost: machine.key, hosts: [machine] },
+    busy: false, close: vi.fn(), confirm,
+  }), host);
+  const primary = host.querySelector<HTMLButtonElement>(".dlg-foot .primary")!;
+  const agents = [...host.querySelectorAll<HTMLButtonElement>(".acct-agent")];
+  const submit = () => host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  return { host, confirm, dispose, primary, agents, submit };
+}
+
+it.each(["en", "ru"] as const)("shows every provider and keeps installation, preview and opening a native account separate in %s", language => {
+  fixture.language = language;
+  const { host, confirm, dispose, primary, agents, submit } = showSetup(setupHost(), "qwen");
+  try {
+    expect(agents).toHaveLength(8);
+    expect(host.querySelectorAll(".agent-preview-tag")).toHaveLength(3);
+    expect(agents[5].textContent).toContain("Qwen Code");
+    expect(host.querySelector("#aa-name")!.closest("[hidden]")).toBeTruthy();
+    expect(primary.disabled).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+    submit();
+    expect(confirm).toHaveBeenLastCalledWith({ host:"", provider:"qwen", action:"enable_preview" }, "plan");
+    agents[7].click();
+    expect(primary.textContent).toContain("Hermes Agent");
+    submit();
+    expect(confirm).toHaveBeenLastCalledWith({ host:"", provider:"hermes", action:"install" }, "plan");
+    agents[6].click();
+    expect(host.querySelector("#aa-name")!.closest("[hidden]")).toBeTruthy();
+    submit();
+    expect(confirm).toHaveBeenLastCalledWith({ host:"", provider:"agy", label:"", saved:"", api_key:"" }, "plan");
+    expect(confirm).toHaveBeenCalledTimes(3);
+  } finally { dispose(); }
+});
+
+it("does not enable a remote preview and restores an unlisted native profile without creating another one", () => {
+  fixture.language = "en";
+  const machine = setupHost("studio");
+  machine.agent_setup!.hermes = { installed: true, installable: true, enabled: true };
+  machine.saved.push({ id:"native-hermes", provider:"hermes", label:"Hermes", installed:true });
+  const { host, confirm, dispose, primary, agents, submit } = showSetup(machine, "qwen");
+  try {
+    expect(primary.disabled).toBe(true);
+    expect(host.querySelector(".acct-setup-note")!.textContent).toContain("Settings → Agents on studio");
+    submit();
+    expect(confirm).not.toHaveBeenCalled();
+    agents[7].click();
+    expect(host.querySelector(".acct-choice")).toBeNull();
+    submit();
+    expect(confirm).toHaveBeenCalledExactlyOnceWith({ host:"studio", provider:"hermes", saved:"native-hermes", label:"", api_key:"" }, "plan");
+  } finally { dispose(); }
+});

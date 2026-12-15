@@ -176,7 +176,7 @@ impl Due {
         let condition = if only_deferred {
             "status = 'deferred'"
         } else {
-            "status != 'unconfirmed'"
+            "status != 'unconfirmed' AND status != 'protected'"
         };
         db.query_row(
             &format!(
@@ -252,6 +252,39 @@ impl Due {
     }
 }
 
+/// Keep this launch nonce out of the indexed due range, even on older
+/// readers. Registration of a new owner at this path resets the row.
+pub(super) fn protect(owner: &Value) -> Result<()> {
+    let db = database()?;
+    register_in(&db, owner, true)?;
+    let changed = db
+        .execute(
+            "UPDATE checkouts SET status='protected',detail='',next_check=1e30
+         WHERE path=?1 AND common_dir=?2 AND owner=?3 AND status!='unconfirmed'
+         AND NOT EXISTS(SELECT 1 FROM removals WHERE path=?1)",
+            params![
+                string(owner, "path"),
+                string(owner, "common_dir"),
+                string(owner, "id")
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed != 1 {
+        return Err(
+            "Cannot protect this checkout. Review its ownership and removal status.".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn protected(owner: &Value) -> Result<bool> {
+    database()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM checkouts WHERE path=?1 AND owner=?2 AND status='protected')",
+        params![string(owner, "path"), string(owner, "id")],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())
+}
+
 /// A verified pre-effect process refusal only. Nothing here is permission
 /// to stop programs. Each retry requires the same archive, owner and head.
 pub(super) fn defer_archive(row: &Value, id: &str) -> Result<()> {
@@ -263,7 +296,7 @@ pub(super) fn defer_archive(row: &Value, id: &str) -> Result<()> {
     database()?
         .execute(
             "UPDATE checkouts SET status='deferred',detail=?3,next_check=?4
-        WHERE path=?1 AND owner=?2 AND status!='unconfirmed'",
+        WHERE path=?1 AND owner=?2 AND status NOT IN ('unconfirmed','protected')",
             params![
                 string(row, "path"),
                 string(row, "ownership_id"),
@@ -601,6 +634,19 @@ pub(super) fn reserve_removal(removal: &Removal, automatic: bool) -> Result<()> 
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    // Final veto for all automatic triggers, including an already selected
+    // sweep. Explicit reviewed removals can still reserve this checkout.
+    if automatic
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM checkouts WHERE path=?1 AND status='protected')",
+                [&removal.path],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?
+    {
+        return Err("This working folder was explicitly kept. Review it manually.".into());
+    }
     // A previous attempt can still own the journal even when no path
     // change is visible. Never overwrite its evidence during preparation.
     if automatic

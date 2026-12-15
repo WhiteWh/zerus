@@ -1767,7 +1767,7 @@ impl ProjectStore {
             .find(|r| low.as_ref().is_none_or(|l| r > l));
         let placed = rank::between(low.as_deref(), high.as_deref());
         if placed.as_ref().is_ok_and(|r| r.len() <= RENUMBER_AT)
-            || list.iter().any(|t| t.schema() > crate::TASK_SCHEMA)
+            || list.iter().any(|t| t.writable().is_err())
         {
             return placed;
         }

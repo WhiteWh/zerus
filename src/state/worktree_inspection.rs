@@ -7,6 +7,8 @@ use std::io::Read;
 use std::path::Component;
 use std::time::{Duration, Instant};
 
+mod local_data;
+
 const TEXT_LIMIT: usize = 128 * 1024;
 
 fn output(path: &Path, args: &[&str], deadline: Instant) -> Value {
@@ -100,7 +102,7 @@ pub(super) fn command(args: &[String]) -> Result<Value> {
         match args[i].as_str() {
             "--json" => {},
             "--blockers-only" if options.insert("--blockers-only", "").is_none() => {},
-            key @ ("--path" | "--common-dir" | "--file" | "--offset" | "--recorded-machine" | "--owner-id") => {
+            key @ ("--local-data" | "--path" | "--common-dir" | "--file" | "--offset" | "--recorded-machine" | "--owner-id") => {
                 i += 1;
                 let value = args.get(i).filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
                     .ok_or_else(|| format!("{key} needs a path"))?;
@@ -110,6 +112,14 @@ pub(super) fn command(args: &[String]) -> Result<Value> {
         }
         i += 1;
     }
+    let query = if let Some(value) = options.get("--local-data") {
+        if options.contains_key("--blockers-only") || options.contains_key("--file") || options.contains_key("--offset") {
+            return Err("File list and file preview are separate requests.".into());
+        }
+        Some(local_data::Query::parse(value)?)
+    } else {
+        None
+    };
     let blocker_owner = if options.contains_key("--blockers-only") {
         let machine = options.get("--recorded-machine").ok_or("--recorded-machine is required")?;
         let owner = options.get("--owner-id").ok_or("--owner-id is required")?;
@@ -163,6 +173,10 @@ pub(super) fn command(args: &[String]) -> Result<Value> {
             return Err("The original working folder changed during inspection.".into());
         }
         return Ok(json!({"state":"ok","path":path,"common_dir":common,"review":blockers}));
+    }
+    if let Some(query) = query {
+        let page = local_data::page(&path, query, deadline)?;
+        return Ok(json!({"state":"ok","path":path,"common_dir":common,"local_data":page}));
     }
     if let Some(file) = options.get("--file") {
         return Ok(

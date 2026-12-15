@@ -11,7 +11,7 @@ const CONFIG_MAX: usize = 1024 * 1024;
 const REQUEST_MAX: usize = 4096;
 const UNKNOWN: &str = "Native policy, trust and the configuration loaded by a running agent are not verified by this file inspection.";
 
-pub(super) fn read_bounded(path: &Path, maximum: usize) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_bounded(path: &Path, maximum: usize) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => {
             return Err("Hook evidence is not a regular file".into())
@@ -46,6 +46,10 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 fn config_file(directory: &Path, provider: &str) -> Result<PathBuf> {
+    if provider == "agy" {
+        let base = directory.parent().unwrap_or(directory);
+        return Ok(base.join("config").join("hooks.json"));
+    }
     Ok(directory.join(match provider {
         "claude" | "qwen" => "settings.json",
         "codex" => "hooks.json",
@@ -298,11 +302,7 @@ fn session_report_with_context(name: &str, input: &Value, include_context: bool)
         string(&record, "account_id").to_owned()
     };
     let directory = if string(&record, "agent_home").is_empty() {
-        home().join(if provider == "kimi" {
-            ".kimi-code".into()
-        } else {
-            format!(".{provider}")
-        })
+        default_agent_home(provider)
     } else {
         PathBuf::from(string(&record, "agent_home"))
     };

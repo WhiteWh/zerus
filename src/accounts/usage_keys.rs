@@ -400,8 +400,8 @@ fn read_request(terminal: bool, bytes: &[u8]) -> Result<(String, String)> {
             "Usage key input requires a private JSON pipe.",
         ));
     }
-    let key: SavedKey =
-        serde_json::from_slice(bytes).map_err(|_| Error::new(1, "Invalid usage key request."))?;
+    let key: SavedKey = serde_json::from_slice(crate::state::without_bom(bytes))
+        .map_err(|_| Error::new(1, "Invalid usage key request."))?;
     if !zai_usage::usable(&key.api_key) {
         return Err(Error::new(
             1,

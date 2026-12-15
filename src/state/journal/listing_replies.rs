@@ -164,7 +164,7 @@ mod tests {
         let first = replies.latest(&codex, None).unwrap();
         assert_eq!(first["reply_at"], 10);
         let db = &replies.reader.get().unwrap().as_ref().unwrap().db;
-        assert!(db.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        assert!(db.is_readonly(rusqlite::MAIN_DB).unwrap());
         assert_eq!(replies.latest(&kimi, Some(1)).unwrap()["reply_at"], 40);
         let scheduled = replies.latest(&kimi, Some(0)).unwrap();
         assert_eq!(scheduled["reply_at"], 60);

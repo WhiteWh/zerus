@@ -17,8 +17,8 @@ fn history(w: &World, n: u32) {
     db.execute(&format!("{ids} INSERT INTO timer_answer_bells(id,team,member,machine,session,run,conversation,node,generation,mark,replies,at_ms,epoch,state) SELECT printf('00000000-0000-4000-a000-%012x',x),?1,'m1','machine','launch_id:example','run-1','conversation-m1',20000+x,1,x,1,?3+x,'epoch-0','submitted' FROM n"), rusqlite::params![TEAM, n, T0 + 26 * 60 * MINUTE]).unwrap();
     db.execute(&format!("{ids} INSERT INTO originals(team,member,version,data) SELECT ?1,printf('x%06d',x),0,?3 FROM n"), rusqlite::params![TEAM, n, row]).unwrap();
 }
-fn steps(w: &World, read: impl FnOnce(&rusqlite::Connection)) -> u64 {
-    let db = w.ledger.connection();
+fn steps(w: &mut World, read: impl FnOnce(&rusqlite::Connection)) -> u64 {
+    let db = w.ledger.launches().connection_mut();
     let count = Arc::new(AtomicU64::new(0));
     let counter = count.clone();
     db.progress_handler(
@@ -27,9 +27,10 @@ fn steps(w: &World, read: impl FnOnce(&rusqlite::Connection)) -> u64 {
             counter.fetch_add(10, Ordering::Relaxed);
             false
         }),
-    );
+    )
+    .unwrap();
     read(db);
-    db.progress_handler(0, None::<fn() -> bool>);
+    db.progress_handler(0, None::<fn() -> bool>).unwrap();
     count.load(Ordering::Relaxed)
 }
 
@@ -96,7 +97,7 @@ fn no_ledger_read_of_a_pass_grows_with_settled_history() {
             vec![String::new().into(), String::new().into(), 4.into()],
         ),
     ];
-    let worlds: Vec<World> = [1_000u32, 10_000]
+    let mut worlds: Vec<World> = [1_000u32, 10_000]
         .iter()
         .map(|n| {
             let w = World::new();
@@ -106,7 +107,7 @@ fn no_ledger_read_of_a_pass_grows_with_settled_history() {
         .collect();
     for (name, sql, args) in reads {
         let costs: Vec<u64> = worlds
-            .iter()
+            .iter_mut()
             .map(|w| {
                 steps(w, |db| {
                     let mut s = db.prepare(sql).unwrap();

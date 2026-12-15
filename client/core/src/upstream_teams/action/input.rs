@@ -499,7 +499,7 @@ fn check_create(action: &TeamAction) -> Result<(), String> {
         base_commit,
         integration,
         expected_template,
-        ..
+        delegations,
     }
     | TeamAction::StartPlanning {
         template,
@@ -511,12 +511,15 @@ fn check_create(action: &TeamAction) -> Result<(), String> {
         base_commit,
         integration,
         expected_template,
-        ..
+        delegations,
     }) = action
     else {
         return Err("Not a create.".into());
     };
     word(template, "template")?;
+    if let Some(policy) = delegations.autonomy {
+        zerus_team_plan::settings::validate_autonomy(policy).map_err(|problem| problem.message)?;
+    }
     if matches!(action, TeamAction::StartPlanning { .. }) && goal.trim().is_empty() {
         return Err("Name the planning goal.".into());
     }

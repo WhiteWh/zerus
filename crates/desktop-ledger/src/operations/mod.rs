@@ -366,7 +366,7 @@ fn protected_in<T>(
         return Err(OuterTransactionRolledBack.into());
     }
     ensure!(
-        tx.transaction_state(Some(rusqlite::DatabaseName::Main))
+        tx.transaction_state(Some(rusqlite::MAIN_DB))
             .map_err(|error| transaction_error(tx, error.into()))?
             == rusqlite::TransactionState::Write,
         "operation requires an acquired main write transaction"

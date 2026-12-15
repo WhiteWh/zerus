@@ -155,37 +155,37 @@ fn finite_sequence_lookahead_precedes_window_filter_even_for_a_long_unit_stream(
     // schema checks are not history sampling, and stay enabled in production.
     let fence = Arc::new(AtomicUsize::new(0));
     let fixed = fence.clone();
-    h.store.db.as_ref().unwrap().progress_handler(
+    h.store.db.as_mut().unwrap().progress_handler(
         100,
         Some(move || {
             fixed.fetch_add(100, Ordering::Relaxed);
             false
         }),
-    );
+    ).unwrap();
     h.store.active().unwrap();
     h.store
         .db
-        .as_ref()
+        .as_mut()
         .unwrap()
-        .progress_handler(0, None::<fn() -> bool>);
+        .progress_handler(0, None::<fn() -> bool>).unwrap();
     let fixed = fence.load(Ordering::Relaxed);
     // Keep the unchanged page budget: indexed 201-row lookahead plus fixed
     // query headroom must still refuse a full 1,200-row history walk.
     const VM_BUDGET: usize = 8_000;
     let work = Arc::new(AtomicUsize::new(0));
     let count = work.clone();
-    h.store.db.as_ref().unwrap().progress_handler(
+    h.store.db.as_mut().unwrap().progress_handler(
         100,
         Some(move || count.fetch_add(100, Ordering::Relaxed) > VM_BUDGET + fixed),
-    );
+    ).unwrap();
     let result = h
         .store
         .observed_timing(TEAM, 0, Some(read.node), 1, 200, None);
     h.store
         .db
-        .as_ref()
+        .as_mut()
         .unwrap()
-        .progress_handler(0, None::<fn() -> bool>);
+        .progress_handler(0, None::<fn() -> bool>).unwrap();
     let total = work.load(Ordering::Relaxed);
     let used = total.saturating_sub(fixed);
     eprintln!("finite sequence window read: total={total}, fixed native fence={fixed}, indexed sampling approximately {used}");

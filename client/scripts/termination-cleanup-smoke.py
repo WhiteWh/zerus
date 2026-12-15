@@ -127,7 +127,7 @@ if args[0]=='inspect':
  print(json.dumps({'name':name,'run_id':'replacement' if changed else 'run-'+tag,'conversation_id':'conv-'+tag,'tracked':True,'runtime_state':'stopped' if (root/'recovery').exists() else 'live','agent':'codex','git_worktree':True,'git_root':str(root/'repo'/tag),'git_common_dir':str(root/'repo/.git'),'worktree_owner_id':'owner-'+tag}));sys.exit(0)
 if args[0]=='session-action':
  name=args[1];tag=name.rsplit('/',1)[-1];data=json.load(sys.stdin)
- assert data['action']=='terminate' and data['expected_run_id']=='run-'+tag and data['expected_conversation_id']=='conv-'+tag
+ assert data['action']=='terminate' and data.get('folder_choice')=='keep' and data['expected_run_id']=='run-'+tag and data['expected_conversation_id']=='conv-'+tag
  assert tag!='changed','changed source must never reach mutation'
  import uuid
  archive=str(uuid.uuid5(uuid.NAMESPACE_URL,'https://example.test/terminate/'+tag))

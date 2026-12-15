@@ -598,14 +598,25 @@ pub fn decode(read: &Read, exit: Exit) -> Result<Value, ReadError> {
         }
     }
     if *read == Read::Accounts {
-        // An older computer can still advertise a native Antigravity account.
+        // Only a preview-enabled terminal host can advertise a launchable
+        // account. Older ACP peers used the same provider and account ID.
+        let terminal = |row: &Value| {
+            row["provider"] == "agy" && row["id"] == "native-agy" && row["agy_terminal"] == true
+        };
+        let advertised = value["profiles"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(terminal));
         for key in ["profiles", "removed_profiles"] {
             if let Some(rows) = value.get_mut(key).and_then(Value::as_array_mut) {
-                rows.retain(|row| row["provider"] != "agy" && row["id"] != "native-agy");
+                rows.retain(|row| {
+                    terminal(row) || (row["provider"] != "agy" && row["id"] != "native-agy")
+                });
             }
         }
         if let Some(defaults) = value.get_mut("defaults").and_then(Value::as_object_mut) {
-            defaults.remove("agy");
+            if !advertised {
+                defaults.remove("agy");
+            }
         }
     }
     Ok(value)
@@ -1354,6 +1365,17 @@ pub fn path_info(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_terminal_peer_exposes_the_enabled_preview_account() {
+        let catalog = json!({
+            "revision":"terminal",
+            "profiles":[{"id":"native-agy","provider":"agy","agy_terminal":true}],
+            "defaults":{"agy":"native-agy"}
+        });
+        let clean = decode(&Read::Accounts, code(&catalog.to_string())).unwrap();
+        assert_eq!(clean, catalog);
+    }
+
     #[test]
     fn an_old_peer_catalog_hides_only_the_retired_account() {
         let catalog = json!({

@@ -4,6 +4,36 @@ use super::*;
 use crate::teams::ops::tests::{self as producers, Harness, TEAM};
 use std::time::{Duration, Instant};
 
+pub(crate) fn fixture_card_prompt(store: &Store, card: u64, decision: &str) -> String {
+    let db = store.db.as_ref().unwrap();
+    let current = rows::team(db, producers::TEAM).unwrap().unwrap();
+    let req = producers::request(
+        current.revision,
+        ops::Operation::DecideCard {
+            card,
+            decision: decision.into(),
+        },
+    );
+    let intent = intent(&Admission::fixture(store, &req));
+    let (team, card, digest) = facts(db, &intent.plan).unwrap();
+    let labels = super::super::confirmation_labels::card_labels(db, &team, &card, &digest).unwrap();
+    let review = wire::Review {
+        intent,
+        team_name: team.name,
+        card_kind: card.kind,
+        card_text: String::new(),
+        card_parameters: vec![],
+        card_notes: vec![],
+    };
+    let prompt = zerus_client_core::desktop::team_confirmation::card(&review, &labels).unwrap();
+    prompt
+        .body
+        .iter()
+        .map(|line| line.english())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn sample() -> (Harness, ops::Request) {
     let mut h = Harness::new();
     let card = h

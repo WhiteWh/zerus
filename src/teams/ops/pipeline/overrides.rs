@@ -24,11 +24,11 @@ pub(in crate::teams::ops) fn override_task(ctx: &Context<'_>, target: u32) -> Re
         retire_stage(ctx, stage)?;
     }
     state(ctx, target, "overridden", None)?;
-    ctx.db.execute("UPDATE cards SET state='closed',decision='stale',decided_actor=?3 WHERE team=?1 AND node=?2 AND kind='pipeline_acceptance' AND state='open'",params![ctx.team.id,target,encode(ctx.actor)?]).map_err(storage)?;
+    ctx.db.execute("UPDATE cards SET state='closed',decision='stale',decided_actor=?3 WHERE team=?1 AND node=?2 AND kind IN ('pipeline_acceptance','task_review') AND state='open'",params![ctx.team.id,target,encode(ctx.actor)?]).map_err(storage)?;
     Ok(())
 }
 pub(in crate::teams::ops) fn observed_reopen(ctx: &Context<'_>, node: u32) -> Result<bool> {
-    ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE team=?1 AND node=?2 AND generation=?3 AND state IN ('active','person','lead','accepted'))",params![ctx.team.id,node,ctx.generation(node)?],|r|r.get(0)).map_err(storage)
+    ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE team=?1 AND node=?2 AND generation=?3 AND state IN ('active','person','lead','accepted','blocked'))",params![ctx.team.id,node,ctx.generation(node)?],|r|r.get(0)).map_err(storage)
 }
 pub(in crate::teams::ops) fn observe_override(ctx: &mut Context<'_>, n: &Node) -> Result<()> {
     if n.kind == NodeKind::Stage {

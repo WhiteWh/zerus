@@ -1,0 +1,29 @@
+name: CI health
+
+on:
+  schedule:
+    - cron: '27 6,18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+
+concurrency:
+  group: ci-health
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Summarize recent attempts and failed checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/health.py >> "$GITHUB_STEP_SUMMARY"

@@ -1096,7 +1096,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if bytes.len() > 4096 {
         return Err("keep-warm request exceeds limits".into());
     }
-    let request = parse(super::without_bom(&bytes))?;
+    let request = parse(crate::state::without_bom(&bytes))?;
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label.
     if !expect_label(name, &request.expected_run_id, &request.expected_conversation_id)? {

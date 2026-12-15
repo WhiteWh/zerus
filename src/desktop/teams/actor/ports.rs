@@ -156,7 +156,7 @@ pub(in crate::desktop::teams) trait Ports {
     fn row_stamp(&mut self, _team: &Team, _member: &Member) -> Result<Option<String>> {
         Ok(None)
     }
-    fn report(&mut self, _task: &TaskRef) -> Result<Option<String>> {
+    fn report(&mut self, _task: &TaskRef) -> Result<Option<crate::teams::tasks::ReportPreview>> {
         Ok(None)
     }
     fn reported(

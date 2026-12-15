@@ -127,3 +127,21 @@ it.each(["en", "ru"] as const)("omits retired Antigravity accounts in %s", lang 
   expect(host.querySelector(".acct-add")).toBeNull();
   expect(host.querySelector(".acct-status button")).toBeNull();
 });
+
+it.each(["en", "ru"] as const)("shows enabled Antigravity terminal accounts without distribution in %s", lang => {
+  locale.language = lang;
+  const usage = usageOf({ provider: "agy", status: "unknown", auth_status: "unknown" });
+  const profile = {
+    key: "local\u001fnative-agy", host: "local", machine: "arch", id: "native-agy", label: "Google Antigravity", provider: "agy",
+    agy_terminal: true, native: true, installed: true, is_default: false, home: "", auth_revision: "", online: true,
+    state: "unknown", detail: { source: "Historical account" }, signed_in: false,
+    permission: "", permission_label: { source: "" }, permission_hint: { source: "" }, model_supported: false, model_text: { source: "" },
+    usage, opencode: null,
+  } as Profile;
+  const host = showAccount({ key: "agy-account", label: profile.label, provider: "agy", installed: true, machines: ["arch"], members: [profile],
+    usage, permission: { source: "" }, identity_lines: [], identity_note: null });
+  expect(host.querySelector(".acct-row")).not.toBeNull();
+  expect(host.querySelector(".acct-detail")).not.toBeNull();
+  expect(host.querySelector(".acct-add")).toBeNull();
+
+});

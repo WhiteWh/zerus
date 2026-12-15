@@ -920,6 +920,7 @@ pub(super) fn bypass_args(provider: &str) -> Vec<String> {
         "codex" => vec!["--dangerously-bypass-approvals-and-sandbox".into()],
         "kimi" => vec!["--auto".into()],
         "qwen" => vec!["--approval-mode".into(), "yolo".into()],
+        "agy" => vec!["--dangerously-skip-permissions".into()],
         _ => Vec::new(),
     }
 }

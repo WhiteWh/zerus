@@ -30,8 +30,10 @@ class NativeClaudeAutoModeOffer(unittest.TestCase):
 
     def setUp(self):
         native.NativeClaudeQuestions.setUp(self)
-        # The launch prompt's turn has ended; Claude makes its offer below the reply.
-        self.record.update(run_identity_version=1, supervisor={}, launch_dir=str(self.root / 'work'))
+        # A message sent from Activity leaves its send timestamp in the record
+        # even after UserPromptSubmit confirms it and Stop ends the turn.
+        self.record.update(run_identity_version=1, supervisor={}, launch_dir=str(self.root / 'work'),
+                           input_pending_at=time.time() - 1, input_seen_at=0)
         self.write_record()
         self.hook(dict(hook_event_name='UserPromptSubmit', prompt='Ask questions with the tool now.'))
         self.hook(dict(hook_event_name='Stop'))
@@ -53,6 +55,8 @@ class NativeClaudeAutoModeOffer(unittest.TestCase):
 
     def test_offer_waits_for_an_explicit_choice(self):
         state = self.inspect()
+        self.assertFalse(state['previous_message_pending'])
+        self.assertEqual(state['phase'], 'approval')
         self.assertEqual(state['attention_id'], self.card['question_id'])
         self.assertTrue(self.card['can_answer'], self.screen())
         self.assertEqual(self.card['conversation_id'], self.conversation_id)

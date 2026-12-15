@@ -25,7 +25,7 @@ zerus-file-lock = { path = "../../../crates/file-lock" }
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
 # The journal stays the SQLite file the Python connector writes; bundled like hgs.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 # Effective uid, flock(2) and O_NOFOLLOW through safe calls (no libc on Linux).
 
 # request_hash needs exact number spelling; the codec sorts keys itself.

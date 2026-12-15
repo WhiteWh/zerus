@@ -69,7 +69,6 @@ pub(super) fn exchange(config: &Config) -> Result<Value> {
     if bytes.len() as u64 > MAX_REQUEST {
         return Err(fail("the exchange request exceeds 1 MiB"));
     }
-    // WhiteWh fork (H2): PowerShell 5.1 pipes JSON with a UTF-8 BOM.
     let request: Request = serde_json::from_slice(crate::state::without_bom(&bytes))
         .map_err(|e| fail(format!("invalid exchange request: {e}")))?;
     request.check().map_err(fail)?;

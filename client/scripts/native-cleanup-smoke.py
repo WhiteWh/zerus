@@ -41,18 +41,23 @@ if sys.flags.optimize:
 # test_native_cleanup_smoke.py pins each against its source in CI
 # (zerus-2ldeb.3), so a product change fails there instead of silently
 # breaking this manual walk.
-TERMINATE = 'Terminate session'
-REMOVE_FOLDER = 'Remove the working folder'
+# The fixture has a tracked conversation and another program using its folder.
+TERMINATE = 'Stop and archive'
+REMOVE_FOLDER = 'Remove working folder'
 ONE_PROGRAM = '1 other program'
 PROGRAM_PID = 'PID '
+VIEW_PROGRAMS = 'View programs'
+CLOSE_PROGRAMS = 'Close'
 STOP_AND_REMOVE = 'Stop and remove folder'
 REVIEW_TITLE = 'Remove working folders'
 ANCHORS = (
     # (what the walk relies on, repository file, literal text that must appear there)
-    ('menu Terminate', 'client/src/ui/sessions/actions-ui.ts', 'trNoop("Terminate session…")'),
-    ('Remove working folder choice', 'client/src/ui/sessions/ActionDialogs.tsx', 'tr("Remove the working folder after stopping")'),
+    ('menu Terminate', 'client/src/ui/sessions/actions-ui.ts', 'label: archives ? trNoop("Stop and archive…")'),
+    ('Remove working folder choice', 'client/src/ui/sessions/ActionDialogs.tsx', 'tr("Remove working folder")'),
     ('Stop and remove folder button', 'client/src/ui/sessions/ActionDialogs.tsx', 'tr("Stop and remove folder")'),
-    ('one other program summary', 'client/src/ui/sessions/TerminationPrograms.tsx', 'tr("1 other program will be asked to stop. Save its work before continuing.")'),
+    ('one other program summary', 'client/src/ui/sessions/TerminationPrograms.tsx', 'tr("1 other program will be asked to stop if you remove this folder. Save its work first.")'),
+    ('view programs button', 'client/src/ui/sessions/TerminationPrograms.tsx', 'tr("View programs…")'),
+    ('close programs button', 'client/src/ui/sessions/TerminationPrograms.tsx', 'tr("Close")'),
     ('program PID line', 'client/src/ui/sessions/TerminationPrograms.tsx', 'tr("%1 (PID %2)"'),
     ('cleanup review title', 'client/src/ui/screens/WorktreeCleanup.tsx', 'tr("Remove working folders")'),
     ('GUI --sessions', 'client/src-tauri/src/cli.rs', '"--sessions" =>'),
@@ -61,6 +66,7 @@ ANCHORS = (
     ('hgs worktrees create', 'src/state/worktrees.rs', '"create" if super::worktree_requests::has_receipt_id'),
     ('hgs worktrees program-cleanup-status', 'src/state/worktrees.rs', 'action == Some("program-cleanup-status")'),
     ('hgs desktop ownership-status', 'src/desktop/mod.rs', '["ownership-status", "--json"]'),
+    ('archive metadata worker', 'src/state/mod.rs', 'Some("archive-catalog-worker")'),
     ('hgs desktop serve --background', 'src/desktop/mod.rs', 'args[6] == "--background"'),
     ('hgs inspect --after', 'src/state/mod.rs', '"--after" =>'),
     ('program-stop journal folder', 'src/state/worktree_programs/journal.rs', 'const DIRECTORY: &str = "worktree-program-stops";'),
@@ -280,6 +286,11 @@ def reaper(root, mode):
     raise SystemExit(result)
 
 
+def line_text(words):
+    # Tesseract can retain a leading space on the Ready badge's TSV word.
+    return ' '.join(word['text'].strip() for word in words)
+
+
 class Screen:
     def __init__(self, root):
         self.root = root
@@ -330,7 +341,7 @@ class Screen:
             bottom = max(int(w['top']) + int(w['height']) for w in words)
             if any(abs(line['left']-left)<8 and abs(line['top']-top)<8 for line in self.lines):
                 continue
-            self.lines.append(dict(text=' '.join(w['text'] for w in words), x=(left + right)//2,
+            self.lines.append(dict(text=line_text(words), x=(left + right)//2,
                                   y=(top + bottom)//2, left=left, top=top, right=right, bottom=bottom))
         dump(path.with_suffix('.json'), self.lines)
         return self.lines
@@ -600,20 +611,28 @@ time.sleep(400)
         dump(root / 'before-offer-census.json',census())
         outcomes={}
         for tag in ('clean','kept','unknown','changed'):
+            if outcomes:
+                # The previous archive can leave the private catalog cold.
+                # Finish metadata maintenance between independent cases, never
+                # while a stop or cleanup is pending. No action is retried.
+                call('__state', 'archive-catalog-worker')
             screen.wait(tag+'-row', lambda lines: any(re.fullmatch(tag+r'( Ready)?', line['text']) for line in lines))
             screen.row(tag);time.sleep(.25);screen.capture(tag+'-menu')
             screen.click(TERMINATE)
             # Let native discovery finish before starting short-lived OCR
             # children, which deliberately add process-census churn.
             time.sleep(3)
-            screen.wait(tag+'-offer',lambda lines:any(REMOVE_FOLDER in line['text'] for line in lines))
+            # The choice is already visible while discovery is pending.
+            screen.wait(tag+'-offer',lambda lines:any(ONE_PROGRAM in line['text'] for line in lines))
             # The preference is initially false; later confirmations remember it.
-            if not any(ONE_PROGRAM in line['text'] for line in screen.lines):
+            if not any(STOP_AND_REMOVE in line['text'] for line in screen.lines):
                 screen.click(REMOVE_FOLDER)
-                screen.wait(tag+'-checked',lambda lines:any(ONE_PROGRAM in line['text'] for line in lines))
+                screen.wait(tag+'-checked',lambda lines:any(STOP_AND_REMOVE in line['text'] for line in lines))
             occupant=next(value['identity'] for value in occupants if value['tag']==tag)
-            screen.click(ONE_PROGRAM)
+            screen.click(VIEW_PROGRAMS)
             screen.wait(tag+'-expanded',lambda lines:any(PROGRAM_PID+str(occupant['pid']) in line['text'] for line in lines))
+            screen.click(CLOSE_PROGRAMS)
+            screen.wait(tag+'-back',lambda lines:any(STOP_AND_REMOVE in line['text'] for line in lines))
             checkout=root/'worktrees'/tag
             if tag=='kept':
                 (checkout/'notes.local').write_text('Keep this newly introduced local data.\n')

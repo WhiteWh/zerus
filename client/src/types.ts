@@ -67,6 +67,7 @@ export interface ViewRow {
   native_readiness?: NativeReadiness;
   title?: string;
   agent?: string;
+  backend?: string;
   status?: string;
   caption?: string;
   phase?: string | null;
@@ -282,6 +283,7 @@ export interface NotificationOwnership {
   /** Native helper observation only; never permission to start a writer. */
   /** `reason`: the refused native check's own words beside `code` (task #59). */
   activation?: { pending: boolean; running: boolean; needs_resume: boolean; code: string; reason?: string;
+    repair_available?: boolean;
     review?: ModeReview | null; automatic_blocked?: boolean; request_id?: string | null; active?: boolean; business_ready?: boolean;
     first?: FirstChoiceOffer | null };
   status: null | { abi: string; configuration: string; journal: string | null; revision: number;
@@ -458,6 +460,7 @@ export interface ActivityEvent {
   codex_terminal_request_id?: string;
   codex_activity_turn?: string;
   codex_client_id?: string;
+  agy_terminal_request_id?: string;
   dsh_outbox?: boolean;
   dsh_request_id?: string;
   dsh_message_id?: string;
@@ -565,6 +568,7 @@ export type Outcome =
 
 /** The inspect fields that enable header actions (client/core `details.rs`). */
 export interface Details {
+  backend?: string;
   run_id: string;
   conversation_id: string;
   auth_required: boolean;
@@ -617,6 +621,11 @@ export interface GpuMetrics {
 
 /** A computer's machine card from its `catalog.meta` (client/core `machine.rs`); an older host leaves fields null. */
 export interface MachineMetrics {
+  dashboard_interval_ms?: number | null;
+  gpu_percent?: number | null;
+  gpu_shared_memory?: boolean | null;
+  vram_total_bytes?: number | null;
+  vram_used_bytes?: number | null;
   cpu_percent: number | null;
   cpu_count: number | null;
   /** `available`, `warming` or `unavailable`. */
@@ -703,6 +712,7 @@ export interface CatalogModel {
 }
 export interface OpenCodeInfo { providers: { label: string; connection: string; models: string }[]; truncated: boolean; stale_catalog_at: number | null; stopped: boolean }
 export interface Profile {
+  agy_terminal?: boolean;
   key: string; host: ComputerId; machine: string; id: string; label: string; provider: string;
   native: boolean; installed: boolean; is_default: boolean; home: string; auth_revision: string; online: boolean;
   /** The local model server its agent talks to (root URL); empty or absent for a cloud account or an older peer. */
@@ -1094,7 +1104,7 @@ export interface QueueView { id: string; text: string; hint: string; can_send_no
 export type InboxRemoveReply = { outcome: "removed" | "changed" | "busy" } | { outcome: "failed" | "uncertain"; detail: string };
 
 /** A held message: the request of its local row, its exact text and its file names. */
-export interface HeldMessageView { request_id: string; text: string; attachments: string[] }
+export interface HeldMessageView { request_id: string; after_resume?: boolean; text: string; attachments: string[] }
 /** U35: a message hgs holds until the agent takes the previous one (src-tauri composer/held.rs). */
 export interface HeldInputView { request_id: string; text: string; cancelling: boolean }
 /** Text left in the agent's own Terminal input; `error` says why the last Send it did not go. */
@@ -1154,6 +1164,7 @@ export interface ClearedWaiting {
 }
 export type QueueAction = { kind: "edit"; text: string } | { kind: "earlier" | "later" | "remove" };
 export type WaitingRemovalIntent =
+  | { kind: "discard"; binding: QueueBinding; restore?: never }
   | { kind: "change"; binding: QueueBinding; action: QueueAction; restore?: never }
   | { kind: "skip_unknown"; binding: QueueBinding; restore?: boolean }
   | { kind: "cleared"; binding: ClearedWaiting; restore: boolean };
@@ -1188,6 +1199,9 @@ export interface ComposerView {
   waiting_in_zerus?: WaitingMessage[];
   queue_revision?: number;
   queue_binding?: QueueBinding;
+  discard_binding?: QueueBinding;
+  cold_queue?: { token: number; request_id: string; prompt: ColdPrompt };
+  queue_compacting?: boolean;
   skip_waiting?: QueueBinding;
   cleared_waiting?: ClearedWaiting;
   terminal_only_outbox?: TerminalOutboxReceipt[];

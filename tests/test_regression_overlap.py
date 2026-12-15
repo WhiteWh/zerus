@@ -26,7 +26,7 @@ REPOSITORY = {'id': overlap.REPOSITORY_ID, 'full_name': overlap.REPOSITORY}
 REGRESSION_PREFIX = 'Main regression tests / '
 FULL_CHECKS = yaml.load((ROOT / '.github/workflows/checks.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
 OTHER_PLATFORM = {'client-native-windows', 'ios', 'windows-tests', 'windows-encrypted-runtime',
-                  'windows-desktop', 'windows-host'}
+                  'windows-desktop', 'windows-host', 'cli-parallel'}
 
 
 def run(workflow='ci-regression.yml', **changes):
@@ -109,6 +109,8 @@ class OverlapTests(unittest.TestCase):
         results = {name: {'result': 'success' if name in enabled else 'skipped'}
                    for name in FULL_CHECKS if name != 'gate'}
         with patch.dict(os.environ, RESULTS=json.dumps(results), RUN_LINUX='true', RUN_ARCH='true',
+                        PR_DESKTOP='false', RUN_QUICK='true', RUN_CLIENT_CORE='true', RUN_CLIENT_FRONTEND='true',
+                        RUN_RELAY='true', RUN_CONNECTOR='true', RUN_ANDROID='true', PARALLEL_CLI_TESTS='false',
                         RUN_MACOS='true', RUN_WINDOWS='false', RUN_IOS='false'), contextlib.redirect_stdout(io.StringIO()):
             exec(gate, {})
         names = [FULL_CHECKS[key]['name'] for key in enabled | {'gate'}]
@@ -129,15 +131,17 @@ class OverlapTests(unittest.TestCase):
     def test_quick_policy_includes_every_contract_section(self):
         setup = {'Reclaim unused hosted Ubuntu tools', 'Linux tmux build dependencies',
                  'Pinned tmux with verified input-mode support', 'Rust cache identity'}
-        declared = {s['name'] for s in FULL_CHECKS['quick']['steps'] if 'run' in s
-                    and not s['run'].startswith('rustup toolchain install')
-                    and not s['name'].startswith('Disk usage after') and s['name'] not in setup}
-        self.assertEqual(declared, set(overlap.QUICK_STEPS))
+        for name, markers in [('fast', overlap.FAST_STEPS), ('quick', overlap.QUICK_STEPS)]:
+            declared = {s['name'] for s in FULL_CHECKS[name]['steps'] if 'run' in s
+                        and not s['run'].startswith('rustup toolchain install')
+                        and not s['name'].startswith('Disk usage after') and s['name'] not in setup}
+            self.assertEqual(declared, set(markers))
 
     def test_quick_early_failure_with_skipped_sections_is_incomplete(self):
         jobs = [pin(), *suite()]
         quick = next(j for j in jobs if '/ Quick checks' in j['name'])
-        mutable = {s['name']: s for s in quick['steps']}
+        fast = next(j for j in jobs if '/ Fast checks' in j['name'])
+        mutable = {s['name']: s for s in quick['steps'] + fast['steps']}
         quick['conclusion'] = jobs[-1]['conclusion'] = 'failure'
         mutable['Workflow trust boundary checks']['conclusion'] = 'skipped'
         mutable['Root Rust tests']['conclusion'] = 'skipped'
@@ -322,6 +326,12 @@ class OverlapTests(unittest.TestCase):
         self.assertTrue(overlap.admission(fetch, 99)['run_checks'])
         fetch.jobs.append(job('Stable source recipe / source',
                               steps=[step('Build and check the exact source recipe')]))
+        for platform in ('ubuntu-24.04', 'macos-15'):
+            self.assertTrue(overlap.admission(fetch, 99)['run_checks'])
+            fetch.jobs.append(job(f'verify / CLI Rust tests ({platform})', steps=[step('Run CLI Rust tests')]))
+        self.assertTrue(overlap.admission(fetch, 99)['run_checks'])
+        fetch.jobs.append(job('verify / CLI native contracts (ubuntu-24.04)',
+                              steps=[step('Keyless latest Codex, Claude Code and OpenCode compatibility')]))
         self.assertFalse(overlap.admission(fetch, 99)['run_checks'])
         fetch.jobs[0]['conclusion'] = 'cancelled'
         self.assertTrue(overlap.admission(fetch, 99)['run_checks'])

@@ -28,6 +28,9 @@ with open(os.environ['CI_FIXTURE_LOG'], 'a') as stream:
     stream.write(json.dumps(record) + '\n')
 if name == 'cargo':
     rest = [a for a in args if not a.startswith('+')]
+    if rest[:1] == ['metadata'] and os.environ.get('CI_FIXTURE_BUILD') == 'offline-connector':
+        if 'services/mobile/connector/Cargo.toml' in rest:
+            sys.exit(8)
     if rest[:1] == ['build']:
         if os.environ.get('CI_FIXTURE_BUILD') == 'fail':
             sys.exit(7)
@@ -204,9 +207,19 @@ class ClientNativeCandidateCli(unittest.TestCase):
 
 
 class PackagedCandidateCli(unittest.TestCase):
+    def test_macos_missing_connector_metadata_stops_before_packaging(self):
+        script = "scripts/ci/macos-bundle.sh"
+        fixture = Fixture(self, [script, "scripts/ci/fetch-package-crates.sh", "VERSION", "DEV_VERSION"],
+                          extra_tools=("npm", "python3", "tmux", "ditto", "git"))
+        result, calls = fixture.run(["bash", str(fixture.workspace / script)],
+                                    {"ZERUS_RUN_TESTS": "true", "CI_FIXTURE_BUILD": "offline-connector"})
+        self.assertEqual(result.returncode, 8, result.stderr)
+        self.assertEqual([call["args"][0] for call in cargo(calls)], ["metadata", "metadata"])
+        self.assertFalse(any(call["name"] in ("npm", "python3", "ditto") for call in calls))
+
     def test_macos_bundle_tests_use_the_release_cli_built_from_this_source(self):
         script = "scripts/ci/macos-bundle.sh"
-        fixture = Fixture(self, [script, "VERSION", "DEV_VERSION"],
+        fixture = Fixture(self, [script, "scripts/ci/fetch-package-crates.sh", "VERSION", "DEV_VERSION"],
                           extra_tools=("npm", "python3", "tmux", "ditto", "git"))
         (fixture.workspace / "client").mkdir()
         result, calls = fixture.run(["bash", str(fixture.workspace / script)], {"ZERUS_RUN_TESTS": "true"})
@@ -214,6 +227,13 @@ class PackagedCandidateCli(unittest.TestCase):
         cargo_calls = cargo(calls)
         tests = [call for call in cargo_calls if is_tauri_test(call)]
         self.assertEqual(len(tests), 1)
+        metadata = ["metadata", "--locked", "--format-version", "1",
+                    "--filter-platform", "aarch64-apple-darwin", "--manifest-path"]
+        self.assertEqual([call["args"] for call in cargo_calls[:3]], [
+            metadata + ["Cargo.toml"],
+            metadata + ["services/mobile/connector/Cargo.toml"],
+            metadata + ["client/src-tauri/Cargo.toml", "--features", "video"],
+        ])
         expected = fixture.workspace / "target/release/hgs"
         self.assertEqual(Path(tests[0]["HGS_TEST_BIN"]).resolve(), expected.resolve())
         self.assertTrue(tests[0]["cli_ok"])

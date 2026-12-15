@@ -114,9 +114,6 @@ impl Binding {
             return Err(CHANGED.into());
         }
         let row = profile(catalog, id)?;
-        if id == "native-agy" || row["provider"] == "agy" {
-            return Err(launch::ANTIGRAVITY_RETIRED.into());
-        }
         let revision = text(catalog, "revision");
         if revision.is_empty() || revision.len() > 256 || text(row, "provider").is_empty() {
             return Err(CHANGED.into());
@@ -180,7 +177,7 @@ impl Binding {
             Kind::Scope => "permission-scope",
             Kind::Mark => "mark",
         };
-        if kind == Kind::Default && matches!(self.provider.as_str(), "dsh" | "opencode") {
+        if kind == Kind::Default && matches!(self.provider.as_str(), "dsh" | "opencode" | "agy") {
             return Err("This account has no default selection.".into());
         }
         let mut call = self.invocation(&[op, &self.id, "--revision", &self.revision]);
@@ -249,7 +246,7 @@ impl Binding {
             }
         }
         if kind == Kind::Model {
-            if !["codex", "claude", "kimi", "qwen", "dsh"].contains(&self.provider.as_str())
+            if !["codex", "claude", "kimi", "qwen", "dsh", "agy"].contains(&self.provider.as_str())
                 || values.model.chars().count() > 256
                 || values.effort.chars().count() > 40
                 || values

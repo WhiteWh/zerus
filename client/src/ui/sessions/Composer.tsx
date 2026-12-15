@@ -20,6 +20,7 @@ import { openInspectorCard } from "../../store/inspector";
 import { ironRuleCounts, ironRulesChip } from "../../store/ironRuleCounts";
 import { groupOf, INBOX } from "../../store/organization";
 import { actionEntries } from "./ActionDialogs";
+import { isRetiredAgy } from "./types";
 import { snapshotOf } from "./actions-ui";
 import { markReadChip, runMarkRead } from "./mark-entries";
 import { ProviderSelectionButton } from "./ProviderSelectionButton";
@@ -314,7 +315,7 @@ export function Composer() {
           </button>
         </Show>
         <OwnMessageNavigation />
-        <Show when={jump().visible}>
+        <Show when={jump().enabled}>
           <button type="button" class="tchip icon" title={jumpCaption()} aria-label={jumpCaption()}
             onClick={(e) => { if (document.activeElement === e.currentTarget) moveFocusOff(focusTranscript, editor); jumpToLatest(); }}><Icon name="chevrons-down" size={14} /></button>
         </Show>
@@ -382,11 +383,11 @@ export function Composer() {
           <button type="button" class="icon-btn cmp-attach" aria-label={tr("Refresh this session")} title={`${tr("Refresh this session")}\n${v()!.session_status}`}
             disabled={composer.operationLocked()} onClick={() => { void composer.refresh(); }}><Icon name="refresh-cw" size={17} /></button>
         </Show>
-        <Show when={s()?.cmd !== "agy" && allowRetryShown(v(), composer.operationLocked())}>
+        <Show when={!isRetiredAgy(s(), details()) && allowRetryShown(v(), composer.operationLocked())}>
           <button type="button" class="btn ghost" title={tr("Check the terminal before sending again to avoid a duplicate message")}
             onClick={() => { void composer.allowRetry(); editor.focus(); }}><Icon name="refresh-cw" size={13} />{tr("Allow retry")}</button>
         </Show>
-        <Show when={!child() && s()?.cmd !== "agy"}><ProviderSelectionButton session={s()} compact={compact()} /></Show>
+        <Show when={!child() && !isRetiredAgy(s(), details())}><ProviderSelectionButton session={s()} compact={compact()} /></Show>
         <Show when={!child() && act().stop.shown}>
           <button type="button" class="btn" aria-label={tr("Stop current turn")} title={act().stop.hint ?? USUAL_STOP()} disabled={act().stop.disabled}
             onClick={() => { stopTurn(); }}><Icon name="square" size={12} />{tr("Stop")}</button>

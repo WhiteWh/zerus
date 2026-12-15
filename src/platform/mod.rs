@@ -226,7 +226,13 @@ pub fn silent(program: &str, args: &[&str]) -> bool {
 /// The executable `program` names: itself when it is a path, otherwise the first
 /// match on PATH (with each PATHEXT extension on Windows).
 pub fn which(program: &str) -> Option<PathBuf> {
-    which_in(program, &env::var_os("PATH").unwrap_or_default())
+    which_in(program, &env::var_os("PATH").unwrap_or_default()).or_else(|| {
+        if program.eq_ignore_ascii_case("agy") {
+            crate::accounts::agy_catalog::executable()
+        } else {
+            None
+        }
+    })
 }
 fn which_in(program: &str, path: &OsStr) -> Option<PathBuf> {
     if is_path(program) {

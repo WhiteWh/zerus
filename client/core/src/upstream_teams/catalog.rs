@@ -216,6 +216,28 @@ mod tests {
     }
 
     #[test]
+    fn saving_and_showing_a_template_preserves_explicit_and_legacy_delegations() {
+        let mut catalog = builtin();
+        let settings = &mut catalog["templates"][0]["settings"];
+        settings["delegations"]["autonomy"] = json!({
+            "lead_self_accept":false, "answer_recommended":true, "choice_minutes":30
+        });
+        settings["delegations"]["confirm_trust"] = json!(false);
+        let saved = crate::upstream_teams::catalog_edit::validate(catalog, builtin()).unwrap();
+        let form = form_catalog(&json!({"ok":true, "catalog":saved})).unwrap();
+        let rows = &form["catalog"]["templates"];
+        assert_eq!(rows[0]["settings"], saved["templates"][0]["settings"]);
+        assert_eq!(
+            rows[0]["settings"]["delegations"]["autonomy"]["choice_minutes"],
+            30
+        );
+        assert_eq!(rows[0]["settings"]["delegations"]["confirm_trust"], false);
+        assert_eq!(rows[0]["unknown_permissions"], json!([]));
+        assert!(rows[1]["settings"]["delegations"].is_object());
+        assert!(rows[1]["settings"]["delegations"].get("autonomy").is_none());
+    }
+
+    #[test]
     fn catalog_show_keeps_each_templates_digest_in_its_row() {
         let reply = shown();
         let form = form_catalog(&reply).expect("a catalog with digests is read");

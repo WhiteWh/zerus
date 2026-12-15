@@ -250,9 +250,9 @@ fn native_seven_late_storage_failure_rolls_back_floor_objects_and_native_receipt
         } else {
             Authorization::Allow
         }
-    }));
+    })).unwrap();
     let problem = super::super::initialize(db).unwrap_err();
-    db.authorizer(Some(|_: AuthContext<'_>| Authorization::Allow));
+    db.authorizer(Some(|_: AuthContext<'_>| Authorization::Allow)).unwrap();
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),

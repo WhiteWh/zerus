@@ -586,24 +586,24 @@ fn a_queued_source_step_commits_rows_cursor_and_completion_together() {
     let open = Arc::new(Mutex::new(BTreeSet::<String>::new()));
     let commits = Arc::new(Mutex::new(Vec::<BTreeSet<String>>::new()));
     let (tables, committed) = (open.clone(), commits.clone());
-    store.index.connection().update_hook(Some(
+    store.index.connection_mut().update_hook(Some(
         move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
             tables.lock().unwrap().insert(table.to_owned());
         },
-    ));
-    store.index.connection().commit_hook(Some(move || {
+    )).unwrap();
+    store.index.connection_mut().commit_hook(Some(move || {
         committed
             .lock()
             .unwrap()
             .push(std::mem::take(&mut *open.lock().unwrap()));
         false
-    }));
+    })).unwrap();
     consume_until(&mut store, &state, |store| totals(store).0 == 0);
-    store.index.connection().commit_hook(None::<fn() -> bool>);
+    store.index.connection_mut().commit_hook(None::<fn() -> bool>).unwrap();
     store
         .index
-        .connection()
-        .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        .connection_mut()
+        .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>).unwrap();
     let commits = commits.lock().unwrap();
     let steps: Vec<_> = commits.iter().filter(|t| t.contains("messages")).collect();
     assert!(!steps.is_empty(), "{commits:?}");
@@ -749,7 +749,7 @@ fn a_cancelled_snapshot_put_never_persists_a_cursor_past_rolled_back_rows() {
     let inserted = Arc::new(AtomicUsize::new(0));
     let armed = Arc::new(AtomicBool::new(false));
     let (count, arm, fire) = (inserted.clone(), armed.clone(), armed.clone());
-    store.index.connection().update_hook(Some(
+    store.index.connection_mut().update_hook(Some(
         move |action: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
             if action == rusqlite::hooks::Action::SQLITE_INSERT
                 && table == "messages"
@@ -758,11 +758,11 @@ fn a_cancelled_snapshot_put_never_persists_a_cursor_past_rolled_back_rows() {
                 arm.store(true, SeqCst);
             }
         },
-    ));
+    )).unwrap();
     store
         .index
-        .connection()
-        .progress_handler(1, Some(move || fire.swap(false, SeqCst)));
+        .connection_mut()
+        .progress_handler(1, Some(move || fire.swap(false, SeqCst))).unwrap();
     let cancelled = store.step(
         &state,
         std::slice::from_ref(&identity),
@@ -771,12 +771,12 @@ fn a_cancelled_snapshot_put_never_persists_a_cursor_past_rolled_back_rows() {
     );
     store
         .index
-        .connection()
-        .progress_handler(1, None::<fn() -> bool>);
+        .connection_mut()
+        .progress_handler(1, None::<fn() -> bool>).unwrap();
     store
         .index
-        .connection()
-        .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        .connection_mut()
+        .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>).unwrap();
     assert!(inserted.load(SeqCst) >= 7, "the snapshot put never ran");
     assert!(store.index.connection().is_autocommit());
     assert!(cancelled.is_err(), "the cancelled step reported success");

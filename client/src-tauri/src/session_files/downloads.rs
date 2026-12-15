@@ -11,8 +11,8 @@ use zerus_client_core::download_cache::{self, Source};
 
 pub(super) type Answer = Result<(PathBuf, Option<String>), String>;
 type Done = Box<dyn FnOnce(Answer) + Send>;
-pub(super) type Transfer = Arc<dyn Fn(&str, &str, &Path) -> Result<(), String> + Send + Sync>;
-type Key = (PathBuf, String, String);
+pub(super) type Transfer = Arc<dyn Fn(&str, &str, &Path, Option<u64>) -> Result<(), String> + Send + Sync>;
+type Key = (PathBuf, String, String, Option<u64>);
 struct Job {
     force: bool,
     waiters: Vec<Done>,
@@ -33,7 +33,11 @@ impl Downloads {
         })
     }
     pub fn cached(self: &Arc<Self>, root: PathBuf, source: Source, force: bool, done: Done) {
-        let key = (root, source.host, source.path);
+        self.cached_with_limit(root, source, force, None, done)
+    }
+    // A user-triggered transfer must never lift a preview's byte ceiling.
+    pub fn cached_with_limit(self: &Arc<Self>, root: PathBuf, source: Source, force: bool, limit: Option<u64>, done: Done) {
+        let key = (root, source.host, source.path, limit);
         {
             let mut jobs = lock(&self.jobs);
             if let Some(job) = jobs.get_mut(&key) {
@@ -109,7 +113,7 @@ impl Downloads {
             .run(move || download_cache::reserve(&root))
             .and_then(|result| result)
             .and_then(|part| {
-                (self.transfer)(&source.host, &source.path, part.path())?;
+                (self.transfer)(&source.host, &source.path, part.path(), key.3)?;
                 let name = download_cache::filename(&source.path);
                 let writer = self.cache.writer();
                 self.cache
@@ -135,7 +139,7 @@ impl Downloads {
     pub fn direct(self: &Arc<Self>, source: Source, path: PathBuf, done: Done) {
         let me = self.clone();
         (self.spawn)(Box::new(move || {
-            let result = (me.transfer)(&source.host, &source.path, &path).map(|()| (path, None));
+            let result = (me.transfer)(&source.host, &source.path, &path, None).map(|()| (path, None));
             done(result);
         }));
     }
@@ -206,7 +210,8 @@ mod tests {
         let downloads = Downloads::new(
             crate::files::start(Default::default()),
             Arc::new(move |job| lock(&queue).push(job)),
-            Arc::new(move |host, path, output| {
+            Arc::new(move |host, path, output, limit| {
+                assert_eq!(limit, None);
                 assert_eq!((host, path), ("example-peer", "/srv/example/report.md"));
                 called.fetch_add(1, Ordering::SeqCst);
                 std::fs::write(output, b"fresh").unwrap();
@@ -236,6 +241,33 @@ mod tests {
         assert_eq!(transfers.load(Ordering::SeqCst), 2);
     }
     #[test]
+    fn only_a_manual_request_can_retry_without_the_preview_limit() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("cache");
+        let work = Arc::new(Mutex::new(Vec::new()));
+        let queue = work.clone();
+        let downloads = Downloads::new(
+            crate::files::start(Default::default()),
+            Arc::new(move |job| lock(&queue).push(job)),
+            Arc::new(move |_, _, output, limit| {
+                if let Some(limit) = limit {
+                    assert_eq!(limit, 1024);
+                    return Err("Manual download required.".into());
+                }
+                std::fs::write(output, vec![1u8; 1025]).unwrap();
+                Ok(())
+            }),
+        );
+        let (preview, first) = receiver();
+        downloads.cached_with_limit(root.clone(), source(), false, Some(1024), preview);
+        drain(&work);
+        assert!(first.recv().unwrap().is_err());
+        let (manual, second) = receiver();
+        downloads.cached(root, source(), false, manual);
+        drain(&work);
+        assert_eq!(std::fs::metadata(second.recv().unwrap().unwrap().0).unwrap().len(), 1025);
+    }
+    #[test]
     fn failed_joined_transfers_answer_every_request_remove_the_part_and_allow_explicit_retry() {
         let temp = TempDir::new().unwrap();
         let root = temp.path().join("cache");
@@ -246,7 +278,7 @@ mod tests {
         let downloads = Downloads::new(
             crate::files::start(Default::default()),
             Arc::new(move |job| lock(&queue).push(job)),
-            Arc::new(move |_, _, output| {
+            Arc::new(move |_, _, output, _| {
                 if called.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Err("Synthetic transfer failure.".into());
                 }

@@ -1,4 +1,5 @@
 use super::*;
+mod decode;
 use anyhow::Context;
 use std::{collections::BTreeSet, fs, io::Read};
 
@@ -19,6 +20,7 @@ pub(in crate::state) struct Background {
     changes: Option<changes::Changes>,
     covered_cut: Option<coverage::Cut>,
     deferred_rename: Option<PendingRename>,
+    decoders: decode::Pool,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) before_point_commit: Option<PointCommitHook>,
     #[cfg(all(test, target_os = "linux"))]
@@ -360,9 +362,11 @@ fn save(store: &Store, s: &Scan) -> anyhow::Result<()> {
     Ok(())
 }
 enum Observation {
+    Pending(decode::ResultSlot, String),
     Known {
         seed: Option<String>,
         stamp: Option<String>,
+        shadow: bool,
     },
     Later,
 }
@@ -405,9 +409,51 @@ fn current_route(
     );
     anyhow::bail!("Legacy alias requires canonical reconciliation before display");
 }
-fn observe(store: &Store, key: &Key, stats: &mut Stats) -> anyhow::Result<Observation> {
+fn cached_source(store: &Store, key: &Key, stamp: &str) -> anyhow::Result<Option<(String, Value)>> {
+    let cached: Option<String> = store.db.prepare_cached(
+        "SELECT CASE WHEN length(CAST(seed AS BLOB))<=262144 THEN seed ELSE NULL END
+         FROM sources WHERE source=?1 AND stamp=?2 AND tombstone=0 AND issue IS NULL",
+    )?.query_row(params![key.0, stamp], |r| r.get(0)).optional()?.flatten();
+    Ok(cached.and_then(|seed| {
+        model::display_decode(key, &seed).ok().map(|value| (seed, value))
+    }))
+}
+
+// A canonical writer settles its own observed file stamp and projection in
+// the shared database. Borrow only a validated current seed, never its
+// membership, tombstones, intents or certificate. Pin at most one read
+// transaction per repair slice. A busy or old cache costs a raw read.
+#[derive(Default)]
+struct WriterSeeds(std::cell::OnceCell<Option<Store>>);
+impl WriterSeeds {
+    fn get(&self, store: &Store, key: &Key, stamp: &str) -> Option<(String, Value)> {
+        if store.index != store::Index::Certified {
+            return None;
+        }
+        let reader = self.0.get_or_init(|| {
+            let shared = Store::read(&store.root.path).ok()?;
+            if shared.root.object().ok()? != store.root.object().ok()? {
+                return None;
+            }
+            let usable: bool = shared.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources) AND NOT EXISTS(SELECT 1 FROM intents)",
+                [], |row| row.get(0),
+            ).ok()?;
+            usable.then_some(shared)
+        }).as_ref()?;
+        let (seed, value) = cached_source(reader, key, stamp).ok()??;
+        value.get("damaged").is_none().then_some((seed, value))
+    }
+}
+
+fn observe(
+    store: &Store,
+    key: &Key,
+    stats: &mut Stats,
+    census: Option<(&WriterSeeds, &mut decode::Pool)>,
+) -> anyhow::Result<Observation> {
     key.validate()?;
-    let mut parent = checked(Directory::open(&store.root.path))?;
+    let mut parent = checked(Directory::open_listing(&store.root.path))?;
     let relative = Path::new(&key.0);
     for part in relative.parent().unwrap().components() {
         let name = part.as_os_str().to_str().unwrap();
@@ -417,6 +463,7 @@ fn observe(store: &Store, key: &Key, stats: &mut Stats) -> anyhow::Result<Observ
                 return Ok(Observation::Known {
                     seed: None,
                     stamp: None,
+                    shadow: false,
                 });
             }
             Err(e) => return Err(e.into()),
@@ -431,28 +478,29 @@ fn observe(store: &Store, key: &Key, stats: &mut Stats) -> anyhow::Result<Observ
     let mut file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            checked(parent.verify())?;
+            checked(parent.verify_listing())?;
             return Ok(Observation::Known {
                 seed: None,
                 stamp: None,
+                shadow: false,
             });
         }
         Err(e) => return Err(e.into()),
     };
-    let stamp = store::version(&file)?;
-    let cached: Option<String> = store.db.prepare_cached(
-        "SELECT CASE WHEN length(CAST(seed AS BLOB))<=262144 THEN seed ELSE NULL END
-         FROM sources WHERE source=?1 AND stamp=?2 AND tombstone=0 AND issue IS NULL",
-    )?.query_row(params![key.0, stamp], |r| r.get(0)).optional()?.flatten();
-    if let Some((seed, projected)) = cached.and_then(|seed| {
-        model::display_decode(key, &seed).ok().map(|value| (seed, value))
-    }) {
+    let (stamp, length) = store::version_and_length(&file)?;
+    anyhow::ensure!(
+        length <= storage::ID_RECORD_BYTES,
+        "Display source exceeds the saved-record bound"
+    );
+    if let Some((seed, projected)) = cached_source(store, key, &stamp)?
+        .or_else(|| census.as_ref()?.0.get(store, key, &stamp))
+    {
         if projected.get("damaged").is_some() {
             damage::legacy_route_absent(&store.root, key)?;
         } else if !current_route(store, key, &projected["record"], stats)? {
             return Ok(Observation::Later);
         }
-        checked(parent.verify())?;
+        checked(parent.verify_listing())?;
         let current = crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path)?;
         anyhow::ensure!(
             store::version(&current)? == stamp,
@@ -461,17 +509,13 @@ fn observe(store: &Store, key: &Key, stats: &mut Stats) -> anyhow::Result<Observ
         return Ok(Observation::Known {
             seed: Some(seed),
             stamp: Some(stamp),
+            shadow: projected["record"]["rename_shadow"] == true,
         });
     }
-    let length = file.metadata()?.len();
-    anyhow::ensure!(
-        length <= storage::ID_RECORD_BYTES,
-        "Display source exceeds the saved-record bound"
-    );
     if length as usize > STEP_BYTES - stats.bytes {
         return Ok(Observation::Later);
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(length as usize);
     let read = Read::by_ref(&mut file).take(length).read_to_end(&mut bytes);
     stats.bytes += bytes.len();
     read?;
@@ -479,17 +523,35 @@ fn observe(store: &Store, key: &Key, stats: &mut Stats) -> anyhow::Result<Observ
         bytes.len() as u64 == length && store::version(&file)? == stamp,
         "Display source changed during bounded read"
     );
-    checked(parent.verify())?;
+    checked(parent.verify_listing())?;
     let current = crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path)?;
     anyhow::ensure!(
         store::version(&current)? == stamp,
         "Display source route changed during bounded read"
     );
-    let value: Value = match serde_json::from_slice(&bytes) {
+    let bytes = if let Some((_, pool)) = census {
+        match pool.submit(bytes) {
+            Ok(result) => return Ok(Observation::Pending(result, stamp)),
+            Err(bytes) => bytes,
+        }
+    } else {
+        bytes
+    };
+    decoded(store, key, stats, stamp, serde_json::from_slice(&bytes))
+}
+
+fn decoded(
+    store: &Store,
+    key: &Key,
+    stats: &mut Stats,
+    stamp: String,
+    result: serde_json::Result<Value>,
+) -> anyhow::Result<Observation> {
+    let value = match result {
         Ok(value) => value,
         Err(error) if damage::malformed(&error) => {
             damage::legacy_route_absent(&store.root, key)?;
-            return Ok(Observation::Known { seed: Some(damage::encode(key)?), stamp: Some(stamp) });
+            return Ok(Observation::Known { seed: Some(damage::encode(key)?), stamp: Some(stamp), shadow: false });
         }
         Err(error) => return Err(error.into()),
     };
@@ -500,12 +562,26 @@ fn observe(store: &Store, key: &Key, stats: &mut Stats) -> anyhow::Result<Observ
     Ok(Observation::Known {
         seed: Some(seed),
         stamp: Some(stamp),
+        shadow: value["rename_shadow"] == true,
     })
 }
-fn project(store: &Store, s: &mut Scan, key: &Key, stats: &mut Stats) -> anyhow::Result<bool> {
-    match observe(store, key, stats) {
+fn project(
+    store: &Store,
+    s: &mut Scan,
+    key: &Key,
+    stats: &mut Stats,
+    item: anyhow::Result<Observation>,
+) -> anyhow::Result<bool> {
+    let observed = match item {
+        Ok(Observation::Pending(result, stamp)) => {
+            decoded(store, key, stats, stamp, result.recv().context("Catalog decoder stopped")?)
+        }
+        other => other,
+    };
+    match observed {
+        Ok(Observation::Pending(..)) => unreachable!("a completed decode cannot be pending"),
         Ok(Observation::Later) => return Ok(false),
-        Ok(Observation::Known { seed, stamp }) => {
+        Ok(Observation::Known { seed, stamp, shadow }) => {
             let size = seed.as_ref().map_or(0, String::len);
             if size > (512 << 10) - stats.seed_bytes {
                 return Ok(false);
@@ -520,13 +596,11 @@ fn project(store: &Store, s: &mut Scan, key: &Key, stats: &mut Stats) -> anyhow:
                  revision=excluded.revision,tombstone=excluded.tombstone,issue=NULL",
             )?.execute(params![key.0, seed, stamp, i64::from(stamp.is_none())])?;
             store.db.prepare_cached("DELETE FROM intents WHERE source=?1")?.execute([&key.0])?;
-            let value = seed.as_deref().map(serde_json::from_str::<Value>).transpose()?;
-            let shadow = value.as_ref().is_some_and(|value| value["record"]["rename_shadow"] == true);
             #[cfg(target_os = "linux")]
             Store::record_change(
                 &store.db, key, seed.as_deref(), stamp.as_deref(), stamp.is_none() || shadow,
             )?;
-            if let Some(seed) = seed.filter(|_| !shadow || value.as_ref().is_some_and(|v| v.get("damaged").is_some())) {
+            if let Some(seed) = seed.filter(|_| !shadow) {
                 store.db.prepare_cached(
                     "INSERT OR REPLACE INTO snapshots(generation,source,seed,stamp) VALUES(?1,?2,?3,?4)",
                 )?.execute(params![s.generation, key.0, seed, stamp])?;
@@ -545,6 +619,49 @@ fn project(store: &Store, s: &mut Scan, key: &Key, stats: &mut Stats) -> anyhow:
     stats.rows += 1;
     Ok(true)
 }
+// Read at most four records ahead, only in the initial queue phase.
+// Charge each read immediately. A later byte or seed limit leaves the
+// cursor before the first uncommitted key, including any prefetched rows.
+fn project_queue(
+    store: &Store,
+    s: &mut Scan,
+    names: Vec<String>,
+    stats: &mut Stats,
+    writers: &WriterSeeds,
+    pool: &mut decode::Pool,
+    until: Instant,
+) -> anyhow::Result<bool> {
+    let mut pending = std::collections::VecDeque::new();
+    let mut names = names.into_iter();
+    loop {
+        while pending.len() < decode::WINDOW
+            && stats.entries + pending.len() < STEP_ENTRIES
+            && stats.rows + pending.len() < STEP_ROWS
+            && Instant::now() < until
+        {
+            let Some(name) = names.next() else { break };
+            let key = Key(name);
+            let item = observe(store, &key, stats, Some((writers, pool)));
+            let scheduled = matches!(item, Ok(Observation::Pending(..)));
+            pending.push_back((key, item));
+            if !scheduled {
+                break;
+            }
+        }
+        let Some((key, item)) = pending.pop_front() else {
+            return Ok(true);
+        };
+        if !project(store, s, &key, stats, item)? {
+            return Ok(false);
+        }
+        s.after = key.0;
+        stats.entries += 1;
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+    }
+}
+
 fn keys(store: &Store, sql: &str, generation: i64, after: &str) -> anyhow::Result<Vec<String>> {
     let mut statement = store.db.prepare_cached(sql)?;
     let rows = statement
@@ -607,7 +724,7 @@ fn collect(store: &Store, until: Instant) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn same_point_namespace(old: &str, new: &str, key: &Key) -> anyhow::Result<bool> {
+pub(super) fn same_point_namespace(old: &str, new: &str, key: &Key) -> anyhow::Result<bool> {
     let old: Vec<Value> = serde_json::from_str(old)?;
     let new: Vec<Value> = serde_json::from_str(new)?;
     let parent = Path::new(&key.0).parent().and_then(Path::to_str).unwrap_or_default();
@@ -619,19 +736,21 @@ fn same_point_namespace(old: &str, new: &str, key: &Key) -> anyhow::Result<bool>
         }))
 }
 
-pub(super) fn saved_prompt_change(key: &Key, old: &str, new: &str) -> anyhow::Result<bool> {
-    let mut before = Seed::decode(key, old)?;
-    let mut after = Seed::decode(key, new)?;
-    let record = &before["record"];
-    if key.0.starts_with("dsh/") || key.0.starts_with("opencode/")
+pub(super) fn saved_prompt_eligible(key: &Key, record: &Value) -> bool {
+    !(key.0.starts_with("dsh/") || key.0.starts_with("opencode/")
         || !matches!(string(record, "backend"), "" | "tmux")
         || !(matches!(string(record, "state"), "stopped" | "paused") || record["phase"] == "interrupted")
         || string(record, "conversation_id").is_empty()
         || !record["pid"].is_null() || !record["supervisor_pid"].is_null()
         || record["_listing"]["requires_canonical"] != false
         || record["_listing"]["live_public"] != false
-        || record["rename_shadow"] == true
-    {
+        || record["rename_shadow"] == true)
+}
+
+pub(super) fn saved_prompt_change(key: &Key, old: &str, new: &str) -> anyhow::Result<bool> {
+    let mut before = Seed::decode(key, old)?;
+    let mut after = Seed::decode(key, new)?;
+    if !saved_prompt_eligible(key, &before["record"]) {
         return Ok(false);
     }
     let before = before["record"].as_object_mut().unwrap();
@@ -744,7 +863,7 @@ fn try_point(
             params![cut.generation, key.0, revision],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()? else { return Ok(false) };
-        let Ok(Observation::Known { seed: Some(seed), stamp: Some(stamp) }) = observe(store, key, stats) else {
+        let Ok(Observation::Known { seed: Some(seed), stamp: Some(stamp), .. }) = observe(store, key, stats, None) else {
             return Ok(false);
         };
         if stamp == old_stamp || !saved_prompt_change(key, &old_seed, &seed).unwrap_or(false) {
@@ -834,6 +953,7 @@ fn try_point(
 
 impl Background {
     fn reset_feed(&mut self) {
+        self.decoders = decode::Pool::default();
         self.iterator = None;
         self.changes = None;
         self.covered_cut = None;
@@ -1102,6 +1222,7 @@ impl Background {
             if restart {
                 return Ok(stats);
             }
+            let writers = WriterSeeds::default();
             while stats.entries < STEP_ENTRIES && stats.rows < STEP_ROWS && Instant::now() < until {
                 match s.phase {
                     0 => {
@@ -1182,8 +1303,20 @@ impl Background {
                         };
                         let names = keys(&store, sql, s.generation, &s.after)?;
                         if names.is_empty() {
+                            if s.phase == 2 {
+                                self.decoders = decode::Pool::default();
+                            }
                             s.phase += 1;
                             s.after.clear();
+                            continue;
+                        }
+                        if s.phase == 2 {
+                            if !project_queue(
+                                &store, &mut s, names, &mut stats, &writers, &mut self.decoders, until,
+                            )? {
+                                save(&store, &s)?;
+                                return Ok(stats);
+                            }
                             continue;
                         }
                         for name in names {
@@ -1193,18 +1326,17 @@ impl Background {
                             {
                                 break;
                             }
-                            if s.phase == 3 {
-                                let visited: bool = store.db.prepare_cached(
-                                    "SELECT EXISTS(SELECT 1 FROM queue WHERE generation=?1 AND source=?2)",
-                                )?.query_row(params![s.generation, name], |r| r.get(0))?;
-                                if visited {
-                                    s.after = name;
-                                    stats.entries += 1;
-                                    continue;
-                                }
+                            let visited: bool = store.db.prepare_cached(
+                                "SELECT EXISTS(SELECT 1 FROM queue WHERE generation=?1 AND source=?2)",
+                            )?.query_row(params![s.generation, name], |r| r.get(0))?;
+                            if visited {
+                                s.after = name;
+                                stats.entries += 1;
+                                continue;
                             }
                             let key = Key(name.clone());
-                            if !project(&store, &mut s, &key, &mut stats)? {
+                            let item = observe(&store, &key, &mut stats, None);
+                            if !project(&store, &mut s, &key, &mut stats, item)? {
                                 save(&store, &s)?;
                                 return Ok(stats);
                             }
@@ -1231,7 +1363,8 @@ impl Background {
                                 break;
                             }
                             let key = Key(name.clone());
-                            if !project(&store, &mut s, &key, &mut stats)? {
+                            let item = observe(&store, &key, &mut stats, None);
+                            if !project(&store, &mut s, &key, &mut stats, item)? {
                                 save(&store, &s)?;
                                 return Ok(stats);
                             }
@@ -1418,6 +1551,7 @@ pub(super) fn background_for(
             changes: None,
             covered_cut: None,
             deferred_rename: None,
+            decoders: decode::Pool::default(),
             #[cfg(all(test, target_os = "linux"))]
             before_point_commit: None,
             #[cfg(all(test, target_os = "linux"))]

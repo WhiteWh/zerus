@@ -101,6 +101,12 @@ async function run() {
     check(card.querySelectorAll(".att-thumb img").length === 2, "both images loaded");
     setSummary(scope); await step("journal update");
     setSummary({ ...scope, attachment_messages: [receipt] }); await step("rehydrate", 300);
+    // Idle terminal input can arrive without a request binding. The file
+    // receipt and its complete echo should still occupy one article.
+    const unbound = { type: native.type, run_id: scope.run_id, seq: native.seq + 2, at: native.at,
+      detail: echo, message_text: echo, message_text_truncated: false, codex_activity_turn: "idle-turn" };
+    setEvents([...history, unbound]);
+    await step("unbound journal");
     setEvents([...history, { ...native }]); await step("same event");
     cancelAnimationFrame(frame);
 

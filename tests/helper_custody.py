@@ -10,11 +10,12 @@ import subprocess
 import time
 
 
-def fixture_runner(case, hgs):
+def fixture_runner(case, hgs, *, helpers=None):
     """Wait for detached children before the case cleans its private state."""
     if os.name != 'posix':
         return subprocess.run
-    helpers = HelperCustody()
+    if helpers is None:
+        helpers = HelperCustody()
     case.addCleanup(helpers.close)
     def settle():
         try:

@@ -310,8 +310,10 @@ describe("perform", () => {
         { tone: "info", text: "1 reply marked as read.", sticky: false },
         { tone: "error", text: "This session is no longer available. Open its actions again.", sticky: true },
       ]);
-      vi.advanceTimersByTime(6000);
+      vi.advanceTimersByTime(ERROR_NOTICE_MS - 1);
       expect(a.notices().map((n) => n.tone)).toEqual(["error"]);
+      vi.advanceTimersByTime(1);
+      expect(a.notices()).toEqual([]);
       dispose();
     });
   });
@@ -1168,6 +1170,26 @@ describe("archived rows (the Archive view)", () => {
 
 
 describe("explicit cleanup confirmation", () => {
+  it("protects the original run only after Undo and refuses to stop if protection fails", async () => {
+    await createRoot(async (dispose) => {
+      const row = session();
+      const catalog = { rows: { [row.key]: row } };
+      const undo = createActions(catalog, undefined, undefined, undefined, undefined, undefined, async () => undefined);
+      expect((await undo.end(row, "terminate", { choice: "keep" })).outcome).toBe("failed");
+      expect(mocked.runAction).not.toHaveBeenCalled();
+      const a = setup();
+      mocked.runAction.mockRejectedValueOnce("changed");
+      expect((await a.end(row, "terminate", { choice: "keep" })).outcome).toBe("failed");
+      expect(mocked.runAction).toHaveBeenCalledExactlyOnceWith(
+        { computer: "", name: row.name, run_id: row.runId, conversation_id: row.conversationId }, { kind: "terminate" }, undefined, "keep");
+      mocked.runAction.mockResolvedValueOnce(done());
+      await a.end(row, "terminate", { choice: "review", root: "/tree" });
+      expect(mocked.runAction.mock.calls[1][3]).toBe("review");
+      expect(mocked.runAction).toHaveBeenCalledTimes(2);
+      expect(mocked.terminationCleanupConfirm).not.toHaveBeenCalled();
+      dispose();
+    });
+  });
   it("holds the existing pending lane and never falls back to legacy terminate", async () => {
     await createRoot(async (dispose) => {
       const a = setup();

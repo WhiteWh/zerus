@@ -22,7 +22,7 @@ pub(crate) mod models;
 pub(crate) mod native;
 mod policy;
 pub(crate) mod timing;
-pub(crate) use intake::{preflight, send};
+pub(crate) use intake::{preflight, send, send_reviewed};
 #[cfg(test)]
 pub(crate) use policy::guard;
 pub(crate) use policy::{clear, clear_named, decide, guarded, meet, Decision};
@@ -62,8 +62,11 @@ pub(crate) fn abandon_admission(
 
 pub(crate) mod context;
 mod report;
-#[allow(unused_imports)] // Consumed by the service package.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use report::preview;
+#[cfg(all(test, unix))]
 pub(crate) use report::report;
+pub(crate) use report::{report_text, ReportPreview};
 
 fn replica_storage(error: zerus_replica::Error) -> Problem {
     if error.kind() == zerus_replica::ErrorKind::Busy {
@@ -320,7 +323,7 @@ pub(crate) fn held_revision(
     team: &str,
     home: &str,
     wait: std::time::Duration,
-) -> Result<(ProjectStore, String)> {
+) -> Result<(ProjectStore, String, TaskDoc)> {
     #[cfg(test)]
     held::before_lock();
     let tasks = project(state, task, Some(wait))?;
@@ -328,7 +331,7 @@ pub(crate) fn held_revision(
     let revision = observation(&document, team, home)?.revision;
     #[cfg(test)]
     held::after_read();
-    Ok((tasks, revision))
+    Ok((tasks, revision, document))
 }
 
 /// Test points of the held reader, each run once on the thread that armed

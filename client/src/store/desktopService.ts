@@ -5,6 +5,13 @@ import { tr } from "../i18n";
 
 const LOCAL_CATALOG_NOTICE_MS = 15_000;
 
+// The service worker can be ready while the native client still holds the
+// frozen queue. Match the native read gate, including a transfer awaiting Retry.
+function pendingReadTransfer(state: DesktopService | undefined) {
+  const transfer = state?.pending_read_import;
+  return transfer?.required && !transfer.complete ? transfer : undefined;
+}
+
 /** Presence of this projection is the startup mode. It never grants writer authority. */
 export function createDesktopService() {
   const [state, setState] = createSignal<DesktopService>();
@@ -32,16 +39,35 @@ export function createDesktopService() {
       });
     },
     enabled: () => state() !== undefined,
-    ready: (component: string) => !!state()?.connected && state()?.background[component]?.ready === true,
+    ready: (component: string) => {
+      const current = state();
+      return !!current?.connected && current.background[component]?.ready === true
+        && (component !== "reads" || !pendingReadTransfer(current));
+    },
   };
 }
 export const desktopService = createDesktopService();
 export const retryDesktopService = () => invoke<void>("desktop_service_retry");
+export function serviceRepairAvailable(state: DesktopService | undefined) {
+  const owner = state?.notification_ownership, mode = owner?.activation;
+  return !!state && !state.connected && !!mode?.repair_available && !owner?.pending
+    && !mode.pending && !mode.review && !mode.automatic_blocked && !state.executable_upgrade;
+}
+const [repairing, setRepairing] = createSignal(false);
+export const serviceRepair = {
+  busy: repairing,
+  async run() {
+    if (repairing() || !serviceRepairAvailable(desktopService.state())) return;
+    setRepairing(true);
+    try { await invoke<void>("desktop_service_repair"); }
+    finally { setRepairing(false); }
+  },
+};
 export const checkDesktopServiceStatus = (epoch: string) => invoke<void>("desktop_service_check_status", { epoch });
 
 export function pendingReadNotice(state: DesktopService | undefined): string {
-  const transfer = state?.pending_read_import;
-  if (!transfer?.required || transfer.complete) return "";
+  const transfer = pendingReadTransfer(state);
+  if (!transfer) return "";
   return transfer.running
     ? tr("Transferring saved read marks. Marking sessions as read is paused.")
     : tr("Saved read marks could not be transferred. Marking sessions as read is paused. Retry to continue.");
@@ -287,9 +313,9 @@ export function ownershipNotice(view: NotificationOwnership | undefined): string
   if (view.pending) return tr("Background access is unconfirmed. Check the result before making another change.");
   if (view.activation?.review) {
     if (view.activation.review.disposition !== "reviewed_unknown")
-      return tr("An earlier change of the background service mode needs review in Settings > About.");
+      return tr("An earlier change of the background service mode needs review in Settings > Background service.");
     if (!view.activation.business_ready || !view.activation.active || view.activation.pending || view.status?.state !== "service" || !view.status.identity_current || view.status.rearm_required)
-      return tr("The earlier mode change was reviewed. Choose how the service should work in Settings > About.");
+      return tr("The earlier mode change was reviewed. Choose how the service should work in Settings > Background service.");
   }
   if (view.activation?.pending) return tr("Background activation is unconfirmed. Check the original result before making another change.");
   if (view.activation?.needs_resume) {
@@ -379,14 +405,16 @@ export function serviceStatus(state: DesktopService | undefined) {
   let notice = "", label = tr("Background service");
   if (manualRefresh) {
     label = tr("Service refresh required");
-    notice = tr("The CLI was updated. The Windows background service needs a manual refresh. See Settings > About.");
+    notice = tr("The CLI was updated. The Windows background service needs a manual refresh. See Settings > Background service.");
   } else if (state.state_refusal) {
     // Task 176: hgs's own words name the folder, the access entry and the repair.
     label = tr("Session state folder refused");
     notice = state.state_refusal;
   } else if (!state.connected) {
     label = tr("Background service unavailable");
-    notice = state.reconnecting
+    notice = serviceRepairAvailable(state)
+      ? tr("Restore the local service to reconnect to your sessions. Your background work settings will stay the same.")
+      : state.reconnecting
       ? tr("Background service unavailable. Reconnecting automatically; showing last known sessions.")
       : tr("Background service unavailable. Retry to reconnect.");
   } else if (state.code === "explicit_handoff_required") {
@@ -413,7 +441,7 @@ export function serviceStatus(state: DesktopService | undefined) {
     && !mode.pending && !state.notification_ownership?.pending && !state.notification_ownership?.native_recovery
     && access?.state === "service" && access.identity_current && !access.rearm_required);
   const modeBlocked = !!mode?.review || mode?.automatic_blocked;
-  const ownership = state.notification_ownership?.pending ? "check"
+  const ownership = serviceRepairAvailable(state) ? undefined : state.notification_ownership?.pending ? "check"
     : !modeBlocked && state.notification_ownership?.activation?.pending ? "check"
     : !manualRefresh && !modeBlocked && (state.notification_ownership?.native_recovery || state.notification_ownership?.status?.rearm_required
       || state.notification_ownership?.activation?.needs_resume) ? "rearm" : undefined;

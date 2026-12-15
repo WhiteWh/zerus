@@ -55,15 +55,17 @@
   /* Link affordance remains visible without color or hover. */
   button.act-session-link {
     display: inline; padding: 0; border: 0; background: transparent;
+    -webkit-user-select: text; user-select: text;
     font: inherit; font-weight: 600; color: var(--activity-peer); cursor: pointer;
     text-align: inherit; white-space: inherit; letter-spacing: normal; text-transform: none;
     overflow-wrap: anywhere; text-decoration: underline; text-underline-offset: 2px;
   }
-  button.act-session-link:is(:hover,:focus-visible) {
+  button.act-session-link:hover,
+  :where(:root:not([data-pointer-focus])) button.act-session-link:focus-visible {
     background: color-mix(in srgb, var(--activity-peer) 18%, transparent);
     color: var(--z-color-text); text-decoration-thickness: 2px;
   }
-  button.act-session-link:focus-visible { outline: 2px solid var(--activity-peer); outline-offset: 2px; }
+  :where(:root:not([data-pointer-focus])) button.act-session-link:focus-visible { outline: 2px solid var(--activity-peer); outline-offset: 2px; }
   .act-route-ref .ell .act-session-link { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 
   .act-col .act-msg.k-cleared {

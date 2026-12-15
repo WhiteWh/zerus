@@ -67,7 +67,7 @@ fn parse(args: &[String], dry: bool) -> Result<Request> {
     if request.agent.is_empty() {
         return Err(USAGE.into());
     }
-    if !AGENTS.contains(&request.agent.as_str()) {
+    if !matches!(request.agent.as_str(), "claude" | "codex" | "kimi") {
         return Err("a session can switch to Claude, Codex or Kimi".into());
     }
     Ok(request)
@@ -155,7 +155,7 @@ pub(super) fn run(args: &[String], dry: bool) -> Result<i32> {
         return Err(stale_guard(name, GuardMismatch::Conversation));
     }
     let original = session_action::Scope::for_record(&record);
-    if !AGENTS.contains(&string(&record, "agent")) {
+    if !matches!(string(&record, "agent"), "claude" | "codex" | "kimi") {
         return Err(format!("{name}: only Claude, Codex and Kimi sessions can switch"));
     }
     if string(&record, "conversation_id").is_empty() {
@@ -473,7 +473,8 @@ mod tests {
         let args = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
         let request = parse(&args(&["claude/p/x", "--agent", "kimi", "-n", "next", "--keep"]), false).unwrap();
         assert_eq!((request.agent.as_str(), request.tag.as_deref(), request.keep), ("kimi", Some("next"), true));
-        for bad in [&["claude/p/x"][..], &["claude/p/x", "--agent", "dsh"], &["claude/p/x", "--agent", "kimi", "--agent", "codex"],
+        for bad in [&["claude/p/x"][..], &["claude/p/x", "--agent", "dsh"],
+                    &["claude/p/x", "--agent", "qwen"], &["claude/p/x", "--agent", "hermes"], &["claude/p/x", "--agent", "kimi", "--agent", "codex"],
                     &["claude/p/x", "--agent", "kimi", "--fresh"], &[]] {
             assert!(parse(&args(bad), false).is_err(), "{bad:?}");
         }

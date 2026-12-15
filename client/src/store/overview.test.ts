@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createRoot } from "solid-js";
 import { createCatalog, toSession } from "./catalog";
-import { connectionOf, createOverview, fleetCards, liveSessions, mainSessions, overviewStats } from "./overview";
+import { connectionOf, createOverview, fleetCards, liveBands, mainSessions, overviewStats } from "./overview";
 import { machineMeta, rowOut } from "./testing";
 import { emptyBatch } from "../types";
 import type { RowMarks, RowsPort } from "./marks";
@@ -41,7 +41,7 @@ describe("overview selectors", () => {
       toSession("", "run:4", rowOut("", 4, { status: "ready" }).row),
       toSession("", "run:0", rowOut("", 0, { status: "working", updated_at: 20 }).row),
     ];
-    expect(liveSessions(rows, { "": live("") }).map((s) => s.catalogKey)).toEqual(["run:2", "run:0", "run:3", "run:1"]);
+    expect(liveBands(rows, { "": live("") }).flat().map((s) => s.catalogKey)).toEqual(["run:2", "run:0", "run:3", "run:1"]);
   });
 
   it("Main only drops children of catalog parents and keeps the person and loop exceptions", () => {
@@ -83,7 +83,7 @@ describe("overview selectors", () => {
     const paused = row(5, { status: "paused", state: "paused", process_state: "exited", parent: link });
     const offline = toSession("studio", "run:6", rowOut("studio", 6, { status: "working", parent: link }).row);
     const catalog = [parent, starred, regular, ready, paused, offline];
-    const active = liveSessions(catalog, { "": live(""), studio: { id: "studio", status: "reconnecting", attempt: 1 } });
+    const active = liveBands(catalog, { "": live(""), studio: { id: "studio", status: "reconnecting", attempt: 1 } }).flat();
     const favorites = new Set([starred.key, ready.key, paused.key, offline.key]);
     const parentOf = (s: typeof parent) => s.parent ? parent.key : undefined;
 
@@ -97,12 +97,12 @@ describe("overview selectors", () => {
     expect(active).toEqual([starred, regular, parent]); // With sub-sessions keeps the original live list.
   });
 
-  it("sort by Qt's session.needsAttention(), so an asking subagent does not go first (DashboardPage.cpp:453)", () => {
+  it("puts direct requests ahead of a child's attention", () => {
     const rows = [
       toSession("", "run:1", rowOut("", 1, { status: "attention", needs_action: false, needs_attention: false, child_attention: true, updated_at: 30 }).row),
       toSession("", "run:2", rowOut("", 2, { status: "attention", phase: "approval", needs_action: true, needs_attention: true, updated_at: 5 }).row),
     ];
-    expect(liveSessions(rows, { "": live("") }).map((s) => s.catalogKey)).toEqual(["run:2", "run:1"]);
+    expect(liveBands(rows, { "": live("") }).flat().map((s) => s.catalogKey)).toEqual(["run:2", "run:1"]);
   });
 
   it("uses non-archived catalog parents and preserves quiet, mark and offscreen-loop exceptions", () => {
@@ -156,8 +156,8 @@ describe("overview selectors", () => {
     expect(stats.per.studio).toEqual({ sessions: 2, attention: 2 });
     expect(stats.offline).toBe(2);
     // An offline peer's request is not a live session; its Review later is.
-    expect(liveSessions(rows, { "": live(""), studio: { id: "studio", status: "reconnecting", attempt: 1 } }).map((s) => s.catalogKey))
-      .toEqual(["run:5", "run:4", "run:2", "run:1"]);
+    expect(liveBands(rows, { "": live(""), studio: { id: "studio", status: "reconnecting", attempt: 1 } }).flat().map((s) => s.catalogKey))
+      .toEqual(["run:5", "run:2", "run:4", "run:1"]);
   });
 
   it("follow every catalog change once, and render live sessions as store rows", () => {

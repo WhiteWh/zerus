@@ -130,7 +130,7 @@ pub fn unstaffed_of(
         lead: &team.lead,
         integration: team.settings.integration,
     };
-    ready::unstaffed(&view, unreadable_members)
+    ready::team_unstaffed(&view, unreadable_members, Some(team))
         .into_iter()
         .filter(|u| !open_effects.contains(&u.node))
         .collect()

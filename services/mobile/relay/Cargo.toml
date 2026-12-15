@@ -63,7 +63,7 @@ ryu = "1"
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip", "raw_value"] }
 sha2 = "0.10"
-sqlx = { version = "0.8.6", default-features = false, features = ["any", "sqlite", "postgres", "runtime-tokio-rustls"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["any", "sqlite", "postgres", "runtime-tokio", "tls-rustls-ring"], optional = true }
 tempfile = { version = "3", optional = true }
 tokio = { version = "1", features = ["full"], optional = true }
 tokio-util = { version = "0.7", features = ["io", "rt"], optional = true }

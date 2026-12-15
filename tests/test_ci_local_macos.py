@@ -33,6 +33,63 @@ def setUpModule():
 
 
 class MacPlan(unittest.TestCase):
+    def test_sandbox_debug_preserves_the_original_script_except_for_tmp_allocation(self):
+        cli = (ROOT / 'scripts/ci/cli.sh').read_text()
+        command = MAC.shlex.split(MAC.local_debug_body(cli))
+        self.assertEqual(command[:2] + command[3:], ['bash', '-c', 'scripts/ci/cli.sh', 'debug'])
+        before, after = cli.splitlines(), command[2].splitlines()
+        self.assertEqual(len(before), len(after))
+        changes = [(a, b) for a, b in zip(before, after) if a != b]
+        self.assertEqual(len(changes), 1)
+        self.assertIn('tempfile.mkdtemp(', changes[0][0])
+        self.assertEqual(changes[0][1].strip(), 'cli_fixture_tmp="${TMPDIR:?}"')
+        self.assertEqual(MAC.local_debug_body('unknown'), 'bash scripts/ci/cli.sh debug')
+
+    def test_native_cli_receipt_observes_clean_source_and_real_builds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, target = root / 'src', root / 'cache'
+            workspace.mkdir()
+            (workspace / '.gitignore').write_text('/target/\n')
+            (workspace / 'crate').mkdir()
+            (workspace / 'crate/Cargo.toml').touch()
+            MAC.CI.git(workspace, 'init', '-b', 'main')
+            MAC.CI.git(workspace, 'add', '.')
+            MAC.CI.git(workspace, '-c', 'user.name=fixture', '-c', 'user.email=ci@example.invalid',
+                       '-c', 'commit.gpgSign=false', 'commit', '-m', 'base')
+            MAC.prepare_targets(workspace, target, 'cli-macos-native')
+            (target / 'debug').mkdir(parents=True)
+            binary = target / 'debug/hgs'
+            binary.touch()
+            self.assertTrue((workspace / 'target/debug/hgs').samefile(binary))
+            self.assertEqual(MAC.CI.git(workspace, 'status', '--porcelain'), '')
+            (workspace / 'drift').touch()
+            self.assertIn('?? drift', MAC.CI.git(workspace, 'status', '--porcelain'))
+
+    def test_desktop_build_keeps_the_historical_source_fixture_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, target = root / 'src', root / 'cache'
+            fixture = workspace / 'archive/client/core'
+            fixture.mkdir(parents=True)
+            (fixture / 'Cargo.toml').touch()
+            target.mkdir()
+            MAC.prepare_targets(workspace, target, 'client-native-macos')
+            self.assertTrue((workspace / 'target').samefile(target))
+            self.assertEqual(list(fixture.iterdir()), [fixture / 'Cargo.toml'])
+
+    def test_self_contained_snapshot_needs_no_additional_object_access(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp)
+            path = snapshot / '.git/objects/info/alternates'
+            path.parent.mkdir(parents=True)
+            self.assertEqual(MAC.alternate_object_stores(snapshot), [])
+            path.write_text('/public/objects\n/public2/objects\n')
+            self.assertEqual(MAC.alternate_object_stores(snapshot), ['/public/objects', '/public2/objects'])
+            with patch.object(Path, 'read_text', side_effect=PermissionError()):
+                with self.assertRaises(PermissionError):
+                    MAC.alternate_object_stores(snapshot)
+
     def workflow(self, steps):
         return {'jobs': {'cli-macos-debug': {'runs-on': 'macos-15', 'steps': steps}}}
 
@@ -60,14 +117,16 @@ class MacPlan(unittest.TestCase):
         workflow = {'jobs': {'cli-macos-core': {'runs-on': 'macos-15', 'steps': steps}}}
         rows = MAC.plan(workflow, (ROOT / 'scripts/ci/cli.sh').read_text())[0]['steps']
         self.assertEqual([row['name'] for row in rows], ['CLI shell smoke', 'CLI Python integration', 'CLI release build'])
+        self.assertTrue(rows[-1]['body'].startswith('phase=remaining\n'))
         self.assertIn('python3 scripts/ci/python-tests.py', rows[1]['body'])
         self.assertIn('voice_recovery_fixture', rows[1]['body'])
 
     def test_exact_binary_builds_do_not_depend_on_a_passing_unit_suite(self):
-        rows = MAC.plan(self.workflow([dict(run='bash scripts/ci/cli.sh debug')]),
-                        (ROOT / 'scripts/ci/cli.sh').read_text())[0]['steps']
-        self.assertEqual([row['body'] for row in rows], ['cargo build --locked\n',
-                         'cargo build --locked --example fake_agent\n', 'bash scripts/ci/cli.sh debug'])
+        for suffix in ('', " ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}"):
+            rows = MAC.plan(self.workflow([dict(run='bash scripts/ci/cli.sh debug' + suffix)]),
+                            (ROOT / 'scripts/ci/cli.sh').read_text())[0]['steps']
+            self.assertEqual([row['body'] for row in rows], ['cargo build --locked\n',
+                             'cargo build --locked --example fake_agent\n', 'bash scripts/ci/cli.sh debug'])
 
     def test_unknown_node_major_leaves_a_gap(self):
         step = {'uses': 'actions/setup-node@123', 'with': {'node-version': '26'}}
@@ -158,13 +217,27 @@ print('three exact fixture directories/sockets; six adjacent lengths refused')
 ''')
             env = dict(HOME=str(root), CFFIXED_USER_HOME=str(root), TMPDIR=str(root),
                        PATH='/usr/bin:/bin', LANG='en_US.UTF-8')
-            result = subprocess.run(['/usr/bin/sandbox-exec', '-f', str(policy), sys.executable, str(script)],
+            # The probe uses only the standard library. Run the base interpreter
+            # so a controller venv outside the permitted tree stays inaccessible.
+            interpreter = Path(getattr(sys, '_base_executable', sys.executable)).resolve(strict=True)
+            result = subprocess.run(['/usr/bin/sandbox-exec', '-f', str(policy), str(interpreter), '-I', str(script)],
                                     env=env, cwd=root, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('six adjacent lengths refused', result.stdout)
 
 
 class CanaryIdentity(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'Unix process fixture')
+    def test_signal_target_is_live_until_probed_and_reaped_afterward(self):
+        with MAC.outside_signal_target() as child:
+            self.assertIsNone(child.poll())
+            self.assertIsNotNone(child.stdin)
+        self.assertEqual(child.returncode, 0)
+        with self.assertRaisesRegex(RuntimeError, 'signal target exited'):
+            with MAC.outside_signal_target() as child:
+                child.terminate()
+                child.wait(timeout=5)
+
     def test_exclusive_private_canary_and_original_cleanup(self):
         with tempfile.TemporaryDirectory() as parent:
             canary = MAC.Canary(parent)

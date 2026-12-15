@@ -789,7 +789,7 @@ impl ProcessCheck {
     }
 
     fn namespace_process(namespace: dsh::PidNamespace, record: &Value) -> Option<(u32, String)> {
-        if !matches!(string(record, "agent"), "claude" | "codex" | "kimi")
+        if !matches!(string(record, "agent"), "claude" | "codex" | "kimi" | "agy")
             || record["state"] == "archived"
             || effort::pending_applies(record)
         {
@@ -914,6 +914,18 @@ fn checked_bound_record_gate(
     }
     if kimi_trust::current(&record).is_some() {
         return Err(Gate::Waiting { reason: "Kimi is waiting for folder trust approval. Choose an option in Activity or Terminal before sending a message.".into(), dialog: Some(Dialog::KimiTrust) });
+    }
+    if agy_onboarding::current(&record).is_some() {
+        return Err(Gate::Waiting { reason: "Finish Antigravity setup in Terminal before sending a message.".into(), dialog: None });
+    }
+    if agy_trust::current(&record).is_some() {
+        return Err(Gate::Waiting { reason: "Antigravity is waiting for folder trust approval. Choose an option in Activity or Terminal before sending a message.".into(), dialog: Some(Dialog::AgyTrust) });
+    }
+    if agy_approval::current(&record).is_some() {
+        return Err(Gate::Waiting { reason: "Antigravity is waiting for your tool approval. Choose an option in Activity or Terminal before sending a message.".into(), dialog: Some(Dialog::AgyApproval) });
+    }
+    if string(&record, "agent") == "agy" && admission != InputAdmission::Working && agy_statusline::is_busy(&record) {
+        return Err(Gate::Other("Antigravity is currently busy; wait for it to finish before running this action.".into()));
     }
     let allow_working = admission == InputAdmission::Working;
     let first_message =
@@ -1048,6 +1060,7 @@ const SETTINGS_UNCONFIRMED: &str = "the agent has not shown the last model or ef
 #[derive(Clone, Copy, Default)]
 pub(super) struct TerminalStyle {
     pub(super) dim: bool,
+    pub(super) muted_fg: bool,
     background: bool,
     pub(super) inverse: bool,
     /// Underlined, as Qwen Code draws its caret.
@@ -1083,6 +1096,10 @@ pub(super) fn styled_cells(row: &str, style: &mut TerminalStyle) -> Vec<(char, T
                                 "23" => style.italic = false,
                                 "7" => style.inverse = true,
                                 "27" => style.inverse = false,
+                                "39" => {
+                                    style.foreground = false;
+                                    style.muted_fg = false;
+                                }
                                 "49" => style.background = false,
                                 // tmux prints a styled underline as `4:N`.
                                 "4" => style.underline = true,
@@ -1096,6 +1113,10 @@ pub(super) fn styled_cells(row: &str, style: &mut TerminalStyle) -> Vec<(char, T
                                 "38" | "48" | "58" => {
                                     if parameters[i] == "48" {
                                         style.background = true;
+                                    } else if parameters[i] == "38" {
+                                        style.muted_fg =
+                                            is_muted_extended_fg(&parameters[i + 1..]);
+                                        style.foreground = true;
                                     }
                                     if parameters[i] == "38" {
                                         style.foreground = true;
@@ -1109,6 +1130,34 @@ pub(super) fn styled_cells(row: &str, style: &mut TerminalStyle) -> Vec<(char, T
                                     } else {
                                         2
                                     };
+                                }
+                                code if code.starts_with("38:") => {
+                                    let sub: Vec<_> = code.split(':').skip(1).collect();
+                                    style.foreground = true;
+                                    style.muted_fg = match sub.as_slice() {
+                                        ["5", n] => n
+                                            .parse::<u8>()
+                                            .ok()
+                                            .is_some_and(is_muted_256_color),
+                                        ["2", r, g, b] | ["2", _, r, g, b] => {
+                                            match (
+                                                r.parse::<u8>(),
+                                                g.parse::<u8>(),
+                                                b.parse::<u8>(),
+                                            ) {
+                                                (Ok(r), Ok(g), Ok(b)) => is_muted_rgb(r, g, b),
+                                                _ => false,
+                                            }
+                                        }
+                                        _ => false,
+                                    };
+                                }
+                                code if code.parse::<u8>().is_ok_and(|code| {
+                                    (30..=37).contains(&code) || (90..=97).contains(&code)
+                                }) =>
+                                {
+                                    style.foreground = true;
+                                    style.muted_fg = code == "90";
                                 }
                                 code if code.parse::<u8>().is_ok_and(|code| {
                                     (40..=47).contains(&code) || (100..=107).contains(&code)
@@ -1138,6 +1187,55 @@ pub(super) fn styled_cells(row: &str, style: &mut TerminalStyle) -> Vec<(char, T
         }
     }
     result
+}
+
+fn is_muted_extended_fg(params: &[&str]) -> bool {
+    match params.first().copied() {
+        Some("5") => params
+            .get(1)
+            .and_then(|value| value.parse::<u8>().ok())
+            .is_some_and(is_muted_256_color),
+        Some("2") => match (
+            params.get(1).and_then(|value| value.parse::<u8>().ok()),
+            params.get(2).and_then(|value| value.parse::<u8>().ok()),
+            params.get(3).and_then(|value| value.parse::<u8>().ok()),
+        ) {
+            (Some(r), Some(g), Some(b)) => is_muted_rgb(r, g, b),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_muted_256_color(code: u8) -> bool {
+    match code {
+        // Bright black (dark gray).
+        8 => true,
+        // 6x6x6 color cube: check low-chroma mid-tone gray/slate (e.g. agy's
+        // 38;5;103 first-turn placeholder #8787af).
+        16..=231 => {
+            const LEVELS: [u8; 6] = [0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
+            let index = code - 16;
+            let r = LEVELS[(index / 36) as usize];
+            let g = LEVELS[((index / 6) % 6) as usize];
+            let b = LEVELS[(index % 6) as usize];
+            is_muted_rgb(r, g, b)
+        }
+        // 24-step grayscale ramp (0x08..=0xee).
+        232..=255 => {
+            let v = 8 + 10 * (code - 232);
+            is_muted_rgb(v, v, v)
+        }
+        _ => false,
+    }
+}
+
+fn is_muted_rgb(r: u8, g: u8, b: u8) -> bool {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    // Low-chroma mid-tone gray/slate: excludes dark text on light themes,
+    // bright/white text on dark themes, and saturated syntax-highlighted text.
+    (60..=195).contains(&max) && max - min <= 48
 }
 
 fn styled_row(row: &str) -> Vec<(char, bool)> {
@@ -1222,6 +1320,19 @@ fn prompt_empty(agent: &str, row: &str, previous: &str, screen: &str, cursor: us
             });
             // The older Python kimi-cli uses an unboxed panel and mode footer.
             agent_mode && (cursor == 1 && plain.trim().is_empty() && previous.contains(" input "))
+        }
+        "agy" => {
+            let cells = styled_cells(row, &mut TerminalStyle::default());
+            let prev_trimmed = previous.trim();
+            let top_rule = prev_trimmed.chars().count() >= 12
+                && prev_trimmed.chars().all(|ch| "─━╌".contains(ch));
+            cursor == 2
+                && top_rule
+                && (plain.starts_with("> ") || plain == ">")
+                && cells
+                    .iter()
+                    .skip(2)
+                    .all(|(ch, style)| ch.is_whitespace() || style.dim || style.muted_fg)
         }
         "qwen" => qwen_prompt_empty(row, &previous, cursor),
         "hermes" => hermes_prompt_empty(row, &previous, cursor),
@@ -1762,10 +1873,60 @@ fn composer_empty_for_model(agent: &str, screen: &str, cursor_x: usize, cursor_y
         // Check a complete model + shortcuts footer for an overlay.
         if let [_, status, shortcuts, ..] = &lines[cursor_y + 1..] {
             if codex_status_row(&settle::plain(status), model) && !settle::plain(shortcuts).trim().is_empty() {
-                return codex_framed_footer(&lines[cursor_y + 3..]);
+                // Codex 0.174 wraps a long status row (its title) onto indented
+                // continuation rows at a narrow width; the footer follows them.
+                let mut footer = cursor_y + 3;
+                while !codex_framed_footer(&lines[footer..])
+                    && footer < cursor_y + 5
+                    && lines.get(footer).is_some_and(|row| {
+                        let plain = settle::plain(row);
+                        plain.starts_with("  ") && !plain.trim().is_empty()
+                    })
+                {
+                    footer += 1;
+                }
+                return codex_framed_footer(&lines[footer.min(lines.len())..]);
             }
         }
         return true;
+    }
+    if agent == "agy" {
+        let mut style = TerminalStyle::default();
+        for row in lines.iter().take(cursor_y + 1) {
+            styled_cells(row, &mut style);
+        }
+        for (offset, row) in lines.iter().enumerate().skip(cursor_y + 1) {
+            let cells = styled_cells(row, &mut style);
+            let plain: String = cells.iter().map(|(ch, _)| ch).collect();
+            let trimmed = plain.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !plain.starts_with(char::is_whitespace)
+                && trimmed.chars().count() >= 12
+                && trimmed.chars().all(|ch| "─━╌".contains(ch))
+            {
+                let footer = lines
+                    .iter()
+                    .skip(offset + 1)
+                    .map(|line| {
+                        styled_row(line)
+                            .iter()
+                            .map(|(ch, _)| ch)
+                            .collect::<String>()
+                    })
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or_default();
+                return !footer.trim_start().to_ascii_lowercase().starts_with("esc to cancel");
+            }
+            if !cells
+                .iter()
+                .all(|(ch, cell)| ch.is_whitespace() || cell.dim || cell.muted_fg)
+            {
+                return false;
+            }
+        }
+        return false;
     }
     if agent == "qwen" {
         // A focused empty Qwen composer has exactly one row between its
@@ -2009,6 +2170,8 @@ pub(crate) enum Dialog {
     CodexRateLimit,
     CodexGoalResume,
     KimiTrust,
+    AgyTrust,
+    AgyApproval,
 }
 impl Dialog {
     /// The typed name the task command's answer carries.
@@ -2024,6 +2187,8 @@ impl Dialog {
             Dialog::CodexRateLimit => "codex_rate_limit",
             Dialog::CodexGoalResume => "codex_goal_resume",
             Dialog::KimiTrust => "kimi_trust",
+            Dialog::AgyTrust => "agy_trust",
+            Dialog::AgyApproval => "agy_approval",
         }
     }
     /// The clause a card's sentence names, for a typed name.
@@ -2039,6 +2204,8 @@ impl Dialog {
             Dialog::CodexRateLimit => "a rate limit choice",
             Dialog::CodexGoalResume => "a goal resume choice",
             Dialog::KimiTrust => "a folder trust approval",
+            Dialog::AgyTrust => "a folder trust approval",
+            Dialog::AgyApproval => "a tool approval",
         }
     }
 }
@@ -2057,6 +2224,8 @@ pub(crate) fn dialog_clause(name: &str) -> Option<&'static str> {
         "codex_rate_limit" => Some(Dialog::CodexRateLimit.clause()),
         "codex_goal_resume" => Some(Dialog::CodexGoalResume.clause()),
         "kimi_trust" => Some(Dialog::KimiTrust.clause()),
+        "agy_trust" => Some(Dialog::AgyTrust.clause()),
+        "agy_approval" => Some(Dialog::AgyApproval.clause()),
         _ => None,
     }
 }
@@ -2127,6 +2296,9 @@ fn terminal_gate_with_capture(
             }
         };
         let screen = screen.as_str();
+        if !settled && claim.agent == "kimi" {
+            return Err("the terminal redrew while its prompt was read; nothing was submitted".into());
+        }
         let cursor_y: usize = state
             .cursor_y
             .parse()
@@ -2135,6 +2307,14 @@ fn terminal_gate_with_capture(
             .cursor_x
             .parse()
             .map_err(|_| "invalid terminal cursor")?;
+        // Queue and settings preflights also rely on an empty composer.
+        // Never interpret a torn frame, even when this check will not type.
+        if !settled {
+            if sending {
+                diagnostic::save(record, screen, cursor_x, cursor_y, false);
+            }
+            return Err(Gate::Waiting { reason: REDRAWING.into(), dialog: None });
+        }
         let mut empty_composer = composer_empty_for_model(
             string(record, "agent"), screen, cursor_x, cursor_y, codex_footer_model(record),
         );
@@ -2150,8 +2330,8 @@ fn terminal_gate_with_capture(
         let stable = !sending || settled;
         if !stable || !empty_composer {
             if sending {
-                diagnostic::save(record, screen, cursor_x, cursor_y, stable);
-                if stable && string(record, "agent") == "claude"
+                diagnostic::save(record, screen, cursor_x, cursor_y, true);
+                if string(record, "agent") == "claude"
                     && matches!(composer::read(record, screen, cursor_x, cursor_y), composer::Composer::Text(_))
                     && screen.lines().nth(cursor_y).is_some_and(|row| {
                         !styled_cells(row, &mut TerminalStyle::default()).iter().any(|(_, style)| style.dim)
@@ -2225,13 +2405,8 @@ fn terminal_gate_with_capture(
     Ok(())
 }
 
-/// One decision frame for Kimi: its cursor and styled screen from the same
-/// read. The TUI redraws the composer as its progress screen is replaced
-/// (zerus-vg4mm), so the pair is re-read until the cursor stops moving,
-/// bounded: a terminal that keeps moving is refused rather than guessed.
-/// `first` is the cursor read taken before the empty check; each retry takes
-/// only the after-capture read and reuses it as the next attempt's before, so
-/// a stable frame costs one read beyond that first one (zerus-0vjx5).
+/// Reuse the initial claim check and each post-capture read as the
+/// next cursor sample. The final unsettled screen is for diagnostics only.
 fn stable_frame(
     terminal: &dyn backend::TerminalBackend,
     claim: &backend::InputClaim,
@@ -2276,10 +2451,17 @@ pub(crate) const DRAFT: &str = "terminal has a draft, dialog, or unrecognized pr
 const RETURNED_FOLLOW_UPS: &str =
     "The queued follow-ups are back in Codex's input as an unsent draft. Submit or clear them in Terminal.";
 
+/// Plain captures used for listing and recognizing follow-ups returned by Stop.
+/// The interactive reader separately checks the original terminal styles.
+pub(super) fn codex_draft(record: &Value, screen: &str, cursor_y: usize) -> Option<String> {
+    codex_blank_draft(record, screen, cursor_y)
+        .or_else(|| composer::codex_bordered_text(record, screen, None, cursor_y))
+}
+
 /// The whole draft in Codex's input: its composer and indented continuation rows,
 /// then a blank row before the model/folder status row of its footer in the last
 /// two screen rows. The cursor must be above that blank row; any other layout is unread.
-pub(super) fn codex_draft(record: &Value, screen: &str, cursor_y: usize) -> Option<String> {
+fn codex_blank_draft(record: &Value, screen: &str, cursor_y: usize) -> Option<String> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     let model = codex_footer_model(record);
     let footer = (lines.len().saturating_sub(2)..lines.len())
@@ -2642,6 +2824,8 @@ fn dispatch_send(
     if input.len() > MAX_JSON {
         return Err("message payload exceeds 29 MiB".into());
     }
+    // Normalize the wire prefix once before choosing a route or hashing a receipt.
+    let input = crate::state::without_bom(&input);
     // Task 161: the lead's message telling a member to wait is a park instead.
     // Task 156: the lead's decision for a member is recorded with hgs team
     // decide, never only messaged.
@@ -2656,11 +2840,11 @@ fn dispatch_send(
     super::teams::decisions::lead_send_check(name, &text).map_err(|error| error.to_string())?;
     let check = super::teams::shadow::lead_send(name, &text, task).map_err(|error| error.to_string())?;
     if matches!(mode, SendMode::DesktopOutbox | SendMode::CodexQueue | SendMode::CodexOrderedTurn | SendMode::DesktopNativeAccept) {
-        let request: Request = serde_json::from_slice(&input).map_err(|error| error.to_string())?;
+        let request: Request = serde_json::from_slice(input).map_err(|error| error.to_string())?;
         if !request.only_when_idle || request.expected_conversation_id.is_empty() {
             return Err("Automatic Send requires an exact conversation and the original outbox request".into());
         }
-        let receipt = match submit_core(name, &input, Origin::Person, true, mode, None, process) {
+        let receipt = match submit_core(name, input, Origin::Person, true, mode, None, process) {
             Ok(receipt) => receipt,
             Err(Failure::NotOffered(witness)) => {
                 let status = if witness.waits_for_idle_send() {
@@ -2682,7 +2866,7 @@ fn dispatch_send(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(process, ProcessCheck::Legacy) {
-        if let Some(result) = native_send::front(&PublicSend(()), name, &input) {
+        if let Some(result) = native_send::front(&PublicSend(()), name, input) {
             println!("{}", result?);
             return Ok(0);
         }
@@ -2692,7 +2876,7 @@ fn dispatch_send(
     } else {
         Origin::Person
     };
-    match submit_core(name, &input, origin, true, mode, None, process) {
+    match submit_core(name, input, origin, true, mode, None, process) {
         Ok(receipt) => {
             super::teams::shadow::record(&check.bindings, &text, "hgs send");
             if let Some(note) = super::teams::shadow::reference_note(&check.references) {
@@ -2833,7 +3017,7 @@ fn observe_dispatch_with(name: &str, process: ProcessCheck) -> Result<i32> {
         return Err("observation payload exceeds 8 KiB".into());
     }
     let request: ObserveRequest =
-        serde_json::from_slice(super::without_bom(&input)).map_err(|e| format!("invalid observation payload: {e}"))?;
+        serde_json::from_slice(crate::state::without_bom(&input)).map_err(|e| format!("invalid observation payload: {e}"))?;
     if request.expected_run_id.is_empty()
         || request.expected_run_id.len() > 128
         || request.expected_conversation_id.len() > 128
@@ -5051,6 +5235,16 @@ and then stop"));
     }
 
     #[test]
+    fn styled_cells_share_foreground_and_reset_across_provider_composers() {
+        let cells = styled_cells(
+            "\x1b[90ma\x1b[31mb\x1b[39mc\x1b[38:5:245md\x1b[39me",
+            &mut TerminalStyle::default(),
+        );
+        let colors: Vec<_> = cells.iter().map(|(_, s)| (s.foreground, s.muted_fg)).collect();
+        assert_eq!(colors, [(true, true), (true, false), (false, false), (true, true), (false, false)]);
+    }
+
+    #[test]
     fn styled_cells_track_reverse_video_without_reading_color_data() {
         let cells = styled_cells(
             "\x1b[38;5;7ma\x1b[7mb\x1b[27mc\x1b[7;2md\x1b[0me\x1b[7mf\x1b[me\x1b[48;2;7;7;7mg",
@@ -5683,26 +5877,22 @@ and then stop"));
         println!("TYPED_GATE_REASON {reason}");
     }
 
-    /// zerus-vg4mm: a Kimi decision read must not pair the cursor of one frame
-    /// with the screen of another. A real draft and a screen that never settles
-    /// are still refused.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn kimi_decision_frame_is_read_until_the_cursor_settles() {
+    mod decision_frame {
+        use super::*;
         use std::collections::VecDeque;
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Frames {
             cursors: Mutex<VecDeque<(&'static str, &'static str)>>,
-            screens: Mutex<VecDeque<&'static str>>,
+            screens: Mutex<VecDeque<String>>,
             reads: AtomicUsize,
             captures: AtomicUsize,
         }
         impl Frames {
-            fn new(cursors: Vec<(&'static str, &'static str)>, screens: Vec<&'static str>) -> Self {
+            fn new(cursors: Vec<(&'static str, &'static str)>, screens: Vec<&str>) -> Self {
                 Self {
                     cursors: Mutex::new(VecDeque::from(cursors)),
-                    screens: Mutex::new(VecDeque::from(screens)),
+                    screens: Mutex::new(screens.into_iter().map(str::to_owned).collect()),
                     reads: AtomicUsize::new(0),
                     captures: AtomicUsize::new(0),
                 }
@@ -5719,37 +5909,74 @@ and then stop"));
             }
             fn capture(&self, _pane: &str, _mode: backend::Capture) -> Result<Vec<u8>> {
                 self.captures.fetch_add(1, Ordering::Relaxed);
-                Ok(self.screens.lock().unwrap().pop_front().expect("extra capture").as_bytes().to_vec())
+                Ok(self.screens.lock().unwrap().pop_front().expect("extra capture").into_bytes())
             }
         }
-        let empty = " ╭────────────╮\n │ >          │\n ╰────────────╯";
-        let draft = " ╭────────────╮\n │ > hello    │\n ╰────────────╯";
-        let record = json!({"name": "kimi/p/initial", "agent": "kimi", "run_id": "run-1", "pane": "%1"});
-        // The progress screen's cursor row (4) then the session's (1): the
-        // first pair is torn, the next agrees, so the launch proceeds.  The
-        // check reads the cursor once before the empty branch (reused as the
-        // first attempt's before) and once after each capture: 3 reads, 2
-        // captures for one retry (zerus-0vjx5).
-        let frames = Frames::new(
-            vec![("5", "4"), ("5", "1"), ("5", "1")],
-            vec![empty, empty],
-        );
-        terminal_check_on(&record, true, false, &frames).unwrap();
-        assert_eq!(frames.counts(), (3, 2), "the first cursor read is reused");
-        // A stable draft still refuses with the draft reason: one cursor read
-        // before and one after the capture.
-        let frames = Frames::new(vec![("5", "1"), ("5", "1")], vec![draft]);
-        assert_eq!(terminal_check_on(&record, true, false, &frames).unwrap_err().to_string(), DRAFT);
-        assert_eq!(frames.counts(), (2, 1));
-        // A screen that never settles is refused after the bounded reads:
-        // one cursor read before and one after each of the five captures.
-        let frames = Frames::new(
-            vec![("5", "1"), ("5", "4"), ("5", "1"), ("5", "4"), ("5", "1"), ("5", "4")],
-            vec![empty; 5],
-        );
-        let refusal = terminal_check_on(&record, true, false, &frames).unwrap_err().to_string();
-        assert!(refusal.contains("redrew"), "{refusal}");
-        assert_eq!(frames.counts(), (6, 5));
+
+        /// zerus-vg4mm: a Kimi decision read must not pair the cursor of one frame
+        /// with the screen of another. A real draft and a screen that never settles
+        /// are still refused.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn kimi_decision_frame_is_read_until_the_cursor_settles() {
+            let empty = " ╭────────────╮\n │ >          │\n ╰────────────╯";
+            let draft = " ╭────────────╮\n │ > hello    │\n ╰────────────╯";
+            let record = json!({"name": "kimi/p/initial", "agent": "kimi", "run_id": "run-1", "pane": "%1"});
+            // The progress screen's cursor row (4) then the session's (1): the
+            // first pair is torn, the next agrees, so the launch proceeds.  The
+            // check reads the cursor once before the empty branch (reused as the
+            // first attempt's before) and once after each capture: 3 reads, 2
+            // captures for one retry (zerus-0vjx5).
+            let frames = Frames::new(
+                vec![("5", "4"), ("5", "1"), ("5", "1")],
+                vec![empty, empty],
+            );
+            terminal_check_on(&record, true, false, &frames).unwrap();
+            assert_eq!(frames.counts(), (3, 2), "the first cursor read is reused");
+            // A stable draft still refuses with the draft reason: one cursor read
+            // before and one after the capture.
+            let frames = Frames::new(vec![("5", "1"), ("5", "1")], vec![draft]);
+            assert_eq!(terminal_check_on(&record, true, false, &frames).unwrap_err().to_string(), DRAFT);
+            assert_eq!(frames.counts(), (2, 1));
+            // A screen that never settles is refused after the bounded reads:
+            // one cursor read before and one after each of the five captures.
+            let frames = Frames::new(
+                vec![("5", "1"), ("5", "4"), ("5", "1"), ("5", "4"), ("5", "1"), ("5", "4")],
+                vec![empty; 5],
+            );
+            let refusal = terminal_check_on(&record, true, false, &frames).unwrap_err().to_string();
+            assert!(refusal.contains("redrew"), "{refusal}");
+            assert_eq!(frames.counts(), (6, 5));
+        }
+
+        #[test]
+        fn idle_frames_retry_redraws_but_keep_new_drafts_and_require_stable_preflights() {
+            let rule = "─".repeat(40);
+            let claude = format!("done\n\n{rule}\n❯\u{a0}\n{rule}\n  ⏵⏵ bypass permissions on · 3 shells\n");
+            let codex = "done\n\n\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.1-Sol default · /fixture\n  ? for shortcuts";
+            for (agent, empty, draft) in [
+                ("claude", claude.as_str(), claude.replace("❯\u{a0}", "❯\u{a0}hello")),
+                ("codex", codex, codex.replace("\x1b[2mAsk Codex to do anything", "hello")),
+            ] {
+                let record = json!({"name":format!("{agent}/p/idle"), "agent":agent, "run_id":"run-1",
+                    "pane":"%1", "activity":"idle", "phase":"idle"});
+                for sending in [true, false] {
+                    let moved = Frames::new(vec![("2","5"), ("2","3"), ("2","3")], vec![&draft, empty]);
+                    terminal_gate_on(&record, true, sending, &moved).unwrap();
+                    assert_eq!(moved.counts(), (3, 2));
+                    let typed = Frames::new(vec![("2","3"), ("7","3"), ("7","3")], vec![empty, &draft]);
+                    assert_eq!(terminal_gate_on(&record, true, sending, &typed).unwrap_err().reason(), DRAFT);
+                    let restless = Frames::new(
+                        vec![("2","5"), ("2","3"), ("2","5"), ("2","3"), ("2","5"), ("2","3")],
+                        vec![empty; 5],
+                    );
+                    let refusal = terminal_gate_on(&record, true, sending, &restless).unwrap_err();
+                    assert!(matches!(refusal, Gate::Waiting { dialog: None, .. }));
+                    assert_eq!(refusal.reason(), REDRAWING);
+                    assert_eq!(restless.counts(), (6, 5));
+                }
+            }
+        }
     }
 
     /// An idle Claude redraws its footer (background shells, timers) and its

@@ -99,9 +99,18 @@ export function scopeCounts(rows: readonly Session[], groupOf: (s: Session) => s
   const machine = new Map<string, number>(), project = new Map<string, number>(), account = new Map<string, number>();
   const add = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1);
   const machines = new Set(scope.machines), projects = new Set(scope.projects), accounts = new Set(scope.accounts);
+  let previous: BoundRow | undefined, binding = "";
   for (const s of rows) {
     if (!visible(s) || !acceptsFolder(s, scope.folder)) continue;
-    const group = groupOf(s), binding = rowBinding(s);
+    // Consecutive rows often share the same profile. Reuse just the
+    // encoded key in this pass. Reported evidence remains per session.
+    if (!previous || previous.computer !== s.computer || previous.cmd !== s.cmd ||
+        previous.accountProvider !== s.accountProvider || previous.accountId !== s.accountId ||
+        previous.accountHome !== s.accountHome) {
+      binding = rowBinding(s);
+      previous = s;
+    }
+    const group = groupOf(s);
     const m = !machines.size || machines.has(s.machine), p = !projects.size || projects.has(group), a = !accounts.size || (s.accountReported !== false && accounts.has(binding));
     if (m && a) add(project, group);
     if (p && a) add(machine, s.computer);

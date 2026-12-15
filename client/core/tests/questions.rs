@@ -1038,6 +1038,55 @@ fn cold(details: &mut Value) {
 }
 
 #[test]
+fn local_claude_mode_choice_does_not_authorize_a_cold_continuation() {
+    let hash = "a".repeat(64);
+    let mut mode = ask(&format!("claude-permissions:{hash}"), false, 1.);
+    mode["question_hash"] = json!(hash);
+    mode["source"] = json!("claude_permission_mode");
+    mode["tool_call_id"] = json!("claude_permission_mode");
+    mode["answer_transport"] = json!("claude_tui");
+    mode["questions"] = json!([{"id":"permission_mode","question":"Make auto mode your default permission mode?",
+        "options":[{"id":"mode_0","label":"Yes"},{"id":"mode_1","label":"No, keep bypass permissions"}]}]);
+    let mut d = details(vec![mode.clone()]);
+    cold(&mut d);
+    let q = question(mode.clone());
+    assert!(cold_answer(&d, &q, 100.).is_none());
+    let check = Recheck {
+        pinned: &consent_identity(&mode),
+        question: &q,
+        captured: &d,
+        evidence: &d,
+        row_same: true,
+        row_identity: true,
+        facts: &facts(),
+        skipping: false,
+        consent: false,
+        submitted: false,
+        now: 100.,
+    };
+    assert!(still_answerable(&check));
+    for (field, replacement) in [
+        ("source", json!("claude_tool_approval")),
+        ("answer_transport", json!("claude_hook")),
+        ("question_hash", json!("b".repeat(64))),
+        ("tool_call_id", json!("other")),
+        ("questions", ask("other", false, 1.)["questions"].clone()),
+        ("approval", json!(true)),
+    ] {
+        let mut changed = mode.clone();
+        changed[field] = replacement;
+        assert!(
+            cold_answer(&d, &question(changed.clone()), 100.).is_some(),
+            "{field}"
+        );
+        assert!(!still_answerable(&Recheck {
+            evidence: &details(vec![changed]),
+            ..check
+        }));
+    }
+}
+
+#[test]
 fn a_cold_cache_asks_except_kimis_own_panel() {
     let mut d = details(vec![ask("a", false, 1.0)]);
     let shown = pending(&d).remove(0);
@@ -1476,6 +1525,26 @@ fn a_universal_card_is_answerable_and_translates_continue() {
     assert_eq!(option.label.english(), "Continue");
     assert!(view.submit.visible);
 }
+#[test]
+fn every_terminal_offers_the_agents_own_choices_without_preselecting_one() {
+    for transport in ["kimi_tui", "codex_tui", "claude_tui"] {
+        let mut raw = universal(true);
+        raw["answer_transport"] = json!(transport);
+        raw["questions"][0] = json!({"id":"prompt","header":"Terminal","question":"Trust this project?",
+            "body":"/work/example","multi_select":false,"allow_other":false,
+            "options":[{"id":"1","label":"Trust and continue"},{"id":"2","label":"Exit"}]});
+        let view = card(&question(raw), &AnswerDraft::default(), &ctx());
+        let choices = &view.forms[0].options;
+        assert_eq!(choices.len(), 2);
+        assert!(choices
+            .iter()
+            .all(|option| option.enabled && !option.checked));
+        assert_eq!(choices[0].label.english(), "Trust and continue");
+        assert_eq!(choices[1].label.english(), "Exit");
+        assert!(view.submit.visible);
+    }
+}
+
 #[test]
 fn a_read_only_universal_card_lists_its_options() {
     let mut raw = universal(false);

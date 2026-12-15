@@ -28,6 +28,14 @@
       "pending": 0,
       "reported": 1,
       "waiting": 0
+    },
+    "tasks": {
+      "accepted": 0,
+      "cancelled": 0,
+      "in_progress": 0,
+      "pending": 0,
+      "reported": 1,
+      "waiting": 0
     }
   },
   "health": null,

@@ -83,6 +83,24 @@ it("lists an exact match ahead of an earlier page of partial matches", () => {
   });
 });
 
+it("clears the previous selection when narrowing a multi-page search", () => {
+  const keys = Array.from({ length: 68 }, (_, i) => "worker-" + i);
+  open(keys, keys, []);
+  const search = document.querySelector<HTMLInputElement>(".session-picker input")!;
+  const type = (value: string) => {
+    search.value = value;
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  type("worker");
+  expect(options()).toHaveLength(32);
+  type("worker-62");
+  expect(options()).toEqual(["worker-62"]);
+  expect(document.querySelector('[aria-selected="true"]')?.textContent).toContain("worker-62");
+  type("worker");
+  expect(document.querySelector('[aria-selected="true"]')).toBeNull();
+  expect(document.querySelector<HTMLButtonElement>('[type="submit"]')?.disabled).toBe(true);
+});
+
 it("reviews a replacement before changing the exact observed group", async () => {
   open(["one", "requester"], ["one", "requester"], [], true);
   expect(options()).toEqual(["one"]);

@@ -2,7 +2,9 @@
 
 On Arch, run the command from the checkout containing the runner, choosing an
 exact commit hash. The checked commit does not itself need to contain the runner.
-Nothing from the caller's uncommitted tree is added to the tested source.
+The runner fetches the commit and its full ancestry into a private bare
+repository. Job checkouts share that object store read-only. This keeps local
+branches, unrelated tags and uncommitted files out of the history scan.
 
 ```sh
 python3 scripts/ci/local-linux.py --sha COMMIT \
@@ -15,13 +17,22 @@ The host needs Python with PyYAML, bubblewrap with unprivileged user namespaces,
 D-Bus, Fish, the Rust 1.100.1 toolchain including rustfmt/clippy, and
 the native build dependencies documented in installation.md. Online mode also
 needs slirp4netns (a private executable can be selected with `--slirp`). The
-CLI job builds its workflow's exact tmux in its private home. Additional private
-fixture executables, including Fish, can be supplied with `--tool-bin`; a missing
-Fish leaves the CLI job not run rather than silently skipping shell coverage.
+CLI job builds its workflow's exact tmux in its private home. For the pinned
+Python 3.14 setup step, it checks the host interpreter version, creates a
+private environment with venv and checks its bundled pip before adding it
+to the job's PATH. The system Python does not need a global pip installation.
+Use `--tool-bin` for additional private fixture executables, including Fish.
+Without Fish, the report marks the CLI job as not run.
 PostgreSQL checks use Docker, the workflow's pinned official image, a unique
 private network and an original labelled container, without published host ports.
 They never connect to a pre-existing database. Package installation on the host
 is not part of this command.
+
+When Docker's default address pools are exhausted, choose an unused RFC 1918
+IPv4 subnet (/24 through /29) after checking host and VPN routes and existing
+Docker networks. Pass it as `--docker-subnet CIDR`. The two container jobs use
+separate labelled networks in sequence. A conflict fails the job. The runner
+never prunes networks or changes daemon settings.
 
 The default and maximum worker limit is four. CPU affinity, Cargo/libtest and Python worker
 counts are capped. Before starting each check, the runner waits if the one-minute
@@ -61,6 +72,20 @@ Replica (including `test-without-team`), the parallel `client-core` format/lint/
 job and latest-agent steps call the same scripts as GitHub. The runner substitutes
 only the resolved source commit in that native step; unknown workflow expressions remain not run.
 
+On Linux the namespace mounts the Cargo cache at the root target directory.
+The Arch package builder creates a second source tree inside its container.
+There the Cargo wrapper keeps the target directory real and links only the
+debug and release profiles to the cache. The previous-version verifier
+uses the builder's own temporary target inside the container so it cannot
+reuse objects from the current source. Both arrangements let tests open
+their fixture directories without following links. Only the mobile jobs need
+a package-relative cache link. Historical source fixtures stay unchanged.
+A private PID namespace can still change process ancestry
+and ownership as observed by the program. For failures at that boundary, keep
+the failing report and check the same binary in an isolated VM with its own
+kernel, a disk-backed temporary filesystem and the same fixture tools. Never
+disable caller checks or expose live sessions to make these tests pass.
+
 `report.json` is saved after checks, with the commit, workflow/runner hashes,
 step bodies and hashes, tool versions, exit codes and raw-log SHA256 values.
 The exact runner/helper source is retained in `harness/` alongside its hashes.
@@ -79,6 +104,9 @@ tools and the workflow's SDK/NDK/target versions into private caches. It never
 changes the host JDK, Rust toolchain or SDK. `--android-cache` can select space on
 another filesystem. The Arch package job runs its pinned container and preserves
 its original unprivileged builder and installed-package verification.
+It collects ccache statistics in that container only after the reset step
+succeeds and supplies a single numeric start time. Local checks never publish
+the cache. A missing reset or invalid output leaves the job incomplete.
 
 GitHub checkout/cache/upload operations and hosted-machine disk cleanup
 are replaced by local infrastructure, not executed on the host. Downloaded Node
@@ -159,6 +187,12 @@ Compare affected target results with the original run rather than replacing its
 failures. For CLI targets, include `cli-macos-debug` as their required exact-source
 binary producer.
 
+Self-contained Git snapshots require no external object directory grant.
+Mac CLI jobs link the debug and release profiles inside the ignored root
+target directory. The debug script's known allocation under `/tmp` uses
+the existing private short directory instead. The runner records that
+command's hash separately and retains the executed script with the report.
+
 Independent exact-source CLI and fake-agent builds precede integration and
 real-agent tests. Their executable hashes bind that local handoff; a failed
 unit suite still fails its job and cannot conceal those independent suites;
@@ -216,6 +250,8 @@ logs and the exact helper source. Remove private build trees when returning the
 slot and retain cited reports/logs separately.
 
 
+Mac checks default to `TZ=UTC` so Rust and Node agree on day boundaries under
+Seatbelt. A step can still select another time zone explicitly.
 Mac fixture runs receive `ZERUS_TEST_SHORT_TMPDIR` pointing at the job's owned,
 short private temporary directory. The test fixtures otherwise keep their
 existing `/tmp` defaults; the native worker's 104-byte socket check is unchanged.

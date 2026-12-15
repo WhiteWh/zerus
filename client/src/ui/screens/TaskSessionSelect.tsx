@@ -1,12 +1,11 @@
-import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import { tr } from "../../i18n";
 import { Icon } from "../lib/icons";
-import { TextInput } from "../lib/TextField";
+import { SessionPicker } from "../sessions/SessionPicker";
 import type { Session } from "../sessions/types";
 import { sessionIdentity } from "./tasks-ui";
 
-const PAGE = 32;
 export const taskCandidate = (s?: Session): s is Session =>
   !!s && s.tracked && s.state !== "archived" && !!s.catalogKey && !!sessionIdentity(s);
 
@@ -18,23 +17,15 @@ export const taskSessionKey = (s: Session) => JSON.stringify([
 const caption = (s: Session) => (s.title || s.name.split("/").slice(2).join("/") || s.name)
   + (s.computer ? ` @${s.computer}` : "");
 
-function initialPage(sessions: readonly Session[], current?: Session, value?: Session) {
-  if (!value || value.key === current?.key) return 0;
-  let index = 0;
-  for (const session of sessions) {
-    if (session.key === current?.key || !taskCandidate(session)) continue;
-    if (session.key === value.key) return index - index % PAGE;
-    index++;
-  }
-  return 0;
-}
-
 /** The same project projection as the board, paged only while the menu is open. */
 export function TaskSessionSelect(props: {
   sessions: readonly Session[]; current?: Session; value?: Session; disabled: boolean;
+  review?: boolean; required?: boolean;
   onChange: (session?: Session) => void;
 }) {
   const id = createUniqueId();
+  const label = () => props.review ? tr("Check assignee") : tr("Task executor");
+  const empty = () => props.review ? tr("Choose a session") : props.required ? tr("Choose an executor.") : tr("Unassigned");
   let trigger!: HTMLButtonElement;
   const [open, setOpen] = createSignal(false);
   const close = (focus = true) => {
@@ -44,72 +35,26 @@ export function TaskSessionSelect(props: {
   createEffect(() => { if (props.disabled) close(false); });
 
   const Menu = () => {
-    let menu!: HTMLDivElement, search: HTMLInputElement | undefined, list!: HTMLDivElement;
-    const [query, setQuery] = createSignal("");
-    const [start, setStart] = createSignal(initialPage(props.sessions, props.current, props.value));
-    const [highlight, setHighlight] = createSignal("");
-    const keyOf = (s?: Session) => s ? taskSessionKey(s) : "any";
-    const searchable = () => props.sessions.length > 8 || !!query();
-    const page = createMemo(() => {
-      const current = props.current, needle = query().trim().toLowerCase();
-      const matches = (s: Session) => !needle || [s.title, s.name, s.computer, s.machine].some(v => v?.toLowerCase().includes(needle));
-      const rows: (Session | undefined)[] = [];
-      let skip = start();
-      for (const s of props.sessions) {
-        if (s.key === current?.key || !taskCandidate(s)) continue;
-        if (!matches(s)) continue;
-        if (skip > 0) { skip--; continue; }
-        rows.push(s);
-        if (rows.length > PAGE) break;
-      }
-      const more = rows.length > PAGE;
-      if (more) rows.pop();
-      if (current && matches(current)) rows.unshift(current);
-      if (!needle) rows.unshift(undefined);
-      return { options: rows, more };
-    });
-    const checked = () => keyOf(props.value);
-    const active = createMemo(() => {
-      const options = page().options;
-      const key = highlight();
-      const hovered = key ? options.findIndex(s => keyOf(s) === key) : -1;
-      return hovered >= 0 ? hovered : Math.max(0, options.findIndex(s => keyOf(s) === checked()));
-    });
-    const optionId = (index: number) => id + "-" + index;
-    const activeId = () => page().options.length ? optionId(active()) : undefined;
+    let menu!: HTMLDivElement;
+    // Review has a separate local, unambiguous identity check. The new
+    // task menu also offers Activity, even before the board has loaded.
+    const rows = createMemo(() => props.review ? props.sessions
+      : props.sessions.filter(s => s.key !== props.current?.key && taskCandidate(s)));
     const choose = (session?: Session) => { if (!props.disabled) props.onChange(session); close(); };
-    const changePage = (offset: number) => {
-      setStart(Math.max(0, offset)); setHighlight(""); list.scrollTop = 0;
-      (search?.isConnected ? search : list).focus({ preventScroll: true });
-    };
     const keydown = (event: KeyboardEvent) => {
-      if (event.isComposing) return;
-      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
-      const options = page().options;
-      if (event.target !== list && event.target !== search) return;
-      if (event.key === "Enter" || event.key === " " && event.target === list) {
-        event.preventDefault(); event.stopPropagation();
-        if (options.length) choose(options[active()]);
-      }
-      if (!options.length || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
-      event.preventDefault(); event.stopPropagation();
-      const next = active() + (event.key === "ArrowDown" ? 1 : -1);
-      const index = Math.max(0, Math.min(options.length - 1, next));
-      setHighlight(keyOf(options[index]));
-      document.getElementById(optionId(index))?.scrollIntoView?.({ block: "nearest" });
+      if (!event.isComposing && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); }
     };
     const place = () => {
       const rect = trigger.getBoundingClientRect();
       const below = innerHeight - rect.bottom - 12, above = rect.top - 12;
-      menu.style.width = `${Math.min(innerWidth - 16, Math.max(rect.width, 304))}px`;
-      menu.style.maxHeight = `${Math.min(380, Math.max(above, below))}px`;
+      menu.style.width = `${Math.min(innerWidth - 16, Math.max(rect.width, 460))}px`;
+      menu.style.height = `${Math.min(380, Math.max(above, below))}px`;
       menu.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - menu.offsetWidth - 8))}px`;
       menu.style.top = `${Math.max(8, below >= menu.offsetHeight || below >= above ? rect.bottom + 4 : rect.top - menu.offsetHeight - 4)}px`;
     };
     onMount(() => {
       place();
-      (search ?? list).focus({ preventScroll: true });
-      list.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
+      menu.querySelector("input")?.focus({ preventScroll: true });
       const outside = (e: Event) => {
         if (!menu.contains(e.target as Node) && !trigger.contains(e.target as Node)) close(false);
       };
@@ -131,45 +76,24 @@ export function TaskSessionSelect(props: {
       });
     });
     return <div ref={menu} class="menu tk-session-menu" data-shortcut-context="none" onKeyDown={keydown}>
-      <Show when={searchable()}>
-        <TextInput ref={search} type="search" class="field" placeholder={tr("Find a session…")} aria-label={tr("Find a session")}
-          role="combobox" aria-controls={id} aria-expanded="true" aria-activedescendant={activeId()} value={query()}
-          onInput={e => { setQuery(e.currentTarget.value); changePage(0); }} />
-      </Show>
-      <div id={id} ref={list} role="listbox" class="tk-session-list" tabindex="-1" aria-label={tr("Task executor")}
-        aria-activedescendant={activeId()}>
-        <For each={page().options} fallback={<div class="hint tk-assign-none">{tr("No session matches.")}</div>}>{(option, index) =>
-          <button type="button" class="menu-item" role="option" tabindex="-1" id={optionId(index())}
-            classList={{ active: index() === active() }} aria-selected={keyOf(option) === checked()} title={option?.name}
-            onMouseDown={e => e.preventDefault()} onPointerMove={() => setHighlight(keyOf(option))} onClick={() => choose(option)}>
-            <Icon name="check" size={14} style={{ opacity: keyOf(option) === checked() ? 1 : 0 }} />
-            <Show when={option} fallback={<span class="tk-mi-text">{tr("Unassigned")}
-              <small>{tr("Assign later or start with the selected session.")}</small></span>}>{s =>
-              <><span class="tk-mi-text"><span class="ell">{caption(s())}</span>
-                <small class="ell">{s().name}</small></span>
-                <Show when={s().key === props.current?.key}><span class="tk-activity">{tr("Activity")}</span></Show></>
-            }</Show>
-          </button>
-        }</For>
-      </div>
-      <Show when={start() || page().more}><div class="tk-assign-nav">
-        <button type="button" class="btn small" disabled={!start()} onClick={() => changePage(start() - PAGE)}>{tr("Previous")}</button>
-        <span class="dim tabular">{start() / PAGE + 1}</span>
-        <button type="button" class="btn small" disabled={!page().more} onClick={() => changePage(start() + PAGE)}>{tr("Next")}</button>
-      </div></Show>
+      <SessionPicker listId={id} sessions={rows()} pinned={props.current} value={props.value} disabled={props.disabled}
+        marker={row => row.key === props.current?.key ? tr("Activity") : undefined}
+        label={label()} placeholder={props.review ? tr("Find a session on this computer") : tr("Find a session")}
+        empty={props.review ? tr("No verified sessions on this computer.") : undefined}
+        showComputer={!props.review} unassigned={!props.review && !props.required} onChoose={choose} />
     </div>;
   };
 
   return <>
-    <button ref={trigger} class="field dropdown-trigger" type="button" role="combobox" aria-label={tr("Task executor")}
+    <button ref={trigger} class="field dropdown-trigger" type="button" role="combobox" aria-label={label()}
       aria-haspopup="listbox" aria-expanded={open()} aria-controls={id} disabled={props.disabled}
-      title={props.value?.name ?? tr("Assign later or start with the selected session.")}
+      title={props.value?.name ?? (props.review || props.required ? empty() : tr("Assign later or start with the selected session."))}
       onClick={() => open() ? close() : setOpen(true)} onKeyDown={e => {
         if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); setOpen(true); }
       }}>
-      <span class="dropdown-label"><span class="ell">{props.value ? caption(props.value) : tr("Unassigned")}</span></span>
+      <span class="dropdown-label"><span class="ell">{props.value ? caption(props.value) : empty()}</span></span>
       <Icon name="chevron-down" size={14} class="dropdown-chevron" />
     </button>
-    <Show when={open()}><Portal><Menu /></Portal></Show>
+    <Show when={open()}><Portal mount={trigger.closest("dialog") ?? document.body}><Menu /></Portal></Show>
   </>;
 }

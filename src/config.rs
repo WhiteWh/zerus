@@ -383,7 +383,7 @@ fn read_hint_policy(directory: &Path, home: &str) -> std::result::Result<HintPol
 /// values, including an empty exclusion list, after shell startup and on every
 /// new native process. No config path or policy goes into the saved recipe.
 pub(crate) fn agent_hint_environment(provider: &str) -> Vec<String> {
-    if !["claude", "codex", "kimi"].contains(&provider) {
+    if !["claude", "codex", "kimi", "agy"].contains(&provider) {
         return Vec::new();
     }
     let policy = platform::home()

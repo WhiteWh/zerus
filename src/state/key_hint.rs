@@ -194,6 +194,9 @@ fn punctuation(character: char) -> bool {
 /// The canonical keys one word names: one key, or the members of a group
 /// such as `↑/↓`. Letter case never matters.
 fn key(word: &str) -> Option<Vec<String>> {
+    if word == "↑↓" || word == "←→" {
+        return word.chars().map(|arrow| one(&arrow.to_string())).collect();
+    }
     if word.contains('/') {
         return word.split('/').map(one).collect();
     }

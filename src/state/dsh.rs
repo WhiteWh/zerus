@@ -98,8 +98,8 @@ pub(crate) fn claims_deepseek() -> bool {
         })
 }
 
-/// The check for this process. DeepSeek hosts never run on Windows, so no
-/// host is recorded there.
+/// The check for this process. The fork's Windows host (a named pipe of the
+/// bridge) records no host, so only `Outside` is built there.
 pub(crate) fn host_check() -> HostCheck {
     #[cfg(unix)]
     {
@@ -130,7 +130,7 @@ impl HostCheck {
             #[cfg(unix)]
             HostCheck::Under => Some(host_identity::recorded::UNDER_HOST.to_owned()),
             #[cfg(not(unix))]
-            HostCheck::Under => None,
+            HostCheck::Under => Some(UNREGISTERED_HOST.into()),
             HostCheck::Unregistered => Some(UNREGISTERED_HOST.to_owned()),
             HostCheck::NamespaceBoundary(_) => Some(NAMESPACE_REFUSAL.into()),
             HostCheck::UnverifiedAncestry(sentence) | HostCheck::Unverified(sentence) => {
@@ -153,7 +153,7 @@ const ADAPTER_VERSION: &str = "0.2.1-rc.2";
 // Task #61 (team ede724c4): 0.2.2-rc.1 was reviewed upstream on 2026-11-05
 // (a27dd5141, with the bridge's native interfaces that are in this tree, and
 // scripts/ci/agent-compatibility.json); a fork merge kept the older list.
-const REVIEWED_VERSIONS: &[&str] = &["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1", "0.2.2-rc.5"];
+const REVIEWED_VERSIONS: &[&str] = &["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1", "0.2.2-rc.5", "0.3.0-rc.1", "0.3.0-rc.2"];
 /// The harness release recommended to install: the newest reviewed one.
 const VERSION: &str = "0.2.1-rc.5";
 fn reviewed_harness_version(version: &str) -> bool {
@@ -248,10 +248,13 @@ pub(crate) fn account_context(name: &str) -> Result<Value> {
         json!({"provider":"dsh","id":"native-dsh","home":record["agent_home"],"run_id":record["run_id"]}),
     )
 }
+fn startup_log(record: &Value) -> Result<String> {
+    fs::read_to_string(host_dir(record).join("host.log")).map_err(|e| e.to_string())
+}
 pub(crate) fn account_ui_url(home: &Path) -> Result<String> {
     // Reading Accounts must not start or restart a native agent host.
     let record = json!({"agent_home":home});
-    let log = fs::read_to_string(host_dir(&record).join("host.log"))
+    let log = startup_log(&record)
         .map_err(|_| "Open the native DeepSeek UI to connect this account.".to_owned())?;
     regex::Regex::new(r"http://127\.0\.0\.1:[0-9]+/\?token=[A-Za-z0-9_%.-]+")
         .unwrap()
@@ -1481,6 +1484,9 @@ fn parse_method_response(method: &str, response: &str) -> Result<Value> {
     };
     let response: Value = serde_json::from_str(response)
         .map_err(|e| unreadable_reply(format!("Invalid native response; delivery uncertain: {e}")))?;
+    if !response["ok"].is_boolean() || (response["ok"] == false && !response["error"].is_string()) {
+        return Err(unreadable_reply("Invalid native response; delivery uncertain".into()));
+    }
     if response["ok"] != true {
         let reason = string(&response, "error");
         if method == PREPARE_FILES_RPC {
@@ -1859,7 +1865,7 @@ pub(crate) fn native_ui_url(name: &str) -> Result<String> {    let record = if n
     // A new host's adapter can answer before its web server logs the address.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let url = loop {
-        let log = fs::read_to_string(host_dir(&record).join("host.log")).map_err(|e| e.to_string())?;
+        let log = startup_log(&record)?;
         if let Some(found) = pattern.find(&log) {
             break found.as_str().to_owned();
         }
@@ -2822,6 +2828,7 @@ fn snapshot_with(record: &Value, list: &Value, rpc: &mut dyn FnMut(&str, Value) 
             .find(|v| v["sessionId"] == record["conversation_id"])
     });
     let row = row.unwrap_or(&Value::Null);
+    observe_usage(record, row, &row["projections"]["values"]);
     let (failure, outline) = idle_failure(record, row, &list["generation"], rpc);
     let mut outlined;
     let row = match outline {
@@ -2852,6 +2859,15 @@ fn snapshot_with(record: &Value, list: &Value, rpc: &mut dyn FnMut(&str, Value) 
         }
     }
     value
+}
+
+// Some host versions only include tokenUsage in the complete projection.
+// Reuse that already-fetched response. Never request it for analytics alone.
+fn observe_usage(record: &Value, row: &Value, values: &Value) {
+    if row["sessionId"] == record["conversation_id"] && values["tokenUsage"].is_object() {
+        crate::analytics::native::observe(root(), record, &usage::dsh(values)["totals"],
+            &values["modelSelection"]["lastUsed"]["model"], &row["updatedAt"]);
+    }
 }
 
 // A native turn can end unsuccessfully while the agent stays alive. Cache only
@@ -2905,6 +2921,7 @@ fn idle_failure(
     let Ok(inspected) = rpc("inspect", json!({"sessionId":record["conversation_id"]})) else {
         return (Value::Null, None);
     };
+    observe_usage(record, row, &inspected["baseline"]["values"]);
     let error = latest_failure(&inspected["page"]["records"]);
     let outline = inspected["baseline"]["values"]["turnOutline"].clone();
     if private_dir(path.parent().unwrap()).is_ok() {
@@ -3811,6 +3828,9 @@ fn inspect_record(name: &str, record: &Value, agent_id: Option<&str>, include_pr
         // The counters are cumulative and dsh keeps no history: this reading
         // is one sample a team profile takes its windows from.
         let _ = usage_samples::record(string(&record, "name"), string(&record, "conversation_id"), now(), &inspected["baseline"]["values"], false);
+    }
+    if agent_id.is_none() {
+        observe_usage(&record, row, &inspected["baseline"]["values"]);
     }
     if include_processes { result["processes"] = process_snapshot; }
     // Task 209: the host's capability, never the member's momentary phase: an
@@ -6429,6 +6449,9 @@ mod compatibility_tests {
         assert!(reviewed_harness_version("0.2.1-rc.5"));
         assert!(reviewed_harness_version("0.2.2-rc.1"));
         assert!(reviewed_harness_version("0.2.2-rc.5"));
+        assert!(reviewed_harness_version("0.3.0-rc.1"));
+        assert!(reviewed_harness_version("0.3.0-rc.2"));
+        assert!(!reviewed_harness_version("0.3.0-rc.3"));
         for unknown in ["0.2.1-rc.1", "0.2.1-rc.3", "0.2.1-rc.4", "0.2.1-rc.6",
             "0.2.1-rc.50", "0.2.1", "0.2.2", "0.2.2-rc.2", "0.3.0", "0.2.1-rc.5+unreviewed", "0.2.1-rc.5\nother"] {
             assert!(!reviewed_harness_version(unknown), "{unknown}");

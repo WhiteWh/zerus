@@ -531,6 +531,17 @@ fn paths(record: &Value) -> Result<Vec<PathBuf>> {
         return questions::wire_paths(record);
     }
     let id = string(record, "conversation_id");
+    if string(record, "agent") == "agy" {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Ok(vec![]);
+        }
+        if let Some(path) = agy_statusline::normalize_transcript_path(string(record, "transcript"), id) {
+            if path.is_absolute() && path.is_file() {
+                return Ok(vec![path]);
+            }
+        }
+        return Ok(vec![]);
+    }
     let path = PathBuf::from(string(record, "transcript"));
     if !["codex", "claude", "qwen", "hermes"].contains(&string(record, "agent"))
         || uuid::Uuid::parse_str(id).is_err()
@@ -2749,10 +2760,10 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         // About 0.7M steps per call measured; the quadratic check needs hundreds of millions.
         const BUDGET: usize = 2_000_000;
-        let db = Connection::open_in_memory().unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
         set(&db, "epoch", "test-epoch").unwrap();
-        let insert = |id: &str, at: f64, role: &str| {
+        let insert = |db: &Connection, id: &str, at: f64, role: &str| {
             db.execute(
                 "INSERT INTO messages(id,at,role,stream,kind,ordinal,body) VALUES(?,?,?,'provider','Stop',?,'{}')",
                 params![id, at, role, format!("1:{id}")],
@@ -2761,13 +2772,13 @@ mod tests {
         };
         db.execute_batch("BEGIN").unwrap();
         for n in 0..10_000 {
-            insert(&format!("out{n:05}"), n as f64 * 5., "outgoing");
-            insert(&format!("in{n:05}"), n as f64 * 5. + 1., "incoming");
+            insert(&db, &format!("out{n:05}"), n as f64 * 5., "outgoing");
+            insert(&db, &format!("in{n:05}"), n as f64 * 5. + 1., "incoming");
         }
         db.execute_batch("COMMIT").unwrap();
         let steps = std::sync::Arc::new(AtomicUsize::new(0));
         let counted = steps.clone();
-        db.progress_handler(1, Some(move || counted.fetch_add(1, Relaxed) >= BUDGET));
+        db.progress_handler(1, Some(move || counted.fetch_add(1, Relaxed) >= BUDGET)).unwrap();
         let number = |db: &Connection| {
             for calls in 1..=20 {
                 steps.store(0, Relaxed);
@@ -2781,10 +2792,10 @@ mod tests {
         assert_eq!(number(&db), (10_000, 11));
         assert_eq!(get(&db, "order_reset").unwrap(), None);
         // A row dated before the numbered ones still resets the numbering.
-        insert("early", 0.5, "incoming");
+        insert(&db, "early", 0.5, "incoming");
         assert_eq!(number(&db), (10_001, 11));
         assert_eq!(get(&db, "order_reset").unwrap().as_deref(), Some("historical_backfill"));
-        db.progress_handler(0, None::<fn() -> bool>);
+        db.progress_handler(0, None::<fn() -> bool>).unwrap();
     }
     /// #1248 N8/N9: an inherited backfill drops only the fork's provider rows
     /// dated before its creation, returns their bytes to the budget and numbers

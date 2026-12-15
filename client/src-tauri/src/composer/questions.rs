@@ -2769,6 +2769,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn claude_mode_uses_the_selected_native_answer_even_after_cache_expiry() {
+        let root = dir("q-local-mode");
+        let (c, fake) = send_hub(&root);
+        *lock(&fake.outcome) = Box::new(answered);
+        let mut mode = card_json(&format!("claude-permissions:{HASH}"));
+        mode["source"] = json!("claude_permission_mode");
+        mode["tool_call_id"] = json!("claude_permission_mode");
+        mode["answer_transport"] = json!("claude_tui");
+        mode["questions"] = json!([{"id":"permission_mode","question":"Make auto mode your default permission mode?",
+            "options":[{"id":"mode_0","label":"Yes"},{"id":"mode_1","label":"No, keep bypass permissions"}]}]);
+        let mut details = asking(vec![mode]);
+        details["phase"] = json!("approval");
+        details["session_usage"] = json!({"prompt_cache": {"status":"warm", "expires_at":1.0}});
+        opened(&c, details);
+        let (card, epoch) = shown(&c);
+        assert!(sent(&fake).is_empty());
+        c.question_edit(
+            &card,
+            epoch,
+            Edit::Option {
+                item: "permission_mode".into(),
+                option: "mode_1".into(),
+                checked: true,
+            },
+        );
+        until(&c, |v| {
+            v.question.as_ref().is_some_and(|q| q.view.submit.enabled)
+        });
+        assert_eq!(c.question_submit(&card), QuestionReply::Sending);
+        status_is(&c, "Answer sent. Waiting for the agent…");
+        assert_eq!(sent(&fake).len(), 1);
+        assert_eq!(
+            answers_of(&sent(&fake)[0].1),
+            json!([{
+                "question_id":"permission_mode","selected_option_ids":["mode_1"],"text":""
+            }])
+        );
+    }
+
+    #[test]
     fn a_cold_cache_asks_first_and_cancel_sends_nothing() {
         let root = dir("q-cold");
         let (c, fake) = send_hub(&root);

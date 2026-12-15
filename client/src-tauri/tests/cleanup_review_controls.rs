@@ -192,6 +192,7 @@ struct Job {
     manual_review: bool,
     program_review_pending: bool,
     program_retirement: Option<ProgramRetirement>,
+    unconfirmed_stop: Option<()>,
     lookup_only: bool,
     physically_released: bool,
     phase: &'static str,
@@ -290,6 +291,7 @@ fn fixture(control: Arc<Control>) -> Arc<Inner> {
                 manual_review: false,
                 program_review_pending: false,
                 program_retirement: None,
+                unconfirmed_stop: None,
                 lookup_only: false,
                 physically_released: false,
                 phase: "checking",
@@ -396,12 +398,15 @@ fn watch_once(inner: &Inner, id: &str, emit: impl Fn(&mut Model)) -> Watch {
             job.programs = Some(program);
             job.busy = false;
             job.program_review_pending = true;
+            if job.unconfirmed_stop.is_some() {
+                job.program_retirement = Some(ProgramRetirement::HolderUnavailable);
+            }
             emit(&mut m);
             Watch::Stop
         }
         run::Retirement::Retired if release => {
-            // The resources are released; the unrefused result stays a
-            // lookup-only row. No Check again, Force, review or consent.
+            // The original stays lookup-only. Only a separate, fresh manual
+            // offer can handle a retained folder after an unconfirmed stop.
             job.lookup_only = true;
             job.physically_released = true;
             job.busy = false;
@@ -844,10 +849,36 @@ fn failed_physical_retirement_keeps_the_program_and_stops() {
         assert!(m.jobs[0].programs.is_some());
         assert!(!m.jobs[0].busy);
         assert!(!m.jobs[0].lookup_only);
+        assert!(matches!(
+            m.jobs[0].program_retirement,
+            Some(ProgramRetirement::Expired)
+        ));
     }
     let selected = TerminationCleanup(inner.clone());
     assert!(click(&selected).is_err());
     assert_eq!(control.retirement_calls.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn failed_retirement_after_an_unconfirmed_stop_marks_the_holder_unavailable() {
+    let _serial = serial();
+    let (control, inner) = unrefused(Control::new(false));
+    lock(&inner.model).jobs[0].unconfirmed_stop = Some(());
+    control.failed.store(true, Ordering::Release);
+    watch_job(&inner, AppHandle, "job".into());
+    pop_watcher().join().unwrap();
+    let model = lock(&inner.model);
+    let job = &model.jobs[0];
+    assert!(matches!(
+        job.program_retirement,
+        Some(ProgramRetirement::HolderUnavailable)
+    ));
+    assert!(job.programs.is_some() && job.program_review_pending);
+    assert!(!job.busy && !job.physically_released && !job.lookup_only);
+    let view = model.view();
+    assert!(!view.can_check && !view.ready && !view.can_force);
+    assert_eq!(control.physical_calls.load(Ordering::Acquire), 1);
+    assert_eq!(inner.drives.load(Ordering::Acquire), 0);
 }
 
 /// zerus-1y897.2: the controls above run copies of the production Check and

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createComputed, createRoot, createSignal } from "solid-js";
-import { createRowDensity, MAX_COMPACT_ROWS } from "./rowDensity";
+import { batch, createComputed, createRoot, createSignal } from "solid-js";
+import { createRowDensity, MAX_COMPACT_ROWS, type DensityPort } from "./rowDensity";
 
 const exact = "a".repeat(64), fallback = "b".repeat(64), unrelated = "c".repeat(64);
 const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
@@ -11,12 +11,83 @@ function port(initial: string[], ready = Promise.resolve()) {
     save: async (keys: string[]) => { setSaved(keys); writes.push(keys); return true; }, writes };
 }
 const disposers: (() => void)[] = [];
-const density = (backend: ReturnType<typeof port>) => createRoot((dispose) => {
+const density = (backend: DensityPort) => createRoot((dispose) => {
   disposers.push(dispose); return createRowDensity(backend);
 });
 afterEach(() => { for (const dispose of disposers.splice(0)) dispose(); });
 
 describe("Qt row-density migration", () => {
+  it("does not rebuild sections on a settings echo and routes external changes to matching hashes", async () => {
+    const backend = port([]);
+    const keys = (row: string) => row === "first" ? [exact, fallback] as const : [unrelated, unrelated] as const;
+    const listeners = new Set<(row: string) => void>();
+    const rows = density({ ...backend, keys, sectionDensity: {
+      keys, subscribe(listener: (row: string) => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    } });
+    const first: boolean[] = [], other: boolean[] = [];
+    const dispose = createRoot(stop => {
+      createComputed(() => { first.push(rows.section()("first")); });
+      createComputed(() => { other.push(rows.section()("other")); });
+      return stop;
+    });
+    rows.set("first", true);
+    await settle();
+    expect(backend.writes).toEqual([[exact]]);
+    expect(first).toEqual([false, true]);
+    expect(other).toEqual([false]);
+    await backend.save([unrelated, exact]);
+    await backend.save([exact, unrelated]);
+    await backend.save([]);
+    expect(first).toEqual([false, true]);
+    expect(other).toEqual([false, true, false]);
+    expect(listeners.size).toBe(2);
+    dispose();
+    expect(listeners.size).toBe(0);
+  });
+
+  it("tracks only the current section members across replacements and batched edits", () => {
+    const backend = port([], new Promise(() => {}));
+    const rows = density(backend);
+    const [key, setKey] = createSignal("first");
+    const seen: boolean[] = [], other: boolean[] = [];
+    createRoot(dispose => {
+      disposers.push(dispose);
+      createComputed(() => { seen.push(rows.section()(key())); });
+      createComputed(() => { other.push(rows.section()("other")); });
+    });
+    rows.set("first", true);
+    expect(other).toEqual([false]);
+    setKey("second");
+    rows.set("first", false);
+    expect(seen).toEqual([false, true, false]);
+    batch(() => { rows.set("second", true); rows.set("other", true); });
+    expect(seen).toEqual([false, true, false, true]);
+    expect(other).toEqual([false, true]);
+    rows.expandAll();
+    expect(seen.at(-1)).toBe(false);
+    expect(other.at(-1)).toBe(false);
+  });
+
+  it("does not read row identities until a saved choice arrives", () => {
+    const backend = port([]);
+    let lookups = 0;
+    const seen: boolean[] = [];
+    createRoot((dispose) => {
+      disposers.push(dispose);
+      const rows = createRowDensity({ ...backend, keys: (id) => { lookups++; return backend.keys(id); } });
+      createComputed(() => { seen.push(rows.get("row")); });
+      expect(lookups).toBe(0);
+      void backend.save([exact]);
+      expect(lookups).toBe(1);
+      void backend.save([]);
+    });
+    expect(lookups).toBe(1);
+    expect(seen).toEqual([false, true, false]);
+  });
+
   it("uses exact hashes and upgrades only a matching observed fallback", async () => {
     const backend = port([fallback, unrelated]);
     const rows = density(backend);

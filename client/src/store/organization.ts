@@ -1,7 +1,7 @@
-import { createMemo, createSignal, untrack } from "solid-js";
-import { createStore, produce } from "solid-js/store";
+import { $TRACK, createMemo, createSignal, untrack } from "solid-js";
+import { createStore, produce, unwrap } from "solid-js/store";
 import * as bridge from "../bridge";
-import { rowId } from "./catalog";
+import { catalog, orderChange, rowId } from "./catalog";
 import { clearNotice, notify } from "./actions";
 import type { Batch, EditOutcome, GroupingOut, HeaderOut } from "../types";
 import type { Session } from "../ui/sessions/types";
@@ -42,6 +42,8 @@ export type Assignment = { group: string; rank: number };
 export function createOrganization(say: Say, unsay: (key: string) => void = () => {}, archived: (key: string) => string | undefined = () => undefined) {
   const [grouping, setGrouping] = createSignal<GroupingOut>(emptyGrouping());
   const [groups, setGroups] = createStore<Record<string, Assignment | undefined>>({});
+  let assignments: { sequence: number; ids?: string[]; projects?: Set<string>; unassigned?: boolean } = { sequence: 0 };
+  const assignmentChange = () => assignments;
   const defaultProject = createMemo(() => grouping().default_project);
   let layoutPauseShown = false;
 
@@ -73,17 +75,39 @@ export function createOrganization(say: Say, unsay: (key: string) => void = () =
     const assigned = b.groups ?? [];
     if (!assigned.length && !b.removes.length && !b.replaces.length) return;
     setGroups(produce((s) => {
+      // Keep at most one bounded assignment delta. Deletions and large
+      // snapshots use the complete grouping rules.
+      const ids: string[] = [];
+      const projects = new Set<string>();
+      let unassigned = false;
+      let reset = !!(b.removes.length || b.replaces.length);
       for (const r of b.replaces) {
         const prefix = rowId(r.computer, "");
         const kept = new Set(r.rows.map((row) => rowId(r.computer, row.key)));
         for (const id of Object.keys(s)) if (id.startsWith(prefix) && !kept.has(id)) delete s[id];
       }
       for (const k of b.removes) delete s[rowId(k.computer, k.key)];
-      for (const g of assigned) if (g.archive_request === undefined) s[rowId(g.computer, g.key)] = { group: g.group, rank: g.rank };
+      // Replayed assignments must not invalidate the entire list. Write
+      // whole objects when they do change, as membersByGroup tracks this map.
+      const current = unwrap(groups);
+      for (const g of assigned) if (g.archive_request === undefined) {
+        const id = rowId(g.computer, g.key), old = current[id];
+        if (old?.group === g.group && old.rank === g.rank) continue;
+        s[id] = { group: g.group, rank: g.rank };
+        if (ids.length >= 4096) reset = true;
+        if (!reset) {
+          ids.push(id);
+          if (old) projects.add(old.group);
+          else unassigned = true;
+          projects.add(g.group);
+        }
+      }
+      if (reset || ids.length) assignments = { sequence: assignments.sequence + 1, ...(!reset && { ids, projects, unassigned }) };
     }));
   }
 
-  const groupOf = (id: string) => groups[id]?.group ?? archived(id) ?? defaultProject();
+  const fallbackGroup = (id: string) => archived(id) ?? defaultProject();
+  const groupOf = (id: string) => groups[id]?.group ?? fallbackGroup(id);
   const headerOf = (project: string): HeaderOut | undefined => grouping().headers.find((h) => h.id === project);
 
   /** Why an edit cannot run now (the disabled entries' reason). */
@@ -143,7 +167,7 @@ export function createOrganization(say: Say, unsay: (key: string) => void = () =
   /** Expand or collapse: this device's layout; the next batch shows it. */
   const setProjectCollapsed = (projectId: string, collapsed: boolean) => { void bridge.setProjectCollapsed(projectId, collapsed).catch(() => {}); };
 
-  return { grouping, groups, defaultProject, applyGrouping, groupOf, headerOf, moveToProject, createProject,
+  return { grouping, groups, assignmentChange, defaultProject, applyGrouping, groupOf, fallbackGroup, headerOf, moveToProject, createProject,
            renameProject, setProjectColor, deleteProject, moveProject, sortProject, setProjectCollapsed, setDefaultProject, changeProjectFolder };
 }
 
@@ -154,8 +178,35 @@ let archivedGroup: (key: string) => string | undefined = () => undefined;
 export function bindArchivedGroups(lookup: (key: string) => string | undefined) { archivedGroup = lookup; }
 
 const app = createOrganization(notify, clearNotice, (key) => archivedGroup(key));
-export const { grouping, groups, defaultProject, applyGrouping, groupOf, headerOf, moveToProject, createProject,
+export const { grouping, groups, defaultProject, applyGrouping, groupOf, fallbackGroup, headerOf, moveToProject, createProject,
                renameProject, setProjectColor, deleteProject, moveProject, sortProject, setProjectCollapsed, setDefaultProject, changeProjectFolder } = app;
 
 /** Project settings… asks the Projects screen to show this project. */
 export const [projectToShow, setProjectToShow] = createSignal<string | undefined>();
+
+/** One reader per derived view. A suffix is valid only when both the
+ * catalog and assignments agree that no existing row could have moved. */
+export function createMembershipReader() {
+  let orderSeen = 0, groupsSeen = 0;
+  let previousDefault: string | undefined;
+  return () => {
+    Reflect.get(groups, $TRACK);
+    const order = unwrap(catalog.order), fallback = defaultProject();
+    const step = orderChange(), changes = app.assignmentChange();
+    let append = step.sequence === orderSeen + 1 && step.from >= 0 && fallback === previousDefault;
+    if (append && changes.sequence !== groupsSeen) {
+      const fresh = new Set(order.slice(step.from));
+      append = changes.sequence === groupsSeen + 1 && !!changes.ids?.every(id => fresh.has(id));
+    }
+    // With identical membership and fallback, a rank or project edit
+    // invalidates only the source and destination projects.
+    let affected = step.sequence === orderSeen && changes.sequence === groupsSeen + 1
+      && previousDefault === fallback ? changes.projects : undefined;
+    // A transient default in a larger batch may differ from both ends.
+    if (affected && changes.unassigned) affected = new Set(affected).add(fallback);
+    orderSeen = step.sequence;
+    groupsSeen = changes.sequence;
+    previousDefault = fallback;
+    return { order, from: append ? step.from : 0, affected, fallback, assigned: unwrap(groups) };
+  };
+}

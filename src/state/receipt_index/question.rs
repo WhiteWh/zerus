@@ -90,7 +90,7 @@ fn question_page_at(
         }
         admission::reconciled_question(state, started);
     }
-    let catalog = match Catalog::read_until(state, deadline) {
+    let mut catalog = match Catalog::read_until(state, deadline) {
         Ok(catalog) => catalog,
         Err(error) => {
             if deadline.is_none() {
@@ -200,7 +200,7 @@ mod tests {
         while !migration.step().unwrap() {}
         drop(migration);
         let reader = Catalog::open(temp.path(), false).unwrap();
-        assert!(reader.db.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        assert!(reader.db.is_readonly(rusqlite::MAIN_DB).unwrap());
         let wait: u64 = reader
             .db
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))

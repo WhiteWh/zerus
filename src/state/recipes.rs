@@ -22,7 +22,7 @@ pub(super) fn argv(record: &Value) -> Result<Vec<String>> {
 }
 
 pub(super) fn resume_argv(agent: &str, argv: &[String], sid: &str) -> Result<Vec<String>> {
-    // WhiteWh fork: a Hermes resume names Hermes's own session id.
+    // A Hermes resume names Hermes's own session id.
     let native;
     let sid = if agent == super::hermes::AGENT && sid != "-" {
         native = super::hermes::native_id(sid).ok_or_else(|| format!("hgs knows no Hermes session for conversation {sid}"))?;
@@ -74,6 +74,14 @@ pub(super) fn resume_argv(agent: &str, argv: &[String], sid: &str) -> Result<Vec
             "--agent-file",
             "--skills-dir",
             "--add-dir",
+        ],
+        "agy" => &[
+            "--model",
+            "--effort",
+            "--mode",
+            "--add-dir",
+            "--agent",
+            "--project",
         ],
         // Qwen Code 0.27.4's options that a resume keeps.
         "qwen" => &[
@@ -129,8 +137,14 @@ pub(super) fn resume_argv(agent: &str, argv: &[String], sid: &str) -> Result<Vec
             "--include-non-interactive",
         ],
         "kimi" => &["-y", "--yolo", "--auto", "--plan"],
+        "agy" => &[
+            "--dangerously-skip-permissions",
+            "--sandbox",
+            "--remote-control",
+            "--remote-agent",
+        ],
         "qwen" => &["-y", "--yolo", "--sandbox", "-s", "--debug", "-d", "--chat-recording"],
-        "hermes" => &["--yolo"],
+        "hermes" => &["--yolo", "--cli", "--tui", "--native"],
         _ => &[],
     };
     argv.first().ok_or("saved agent executable is missing")?;
@@ -139,7 +153,7 @@ pub(super) fn resume_argv(agent: &str, argv: &[String], sid: &str) -> Result<Vec
     result.extend([
         match agent {
             "codex" => "resume",
-            "claude" | "qwen" | "hermes" => "--resume",
+            "claude" | "qwen" | "hermes" | "agy" => "--resume",
             _ => "--session",
         }
         .into(),
@@ -162,7 +176,19 @@ pub(super) fn resume_argv(agent: &str, argv: &[String], sid: &str) -> Result<Vec
         if agent == "codex" && ["exec", "review", "app-server"].contains(&argument.as_str()) {
             return Err("only interactive Codex sessions support pause/resume".into());
         }
-        if agent != "codex" && ["-r", "--resume", "-S", "--session", "--session-id"].contains(&key)
+        if agent != "codex"
+            && [
+                "-r",
+                "--resume",
+                "-S",
+                "--session",
+                "--session-id",
+                "--conversation",
+                "-i",
+                "--prompt-interactive",
+            ]
+            .contains(&key)
+            || (agent == "agy" && key == "--settings")
         {
             index += 1;
             if !argument.contains('=') && index < argv.len() && !argv[index].starts_with('-') {
@@ -241,6 +267,9 @@ pub(super) fn verify_history(record: &Value, allow_error: bool) -> Result<()> {
     if !allow_error && !string(record, "error").is_empty() {
         return Err(format!("{name}: {}", string(record, "error")));
     }
+    if string(record, "agent") == "hermes" && super::hermes::native_id(conversation).is_none() {
+        return Err(format!("{name}: Hermes session identity is unavailable"));
+    }
     if string(record, "agent") == "kimi" {
         let mut command = Command::new("kimi");
         command.args(["session", "list", "--all", "--json"]);
@@ -277,8 +306,28 @@ pub(super) fn verify_history(record: &Value, allow_error: bool) -> Result<()> {
 /// keep today's decision and are never read here; the presentation gate in
 /// session_action reuses this same code, never a second rule.
 pub(super) fn conversation_persisted(record: &Value) -> bool {
-    if matches!(string(record, "agent"), "claude" | "codex" | "qwen") {
+    let agent = string(record, "agent");
+    if matches!(agent, "claude" | "codex" | "qwen" | "hermes") {
         !string(record, "conversation_id").is_empty() && transcript_saved(record)
+    } else if agent == "agy" {
+        let cid = string(record, "conversation_id");
+        if cid.is_empty() {
+            return false;
+        }
+        if transcript_saved(record) {
+            return true;
+        }
+        if agy_statusline::normalize_transcript_path(string(record, "transcript"), cid)
+            .is_some_and(|p| p.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false))
+        {
+            return true;
+        }
+        home()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("conversations")
+            .join(format!("{cid}.db"))
+            .is_file()
     } else {
         true
     }
@@ -331,6 +380,35 @@ mod tests {
         assert_eq!(
             fresh_argv("kimi", &strings(&["kimi", "--session", "old", "--plan"])).unwrap(),
             strings(&["kimi", "--plan"])
+        );
+        assert_eq!(
+            resume_argv(
+                "agy",
+                &strings(&[
+                    "agy",
+                    "-c",
+                    "--model",
+                    "gemini-4-neon-high",
+                    "--effort",
+                    "high",
+                    "--dangerously-skip-permissions",
+                    "--settings",
+                    "C:/tmp/s.json",
+                    "initial prompt"
+                ]),
+                "cid-123"
+            )
+            .unwrap(),
+            strings(&[
+                "agy",
+                "--resume",
+                "cid-123",
+                "--model",
+                "gemini-4-neon-high",
+                "--effort",
+                "high",
+                "--dangerously-skip-permissions"
+            ])
         );
         assert!(fresh_argv("codex", &strings(&["codex", "--unknown"])).is_err());
     }

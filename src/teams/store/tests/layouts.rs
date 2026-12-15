@@ -23,5 +23,5 @@ fn published_core_and_extension_layouts_have_distinct_allocations() {
         .iter()
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(unique.len(), allocations.len(), "{allocations:?}");
-    assert_eq!(PINNED_EXTENSION, 2147483660);
+    assert_eq!(PINNED_EXTENSION, 2147483663);
 }

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoot } from "solid-js";
-import { ERROR_NOTICE_MS, MAX_NOTICES, NOTICE_MS, bus, createNoticeBus, toast } from "./notices";
+import { ACTION_NOTICE_MS, WARN_NOTICE_MS, ERROR_NOTICE_MS, MAX_NOTICES, NOTICE_MS, bus, createNoticeBus, toast } from "./notices";
 
 describe("the window's notice bus", () => {
   beforeEach(() => { vi.useFakeTimers(); });
@@ -21,6 +21,51 @@ describe("the window's notice bus", () => {
       expect(b.notices()).toEqual([]);
       dispose();
     });
+  });
+
+  it("uses the tone for priority messages and gives all actions eight seconds", () => {
+    const b = createNoticeBus();
+    for (const tone of ["info", "warn", "error"] as const) {
+      const duration = { info: 3000, warn: 5000, error: 6000 }[tone];
+      b.notify(tone, "Message", true, undefined, undefined, { actions: [] });
+      b.notify(tone, "Action", false, undefined, undefined, { actions: [{ label: "Review", style: "ghost", run: vi.fn() }] });
+      vi.advanceTimersByTime(duration - 1);
+      expect(b.notices()).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(b.notices().map(n => n.text)).toEqual(["Action"]);
+      vi.advanceTimersByTime(7999 - duration);
+      expect(b.notices()).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(b.notices()).toEqual([]);
+    }
+  });
+
+  it("starts the timer when a queued toast becomes visible and never invokes an action on timeout", () => {
+    const b = createNoticeBus(), run = vi.fn();
+    const action = { label: "Review", style: "primary" as const, run };
+    for (let i = 0; i < MAX_NOTICES; i++) {
+      b.notify("info", "Pending " + i, true, undefined, undefined, { dismissible: false, actions: [action] });
+    }
+    const queued = b.notify("info", "Queued");
+    vi.advanceTimersByTime(ACTION_NOTICE_MS - 1);
+    expect(b.notices().some(n => n.id === queued)).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(b.notices().map(n => n.id)).toEqual([queued]);
+    expect(run).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(NOTICE_MS);
+    expect(b.notices()).toEqual([]);
+  });
+
+  it("cleans up timers on eviction, replacement and early dismissal", () => {
+    const b = createNoticeBus();
+    for (let i = 0; i < MAX_NOTICES * 4; i++) b.notify("warn", "Priority " + i, true);
+    b.notify("warn", "Start", true, "status");
+    b.notify("info", "Done", true, "status");
+    expect(vi.getTimerCount()).toBe(MAX_NOTICES);
+    b.clearNotice("status");
+    expect(vi.getTimerCount()).toBe(MAX_NOTICES - 1);
+    for (const n of b.notices()) b.dismiss(n.id);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("holds a toast's timer while hovered or focused and resumes the rest on release", () => {
@@ -54,7 +99,7 @@ describe("the window's notice bus", () => {
       ]);
       vi.advanceTimersByTime(100);
       expect(b.notices()).toHaveLength(3);
-      vi.advanceTimersByTime(NOTICE_MS);
+      vi.advanceTimersByTime(WARN_NOTICE_MS);
       expect(b.notices()).toEqual([]);
       // Errors that wait for the reader still show once per refusal.
       b.notify("error", "Stop failed.", true);

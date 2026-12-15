@@ -4,11 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 import time
 import unittest
 import uuid
+
+import helper_custody
 
 REPO = Path(__file__).resolve().parents[1]
 HGS = Path(os.environ.get('HGS_TEST_BIN', REPO / 'target/debug/hgs')).resolve()
@@ -31,10 +32,11 @@ class Presence(unittest.TestCase):
                         PATH=str(self.root / 'bin') + ':' + os.environ['PATH'])
         for key in ('HGS_PEERS', 'HGS_SELF', 'TMUX', 'TMUX_PANE', 'HGS_RUN_ID', 'HGS_SESSION', 'HGS_EXECUTABLE'):
             self.env.pop(key, None)
+        self.run_fixture = helper_custody.fixture_runner(self, HGS)
 
     def hgs(self, *args, data=None, ok=True):
-        result = subprocess.run([str(HGS), *args], input=None if data is None else json.dumps(data),
-                                env=self.env, text=True, capture_output=True, timeout=20)
+        result = self.run_fixture([str(HGS), *args], input=None if data is None else json.dumps(data),
+                                  env=self.env, text=True, capture_output=True, timeout=20)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -67,8 +69,8 @@ class Presence(unittest.TestCase):
         (self.state / 'read-marks.json').write_text(json.dumps({'sessions': {}}))
         damaged = self.state / (hashlib.sha256(b'claude/demo').hexdigest() + '.json')
         damaged.write_text('{"damaged":')
-        result = subprocess.run([str(HGS), 'ls', '--json', '--local'], env=self.env, text=True,
-                                capture_output=True, timeout=20)
+        result = self.run_fixture([str(HGS), 'ls', '--json', '--local'], env=self.env, text=True,
+                                  capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('desktop-presence.json', result.stderr)
         self.assertNotIn('read-marks.json', result.stderr)
@@ -91,8 +93,8 @@ class Presence(unittest.TestCase):
         originals = {path: path.read_bytes() for path in (healthy, damaged, marks)}
         until = time.monotonic() + 3
         while True:
-            result = subprocess.run([str(HGS), 'ls', '--json', '--local', '--no-archives'],
-                                    env=self.env, text=True, capture_output=True, timeout=20)
+            result = self.run_fixture([str(HGS), 'ls', '--json', '--local', '--no-archives'],
+                                      env=self.env, text=True, capture_output=True, timeout=20)
             if result.returncode == 0 or time.monotonic() >= until:
                 break
             self.assertEqual(result.stdout, '')

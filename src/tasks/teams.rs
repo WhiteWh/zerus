@@ -117,6 +117,14 @@ pub(super) fn actor_for_marked_task(
 }
 
 fn routing(args: &[String], team: bool) -> Result<()> {
+    let retained = option(args, "--retain-review")?.is_some();
+    if (retained && (!team || !args.get(1).is_some_and(|s| s == "team")))
+        || (!retained && option(args, "--team-reviewer")?.is_some())
+    {
+        return Err(fail(
+            "Use target REF team TEAM --retain-review REV [--team-reviewer MEMBER].",
+        ));
+    }
     if !team && (option(args, "--role")?.is_some() || option(args, "--pipeline")?.is_some()) {
         return Err(fail(
             "--role and --pipeline require --team TEAM or target REF team TEAM",
@@ -189,8 +197,14 @@ pub(super) fn send(
 ) -> Result<Value> {
     let role = option(args, "--role")?;
     let pipeline = option(args, "--pipeline")?;
-    let result = caller(config, machines, args, false)
-        .and_then(|caller| bridge::send(&caller, task, team, role, pipeline));
+    let retain = option(args, "--retain-review")?;
+    let reviewer = option(args, "--team-reviewer")?;
+    let result = caller(config, machines, args, false).and_then(|caller| match retain {
+        Some(revision) => {
+            bridge::send_reviewed(&caller, task, team, role, pipeline, revision, reviewer)
+        }
+        None => bridge::send(&caller, task, team, role, pipeline),
+    });
     let mut out = json!({"task_exists":true,"team":{"id":team,"queued":false}});
     match result {
         Ok(intake) => {

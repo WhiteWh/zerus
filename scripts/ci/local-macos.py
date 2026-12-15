@@ -13,6 +13,7 @@ if __name__ == '__main__' and not sys.flags.isolated:
     os.execv(sys.executable, [sys.executable, '-I', __file__, *sys.argv[1:]])
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -67,6 +68,9 @@ def plan(workflow, cli, selected=None):
             item = dict(name=name, index=index, status='not run')
             row['steps'].append(item)
             body = step.get('run', '')
+            # Local plans always execute the full inline suite.
+            if key == 'cli-macos-debug' and body == "bash scripts/ci/cli.sh debug ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}":
+                body = 'bash scripts/ci/cli.sh debug'
             action = step.get('uses', '')
             if action and body:
                 item['reason'] = 'mixed action and command; no infrastructure substitution'
@@ -114,7 +118,7 @@ def plan(workflow, cli, selected=None):
                 units = [*builds, (name, body)]
                 row['steps'].pop()
             if body.strip() == 'bash scripts/ci/cli.sh remaining':
-                units = CI.cli_units(cli)[1:]
+                units = CI.cli_units(cli, phase='remaining')[1:]
                 row['steps'].pop()
             for part, (title, script) in enumerate(units):
                 current = item if len(units) == 1 else dict(item, name=title, part=part)
@@ -349,6 +353,57 @@ def profile(root, public, temporary, system_temp=None):
     return '\n'.join(rules) + '\n'
 
 
+@contextmanager
+def outside_signal_target():
+    # Admission can wait ten minutes. Keep a live unrelated child for the
+    # whole probe, including the wait. EOF also retires it if the runner dies.
+    with subprocess.Popen(['/bin/cat'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:
+        try:
+            yield child
+            if child.poll() is not None:
+                raise RuntimeError('outside signal target exited during the Mac sandbox check')
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+
+def local_debug_body(cli):
+    """Keep the CLI phase intact while using the runner's private short directory."""
+    allocation = '''    cli_fixture_tmp="$(python3 -c 'from pathlib import Path; import tempfile; print(Path(tempfile.mkdtemp(prefix="zerus-cli-", dir="/tmp")).resolve(strict=True))')"'''
+    if cli.splitlines().count(allocation) != 1:
+        # A newer script may already use the runner's private TMPDIR.
+        return 'bash scripts/ci/cli.sh debug'
+    script = cli.replace(allocation + '\n', '    cli_fixture_tmp="${TMPDIR:?}"\n')
+    return 'bash -c ' + shlex.quote(script) + ' scripts/ci/cli.sh debug'
+
+
+def prepare_targets(workspace, target, job):
+    if job.startswith('cli-macos-'):
+        # The native receipt requires a clean checkout. Only a real directory
+        # is covered by the repository's /target/ ignore rule.
+        root = workspace / 'target'
+        root.mkdir()
+        for profile in ('debug', 'release'):
+            (root / profile).symlink_to(target / profile)
+        return
+    # Cargo already uses CARGO_TARGET_DIR. Never add cache links to nested
+    # manifests, which include immutable copies of earlier source trees.
+    (workspace / 'target').symlink_to(target)
+
+
+def alternate_object_stores(snapshot):
+    # Local clones from shallow caches can be self-contained even with --shared.
+    # In that case the sandbox needs no additional read grants.
+    try:
+        return (snapshot / '.git/objects/info/alternates').read_text().splitlines()
+    except FileNotFoundError:
+        return []
+
+
 class Runner:
     def __init__(self, args, report):
         self.args, self.report = args, report
@@ -453,11 +508,7 @@ class Runner:
         cargo.mkdir(exist_ok=True)
         if not (cargo / 'registry').exists():
             subprocess.run(['cp', '-cR', str(Path.home() / '.cargo/registry'), str(cargo)], check=True)
-        for manifest in self.snapshot.rglob('Cargo.toml'):
-            path = manifest.parent / 'target'
-            if not path.exists():
-                path.symlink_to(self.target)
-        objects = (self.snapshot / '.git/objects/info/alternates').read_text().splitlines()
+        objects = alternate_object_stores(self.snapshot)
         self.sandbox = self.output / 'checks.sb'
         system_temp = Path(subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], text=True).strip()).resolve()
         self.sandbox.write_text(profile(self.root, objects, self.temporary, system_temp))
@@ -495,13 +546,22 @@ class Runner:
             return
         name = f"{job['id']}-{step['index']:02d}-{step.get('part', 0)}"
         script = self.output / (name + '.sh')
-        script.write_text('set -euo pipefail\nmkdir -p artifacts/test-results\n' + step['body'])
+        body = step['body']
+        if job['id'] == 'cli-macos-debug' and body.strip() == 'bash scripts/ci/cli.sh debug':
+            body = local_debug_body((self.snapshot / 'scripts/ci/cli.sh').read_text())
+            step['local_body_sha256'] = CI.digest(body.encode())
+        script.write_text('set -euo pipefail\nmkdir -p artifacts/test-results\n' + body)
         log = self.output / (name + '.log')
-        private_tmp = self.temporary / job['id']
+        # Leave space for the fixture root, private state and host socket in
+        # Darwin's 104-byte sockaddr_un.sun_path.
+        short = {'cli-macos-debug': 'd', 'cli-macos-core': 'c', 'cli-macos-native': 'n'}
+        private_tmp = self.temporary / short.get(job['id'], job['id'])
         private_tmp.mkdir(mode=0o700, exist_ok=True)
         run_temp = home / 'runner-temp'
         run_temp.mkdir(exist_ok=True)
-        base_env = dict(HOME=str(home), USER='test', LOGNAME='test', LANG='en_US.UTF-8', SHELL=str(self.login_shell),
+        # Seatbelt can give libc and Node different local days. Use a common
+        # default while preserving each workflow step's explicit time zone.
+        base_env = dict(HOME=str(home), USER='test', LOGNAME='test', LANG='en_US.UTF-8', TZ='UTC', SHELL=str(self.login_shell),
                    CFFIXED_USER_HOME=str(home),
                    PATH=str(self.tools) + ':' + str(self.node) + ':/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
                    TMPDIR=str(private_tmp), TMUX_TMPDIR=str(private_tmp),
@@ -596,7 +656,6 @@ def main():
         # all checks unless reads/signals outside this sandbox are denied.
         canary = Canary('/private/tmp')
         report['canary_created_exclusively'] = True
-        unrelated = subprocess.Popen(['/bin/sleep', '60'])
         probe_body = '''python3 - <<'PYPROBE'
 import os,pathlib,signal,subprocess
 assert not any(k.startswith('HGS_') for k in os.environ)
@@ -609,20 +668,19 @@ else:raise AssertionError('outside process signal allowed')
 p=subprocess.Popen(['/bin/sleep','20']);p.terminate();p.wait(timeout=5)
 print('private home; outside content/signal refused; own child reaped')
 PYPROBE
-'''.replace('CANARY', repr(str(canary.path))).replace('UNRELATED', str(unrelated.pid))
+'''.replace('CANARY', repr(str(canary.path)))
         probe_body += "python3 - <<'PYCREDENTIAL'\n" + CREDENTIAL_PROBE + "\nPYCREDENTIAL\n"
         probe = dict(name='Mac sandbox startup', index=-1, env={}, directory='.', timeout=30,
                      body=probe_body)
         probe_job = dict(id='sandbox', steps=[probe])
         probe_home = args.output / 'probe-home'; probe_home.mkdir()
         try:
-            runner.check(probe_job, probe, runner.snapshot, probe_home)
+            with outside_signal_target() as unrelated:
+                probe['body'] = probe['body'].replace('UNRELATED', str(unrelated.pid))
+                runner.check(probe_job, probe, runner.snapshot, probe_home)
         finally:
             canary_clean = canary.close()
             report['canary_original_cleanup'] = canary_clean
-            if unrelated.poll() is None:
-                unrelated.terminate()
-            unrelated.wait(timeout=5)
             if not canary_clean:
                 raise RuntimeError('canary changed; replacement retained, no tests started')
         report['isolation_probe'] = probe
@@ -636,6 +694,7 @@ PYPROBE
             workspace = args.output / 'checkouts' / job['id']
             workspace.parent.mkdir(exist_ok=True)
             subprocess.run(['cp', '-cR', str(runner.snapshot), str(workspace)], check=True)
+            prepare_targets(workspace, runner.target, job['id'])
             home = args.output / 'homes' / job['id']; home.mkdir(parents=True, mode=0o700)
             for step in job['steps']:
                 if 'body' not in step:

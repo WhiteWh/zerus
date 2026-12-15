@@ -1,7 +1,6 @@
-//! A supervised agent can stop before its conversation exists at a native
-//! notice or at a chooser no reviewed parser recognizes. Activity still shows
-//! the wait with a route to Terminal. This fallback never sends keys. A prompt
-//! Claude prints is the universal card (`native_prompt`), read by layout.
+//! Reviewed startup cards take precedence. For other prompts, Activity
+//! offers a manual choice when the layout identifies a complete panel.
+//! Keep the Terminal route for ambiguous panels the older reader can show.
 //!
 //! Sandbox setup keeps this read-only fallback when its dedicated parser
 //! cannot verify the complete native frame. This generic path names the
@@ -205,7 +204,7 @@ fn driven(record: &Value) -> bool {
 }
 
 pub(super) fn eligible(record: &Value) -> bool {
-    AGENTS.contains(&string(record, "agent"))
+    matches!(string(record, "agent"), "claude" | "codex" | "kimi")
         && record["run_identity_version"] == 1
         && record["supervisor"].is_object()
         && !string(record, "run_id").is_empty()
@@ -217,7 +216,7 @@ pub(super) fn eligible(record: &Value) -> bool {
         && record["input_pending_at"].as_f64().unwrap_or(0.) == 0.
 }
 
-fn agent_name(record: &Value) -> &'static str {
+pub(super) fn agent_name(record: &Value) -> &'static str {
     match string(record, "agent") {
         "claude" => "Claude",
         "codex" => "Codex",
@@ -256,27 +255,24 @@ pub(super) fn current(original: &Value) -> Option<Value> {
     if !eligible(original) || driven(original) {
         return None;
     }
-    let claude = string(original, "agent") == "claude";
-    // A Claude panel is shown while the agent does not own its terminal; only
-    // the theme card and the answer need the terminal to be drivable.
-    let record = if claude {
-        kimi_tui_choice::identity_record(original).ok()?
-    } else {
-        kimi_tui_choice::identity(original).ok()?
-    };
+    // A card can be shown when the agent does not own its terminal.
+    // Only the theme card and the answer need a drivable terminal.
+    let record = kimi_tui_choice::identity_record(original).ok()?;
     let screen = kimi_tui_choice::capture(&record).ok()?;
     if let Some(theme) = claude_theme::card(&record, &screen) {
         return kimi_tui_choice::identity(&record).ok().map(|_| theme);
     }
-    if claude {
-        return native_prompt::at(&record, &screen);
-    }
-    card(&record, &parse(&screen)?)
+    native_prompt::at(&record, &screen).or_else(|| {
+        if record["agent"] == "claude" {
+            return None;
+        }
+        card(&record, &parse(&screen)?)
+    })
 }
 
 pub(super) fn detail(record: &Value, question: &Value) -> String {
     if question["source"] == native_prompt::SOURCE {
-        return native_prompt::detail(question).to_owned();
+        return native_prompt::detail(record, question);
     }
     match question["tool_call_id"].as_str() {
         Some("codex_sandbox_setup") => "Codex is waiting for its sandbox setup choice in Terminal".to_owned(),
@@ -423,7 +419,8 @@ mod tests {
         other["run_id"] = json!("other");
         assert_ne!(question["question_hash"], card(&other, &choice).unwrap()["question_hash"]);
         for (field, value) in [("conversation_id", json!("started")), ("last_event_at", json!(1.)),
-            ("supervisor", Value::Null), ("agent", json!("other"))] {
+            ("supervisor", Value::Null), ("agent", json!("other")),
+            ("agent", json!("qwen")), ("agent", json!("hermes"))] {
             let mut changed = record("codex");
             changed[field] = value;
             assert!(card(&changed, &choice).is_none());

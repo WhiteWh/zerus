@@ -610,6 +610,43 @@ pub(crate) mod native {
                 .any(|call| call["value"]["op"] == "automatic_approvals"));
         });
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_frozen_read_queue_needs_no_frontend_request() {
+        if crate::test_context::non_agent() {
+            return;
+        }
+        let _process = crate::PROCESS_TREE.read().unwrap();
+        tauri::async_runtime::block_on(async {
+            let fixture = Fixture::new(json!({"ready":true, "frontend_unreachable":true}));
+            let (service, _) = fixture.start_with_responder(true, Some(responder()));
+            let path = fixture.0.join("managed-read-marks.json");
+            let actions = crate::actions::Actions::new(path.clone());
+            actions.disarm_read_delivery().unwrap();
+            service.start_pending_read_import(actions.clone());
+            eventually("empty read capture settled", || {
+                service
+                    .snapshot()
+                    .pending_read_import
+                    .as_ref()
+                    .is_some_and(|s| s["required"] == true && s["running"] == false)
+            })
+            .await;
+            let status = service.snapshot().pending_read_import.unwrap();
+            assert_eq!(status["complete"], true, "{status}");
+            assert_eq!(status["source"]["rows"], 0);
+            assert_eq!(status["delivered"], false);
+            assert_eq!(std::fs::read(path).unwrap(), b"[]");
+            assert!(actions.queue_marks(vec![]).is_err());
+            assert!(service.read_marks(vec![]).await.is_ok());
+            assert!(!fixture
+                .calls()
+                .iter()
+                .any(|call| { call["args"] == json!(["desktop", "frontend-request", "--json"]) }));
+            service.join().await.unwrap();
+        });
+    }
+
     // Exercise the production startup producer through its original child and
     // native cache registration. The private fake service supplies receipts;
     // the service/ledger tests separately verify their real SQL commits.

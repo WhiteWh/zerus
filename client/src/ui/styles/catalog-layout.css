@@ -10,10 +10,22 @@
     background: var(--z-color-pane); border-right: 1px solid var(--z-color-divider);
     container: list-pane / inline-size;
     --list-padding: 12px;
+    --list-scroll-space: 12px;
     --header-gap: 10px;
   }
   .catalog-layout > :is(.catalog-sidebar, .catalog-detail, .acct-main) { grid-row: 1 / -1; }
-  .catalog-list-pane { padding: var(--list-padding) 12px 8px; gap: var(--header-gap); }
+  .catalog-list-pane, .acct-panel {
+    padding-top: var(--list-padding);
+    padding-inline: 12px calc(var(--list-scroll-space) + 4px);
+  }
+  .catalog-list-pane { padding-bottom: 8px; gap: var(--header-gap); }
+  /* WebKit overlays the scrollbar even with a stable gutter. Extend the scroll
+     area into the pane padding and stop 4px before the divider. */
+  .catalog-sidebar :is(.acct-scroll, .mach-list, .proj-list) {
+    margin-inline: -4px calc(-1 * var(--list-scroll-space));
+    padding-inline: 4px var(--list-scroll-space);
+    scrollbar-gutter: stable;
+  }
   .catalog-sidebar > .sp-resize { left: auto; right: -5px; }
   .catalog-header { display: flex; align-items: center; gap: 6px; min-height: var(--control-h); min-width: 0; flex: none; }
   .catalog-header > button { flex: none; }
@@ -36,7 +48,8 @@
   .catalog-title { justify-content: space-between; }
   .catalog-title > h2 { font-size: var(--fs-xl); font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
   .catalog-box { border: 1px solid var(--z-color-card-border); border-radius: var(--z-radius-lg); background: var(--z-color-card); padding: 14px 16px; }
-  .catalog-remove:hover:not(:disabled), .catalog-remove:focus-visible { color: var(--z-color-danger); }
+  .catalog-remove:hover:not(:disabled),
+  :where(:root:not([data-pointer-focus])) .catalog-remove:focus-visible { color: var(--z-color-danger); }
   .catalog-action-text { font-size: var(--fs-sm); overflow-wrap: anywhere; line-height: 1.45; }
   @container catalog (width < 620px) {
     .catalog-content { padding: 12px; }

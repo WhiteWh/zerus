@@ -136,7 +136,7 @@ function Editor(props: { local: LocalState; peers: { row: MachineRow; state: Pee
           </Show>
           <Show when={isLocal()}>
             <p class="muted mach-origin">{props.local.origin}</p>
-            <Show when={props.local.sessionHost}><p class="mach-host selectable">{props.local.sessionHost}</p></Show>
+            <Show when={props.local.sessionHost}><p class="mach-host">{props.local.sessionHost}</p></Show>
           </Show>
           <Actions>
             <Show when={!(isLocal() && props.local.console)}>
@@ -250,7 +250,7 @@ function Editor(props: { local: LocalState; peers: { row: MachineRow; state: Pee
           <Show when={effective()}>{(e) => (
             <Show when={!e().pending} fallback={<Status kind="busy">{e().text}</Status>}>
               <Show when={!e().error} fallback={<Status kind="error"><Lines text={e().text} /></Status>}>
-                <details class="mach-effective selectable">
+                <details class="mach-effective">
                   <summary>{tr("Saved connection details")}</summary>
                   <Lines text={e().text} />
                 </details>

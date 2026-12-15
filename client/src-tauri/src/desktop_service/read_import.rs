@@ -227,6 +227,11 @@ pub(super) fn retry(shared: Arc<Shared>) {
             };
             let through = page.through();
             let total = page.source.rows;
+            // A validated empty capture has no intents to commit. Keep the
+            // final source check below, without sending an empty mutation.
+            if total == 0 {
+                break;
+            }
             let response = frontend::import_page(shared.clone(), page, resources.clone()).await;
             if response["accepted"] != true
                 || response["durable"] != true

@@ -540,7 +540,12 @@ class ScreenModelDifferential(unittest.TestCase):
         version, text_version = tmux_version()
         if version < (3, 7):
             raise AssertionError("The screen model differential test requires tmux 3.7+: " + text_version)
-        cls.compat = "3.7" if version == (3, 7) else "3.8"
+        if version == (3, 7):
+            cls.compat = "3.7"
+        elif version == (3, 8) and not re.match(r"tmux (?:next-)?3\.8[a-z]", text_version):
+            cls.compat = "3.8"
+        else:
+            cls.compat = "3.8a"
         if not HGS.exists():
             raise unittest.SkipTest("build hgs first (cargo build)")
         # Before the server starts: a misnamed recording must not leave it running.

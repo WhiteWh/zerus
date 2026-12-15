@@ -36,6 +36,25 @@ pub fn fleet_refresh() -> usize {
 }
 
 #[cfg(feature = "live")]
+#[tauri::command]
+pub async fn dashboard_watch(
+    state: State<'_, AppState>,
+    visible: bool,
+    refresh: bool,
+) -> Result<(), String> {
+    state
+        .live
+        .dashboard_watch(visible, visible && refresh)
+        .await
+}
+
+#[cfg(not(feature = "live"))]
+#[tauri::command]
+pub fn dashboard_watch(visible: bool, refresh: bool) {
+    let _ = (visible, refresh);
+}
+
+#[cfg(feature = "live")]
 impl AppState {
     #[allow(dead_code)] // No authenticated producer invokes role freeze yet.
     pub(crate) fn freeze_fleet(&self) -> Result<live::FrozenFleet, live::barrier::Refused> {
@@ -408,6 +427,31 @@ mod live {
             }
             Ok(())
         }
+        pub async fn dashboard_watch(&self, visible: bool, refresh: bool) -> Result<(), String> {
+            let _admission = self.admit()?;
+            let service = {
+                let source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
+                match source.as_ref() {
+                    Some(Source::Service(service)) => service.clone(),
+                    Some(Source::Fleet(fleet)) => {
+                        let control = zerus_watch_protocol::Control::dashboard(visible, refresh);
+                        for computer in fleet.computers() {
+                            if self.pump.live(&computer.0) {
+                                fleet.send(&computer, control.clone());
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Some(Source::Replay(_)) => return Ok(()),
+                    None => return Err("No connection source is running.".into()),
+                }
+            };
+            service
+                .dashboard_watch(visible, refresh)
+                .await
+                .map_err(str::to_owned)
+        }
+
         pub fn refresh(&self) -> usize {
             let Ok(_admission) = self.admit() else {
                 return 0;

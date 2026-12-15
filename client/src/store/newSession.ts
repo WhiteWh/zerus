@@ -210,7 +210,7 @@ const ACTION_KEYS: Record<keyof NewSessionActions, true> = {
 };
 const ACTIONS = Object.keys(ACTION_KEYS) as (keyof NewSessionActions)[];
 const EMPTY: Json = Object.freeze({}) as Json;
-const AGENTS = ["codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode"];
+const AGENTS = ["codex", "claude", "kimi", "qwen", "hermes", "agy", "dsh", "opencode"];
 const INBOX = "ungrouped";
 const folderChanged = () => tr("This project folder changed. Select it again.");
 /** The folders of one project the dialog keeps (`project_folders` answers at most these). */
@@ -245,7 +245,7 @@ function createDialog(deps: NewSessionDeps, context: NewSessionContext, init: { 
   const next = () => ++ticket;
 
   // Agents and the intended choice (221-224, 263).
-  const requestedAgent = init.agent === "agy" ? "" : init.agent;
+  const requestedAgent = init.agent;
   const agents = [...AGENTS];
   if (requestedAgent && requestedAgent !== "sh" && !agents.includes(requestedAgent)) agents.push(requestedAgent);
   const lastAgent = context.remembered.agent;

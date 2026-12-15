@@ -122,6 +122,23 @@ pub(super) fn card_labels(
     card: &store::Card,
     facts: &str,
 ) -> Result<Labels> {
+    let choice = store::choices::pending_card(db, &team.id, card)?;
+    let task_review = if card.kind == "task_review" && card.state == "open" {
+        let node = card.node.ok_or_else(super::person_gesture::required)?;
+        let generation = db
+            .query_row(
+                "SELECT generation FROM nodes WHERE team=?1 AND id=?2",
+                params![team.id, node],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(store::storage)?;
+        crate::teams::ops::linked::projection(db, team, node, generation)?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(store::storage)?
+    } else {
+        None
+    };
     let member = card
         .parameters
         .iter()
@@ -149,6 +166,8 @@ pub(super) fn card_labels(
         member,
         branch: Some(team.integration_branch.clone()),
         card_kind: Some(card.kind.clone()),
+        choice,
+        task_review,
         ..Default::default()
     })
 }

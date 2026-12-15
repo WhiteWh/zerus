@@ -18,7 +18,9 @@ pub const NO_COLOR: &str = crate::source!(
 );
 
 /// The agents the composer sends to; any other is typed into in Terminal.
-pub const MESSAGE_AGENTS: [&str; 7] = ["codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode"];
+pub const MESSAGE_AGENTS: [&str; 8] = [
+    "codex", "claude", "kimi", "qwen", "hermes", "agy", "dsh", "opencode",
+];
 
 /// Whether ordinary terminal message input starts with a slash or shell command.
 /// A second slash in the first token makes it ordinary text, such as `/help/file.png`.
@@ -92,7 +94,7 @@ pub fn block_reason_with_readiness(
     verified: bool,
 ) -> Option<String> {
     let block = |reason: &str| Some(reason.to_owned());
-    if facts.cmd == "agy" {
+    if details.is_some_and(|d| text(d, "backend") == "agy") {
         return block(crate::launch::ANTIGRAVITY_RETIRED);
     }
     if facts.start_send_waiting {
@@ -287,8 +289,12 @@ pub fn can_start_stopped(session: &Session, busy: bool) -> bool {
         && session.tracked
         && !session.run_id.is_empty()
         && matches!(session.process_state.as_str(), "" | "exited")
-        && (matches!(session.cmd.as_str(), "codex" | "claude" | "kimi" | "qwen" | "hermes")
-            || (session.native_resume && session.resumable && !session.conversation_id.is_empty()))
+        && (matches!(
+            session.cmd.as_str(),
+            "codex" | "claude" | "kimi" | "qwen" | "hermes" | "agy"
+        ) || (session.native_resume
+            && session.resumable
+            && !session.conversation_id.is_empty()))
         && !session.terminating
         && !busy
 }

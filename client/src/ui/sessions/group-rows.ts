@@ -1,4 +1,6 @@
+import { unwrap } from "solid-js/store";
 import { countedHeaderAttention, isWorking, needsAttention, quietAttention, visibleUnreadReply } from "../../store/attention";
+import { countRow } from "../../store/countBlocks";
 import type { CreationCard, GroupingOut } from "../../types";
 import type { AgentKind, Session, Subagent } from "./types";
 import { currentChildren } from "./subagents";
@@ -60,6 +62,8 @@ export interface Team { total: number; working: number; collapsed: boolean; aski
 export const MAX_DEPTH = 8;
 
 export interface ListInput {
+  /** Live membership has no parent links, rosters, inspected children or teams. */
+  flat?: boolean;
   /** Live headings track counters independently of structural row order. */
   forceHeader?: boolean;
   headerCounts?: (rows: readonly Session[], count: (rows: readonly Session[]) => ReturnType<typeof countHeader>) => () => ReturnType<typeof countHeader>;
@@ -119,7 +123,7 @@ export interface ListInput {
 /** A listed parent that has ended: not running (stopped or paused) or its agent ended, and not archived. */
 export const endedParent = (s: Session) => s.state !== "archived" && (s.state !== "running" || s.status === "ended");
 
-const AGENTS: readonly AgentKind[] = ["claude", "codex", "kimi", "qwen", "hermes", "deepseek", "opencode", "sh"];
+const AGENTS: readonly AgentKind[] = ["claude", "codex", "kimi", "qwen", "hermes", "agy", "deepseek", "opencode", "sh"];
 
 /** The title of a session name `agent/project/tag`: its tag. */
 const tagOf = (name: string) => name.slice(name.lastIndexOf("/") + 1) || name;
@@ -205,16 +209,39 @@ export function withContainers(listed: readonly Session[], all: readonly Session
   return { ordered, containers, ghostOf };
 }
 
+export function addHeader(total: { attention: number; unread: number; working: number }, s: Session, up: boolean, connected: boolean) {
+  if (countedHeaderAttention(s, up)) total.attention++;
+  // Offline unread replies count too (visibleUnreadReply, HgsClient.h:104-105).
+  if (!quietAttention(s) && visibleUnreadReply(s, connected)) total.unread++;
+  if (isWorking(s, up)) total.working++;
+}
+
 function countHeader(rows: readonly Session[], input: ListInput) {
-  let attention = 0, unread = 0, working = 0;
-  for (const s of rows) {
+  const total = { attention: 0, unread: 0, working: 0 };
+  for (const row of rows) {
+    const s = countRow(row);
     const up = input.online(s);
-    if (countedHeaderAttention(s, up)) attention++;
-    // An offline computer's unread replies count too (visibleUnreadReply, HgsClient.h:104-105).
-    if (!quietAttention(s) && visibleUnreadReply(s, input.connected?.(s) ?? up)) unread++;
-    if (isWorking(s, up)) working++;
+    addHeader(total, s, up, input.connected?.(s) ?? up);
   }
-  return { attention, unread, working };
+  return total;
+}
+
+export function projectHeader(h: GroupingOut["headers"][number], total: number, values: () => ReturnType<typeof countHeader>): Row {
+  return { type: "header", id: `h:${h.id}`, project: h.id, name: h.name, color: h.color, palette: h.palette,
+           collapsed: h.collapsed, total,
+           get attention() { return values().attention; },
+           get unread() { return values().unread; },
+           get working() { return values().working; } };
+}
+
+export function appendFlatCards(out: Row[], listed: readonly Session[], input: Pick<ListInput, "favorite" | "compact">, favoritesOnly: boolean) {
+  for (const s of listed) {
+    if (favoritesOnly && !input.favorite?.(s)) continue;
+    // A live key is immutable for this membership. Keep the reactive
+    // session itself so mounted cards still follow every field.
+    const id = unwrap(s).key;
+    out.push({ type: "card", id, session: s, expandable: false, expanded: false, compactRow: input.compact(id) });
+  }
 }
 
 export function groupRows(input: ListInput): Row[] {
@@ -269,7 +296,7 @@ export function groupRows(input: ListInput): Row[] {
     return !nestedUnder || (project && parentProject && project !== parentProject)
       ? { fromParent: { name: s.parent.name, key } } : {};
   };
-  const card = (s: Session, extra: Partial<Extract<Row, { type: "card" }>> = {}, collapsed = !!input.teamCollapsed?.(s.key)) => {
+  const card = (s: Session, extra: Partial<Extract<Row, { type: "card" }>> = {}, collapsed?: boolean) => {
       const roster = input.children === false ? [] : (input.roster?.(s) ?? s.subagents ?? []);
       const current = !roster.length || currentChildren(s, input.online(s));
       const kids = roster.filter((child) =>
@@ -281,7 +308,7 @@ export function groupRows(input: ListInput): Row[] {
       // One counter and one toggle for a parent's subagents and child
       // sessions (owner, 2026-11-07, zerus-sa9qn.16): the toggle shows or
       // hides both, and is remembered across relaunches (zerus-sa9qn.15).
-      const team = withSubagents(extra.team, kids, collapsed);
+      const team = kids.length ? withSubagents(extra.team, kids, collapsed ?? !!input.teamCollapsed?.(s.key)) : extra.team;
       const expanded = kids.length > 0 && !team?.collapsed;
       const changed = kids.length !== roster.length || kids.some((child, index) => child !== roster[index]);
       const shown = changed ? { ...s, subagents: kids } : s;
@@ -311,6 +338,10 @@ export function groupRows(input: ListInput): Row[] {
   // listed under its lead is not a card of its own.
   const cards = (members: readonly Session[], project = "", all: readonly Session[] = members, favoritesOnly = false) => {
     const listed = members.filter((s) => !nested.has(s.key));
+    if (input.flat) {
+      appendFlatCards(out, listed, input, favoritesOnly);
+      return;
+    }
     const resolved = input.containers ? withContainers(listed, all, input) : undefined;
     const list = resolved?.ordered ?? listed;
     const containers = resolved?.containers;
@@ -456,11 +487,7 @@ export function groupRows(input: ListInput): Row[] {
     const counters = input.headerCounts?.(all, count);
     const snapshot = counters ? undefined : count(all);
     const values = () => counters ? counters() : snapshot!;
-    out.push({ type: "header", id: `h:${h.id}`, project: h.id, name: h.name, color: h.color, palette: h.palette,
-               collapsed: h.collapsed, total: list.length,
-               get attention() { return values().attention; },
-               get unread() { return values().unread; },
-               get working() { return values().working; } });
+    out.push(projectHeader(h, list.length, values));
     // A collapsed project still lists its favorites (and the paths to them).
     cards(list, h.id, all, h.collapsed);
   }

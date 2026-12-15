@@ -1,5 +1,6 @@
-//! Explicit manual removal of a retained, unowned linked worktree. The opaque
-//! source row selects the path; the existing Root manual guards own deletion.
+//! Fresh, single-folder confirmation for an unowned linked worktree or a
+//! launch-owned folder retained after an unconfirmed stop. The original
+//! stop stays lookup-only. The Root manual guards own the new deletion.
 use super::*;
 
 pub(super) struct Offer {
@@ -12,13 +13,16 @@ pub(super) struct Offer {
 #[derive(Serialize)]
 pub struct ManualView {
     confirmation: String,
+    launch_owned: bool,
     path: String,
     computer: String,
     branch: String,
     size: String,
     changes: u64,
     untracked: u64,
-    ignored: Vec<String>,
+    incomplete: bool,
+    generated_only: bool,
+    process_count: u64,
     ignored_count: u64,
     ignored_size: String,
     required: Consents,
@@ -28,6 +32,24 @@ pub struct ManualView {
     processes: Vec<ProgramView>,
 }
 impl Model {
+    fn released_stop(&self, job: &Job) -> bool {
+        job.released_lookup_only()
+            && job.program_retirement == Some(ProgramRetirement::StopUnconfirmed)
+            && job.cleanup.entries.len() == 1
+            && job.has_launch_owner()
+            && stop_check::check_entry(self, job).is_ok()
+            && job
+                .source
+                .as_ref()
+                .zip(job.archive.as_ref())
+                .is_some_and(|(source, archive)| {
+                    source.computer.is_empty()
+                        && archive.matches(source)
+                        && archive.launch_owned
+                        && archive.owner_id == job.cleanup.entries[0].expected_owner_id
+                })
+    }
+
     pub(super) fn manual_entry(&self, id: &str) -> Result<Entry, String> {
         if self.overflow_unknown > 0 {
             return Err("Too many unconfirmed removals are retained. Review them before removing more worktrees.".into());
@@ -36,14 +58,14 @@ impl Model {
         let entry = job.cleanup.entries.first().ok_or(STATE_CHANGED)?;
         let key = presentation::job_key(job);
         if !self.can_dismiss(job)
-            || job.lookup_only
+            || ((job.lookup_only || !entry.expected_owner_id.is_empty())
+                && !self.released_stop(job))
             || self.unknown_folder(job)
             || self
                 .jobs
                 .iter()
                 .any(|j| presentation::job_key(j) == key && j.has_programs())
             || entry.status != Some(Status::Kept)
-            || !entry.expected_owner_id.is_empty()
             || !zerus_client_core::creation::canonical_uuid(&entry.machine)
             || entry.row["kind"] != "linked"
         {
@@ -64,37 +86,62 @@ impl Model {
         let rows = data["worktrees"].as_array().ok_or(STATE_CHANGED)?;
         let mut matches = rows.iter().filter(|r| r["path"] == path);
         let row = matches.next().ok_or(STATE_CHANGED)?;
+        let launch_owned = !original.expected_owner_id.is_empty();
         if matches.next().is_some()
             || data["state"] != "ok"
             || data["common_dir"] != original.common_dir
             || row["kind"] != "linked"
             || row["available"] != true
-            || !row["ownership_id"].is_null()
             || serde_json::to_vec(row).map_err(|_| STATE_CHANGED)?.len() > 1024 * 1024
         {
-            return Err(
-                "This is not the same unowned registered linked worktree. Nothing was removed."
-                    .into(),
-            );
+            return Err(STATE_CHANGED.into());
+        }
+        if launch_owned {
+            if row["zerus_owned"] != true
+                || row["ownership_id"].as_str() != Some(&original.expected_owner_id)
+                || row["archive_restore_ready"] != true
+            {
+                return Err(STATE_CHANGED.into());
+            }
+        } else if !row["ownership_id"].is_null() {
+            return Err(STATE_CHANGED.into());
         }
         // Manual mode never auto-schedules: no launch owner is invented, and
         // no automatic exit-cleanup predicate is changed.
         let mut entry = original.clone();
-        entry.exit_cleanup = false;
+        entry.exit_cleanup = launch_owned;
         entry.status = None;
         entry.detail.clear();
         entry.review_error.clear();
         entry.verified = false;
-        let mut cleanup = Cleanup::manual(vec![entry]);
-        let _ = cleanup.step();
+        // Even a clean, owned folder must wait for this dialog's own token.
+        // Keep exact archive permissions and suppress automatic scheduling.
+        let mut cleanup = if launch_owned {
+            Cleanup::archived(entry)
+        } else {
+            Cleanup::retained(vec![entry])
+        };
+        cleanup.review_remaining();
+        if !matches!(cleanup.step(), Step::Review { .. }) {
+            return Err(STATE_CHANGED.into());
+        }
         let step = cleanup.reviewed(&original.host, &original.common_dir, Ok(&data));
         if matches!(step, Step::Remove { .. }) {
             return Err(STATE_CHANGED.into());
         }
         let entry = &cleanup.entries[0];
+        let presentation = cleanup.presentation_row(entry);
+        let row = presentation.as_ref();
         let confirmation = uuid::Uuid::new_v4().to_string();
+        // Keep the entire blocking evidence in cleanup. Its display copy
+        // already has a separate, searchable list of occupants.
+        let mut details = row.clone();
+        if let Some(reasons) = details["reasons"].as_array_mut() {
+            reasons.retain(|r| r["code"] != "sessions" && r["code"] != "processes");
+        }
         let view = ManualView {
             confirmation: confirmation.clone(),
+            launch_owned,
             path: path.into(),
             computer: if original.host.is_empty() {
                 "this computer".into()
@@ -105,18 +152,21 @@ impl Model {
             size: review::size(row),
             changes: row["changes"].as_u64().unwrap_or(0),
             untracked: row["untracked"].as_u64().unwrap_or(0),
-            ignored: row["ignored"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .take(20)
-                .filter_map(|v| v["path"].as_str().map(|p| p.chars().take(4096).collect()))
-                .collect(),
+            incomplete: row["ignored_complete"] != true || row["disk_complete"] != true,
+            generated_only: row["generated_files_only"] == true,
+            process_count: row["process_count"].as_u64().unwrap_or_default(),
             ignored_count: row["ignored_count"].as_u64().unwrap_or(0),
             ignored_size: review::data_size(row["ignored_bytes"].as_f64().unwrap_or(0.)),
             required: cleanup.required(),
-            ready: entry.eligible(),
-            reason: review::summary(row).join("\n"),
+            ready: entry.eligible()
+                && !row["sessions"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+                && !row["processes"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+                && row["process_count"].as_u64().unwrap_or(0) == 0,
+            reason: review::summary(&details).join("\n"),
             sessions: row["sessions"]
                 .as_array()
                 .into_iter()
@@ -143,7 +193,7 @@ impl Model {
                 })
                 .collect(),
         };
-        self.manual = Some(Offer {
+        self.manual = view.ready.then(|| Offer {
             confirmation,
             job: id.into(),
             original,
@@ -176,7 +226,10 @@ impl Model {
         let Step::Remove { host, removal, .. } = offer.cleanup.remove(consents) else {
             return Err("Confirm the reviewed discard choices. Sessions and programs must stop before removal.".into());
         };
-        debug_assert!(!removal.delete_branch && !removal.preserve_archive_restore);
+        let launch_owned = !offer.original.expected_owner_id.is_empty();
+        if removal.delete_branch || removal.preserve_archive_restore != launch_owned {
+            return Err(STATE_CHANGED.into());
+        }
         let key = self
             .jobs
             .iter()
@@ -206,6 +259,8 @@ impl Model {
         {
             job.busy = false;
             if let review::Removed::Done { reply } = &result {
+                job.unconfirmed_stop = None;
+                job.program_review_pending = false;
                 for entry in &mut job.cleanup.entries {
                     entry.status = Some(Status::Removed);
                     entry.detail = reply["branch_error"].as_str().unwrap_or("").into();
@@ -236,6 +291,10 @@ impl Model {
             }
         }
         entry.verified = false;
+        if entry.status != Some(Status::Kept) {
+            job.unconfirmed_stop = None;
+            job.program_review_pending = false;
+        }
         // Preserve the original launch/archive identity, including its missing
         // owner. A later attempt requires a fresh explicit manual confirmation.
         job.cleanup = Cleanup::retained(vec![entry]);
@@ -388,9 +447,14 @@ pub fn termination_cleanup_manual_confirm(
     let own = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let result = crate::worktree_cleanup::remove(&host, &entry.machine, &removal);
+        let removed = matches!(result, review::Removed::Done { .. });
         let mut model = lock(&own.model);
         model.manual_result(&id, result, &members);
         changed(&app, &mut model);
+        drop(model);
+        if removed {
+            let _ = app.emit("termination-folder-removed", leaf(&removal.path));
+        }
     });
     Ok(view)
 }
@@ -438,6 +502,104 @@ mod tests {
     fn offer(m: &mut Model, data: Value) -> ManualView {
         m.offer_manual("original", m.manual_entry("original").unwrap(), data)
             .unwrap()
+    }
+
+    fn released() -> (Model, Value) {
+        let mut m = model();
+        let job = &mut m.jobs[0];
+        let owner = uuid::Uuid::new_v4().to_string();
+        let target = Target {
+            computer: String::new(),
+            name: "codex/example/session".into(),
+            run_id: "run".into(),
+            conversation_id: "conversation".into(),
+        };
+        job.archive = Some(ArchiveIdentity {
+            version: 1,
+            archive_id: uuid::Uuid::new_v4().to_string(),
+            name: target.name.clone(),
+            run_id: target.run_id.clone(),
+            conversation_id: target.conversation_id.clone(),
+            owner_id: owner.clone(),
+            launch_owned: true,
+        });
+        job.source = Some(target);
+        job.cleanup.entries[0].expected_owner_id = owner.clone();
+        job.unconfirmed_stop = Some(stop_check::Unconfirmed { original: None });
+        job.program_retirement = Some(ProgramRetirement::StopUnconfirmed);
+        job.physically_released = true;
+        job.lookup_only = true;
+        job.program_review_pending = true;
+        let mut review = data();
+        review["worktrees"][0]["ownership_id"] = json!(owner);
+        review["worktrees"][0]["zerus_owned"] = json!(true);
+        review["worktrees"][0]["archive_restore_ready"] = json!(true);
+        (m, review)
+    }
+
+    #[test]
+    fn released_stop_requires_a_fresh_single_use_confirmation_even_when_clean() {
+        let (mut m, review) = released();
+        let row = &m.view().rows[0];
+        assert!(row.program_stop_check.as_ref().unwrap().can_review);
+        assert!(!row.can_remove_anyway && !row.can_check && !row.can_force && !row.ready);
+        let v = offer(&mut m, review);
+        assert!(v.launch_owned && v.ready);
+        assert!(!m.jobs[0].busy && !m.jobs[0].manual_review && m.jobs[0].lookup_only);
+        let (_, removal, members) = m
+            .confirm_manual("original", &v.confirmation, Consents::default())
+            .unwrap();
+        assert!(!removal.delete_branch && removal.preserve_archive_restore);
+        assert_eq!(removal.fingerprint, "current-files");
+        assert!(m
+            .confirm_manual("original", &v.confirmation, Consents::default())
+            .is_err());
+        m.manual_result(
+            "original",
+            review::Removed::Unknown {
+                detail: "Lost reply".into(),
+            },
+            &members,
+        );
+        assert!(m.manual_entry("original").is_err());
+        assert_eq!(m.view().rows[0].status, "unknown");
+        assert!(m.view().rows[0].program_stop_check.is_none());
+    }
+
+    #[test]
+    fn released_stop_checks_drain_ownership_archive_and_current_use() {
+        let (mut m, review) = released();
+        m.jobs[0].physically_released = false;
+        assert!(m.manual_entry("original").is_err());
+        m.jobs[0].physically_released = true;
+        m.jobs[0].program_retirement = Some(ProgramRetirement::CleanupUnconfirmed);
+        assert!(m.manual_entry("original").is_err());
+        m.jobs[0].program_retirement = Some(ProgramRetirement::StopUnconfirmed);
+        for (field, changed) in [
+            ("ownership_id", Value::Null),
+            ("ownership_id", json!("replaced")),
+            ("zerus_owned", json!(false)),
+            ("archive_restore_ready", json!(false)),
+        ] {
+            let mut bad = review.clone();
+            bad["worktrees"][0][field] = changed;
+            let original = m.manual_entry("original").unwrap();
+            assert!(m.offer_manual("original", original, bad).is_err());
+        }
+        let mut busy = review.clone();
+        // Even a contradictory "ready" verdict must not hide a known user.
+        busy["worktrees"][0]["processes"] = json!([{"pid":121,"command":"121"}]);
+        let blocked = offer(&mut m, busy);
+        assert!(!blocked.ready);
+        assert_eq!(blocked.processes.len(), 1);
+        assert!(m
+            .confirm_manual("original", &blocked.confirmation, Consents::default())
+            .is_err());
+        let v = offer(&mut m, review);
+        m.jobs[0].archive.as_mut().unwrap().owner_id.clear();
+        assert!(m
+            .confirm_manual("original", &v.confirmation, Consents::default())
+            .is_err());
     }
     #[test]
     fn unowned_manual_review_never_auto_runs_and_keeps_branch_and_original_identity() {

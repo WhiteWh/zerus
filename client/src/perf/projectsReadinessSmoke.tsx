@@ -3,6 +3,7 @@
 //   --url http://127.0.0.1:1420/scripts/projects-readiness-smoke.html
 //   --title "Zerus Projects readiness regression (synthetic)"
 import { render } from "solid-js/web";
+import { catalogScrollClearance } from "./catalogScroll";
 import { setProjectsPage } from "../store/projects";
 import { emptyBatch, emptyProjects, type Project } from "../types";
 import "../ui/styles/base.css";
@@ -14,7 +15,8 @@ const allowed = new Set(["pending_read_marks", "attention_marks", "cancel_conten
 const check = (value: unknown, message: string) => { if (!value) failures.push(message); };
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 const report = (value: unknown) => (window as unknown as { webkit: { messageHandlers: { result: { postMessage(text: string): void } } } }).webkit.messageHandlers.result.postMessage(JSON.stringify(value));
-Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string) => {
+Object.assign(window, { __TAURI_INTERNALS__: { transformCallback: () => 1, invoke: async (command: string) => {
+  if (command === "plugin:event|listen") return 1;
   calls.push(command);
   if (command === "pending_read_marks") return [];
   if (command === "attention_marks") return { marks: {}, replies: {} };
@@ -38,6 +40,8 @@ async function run() {
   const dispose = render(() => <ProjectsScreen />, document.getElementById("root")!);
   try {
     await frame();
+    const list = document.querySelector<HTMLElement>(".proj-list")!;
+    check(catalogScrollClearance(list, list.querySelector<HTMLElement>(".proj-item")!) >= 12, "scrollbar clears project cards");
     const button = (text: string) => [...document.querySelectorAll<HTMLButtonElement>(".projects button")].find((row) => row.textContent?.trim() === text)!;
     const name = () => document.querySelector<HTMLInputElement>("#proj-name")!;
     const defaultProject = () => document.querySelector<HTMLInputElement>(".proj-default input")!;

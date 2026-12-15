@@ -42,6 +42,15 @@ fn a_reopened_store_keeps_its_timer_triggers_under_their_versioned_names() {
         names,
         [
             "answer_mark_drop_v1",
+            "choice_card_v1",
+            "choice_decision_v1",
+            "choice_effect_v1",
+            "choice_immutable_v1",
+            "choice_member_v1",
+            "choice_node_v1",
+            "choice_settled_v1",
+            "choice_stale_v1",
+            "choice_team_v1",
             "key_clear_cancel_settled_v1",
             "key_clear_stage_archived_v2",
             "key_clear_stage_settled_v2",
@@ -61,6 +70,9 @@ fn a_reopened_store_keeps_its_timer_triggers_under_their_versioned_names() {
             "person_gestures_immutable",
             "phase_pause_identity",
             "phase_rework_identity",
+            "routine_closed_v1",
+            "routine_member_changed_v1",
+            "routine_team_changed_v1",
             "team_member_readability_binding_v1",
             "timer_cards_decided_v1",
             "timer_cards_item_v1"
@@ -201,8 +213,11 @@ fn every_timer_read_searches_an_index() {
             // json_each walks only the notes of one already indexed inbox
             // row. SQLite calls this a virtual-table SCAN even with its JSON
             // argument bound (index 1); it is not a scan of stored Team rows.
-            let bound_notes = line == "SCAN n VIRTUAL TABLE INDEX 1:"
-                && sql.contains("json_each(i.notes) n");
+            // Newer SQLite also labels the correlated EXISTS in the plan.
+            let bound_notes = matches!(
+                line.as_str(),
+                "SCAN n VIRTUAL TABLE INDEX 1:" | "SCAN n EXISTS VIRTUAL TABLE INDEX 1:"
+            ) && sql.contains("EXISTS(SELECT 1 FROM json_each(i.notes) n");
             assert!(!access || line.contains("USING") || bound_notes, "{name}: {line}");
             assert!(!line.contains("TEMP B-TREE"), "{name}: {line}");
         }

@@ -13,6 +13,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const TITLE: &str = "Trust this folder?";
+const PROJECT_TITLE: &str = "Trust this project?";
 const HINT: &str = "↑↓ navigate · Enter select · Esc exit";
 const LABELS: [&str; 2] = ["Trust this folder", "Don't trust"];
 const DESCRIPTIONS: [&str; 2] = [
@@ -23,6 +24,8 @@ const DESCRIPTIONS: [&str; 2] = [
 const PAGED_LABELS: [&str; 2] = ["Trust and continue", "Exit"];
 const FOOTER: &str = "Trust is remembered for this folder, including future project config \
 changes. Tool approvals follow your permission settings.";
+const PROJECT_FOOTER: &str = "Trust is remembered for this project, including future project config \
+changes. Tool approvals follow your permission settings.";
 const ENLARGE: &str = "Enlarge terminal to review sources. Esc exit.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,19 +34,37 @@ enum Layout {
     Described,
     /// Kimi 2.2: plain choices below FOOTER, with a paged disclosure.
     Paged,
+    /// Kimi Code 2.10 names both the scope and the decision “project”.
+    Project,
 }
 
 impl Layout {
+    fn title(self) -> &'static str {
+        if self == Self::Project {
+            PROJECT_TITLE
+        } else {
+            TITLE
+        }
+    }
+
+    fn footer(self) -> &'static str {
+        if self == Self::Project {
+            PROJECT_FOOTER
+        } else {
+            FOOTER
+        }
+    }
+
     fn labels(self) -> [&'static str; 2] {
         match self {
             Layout::Described => LABELS,
-            Layout::Paged => PAGED_LABELS,
+            Layout::Paged | Layout::Project => PAGED_LABELS,
         }
     }
     fn descriptions(self) -> [&'static str; 2] {
         match self {
             Layout::Described => DESCRIPTIONS,
-            Layout::Paged => ["", ""],
+            Layout::Paged | Layout::Project => ["", ""],
         }
     }
 }
@@ -88,7 +109,7 @@ fn page_row(row: &str) -> bool {
 fn read(screen: &str) -> Option<Shown> {
     let all: Vec<_> = screen.trim().lines().map(str::trim).collect();
     if let [notices @ .., title, enlarge] = all.as_slice() {
-        if *title == TITLE
+        if [TITLE, PROJECT_TITLE].contains(title)
             && *enlarge == ENLARGE
             && (notices.is_empty() || kimi_tui_choice::launcher_notices(notices, "kimi"))
         {
@@ -105,7 +126,7 @@ fn read(screen: &str) -> Option<Shown> {
     let rows = &all[divider..];
     if rows.len() < 10
         || !border(rows.last()?)
-        || rows[1] != TITLE
+        || ![TITLE, PROJECT_TITLE].contains(&rows[1])
         || rows[2] != HINT
         || !rows[3].is_empty()
         || !shown_path::absolute(rows[4])
@@ -148,7 +169,7 @@ fn described_bottom(rows: &[&str]) -> bool {
 fn described(rows: &[&str]) -> Option<(Layout, Option<String>, usize)> {
     // The complete, fixed choice footer prevents interpreting a clipped prompt
     // or a quoted transcript as the active dialog. No choice is preselected in UI.
-    if rows.len() < 15 || !described_bottom(rows) {
+    if rows[1] != TITLE || rows.len() < 15 || !described_bottom(rows) {
         return None;
     }
     let options = rows.len() - 7;
@@ -172,12 +193,13 @@ fn paged(rows: &[&str]) -> Option<(Layout, Option<String>, usize)> {
         .iter()
         .rposition(|row| row.is_empty() || page_row(row))?
         + 6;
-    if rows[footer..n - 4].join(" ") != FOOTER {
+    let layout = if rows[1] == PROJECT_TITLE { Layout::Project } else { Layout::Paged };
+    if rows[footer..n - 4].join(" ") != layout.footer() {
         return None;
     }
     let disclosure =
         (!page_row(rows[footer - 1])).then(|| rows[6..footer].join("\n").trim().to_owned());
-    Some((Layout::Paged, disclosure, selected?))
+    Some((layout, disclosure, selected?))
 }
 
 fn parse(screen: &str) -> Option<Panel> {
@@ -226,9 +248,10 @@ fn card(record: &Value, panel: &Panel) -> Option<Value> {
         descriptions
     ]);
     let mut body = format!("{}\n\n{}", panel.folder, panel.disclosure);
-    if panel.layout == Layout::Paged {
-        identity.as_array_mut()?.push(json!(FOOTER));
-        body = format!("{body}\n\n{FOOTER}");
+    if panel.layout != Layout::Described {
+        let footer = panel.layout.footer();
+        identity.as_array_mut()?.push(json!(footer));
+        body = format!("{body}\n\n{footer}");
     }
     let hash = format!("{:x}", Sha256::digest(identity.to_string()));
     let options: Vec<_> = labels
@@ -248,7 +271,7 @@ fn card(record: &Value, panel: &Panel) -> Option<Value> {
         "tool_call_id":"kimi_folder_trust","agent_id":"main","run_id":record["run_id"],
         "conversation_id":record["conversation_id"],"created_at":0,"source":"kimi_folder_trust",
         "can_answer":true,"answer_transport":"kimi_tui","answer_unavailable_reason":"",
-        "questions":[{"id":"trust","header":"Folder trust","question":TITLE,
+        "questions":[{"id":"trust","header":"Folder trust","question":panel.layout.title(),
             "body":body,"multi_select":false,"allow_other":false,"options":options}]}),
     )
 }
@@ -322,7 +345,7 @@ pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Resul
         chosen,
         2,
         snapshot,
-        |screen| !screen.trim().is_empty() && !screen.contains(TITLE) && !screen.contains(HINT),
+        |screen| !screen.trim().is_empty() && !screen.contains(TITLE) && !screen.contains(PROJECT_TITLE) && !screen.contains(HINT),
         chosen == 1,
     )
 }
@@ -513,6 +536,24 @@ mod tests {
             assert!(parse(&invalid).is_none() && !clipped(&invalid), "{invalid}");
         }
     }
+    #[test]
+    fn project_trust_binds_the_new_title_and_disclosure_together() {
+        const PROJECT: &str = include_str!("../../tests/fixtures/kimi-project-trust-2.10.txt");
+        const FOLDER: &str = include_str!("../../tests/fixtures/kimi-folder-trust-2.2-plain.txt");
+        let record = json!({"agent":"kimi","run_id":"run","run_identity_version":1,
+            "supervisor":{},"launch_dir":"/work/example"});
+        let question = produced(&record, PROJECT).unwrap();
+        let item = &question["questions"][0];
+        assert_eq!(item["question"], PROJECT_TITLE);
+        assert!(string(item, "body").ends_with(PROJECT_FOOTER));
+        assert_ne!(question["question_hash"], produced(&record, FOLDER).unwrap()["question_hash"]);
+        assert!(parse(&PROJECT.replace(PROJECT_TITLE, TITLE)).is_none());
+        assert!(parse(&FOLDER.replace(TITLE, PROJECT_TITLE)).is_none());
+        let page = include_str!("../../tests/fixtures/kimi-folder-trust-2.2-page-80x16.txt")
+            .replace("this folder", "this project");
+        assert!(parse(&page).is_none() && clipped(&page));
+    }
+
     #[test]
     fn kimi_2_1_panel_taller_than_its_pane_is_clipped() {
         const CLIPPED: &str =

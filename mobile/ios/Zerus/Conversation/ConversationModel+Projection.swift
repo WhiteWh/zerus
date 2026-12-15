@@ -52,7 +52,7 @@ extension ConversationModel {
                             next.presentation = .init(messages: messages, events: display, questions: questions)
                             self.activeFrame = next
                             self.rememberFrame(next)
-                            self.events = display
+                            if self.events != display { self.events = display }
                             self.revision += 1
                         }
                     }

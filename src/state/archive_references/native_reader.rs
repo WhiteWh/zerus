@@ -408,7 +408,7 @@ impl Reader {
         });
         let vfs = Vfs::new(&pin)?;
         live(until)?;
-        let db = Connection::open_with_flags_and_vfs(
+        let mut db = Connection::open_with_flags_and_vfs(
             "file:hgs-archive-reference?immutable=1",
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_URI
@@ -423,7 +423,7 @@ impl Reader {
             ffi::sqlite3_limit(db.handle(), ffi::SQLITE_LIMIT_LENGTH, (META * 4) as c_int);
         }
         db.busy_timeout(Duration::ZERO).map_err(fail)?;
-        db.progress_handler(1000, Some(move || Instant::now() >= until));
+        db.progress_handler(1000, Some(move || Instant::now() >= until)).map_err(fail)?;
         let reader = Self { db, vfs, pin };
         reader.check()?;
         reader.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-2048;").map_err(fail)?;

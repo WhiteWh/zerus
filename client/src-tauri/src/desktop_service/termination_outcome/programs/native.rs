@@ -173,6 +173,21 @@ impl NativeContext {
         Ok((child, identity))
     }
     pub(super) fn read(self: &Arc<Self>, args: Vec<String>, cap: usize) -> Result<Vec<u8>, String> {
+        self.read_invocation(
+            &Invocation {
+                args,
+                stdin: Some(Vec::new()),
+                timeout: Duration::from_secs(5),
+                request_id: None,
+            },
+            cap,
+        )
+    }
+    pub(super) fn read_invocation(
+        self: &Arc<Self>,
+        invocation: &Invocation,
+        cap: usize,
+    ) -> Result<Vec<u8>, String> {
         if !self.current()
             || self
                 .busy
@@ -186,12 +201,8 @@ impl NativeContext {
             busy: self.busy.clone(),
         });
         let context = self.clone();
-        let invocation = run::rendezvous::prepare(&Invocation {
-            args,
-            stdin: Some(Vec::new()),
-            timeout: Duration::from_secs(5),
-            request_id: None,
-        });
+        let mut invocation = run::rendezvous::prepare(invocation);
+        invocation.timeout = invocation.timeout.min(Duration::from_secs(5));
         let result = run::run_accounted_frozen(
             self.executable(),
             &invocation,

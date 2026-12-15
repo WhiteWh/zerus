@@ -51,6 +51,11 @@ pub(crate) fn cutover_schema() -> i64 {
     cutover::SCHEMA
 }
 
+// Cutover and mobile editing still speak TASK_SCHEMA (8). This opt-in
+// extension raises only enrolled documents. An unmarked future document
+// and builds without Teams remain read-only, even for the same number.
+const TEAM_REVIEW_SCHEMA: i64 = 9;
+const TEAM_REVIEW: &str = "team_review";
 // Older readers know only the queued task-wide assignment. Keeping the
 // report-specific decision under a separate key prevents them from reusing it.
 const QUEUED_REVIEW: &str = "review_assignment";
@@ -520,11 +525,31 @@ impl TaskDoc {
         Ok(())
     }
 
+    fn supports_schema(&self) -> bool {
+        self.schema() <= TASK_SCHEMA
+            || (!cfg!(feature = "test-without-team")
+                && self.schema() == TEAM_REVIEW_SCHEMA
+                && integer(&self.meta(), TEAM_REVIEW) == Some(1))
+    }
+
+    fn team_review_floor(&self) -> bool {
+        self.meta().get(TEAM_REVIEW).is_some() || self.fields().get(TEAM_REVIEW).is_some()
+    }
+
+    fn require_unlinked_review(&self) -> Result<()> {
+        if self.fields().get(TEAM_REVIEW).is_some() {
+            return Err(Error::new("This review is assigned through Teams. Decide the current report there or first release the task."));
+        }
+        Ok(())
+    }
+
     /// A task that records attempts keeps their schema even when a lower
     /// upgrade by an older replica won the merged `meta.schema` value.
     pub fn schema(&self) -> i64 {
         let stored = self.stored_schema();
-        if self.meta().get("cutover").is_some() {
+        if self.team_review_floor() {
+            stored.max(TEAM_REVIEW_SCHEMA)
+        } else if self.meta().get("cutover").is_some() {
             stored.max(TASK_SCHEMA)
         } else if self.execution_managed() {
             stored.max(execution::EXECUTION_TASK_SCHEMA)
@@ -751,7 +776,7 @@ impl TaskDoc {
             stage: self.stage()?,
             cancelled: integer(&self.fields(), "cancelled_at").is_some(),
             managed: self.execution_managed(),
-            writable: !self.projection_only && self.schema() <= TASK_SCHEMA,
+            writable: !self.projection_only && self.supports_schema(),
             execution,
         })
     }
@@ -766,7 +791,7 @@ impl TaskDoc {
     pub fn view_with_history_ids(&self) -> Result<(TaskView, Vec<String>)> {
         let meta = self.meta();
         let fields = self.fields();
-        let writable = !self.projection_only && self.schema() <= TASK_SCHEMA;
+        let writable = !self.projection_only && self.supports_schema();
         let mut log = Vec::new();
         let list = self.doc.get_list("log");
         for index in 0..list.len() {
@@ -809,6 +834,8 @@ impl TaskDoc {
                     },
                     stale: string(&entry, "stale").and_then(|s| Stale::parse(&s)),
                     reported_attempt: string(&entry, "reported_attempt"),
+                    report_outcome: decode(&entry, "report_outcome").ok(),
+                    report_applied: decode(&entry, "report_applied").ok(),
                     considered: integer(&entry, "considered").and_then(|n| u64::try_from(n).ok()),
                     reviews: string(&entry, "reviews"),
                     of: string(&entry, "of"),
@@ -920,13 +947,7 @@ impl TaskDoc {
         };
         #[cfg(not(feature = "test-without-team"))]
         let (team, team_invalid) = (self.team()?, self.team_invalid());
-        #[cfg(not(feature = "test-without-team"))]
-        let assignment = if team.is_none() && !team_invalid {
-            self.review_assignment()
-        } else {
-            None
-        };
-        #[cfg(feature = "test-without-team")]
+        // Ownership changes the review lane, never the queued criterion.
         let assignment = self.review_assignment();
         let mut view = TaskView {
             uuid: self.uuid.clone(),
@@ -956,7 +977,7 @@ impl TaskDoc {
                 worker => worker?,
             },
             summary: string(&fields, "summary").unwrap_or_default(),
-            review_assignment: None,
+            review_assignment: assignment,
             review_report_id: None,
             quick_review_status: None,
             quick_review_assignee_name: None,
@@ -969,14 +990,20 @@ impl TaskDoc {
             log,
             execution,
         };
-        view.review_assignment = match self.report_review_assignment() {
-            Some(decision)
-                if view.review_report().and_then(|at| ids.get(at)) == Some(&decision.report) =>
-            {
-                decision.assignment
+        if let Some(decision) = self.report_review_assignment() {
+            let at = view.review_report();
+            // A peer may have classified the same report while detached.
+            // Keep this reviewer visible without opening ordinary quick review.
+            #[cfg(not(feature = "test-without-team"))]
+            let at = if view.team.is_some() && decision.assignment.is_some() {
+                view.team_report_index()
+            } else {
+                at
+            };
+            if at.and_then(|i| ids.get(i)) == Some(&decision.report) {
+                view.review_assignment = decision.assignment;
             }
-            _ => assignment,
-        };
+        }
         crate::quick_review::project(&mut view, &ids);
         Ok((view, ids))
     }
@@ -1035,7 +1062,9 @@ impl TaskDoc {
     /// schema in every commit: a lower value an older replica's concurrent
     /// upgrade left in the merge is raised again here, never lowered.
     fn commit(&self) -> Result<()> {
-        if self.meta().get("cutover").is_some() {
+        if self.team_review_floor() {
+            self.upgrade_schema(TEAM_REVIEW_SCHEMA)?;
+        } else if self.meta().get("cutover").is_some() {
             self.upgrade_schema(TASK_SCHEMA)?;
         } else if self.execution_managed() {
             self.upgrade_schema(execution::EXECUTION_TASK_SCHEMA)?;
@@ -1047,7 +1076,8 @@ impl TaskDoc {
     /// Whether the stored schema is below the execution schema its attempts
     /// need: a lower upgrade by an older replica won the merge.
     pub fn needs_schema_repair(&self) -> bool {
-        (self.meta().get("cutover").is_some() && self.stored_schema() < TASK_SCHEMA)
+        (self.team_review_floor() && self.stored_schema() < TEAM_REVIEW_SCHEMA)
+            || (self.meta().get("cutover").is_some() && self.stored_schema() < TASK_SCHEMA)
             || (self.execution_managed() && self.stored_schema() < execution::EXECUTION_TASK_SCHEMA)
     }
 
@@ -1098,7 +1128,7 @@ impl TaskDoc {
         if self.projection_only {
             return Err(Error::new("This sealed task is read-only on the phone; use its computer to change or start it"));
         }
-        if self.schema() > TASK_SCHEMA {
+        if !self.supports_schema() {
             return Err(Error::new("Update Zerus to edit this task"));
         }
         Ok(())
@@ -1249,6 +1279,9 @@ impl TaskDoc {
     /// Backlog ⇄ To do, Accept (In review → Done), Back to To do (from In review or Done).
     pub fn set_stage(&mut self, to: Stage, actor: &Actor, now: i64) -> Result<()> {
         self.writable()?;
+        if to == Stage::Done {
+            self.require_unlinked_review()?;
+        }
         let from = self.stage()?;
         if from == to {
             return Err(Error::new(format!(
@@ -1313,6 +1346,7 @@ impl TaskDoc {
         now: i64,
     ) -> Result<()> {
         self.writable()?;
+        self.require_unlinked_review()?;
         if self.stage()? != Stage::Review {
             return Err(Error::new("The technical report is no longer in review."));
         }
@@ -1357,6 +1391,7 @@ impl TaskDoc {
             || !view.review_report().is_some_and(|i| {
                 let report = &view.log[i];
                 &report.actor == actor
+                    && report.report_outcome == Some(ReportKind::Ready)
                     && report
                         .considered
                         .is_none_or(|rev| rev == self.requirement())
@@ -1374,6 +1409,7 @@ impl TaskDoc {
         actor: &Actor,
         now: i64,
     ) -> Result<()> {
+        self.require_unlinked_review()?;
         if matches!(actor, Actor::Person) {
             self.require(
                 &[Stage::Backlog, Stage::Todo, Stage::Active],
@@ -1423,6 +1459,7 @@ impl TaskDoc {
         actor: &Actor,
         now: i64,
     ) -> Result<()> {
+        self.require_unlinked_review()?;
         if self.revision() != revision {
             return Err(Error::new(
                 "The task changed. Refresh before choosing a reviewer.",
@@ -1719,9 +1756,13 @@ impl TaskDoc {
         }
         let entry_kind = match kind {
             ReportKind::Progress => "progress",
-            ReportKind::Ready => "report",
+            ReportKind::Ready | ReportKind::Blocked => "report",
         };
         let entry = self.log(entry_kind, actor, now, summary, None)?;
+        if kind != ReportKind::Progress {
+            entry.insert("report_outcome", serde_json::to_string(&kind)?)?;
+            entry.insert("report_applied", serde_json::to_string(&decision.moves)?)?;
+        }
         if let Some(origin) = origin {
             entry.insert("reported_attempt", origin)?;
         }
@@ -1805,6 +1846,52 @@ impl TaskDoc {
         self.log("started", actor, now, "", Some(own))?;
         self.commit()?;
         Ok(())
+    }
+
+    /// An explicit disposition of a reviewed interruption. The caller checks
+    /// the execution guard and holds person authority for a delegated decision.
+    /// Keep the real actor on both entries without granting that actor the
+    /// executor's normal report privileges.
+    pub fn complete_interrupted(&mut self, actor: &Actor, now: i64) -> Result<()> {
+        self.require_unlinked_review()?;
+        self.require(
+            &[Stage::Active],
+            "only a task In progress can be reconciled",
+        )?;
+        self.not_held()?;
+        let view = self.view()?;
+        if let Actor::Agent(own) = actor {
+            if self.fields().get(QUEUED_REVIEW).is_some()
+                || view.review_assignment.is_some()
+                || !self.request().is_some_and(|request| {
+                    !own.session_id.is_empty()
+                        && request.machine == own.machine
+                        && request.session_id == own.session_id
+                })
+            {
+                return Err(Error::new(
+                    "an ordinary task and a matching person request are required",
+                ));
+            }
+        }
+        let summary = "Marked complete after reviewing the interrupted execution.";
+        let fields = self.fields();
+        fields.insert("summary", summary)?;
+        fields.insert("stage", Stage::Done.as_str())?;
+        fields.insert("stage_at", now)?;
+        self.log("report", actor, now, summary, None)?;
+        self.record_report_fact(
+            &view,
+            &ReportDecision {
+                moves: true,
+                stale: None,
+            },
+            ReportKind::Ready,
+            actor,
+            now,
+        )?;
+        self.log("stage", actor, now, Stage::Done.as_str(), None)?;
+        self.commit()
     }
 
     pub fn record_cancel(&mut self, reason: &str, actor: &Actor, now: i64) -> Result<()> {
@@ -3712,6 +3799,53 @@ mod tests {
                     current.execution.unwrap().current.unwrap().phase,
                     Phase::Ready
                 );
+            }
+        }
+
+        #[test]
+        fn delegated_completion_preserves_the_attempt_and_does_not_authorize_reports() {
+            let mut task = task(Stage::Todo);
+            task.record_send(&worker(), "request-1", &Actor::Person, 10)
+                .unwrap();
+            task.record_attempt_for_test(&attempt(A1, 1), &[delivered(2, A1), began(1, A1)]);
+            let reviewer = Actor::Agent(SessionKey {
+                session_id: "launch_id:reviewer".into(),
+                ..api()
+            });
+            let mut request = crate::PersonRequestRef {
+                machine: api().machine,
+                session: api().session,
+                session_id: worker().session_id,
+                run_id: "run-1".into(),
+                conversation_id: "conversation-1".into(),
+                request_id: "44444444-4444-4444-8444-444444444444".into(),
+                origin: "desktop".into(),
+            };
+            assert!(task.complete_interrupted(&reviewer, 61).is_err());
+            task.at_request(Some(request.clone()));
+            assert!(task.complete_interrupted(&reviewer, 62).is_err());
+            request.session_id = "launch_id:reviewer".into();
+            task.at_request(Some(request.clone()));
+            let mut reviewed = TaskDoc::from_bytes(&task.snapshot().unwrap()).unwrap();
+            reviewed.at_request(Some(request.clone()));
+            reviewed
+                .fields()
+                .insert(QUEUED_REVIEW, "unreadable")
+                .unwrap();
+            assert!(reviewed.complete_interrupted(&reviewer, 63).is_err());
+            assert!(!task
+                .record_report("Different agent", &reviewer, 63)
+                .unwrap());
+            task.complete_interrupted(&reviewer, 64).unwrap();
+            assert!(task.complete_interrupted(&reviewer, 65).is_err());
+            let restored = TaskDoc::from_bytes(&task.snapshot().unwrap()).unwrap();
+            let view = restored.view().unwrap();
+            assert_eq!(view.stage, Stage::Done);
+            let current = view.execution.unwrap().current.unwrap();
+            assert_eq!((current.id.as_str(), current.phase), (A1, Phase::Ready));
+            for entry in view.log.iter().rev().take(2) {
+                assert_eq!(entry.actor, reviewer);
+                assert_eq!(entry.person_request.as_ref(), Some(&request));
             }
         }
 

@@ -23,6 +23,9 @@ fn unavailable(record: &Value, live_pane: bool) -> Option<&'static str> {
     if !AGENTS.contains(&string(record, "agent")) || matches!(string(record, "agent"), "qwen" | "hermes") {
         return Some("This provider does not support session forks");
     }
+    if string(record, "agent") == "agy" {
+        return Some("Forking is not yet supported for Google Antigravity");
+    }
     if !confirmed_conversation(record, live_pane) || !string(record, "error").is_empty() {
         return Some("Wait for a confirmed conversation before forking");
     }
@@ -33,6 +36,9 @@ fn unavailable(record: &Value, live_pane: bool) -> Option<&'static str> {
     // Ready only means the turn finished. Pause remains a separate user action.
     if live_pane && string(record, "agent") == "kimi" {
         return Some("Pause or close this Kimi session before forking its saved context");
+    }
+    if record.get("model_server").is_some() {
+        return Some("Start a new session from Model servers instead of forking this preview session");
     }
     if record.get("claude_gateway").is_some() {
         return Some("Start a new OmniRoute test session from Settings");
@@ -574,7 +580,7 @@ fn start_in(
             |helper| helper.environment(&allocation),
         )
     });
-    for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "QWEN_HOME"] {
+    for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "QWEN_HOME", "HERMES_HOME"] {
         environment.insert(key, String::new());
     }
     // A fork keeps the parent's explicit per-launch permission choice; the

@@ -194,11 +194,7 @@ class NativeCodexRateLimit(unittest.TestCase):
         threading.Thread(target=server.serve_forever,daemon=True).start()
         self.provider_url=f'http://127.0.0.1:{server.server_port}/v1'
         native.NativeCodexClear.setUp(self)
-        self.tmux('send-keys','-t',self.pane,'-l','Finish this isolated fixture turn.')
-        self.wait_for(lambda: 'Finish this isolated fixture turn.' in self.tmux('capture-pane','-p','-t',self.pane))
-        import time
-        time.sleep(.5)  # Native Codex's paste-burst guard must expire before Enter.
-        self.tmux('send-keys','-t',self.pane,'Enter')
+        native.type_in_terminal(self, 'Finish this isolated fixture turn.')
         self.wait_for(lambda: 'Approaching rate limits' in self.tmux('capture-pane','-p','-t',self.pane))
         self.screen=self.tmux('capture-pane','-p','-t',self.pane)
         # Retain only synthetic, credential-free native evidence when requested.

@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zerus — Session Workflow | Interactive design study</title>
+<style>
+:root {
+  color-scheme: light;
+  --page:#f5f7f9; --surface:#fff; --tile:#f3f6f8; --line:#dce2e8; --divider:#e3e8ed;
+  --text:#1a2733; --second:#424f5d; --muted:#627082; --accent:#167357; --on-accent:white;
+  --selected:#e0f0e9; --hover:#edf2f5; --warning:#925812; --amber:#f4ce65; --ink:#392900;
+  --working:#145b37; --workbg:#d6f3e4; --info:#366ba9; --sky:#e9f0f8; --purple:#6c43b8;
+  --codex:#38755d; --claude:#956044; --deepseek:#315bb1; --kimi:#5657a2;
+  --bar:#329876; --hot:#c88625; --rail:56px; --ease:cubic-bezier(.33,1,.68,1);
+  --duration:220ms;
+}
+[data-theme=dark] {
+  color-scheme:dark;
+  --page:#161b21; --surface:#1c2229; --tile:#242c34; --line:#333c47; --divider:#303944;
+  --text:#e8edf4; --second:#c2cbd6; --muted:#a2adbc; --accent:#8bdfc0; --on-accent:#12372b;
+  --selected:#203e37; --hover:#272f39; --warning:#edbd77; --amber:#ffda76;
+  --working:#97f0ba; --workbg:#194d36; --info:#98bdeb; --sky:#273b53; --purple:#c5a8f5;
+  --codex:#a6d8c5; --claude:#e8b29b; --deepseek:#8cb9ff; --kimi:#bac1ff;
+  --bar:#73c9a7; --hot:#edbd77;
+}
+
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Arial,sans-serif;font-variant-numeric:tabular-nums}
+button,select,input{font:inherit;color:inherit}
+button,select{cursor:pointer;background:var(--surface);border:1px solid var(--line);border-radius:8px;display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 13px;font-weight:550;white-space:nowrap;transition:background .16s,border-color .16s}
+button:hover,select:hover{background:var(--hover);border-color:var(--muted)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--info);outline-offset:3px}
+svg{display:block;flex:none}
+h1,h2,h3,p{margin:0}h1{font-size:23px;letter-spacing:-.7px}h2{font-size:17px;letter-spacing:-.3px}h3{font-size:14px}
+small,.small{font-size:12px;color:var(--muted)}.muted{color:var(--muted)}
+b{font-weight:620}.row{display:flex;align-items:center;gap:10px}.grow{flex:1}
+header{height:57px;background:var(--surface);border-bottom:1px solid var(--line);padding:0 24px;display:flex;align-items:center;gap:16px}
+.logo{font-size:18px;font-weight:670;letter-spacing:-.6px}.logo i{display:grid;place-items:center;width:27px;height:27px;font-size:17px;font-style:normal;background:var(--accent);color:var(--on-accent);border-radius:8px}
+.sep{height:22px;border-right:1px solid var(--line)}
+.label{font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:1.15px;color:var(--muted)}
+.pill{display:inline-flex;align-items:center;gap:5px;border-radius:6px;padding:4px 8px;color:var(--muted);background:var(--tile);font-size:12px;font-weight:560}
+.green{color:var(--working);background:var(--workbg)}.blue{color:var(--info);background:var(--sky)}
+main{max-width:1490px;margin:auto;padding:21px clamp(16px,3vw,48px)}
+.lead{display:flex;align-items:center;gap:15px;flex-wrap:wrap;margin-bottom:20px}
+.tabs{display:inline-flex;border:1px solid var(--line);border-radius:10px;padding:3px;background:var(--tile);gap:2px}
+.tabs button,.icon{border:0;background:none;color:var(--muted);padding:7px 12px;font-size:13px}
+.tabs button[aria-pressed=true]{color:var(--text);background:var(--surface);box-shadow:0 1px 3px #16283a18}.icon{padding:7px}.icon:hover{background:var(--tile)}
+.frame{display:grid;grid-template-columns:minmax(0,1fr) 336px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--surface);box-shadow:0 3px 8px #172f4210}
+.bar{padding:12px 16px;border-bottom:1px solid var(--line);gap:10px;display:flex;align-items:center;flex-wrap:wrap}
+select{font-size:13px;padding:7px 24px 7px 10px}
+.left{min-width:0;display:flex;flex-direction:column}
+.surface{position:relative;background:radial-gradient(var(--line) 1px,transparent 1.2px) center/18px 18px,var(--page);flex:1;display:grid;place-items:center;min-height:510px;overflow:auto}
+.graph{position:relative;width:min(100%,940px);min-width:690px;aspect-ratio:800/546;container-type:inline-size}
+.graph>svg,.graph>.nodes{position:absolute;inset:0;width:100%;height:100%}
+.node{position:absolute;display:flex;flex-direction:column;justify-content:center;align-items:stretch;gap:6px;width:26%;height:16.12%;padding:0 1.55cqw;border:1.4px solid var(--line);border-radius:11px;background:var(--surface);box-shadow:0 2px 3px #13273f0b;text-align:left;white-space:normal}
+.node:hover{transform:translateY(-1px);background:var(--surface);border-color:var(--muted)}
+.node.focus{outline:2px solid var(--info);outline-offset:3px}.node.live{border-color:var(--accent);box-shadow:0 0 0 3px var(--selected),0 3px 9px #13273f12}
+.node.done .tick{color:var(--bar)}.node.live .tick{color:var(--accent)}
+.node .row{gap:7px;font-size:clamp(12px,1.56cqw,15px);letter-spacing:-.12px}.node .hint{font-size:clamp(11px,1.4cqw,13px);font-weight:450;color:var(--muted)}
+.badge{height:26px;width:26px;display:grid;place-items:center;background:var(--tile);border-radius:7px;color:var(--second)}
+.badge.cmd{background:var(--sky);color:var(--info)}
+.badge.agent{background:var(--selected);color:var(--accent)}.badge.person{background:color-mix(in srgb,var(--purple) 10%,var(--surface));color:var(--purple)}
+.badge.route{background:color-mix(in srgb,var(--amber) 24%,var(--surface));color:var(--warning)}
+.graph path.route{fill:none;stroke:var(--muted);opacity:.57;stroke-width:1.5;stroke-linecap:round;marker-end:url(#arrow)}
+.graph path.optional{stroke-dasharray:4 5}.graph path.traced{opacity:1;stroke-width:2.35;stroke:var(--bar);marker-end:url(#go);stroke-dasharray:none}
+.graph text{fill:var(--muted);font:500 11.6px Arial,sans-serif;paint-order:stroke;stroke:var(--page);stroke-width:5px;stroke-linejoin:round}.graph text.traced{fill:var(--accent)}
+.trace{display:flex;align-items:center;gap:9px;padding:14px 18px;border-top:1px solid var(--line);min-height:60px;font-size:13px}
+.steps{display:flex;gap:5px;align-items:center}.steps span{width:26px;height:5px;border-radius:5px;background:var(--line)}.steps span.on{background:var(--bar)}
+.primary{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}.primary:hover{background:var(--accent);filter:brightness(.93);border-color:var(--accent)}
+aside{border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:640px}
+.detail{padding:20px 20px 18px}.detail h2{font-size:20px;margin-top:12px}.detail p{font-size:13px;color:var(--second);margin-top:7px;line-height:1.55}
+.evidence{background:var(--tile);border-radius:9px;padding:13px;margin:17px 0;display:grid;gap:8px;font-size:13px}
+.evidence div{display:flex;align-items:baseline;gap:12px;justify-content:space-between}.evidence div span{color:var(--muted)}
+.controls{display:flex;gap:8px;margin-top:12px}.controls button{flex:1;font-size:13px;padding:9px 10px}
+input[type=range]{width:100%;accent-color:var(--accent);cursor:pointer;margin:1px 0 0}
+.log{border-top:1px solid var(--divider);flex:1;display:flex;flex-direction:column;padding:17px 20px 10px;min-height:166px}
+#history{height:0;overflow:auto;flex:1;min-height:125px;margin-top:10px;padding-right:2px}
+.event{display:flex;gap:10px;padding:8px 0;font-size:12.5px;align-items:baseline;line-height:1.5}.event span{font-size:11px;color:var(--muted);font-family:ui-monospace,monospace}.event:first-child{color:var(--accent);font-weight:600}
+.foot{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:15px 3px;flex-wrap:wrap;color:var(--muted);font-size:12.5px}.foot a{color:var(--accent);font-weight:550;text-decoration:none}
+.chat{padding:28px;display:flex;flex-direction:column;gap:20px;min-height:500px;flex:1}.message{max-width:85%;padding:16px;background:var(--tile);border-radius:12px;align-self:start}.me{align-self:end;background:var(--selected)}.message p{margin-top:6px}.attachment{border:1px solid var(--line);border-radius:12px;overflow:hidden}.attachment>div{padding:14px}.above{background:var(--tile);border-bottom:1px solid var(--line)}.composer{display:flex;align-items:center;gap:12px;color:var(--muted)}
+[hidden]{display:none!important}.phone{display:none}
+@media(max-width:1110px){main{padding:16px}.frame{grid-template-columns:minmax(0,1fr) 305px}.detail,.log{padding:15px}.surface{min-height:460px}}
+@media(max-width:1040px){.frame{grid-template-columns:1fr}aside{min-height:0;border-left:0;border-top:1px solid var(--line);display:grid;grid-template-columns:1fr 1fr}.log{border-top:0;border-left:1px solid var(--line)}.graph{max-width:755px}.lead{gap:10px}}
+@media(max-width:720px){header{padding:0 13px;gap:9px}.optionalText{display:none}.lead{display:block}.lead h1{font-size:21px}.tabs{margin-top:14px}.bar{padding:10px;gap:6px}.bar select{max-width:100%}.frame{border-radius:10px}aside{display:block}.log{border-left:0;border-top:1px solid var(--line)}#history{min-height:140px}.graph{min-width:0;aspect-ratio:auto;padding:15px}.graph>svg{display:none}.graph>.nodes{position:relative;display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}.node{position:relative;left:0!important;top:0!important;width:100%;height:92px;padding:8px}.node .row{gap:5px}.badge{width:21px;height:21px;flex:none}.node .tick svg{width:13px}.surface{min-height:auto}.trace{flex-wrap:wrap}.chat{padding:13px}.phone{display:block}.composer{flex-wrap:wrap}.message{max-width:94%}main{padding:14px 9px}.foot{padding:14px 8px}}
+.context{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:8px;margin-bottom:12px}
+.context article{padding:18px 20px;border:1px solid var(--line);border-radius:11px;background:var(--surface)}
+.context h3{margin:8px 0 6px}.context p{font-size:13px;color:var(--second)}
+#executor{width:100%;margin-top:7px}.detail label{display:block;color:var(--muted);font-size:12px}
+@media(max-width:720px){.context{grid-template-columns:1fr;gap:10px}}
+</style>
+</head>
+<body>
+<header>
+<div class="logo row"><i>Z</i>Zerus</div><div class="sep"></div><div class="row"><span class="optionalText muted">Sessions &nbsp; /</span><strong>Optimize Watch</strong><span class="pill optionalText" id="host"></span></div>
+<span class="grow"></span><span class="pill blue optionalText">Design preview</span><button class="icon" id="theme" aria-label="Toggle color theme"></button>
+</header>
+<main>
+<div class="lead">
+<div><h1>Session Workflow</h1><p class="muted" style="margin-top:4px">Find expensive work, try a fix and bring the results back for review.</p></div>
+<span class="grow"></span>
+<div class="tabs"><button id="canvas">Workflow</button><button id="session">In the chat</button></div>
+</div>
+<section class="frame">
+<section class="left">
+<div class="bar"><span class="label optionalText">Test case</span><select id="scenario" aria-label="Preview scenario">
+<option value="fix">Improves after a fix</option><option value="low">Already within budget</option><option value="limit">Still slow after three passes</option><option value="blocked">Agent is blocked</option><option value="error">Measurement fails</option>
+</select><span class="grow"></span><button class="icon" id="reset" title="Reset preview"></button><button id="auto"></button></div>
+<div class="surface" id="surface"><div class="graph">
+<svg viewBox="0 0 800 546" aria-hidden="true">
+<defs><marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path fill="var(--muted)" d="M0 0L8 4 0 8Z"/></marker><marker id="go" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto"><path fill="var(--bar)" d="M0 0L9 4 0 8Z"/></marker></defs>
+<g id="edges"></g></svg>
+<div class="nodes" id="nodes"></div></div></div>
+<div id="chat" class="chat" hidden></div>
+<div class="trace" id="trace"></div>
+</section>
+<aside>
+<div id="detail" class="detail"></div>
+<div class="log"><div class="row"><h3>Run history</h3><span class="grow"></span><span id="eventNumber" class="small"></span></div><div id="history" role="log"></div></div>
+</aside>
+</section>
+<div class="foot"><span>Simulated results only. No commands run and no sessions are created.</span><a href="https://github.com/ufna/zerus/pull/3061" target="_blank" rel="noopener">View the kernel proposal &nbsp; ↗</a></div>
+<div class="context">
+<article><span class="pill green">In PR #3061</span><h3>Rules and transitions</h3><p>The Rust library validates the graph and chooses the next step from a reported result. It can replay sample outcomes without running a command.</p></article>
+<article><span class="pill blue">Proposed</span><h3>Run inside one chat</h3><p>Choose “Try a fix” to explore the four ways to assign an agent. The proposed service would start work, save evidence and remember who made each decision.</p></article>
+<article><span class="pill">Open question</span><h3>What if a result arrives twice?</h3><p>A step can repeat. The service must match every result to its run, revision, visit and attempt before it can move forward. The current kernel only receives a step ID, outcome and value.</p></article>
+</div></main>
+<script>
+const $=id=>document.getElementById(id);
+const art={
+pc:'M3 4H21V17H3ZM8 21H16M12 17V21',
+start:'M7 4L20 12 7 20Z',loop:'M4 10V9A5 5 0 0 1 9 4H19L16 1M20 14V15A5 5 0 0 1 15 20H5L8 23M16 7L19 4M8 17L5 20',
+measure:'M4 5L11 12 4 19M13 19H21',check:'M12 2L22 12 12 22 2 12ZM12 8V12M12 16V16.2',fix:'M12 2L14.8 9.2 22 12 14.8 14.8 12 22 9.2 14.8 2 12 9.2 9.2Z',review:'M4 21V19A6 6 0 0 1 10 13H14A6 6 0 0 1 20 19V21M16 7A4 4 0 1 1 8 7A4 4 0 1 1 16 7Z',
+finish:'M5 22V3H20L16 8 20 13H5',tick:'M4 13L9 18 20 6',moon:'M20 15A9 9 0 0 1 9 4A9 9 0 1 0 20 15Z',
+back:'M4 10A8.5 8.5 0 1 1 5 17M4 4V10H10',next:'M4 12H20M14 6L20 12 14 18',pause:'M8 5V19M16 5V19',map:'M3 4H10V10H3ZM14 14H21V20H14ZM6 10V17H14',chat:'M3 4H21V17H9L3 21Z'
+};
+const icon=(name,size=16)=>'<svg width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+art[name]+'"/></svg>';
+const nodes={
+start:[26,54,'Request','Session input','Start with the message you submit using Run with workflow. The sample asks for a faster Watch refresh.',''],
+loop:[296,54,'Repeat','Loop','Run at most three measurements per cycle. The limit routes the current result to you, even if it is still slow.','route'],
+measure:[566,54,'Measure','Command','The profile command reports the duration of one interval and the fraction attributed to the hotspot. A failed command consumes one pass.','cmd'],
+check:[566,233,'Hotspot left?','Decision','Both conditions must hold. Otherwise the workflow skips the agent and hands the measurement to you.','route'],
+fix:[296,233,'Try a fix','Agent','The optimizer receives the measurements and proposes one change. A successful attempt returns to the loop. A blocked attempt goes straight to review.','agent'],
+review:[296,416,'Your review','Person','Inspect the evidence, then accept the result or request a new cycle. The workflow cannot choose for you.','person'],
+finish:[26,416,'Done','Finish','The session keeps the run and its evidence. Accepting a project task is a separate decision.','']
+};
+const edges=[
+['start','loop','M234 98H293'],
+['loop','measure','M504 98H563'],
+['measure','check','M670 142V230','OK',689,191],
+['measure','loop','M670 54V35Q670 23 658 23H412Q400 23 400 35V51','Measurement failed',531,27,true],
+['check','fix','M566 277H507','Yes',536,264],
+['fix','loop','M400 233V145','Try again',441,191],
+['loop','review','M329 142V161Q329 173 317 173H279Q267 173 267 185V372Q267 384 279 384H317Q329 384 329 396V413','Pass limit',228,287,true],
+['fix','review','M400 321V413','Blocked',438,368,true],
+['check','review','M670 321V448Q670 460 658 460H507','No hotspot',592,448],
+['review','finish','M296 460H237','Accept',265,448],
+['review','loop','M360 416V395Q360 364 329 364H305Q285 364 285 344V217Q285 197 305 197H340Q360 197 360 177V145','Run again',225,341,true]
+];
+const modes=[
+ ['This chat','The current agent switches roles while keeping the conversation.'],
+ ['This chat, fresh context','The current agent starts each step with fresh context and the required inputs.'],
+ ['Existing session','A named session on the same computer receives the inputs and returns a report.'],
+ ['New session','The proposed service creates a dedicated agent session the first time this role runs.']
+];
+let executor=0;
+let active,focus,pass,report,previous,finished,visited,taken,history,playing,reason,round,chat=false,limitMs=30,limitShare=10;
+const scenarios={fix:[[48,18],[23,7]],low:[[22,8]],limit:[[62,27],[54,21],[46,17]],blocked:[[48,18]],error:[null,null,null]};
+const scenario=()=>$('scenario').value;
+const sample=()=>scenarios[scenario()][Math.min(pass-1,scenarios[scenario()].length-1)];
+const hot=()=>report&&report[0]>limitMs&&report[1]>limitShare;
+const results=r=>r?r[0]+' ms / '+r[1]+'%':'No result';
+function note(s){history.unshift(s);history.length=Math.min(60,history.length)}
+function go(next,description){
+ if(active) taken.add(active+':'+next);
+ active=focus=next;visited.add(next);note(description);
+ if(next==='review'||next==='finish')pause();
+}
+function pause(){clearInterval(playing);playing=null}
+function reset(){
+ pause();visited=new Set(['start','loop']);taken=new Set(['start:loop']);history=[];reason='';previous=report=null;pass=1;round=1;active='loop';finished=false;
+ note('Request attached to this session');note('Started pass 1 of 3');go('measure','Waiting for the profile result');render();
+}
+function toReview(why){reason=why;go('review',why)}
+function advance(outcome){
+ switch(active){
+  case 'measure':
+    previous=report; report=sample();
+    if(report)go('check','Measured '+results(report));
+    else go('loop','Command failed. No measurement saved.');
+    break;
+  case 'check': if(hot())go('fix','Both thresholds exceeded');else toReview('Within the selected budget');break;
+  case 'fix': if(scenario()==='blocked')toReview('Optimizer blocked by missing input');else go('loop','Optimizer returned a candidate');break;
+  case 'loop': if(pass===3)toReview('Three passes used. Review required.');else{pass++;go('measure','Started pass '+pass+' of 3')}break;
+  case 'review':
+    if(outcome==='accept'){go('finish','You accepted the result');finished=true}
+    if(outcome==='again'){round++;pass=0;report=previous=null;go('loop','You requested a new cycle');}
+    break;
+  case 'finish':reset();return;
+ }
+ render();
+}
+function auto(){
+ if(playing){pause();render();return}
+ if(finished)reset();
+ if(active==='review'){focus='review';render();return}
+ focus=active;playing=setInterval(()=>advance(),1100);render();
+}
+function select(key){pause();focus=key;render()}
+function hint(key){
+ return {start:'Optimize Watch refresh',loop:'Up to 3 passes',measure:report&&active!=='measure'?results(report):'Run profile',check:'> '+limitMs+' ms and > '+limitShare+'%',fix:executor===0?'Role / optimizer':modes[executor][0],review:'Accept or run again',finish:'Record the result'}[key]
+}
+function graph(){
+ $('edges').innerHTML=edges.map(([from,to,path,word,x,y,optional])=>{
+  const lit=taken.has(from+':'+to)?' traced':'';
+  return '<path class="route '+(optional?'optional':'')+lit+'" d="'+path+'"/>'+(word?'<text class="'+lit+'" x="'+x+'" y="'+y+'" text-anchor="middle">'+word+'</text>':'')
+ }).join('');
+ for(const [key,[x,y,name,type,desc,kind]] of Object.entries(nodes)){
+  let n=$('step-'+key);
+  if(!n){n=document.createElement('button');n.id='step-'+key;n.onclick=()=>select(key);n.style.left=x/8+'%';n.style.top=y/5.46+'%';$('nodes').append(n)}
+  const here=key===active&&!finished,done=visited.has(key)&&!here;
+  n.className='node'+(here?' live':done?' done':'')+(focus===key&&key!==active?' focus':'');
+  n.setAttribute('aria-pressed',String(focus===key));n.title=type+' / '+desc;
+  n.innerHTML='<span class="row"><span class="badge '+kind+'">'+icon(key)+'</span><b>'+name+'</b><span class="grow"></span><span class="tick">'+(here?'●':done?icon('tick',15):'')+'</span></span><span class="hint">'+hint(key)+'</span>'
+ }
+}
+const pair=(label,value)=>'<div><span>'+label+'</span><b>'+value+'</b></div>';
+const actions=()=>active==='review'?'<button data-op="again">Run again</button><button class="primary" data-op="accept">'+icon('tick')+'Accept</button>':'<button class="primary" data-op="next">'+(finished?'New preview':playing?'Pause preview':'Next step')+icon(playing?'pause':finished?'back':'next')+'</button>';
+function inspector(){
+ const [,,name,type,desc,kind]=nodes[focus];
+ const content={
+  start:pair('Source','Composer')+pair('Session','Optimize Watch'),
+  loop:pair('Iteration',Math.max(pass,1)+' / 3')+pair('On exhaustion','Your review'),
+  measure:pair('Command','profile')+pair('Sample output',results(sample()))+pair('On failure','Repeat'),
+  check:pair('Duration','Over '+limitMs+' ms')+'<input type="range" min="10" max="70" step="1" value="'+limitMs+'" aria-label="Duration threshold" id="threshold">'+pair('Share','Over '+limitShare+'%')+pair('If both match','Try a fix')+pair('Otherwise','Your review'),
+  fix:pair('Executor','Optimizer')+pair('Context',modes[executor][0])+pair('On success','Measure again'),
+  review:pair('Reviewer','You')+pair('Latest profile',results(report))+pair('Cycle',round),
+  finish:pair('Record','Results and notes')+pair('Task acceptance','Separate')
+ };
+ let text=desc;
+ if(focus===active&&active==='review')text=reason.replace(/\.$/,'')+'. '+(report?('Last measurement was '+results(report)+'. '):'There is no valid measurement. ')+'Choose whether to accept or send it back.';
+
+ const previewTag=focus!==active?'Inspecting':finished?'Completed':playing?'Running':active==='review'?'Waiting for you':'Preview';
+ $('detail').innerHTML='<div class="row"><span class="pill '+(focus===active?'green':'')+'">'+previewTag+'</span><span class="grow"></span><span class="label">'+type+'</span></div><h2>'+name+'</h2><p>'+text+'</p><div class="evidence">'+content[focus]+'</div>'+
+ (focus==='fix'?'<label for="executor">Simulate an executor</label><select id="executor">'+modes.map(([label],i)=>'<option value="'+i+'" '+(executor===i?'selected':'')+'>'+label+'</option>').join('')+'</select><p class="small">'+modes[executor][1]+'</p>':'')+
+ (focus==='check'?'<p class="small">Adjusting the duration restarts this preview with the new rule.</p>':'')+
+ '<div class="controls">'+(focus===active?actions():'<button data-op="back">Back to '+nodes[active][2]+'</button>')+'</div>';
+ if($('executor'))$('executor').onchange=e=>{executor=Number(e.target.value);render()};
+ if($('threshold'))$('threshold').onchange=e=>{limitMs=Number(e.target.value);reset();advance()};
+ $('history').innerHTML=history.map((item,i)=>'<div class="event"><span>'+String(history.length-i).padStart(2,'0')+'</span>'+item+'</div>').join('');
+ $('eventNumber').textContent=history.length+' events';
+}
+function chatView(){
+ $('chat').innerHTML='<div class="row"><b>Activity</b><span class="grow"></span><span class="pill">'+icon('pc',14)+'Build Mac</span></div><div class="message me">Profile the Watch loop and reduce unnecessary refreshes. Bring the measurements back to me.</div><div class="message"><b>Optimizer</b> &nbsp; <small>'+modes[executor][0]+'</small><p>'+(finished?'You accepted the result. The preview has ended.':active==='review'?reason:active==='fix'?'I’ll try one change and profile the same workload again.':'The preview follows your measurement loop. I’ll pause when a decision needs your review.')+'</p></div><div class="grow"></div><div class="attachment"><div class="above"><div class="row"><span class="pill green">'+icon('loop',14)+'Workflow</span><strong>'+nodes[active][2]+'</strong><span class="grow"></span><span class="small">Pass '+Math.max(1,pass)+' / 3</span></div><p style="margin-top:10px">'+history[0]+'</p><div class="controls">'+actions()+'</div></div><div class="composer"><span>Ordinary chat messages stay separate</span><span class="grow"></span><button data-op="map">View workflow</button></div></div>';
+}
+function render(){
+ $('surface').hidden=chat;$('chat').hidden=!chat;
+ $('canvas').setAttribute('aria-pressed',String(!chat));$('session').setAttribute('aria-pressed',String(chat));
+ $('auto').innerHTML=icon(playing?'pause':active==='review'?'review':'start',15)+(playing?'Pause':active==='review'?'Review':finished?'Replay':'Run preview');
+ $('trace').innerHTML='<span class="steps">'+[1,2,3].map(n=>'<span class="'+(n<=pass?'on':'')+'"></span>').join('')+'</span><b>Pass '+Math.max(pass,1)+' / 3</b><span class="grow"></span><span class="muted">Last result</span><strong>'+results(report)+'</strong>'+(previous&&report?'<span class="pill '+(report[0]<previous[0]?'green':'')+'">'+(report[0]-previous[0])+' ms</span>':'');
+ graph();inspector();if(chat)chatView()
+}
+$('host').innerHTML=icon('pc',14)+'Build Mac';$('theme').innerHTML=icon('moon',17);
+$('theme').onclick=()=>document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark';
+$('reset').innerHTML=icon('back',16)+'Reset';$('reset').onclick=reset;$('auto').onclick=auto;$('scenario').onchange=reset;
+$('canvas').innerHTML=icon('map')+'Workflow';$('session').innerHTML=icon('chat')+'In the chat';
+$('canvas').onclick=()=>{chat=false;render()};$('session').onclick=()=>{chat=true;focus=active;render()};
+document.addEventListener('click',event=>{
+ const op=event.target.closest('[data-op]')?.dataset.op;
+ if(!op)return;
+ if(op==='back')select(active);else if(op==='map')$('canvas').click();else if(playing){pause();render()}else advance(op)
+});
+reset();
+</script>
+</body>
+</html>

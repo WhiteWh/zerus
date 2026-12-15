@@ -119,7 +119,7 @@ restart. Automatic/default activation remains suppressed. Any later mode choice
 is a separate explicit confirmation with a new request and complete fresh
 native caller, current Grant, registration/manager and endpoint preflight.
 Acknowledgement supplies no permission to replay or adopt the old operation.
-In the Service consumer, open **Settings > About** and use **Review interrupted
+In the Service consumer, open **Settings > Background service** and use **Review interrupted
 mode change**. It displays the original UUID and configuration and asks for a
 native confirmation. The first confirmation changes metadata only. If a reboot
 barrier is needed, use **Restart**, then explicitly Review again. Shutdown with

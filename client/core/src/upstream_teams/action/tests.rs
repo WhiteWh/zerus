@@ -33,6 +33,7 @@ fn shown() -> CreateDelegations {
         confirm_trust: true,
         resume_exited: true,
         merge_accepted: false,
+        autonomy: None,
     }
 }
 

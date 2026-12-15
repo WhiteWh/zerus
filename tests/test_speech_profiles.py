@@ -65,7 +65,10 @@ class SpeechProfiles(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="zerus-speech-profiles-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.config_dir = self.root / "config"; self.config_dir.mkdir(mode=0o755)
+        self.config_dir = self.root / "config"
+        self.config_dir.mkdir()
+        # Start with the same parent permissions even under a private umask.
+        self.config_dir.chmod(0o755)
         self.path = self.config_dir / "speech.json"
         self.path.write_text(json.dumps({"schema": 1, "state_dir": str(self.root / "private"), "profiles": []}))
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("HGS_")}

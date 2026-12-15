@@ -1,6 +1,8 @@
 use super::*;
 use std::{io, os::fd::AsRawFd, os::unix::net::UnixStream};
 
+const FORK_HANDSHAKE: Duration = Duration::from_secs(2);
+
 /// An exact owned child held before exec. Child-side code only closes the
 /// optional input guard and uses async-signal-safe read/write/_exit calls.
 pub(super) struct HeldFork {
@@ -37,9 +39,7 @@ impl HeldFork {
         }
         drop(child);
         let mut held = Self { pid, control };
-        held.control
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        held.control.set_read_timeout(Some(FORK_HANDSHAKE)).unwrap();
         let mut byte = [0];
         held.control.read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"r");
@@ -143,9 +143,13 @@ fn fork_stdin_joined_finishes_while_an_unrelated_writer_alias_is_held() {
         .unwrap_or_else(PoisonError::into_inner);
     let held = Arc::new(Mutex::new(None));
     let original = held.clone();
+    // The joined deadline starts before spawn, including HeldFork's handshake.
+    // Keep the full I/O budget after setup. The alias stays open until return.
+    let mut call = invocation();
+    call.timeout += FORK_HANDSHAKE;
     let result = run_owned_joined_observed(
         Path::new("/bin/cat"),
-        &invocation(),
+        &call,
         &[],
         &AtomicBool::new(false),
         JoinedSpawn {

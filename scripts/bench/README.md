@@ -76,7 +76,12 @@ server, deployment, account or installed host is used.
 It measures evicted-file and warm first catalogs, a quiet polling interval and
 one prompted record update at 20,000 and 50,000 saved bindings. The report
 contains row/page/cursor checks, process and main-thread logical/physical reads,
-read-call counts and peak RSS. Build the exact comparison source first, then run
+read-call counts and peak RSS. On Darwin, the private `proc_pid_rusage` helper
+reports disk bytes read and peak physical footprint; logical reads, read-call
+counts and a thread split are unavailable and remain null. Darwin reports
+`canonical-files-first-pass` without eviction. The point-upsert checks require
+the qualified Linux worker and its logical read counters.
+Build the exact comparison source first, then run
 it with `--scratch-parent`, `--hgs`, `--source` and `--output`; `--small` checks
 the driver at 64/128 records. Each run needs the shared heavy lease. The
 [exact-main baseline JSON](../../docs/benchmarks/2026-11-29-watch-baseline.json)

@@ -17,10 +17,10 @@ fn mark(h: &Harness) -> u32 {
 fn advance_base_raises_the_private_mark_only_with_a_successful_advance() {
     let f = GitFixture::new();
     let mut h = f.harness();
-    assert_eq!(mark(&h), 12);
+    assert_eq!(mark(&h), crate::teams::store::versions::TIMER_CURRENT);
     let invalid = f.request(&h, &f.old);
     assert!(f.apply(&mut h, &person(), &invalid).is_err());
-    assert_eq!(mark(&h), 12);
+    assert_eq!(mark(&h), crate::teams::store::versions::TIMER_CURRENT);
     h.store.db.as_ref().unwrap().execute_batch(
         "CREATE TRIGGER refuse_advance_journal BEFORE INSERT ON journal WHEN NEW.kind='advance_base' BEGIN SELECT RAISE(ABORT,'fixture rollback'); END;",
     ).unwrap();
@@ -29,7 +29,7 @@ fn advance_base_raises_the_private_mark_only_with_a_successful_advance() {
         f.apply(&mut h, &person(), &req).unwrap_err().code,
         code::STORAGE_FAILED
     );
-    assert_eq!(mark(&h), 12);
+    assert_eq!(mark(&h), crate::teams::store::versions::TIMER_CURRENT);
     assert_eq!(h.store.team(TEAM).unwrap().unwrap().base_commit, f.old);
     h.store
         .db
@@ -309,13 +309,13 @@ fn advance_base_cached_writer_cannot_insert_a_report_before_any_later_guard() {
     let inserted = Arc::new(AtomicUsize::new(0));
     let seen = inserted.clone();
     // Observe even inserts rolled back by the later effects UPDATE guard.
-    h.store.db.as_ref().unwrap().update_hook(Some(
+    h.store.db.as_mut().unwrap().update_hook(Some(
         move |action, _db: &str, table: &str, _rowid| {
             if action == rusqlite::hooks::Action::SQLITE_INSERT && table == "reports" {
                 seen.fetch_add(1, Ordering::SeqCst);
             }
         },
-    ));
+    )).unwrap();
     h.store
         .db
         .as_ref()

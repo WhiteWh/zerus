@@ -104,7 +104,7 @@ function RemoveFolderDialog(props: { target: Removal; enabled: boolean; close():
     </div>
     <div class="dlg-body">
       <p class="confirm-body">{tr("Remove %1 from %2? The folder and its files will stay on %3.", folder.name, name, folder.computer)}</p>
-      <p class="mono selectable catalog-action-text">{folder.path}</p>
+      <p class="mono catalog-action-text">{folder.path}</p>
     </div>
     <div class="dlg-foot">
       <span class="spacer" />

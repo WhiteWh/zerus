@@ -1,10 +1,12 @@
-import { batch, createMemo, createSignal } from "solid-js";
+import { batch, createMemo, createSignal, untrack } from "solid-js";
+import { createCatalogParents } from "./catalogParents";
+import { createTaskTargets } from "./taskTargets";
 import { applyMachines } from "./machines";
 import { gitFor, gitPath } from "./gitStatus";
 import { createStore, produce, reconcile, unwrap } from "solid-js/store";
 import type { Batch, ComputerId, RowOut, ViewRow } from "../types";
 import type { AgentKind, Session, Status } from "../ui/sessions/types";
-import { marks as appMarks, type RowMarks } from "./marks";
+import { marks as appMarks, replyKey, type RowMarks } from "./marks";
 import { connectionOf } from "./overview";
 import { childRows } from "../ui/sessions/subagents";
 import { keepWarmOf } from "../ui/sessions/keep-warm";
@@ -194,6 +196,7 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     accountId: text(v.account_id),
     accountHome: text(v.account_home),
     accountReported: v.account_binding_reported ?? (typeof v.account_id === "string" || typeof v.account_home === "string"),
+    backend: optional(v.backend),
     // A row without a state is running, as Qt's HgsClient reads it.
     state: typeof v.state === "string" ? v.state : "running",
     tracked: !!v.tracked,
@@ -215,11 +218,11 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     cwdPath: text(v.cwd),
     cwdCanonical: text(v.cwd_canonical),
     gitRoot: text(v.git_root),
-    terminalSupported: v.terminal_supported ?? !["deepseek", "dsh", "opencode", "agy"].includes(text(v.agent)),
+    terminalSupported: v.terminal_supported ?? (v.backend !== "agy" && !["deepseek", "dsh", "opencode"].includes(text(v.agent))),
     terminalReported: !!v.terminal_reported,
     terminalAttachSupported: !!v.terminal_attach_supported,
     terminalAttachReported: !!v.terminal_attach_reported,
-    bulkLifecycle: v.bulk_lifecycle_supported ?? !["opencode", "agy"].includes(text(v.agent)),
+    bulkLifecycle: v.bulk_lifecycle_supported ?? (v.backend !== "agy" && text(v.agent) !== "opencode"),
     // The host's values the marks overlay reads.
     created: typeof v.created === "number" ? Math.trunc(v.created) : 0,
     fingerprint: text(v.attention_fingerprint),
@@ -268,6 +271,17 @@ export function questionRoutingOf(value: unknown): { sendToParent: boolean; revi
   return { sendToParent: v.send_to_parent, revision: v.revision, personOff: v.person_off === true };
 }
 
+// Keep absent optional fields out of new store rows. Solid creates a
+// descriptor for every own key on first proxy access. Reconcile adds
+// fields to the same object and removes them again as updates arrive.
+function presentFields<T extends object>(row: T): T {
+  const result = {} as T;
+  for (const key in row) {
+    if (Object.hasOwn(row, key) && row[key] !== undefined) result[key] = row[key];
+  }
+  return result;
+}
+
 /** How long a `replaced` removal waits for the new run of the same name. */
 const REPLACED_MS = 10_000;
 
@@ -285,19 +299,52 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
     patch: (id, value) => { if (catalog.rows[id]) setCatalog("rows", id, "git", value); },
   });
   const changed = () => setRevision((n) => n + 1);
-  // A marks change applies the overlay again to the rows it touched, in place.
-  // The marks only read the rows, so they scan the plain objects (no proxy reads).
-  given?.attach({ rows: () => unwrap(catalog.rows), patch: (id, fields) => { setCatalog("rows", id, fields); changed(); } });
   // `replaced` removals by computer + name, so the next run of that name can
   // inherit selection and drafts (the remove and its upsert may land in
   // different batches).
   const replaced = new Map<string, { id: string; at: number }>();
   const replacedListeners = new Set<(oldId: string, newId: string) => void>();
+  const taskTargets = createTaskTargets();
   // Current named rows, for an upsert/removal split in either arrival order.
   const currentNames = new Map<string, Set<string>>();
+  // Marks also cover archived rows. Keep them out of successor matching.
+  const archivedNames = new Map<string, Set<string>>();
+  const namesOf = (s: Session) => s.archiveId || s.state === "archived" ? archivedNames : currentNames;
   // Session references survive renames. Update the index with the catalog,
   // never by walking the session list for a rendered event or a link click.
   const conversations = new Map<string, Set<string>>();
+  const parents = createCatalogParents(() => unwrap(catalog), conversations);
+  // The footer counts distinct reply keys, including hidden rows. A second
+  // run of a conversation can arrive before the first one disappears.
+  const unread = new Map<string, number>();
+  const [unreadReplyCount, setUnreadReplyCount] = createSignal(0);
+  const unreadKey = (s?: Session, state: Pick<Session, "unreadReply" | "reviewLater"> | undefined = s) =>
+    s && state?.unreadReply && !state.reviewLater ? replyKey(s.computer, s.cmd, s.conversationId ?? "") : undefined;
+  const updateUnread = (before?: string, after?: string) => {
+    if (before === after) return;
+    if (before) {
+      const count = unread.get(before);
+      if (count && count > 1) unread.set(before, count - 1);
+      else unread.delete(before);
+    }
+    if (after) unread.set(after, (unread.get(after) ?? 0) + 1);
+    setUnreadReplyCount(unread.size);
+  };
+  given?.attach({
+    rows: () => unwrap(catalog.rows),
+    unreadReplyCount,
+    named: (computer, name) => {
+      const key = JSON.stringify([computer, name]);
+      return [...(currentNames.get(key) ?? []), ...(archivedNames.get(key) ?? [])];
+    },
+    conversation: id => conversations.get(id) ?? [],
+    patch: (id, fields) => {
+      const row = unwrap(catalog).rows[id];
+      updateUnread(unreadKey(row), unreadKey(row, fields));
+      setCatalog("rows", id, fields);
+      changed();
+    },
+  });
   const activityTarget = (computer: string, name: string, conversation?: string, archive?: string, machineBound = false) => {
     const ids = conversation ? conversations.get(conversation) : currentNames.get(JSON.stringify([computer, name]));
     if (!ids || ids.size > 16) return;
@@ -314,9 +361,9 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
   const nameKey = (row: Session) => JSON.stringify([row.computer, row.name]);
   const forgetCurrent = (id: string, row: Session | undefined) => {
     if (!row) return;
-    const identity = nameKey(row), entries = currentNames.get(identity);
+    const names = namesOf(row), identity = nameKey(row), entries = names.get(identity);
     entries?.delete(id);
-    if (entries?.size === 0) currentNames.delete(identity);
+    if (entries?.size === 0) names.delete(identity);
     if (row.conversationId) {
       const group = conversations.get(row.conversationId);
       group?.delete(id);
@@ -358,6 +405,7 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
   // A row keyed by session ID also counts a draft still under its name key,
   // which moves to the ID key when its composer opens.
   const drafted = (row: Pick<Session, "computer" | "catalogKey" | "name" | "sessionId">) => {
+    if (!drafts.size) return false;
     const ref = { computer: row.computer, key: row.catalogKey, name: row.name, archive_id: null, session_id: row.sessionId ?? null };
     return [draftKey(ref), nameDraftKey(ref)].some((owner) => drafts.has(owner) || childDraftParents.has(owner));
   };
@@ -369,10 +417,15 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
   // rows update these in place, so the index never rebuilds across the whole
   // catalog, and `identityRev` bumps only when an indexed row actually
   // changed: an unrelated revision — a computer status, a marks or draft
-  // change — never recomputes the memo.
+  // change — leaves the cached winners intact.
   const owners = new Map<string, string>();
   const members = new Map<string, string[]>();
+  // Consumers can extend an immutable view only if they observed the
+  // immediately preceding order. A skipped generation requires a full read.
+  let orderStep = { sequence: 0, from: -1 };
+  const orderChange = () => orderStep;
   const [identityRev, setIdentityRev] = createSignal(0);
+  let snapshot: Map<string, string> | undefined;
 
   /** A row's durable identity key; undefined when it has no session ID. */
   const identityKeyOf = (row: Pick<Session, "computer" | "sessionId" | "conversationId">) =>
@@ -427,6 +480,16 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
     return true;
   };
 
+  // List membership already tracks arrivals and removals. For an existing
+  // card, notify its section only if the saved density identity changed.
+  const densityListeners = new Set<(id: string) => void>();
+  const sectionDensity = {
+    keys: (id: string) => unwrap(catalog).rows[id]?.compactKeys,
+    subscribe(listener: (id: string) => void) {
+      densityListeners.add(listener);
+      return () => densityListeners.delete(listener);
+    },
+  };
   const put = (id: string, next: Session, fresh: string[], delta = true) => {
     // The streamed projection wins for the rows it follows; the others keep task 252's folder answer from toSession.
     next.git = git.project(next) ?? next.git;
@@ -435,7 +498,17 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
       const identity = nameKey(next), previous = currentNames.get(identity);
       if (previous?.size === 1) appearedAfter.set(previous.values().next().value!, { id, name: identity });
     }
-    forgetCurrent(id, catalog.rows[id]);
+    const previous = unwrap(catalog.rows[id]);
+    updateUnread(unreadKey(previous), unreadKey(next));
+    taskTargets.update(previous, next);
+    parents.update(previous, next);
+    if (previous && densityListeners.size) {
+      const a = previous.compactKeys, b = next.compactKeys;
+      if (a?.length !== b?.length || a?.[0] !== b?.[0] || a?.[1] !== b?.[1]) {
+        for (const listener of densityListeners) listener(id);
+      }
+    }
+    forgetCurrent(id, previous);
     if (next.conversationId) {
       const group = conversations.get(next.conversationId) ?? new Set<string>();
       group.add(id);
@@ -446,11 +519,9 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
       setCatalog("rows", id, next);
       fresh.push(id);
     }
-    if (!next.archiveId && next.state !== "archived") {
-      const identity = nameKey(next), entries = currentNames.get(identity) ?? new Set<string>();
-      entries.add(id);
-      currentNames.set(identity, entries);
-    }
+    const names = namesOf(next), identity = nameKey(next), entries = names.get(identity) ?? new Set<string>();
+    entries.add(id);
+    names.set(identity, entries);
   };
 
   const inheritReplaced = (next: Session) => {
@@ -480,20 +551,23 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
       const upserted: Session[] = [];
       const resumed = new Map<string, string>();
       for (const r of b.replaces) {
-        const keep = new Set<string>();
-        const successors = new Map<string, Session | null>();
+        // No previous rows on first load, so no selection to transfer.
+        const order = unwrap(catalog.order);
+        const keep = order.length ? new Set<string>() : undefined;
+        const successors = order.length ? new Map<string, Session | null>() : undefined;
         for (const row of r.rows) {
           const id = rowId(r.computer, row.key);
-          keep.add(id);
-          const next = toSession(r.computer, row.key, row.row, marks);
+          keep?.add(id);
+          const next = presentFields(toSession(r.computer, row.key, row.row, marks));
           put(id, next, fresh, false);
           upserted.push(next);
-          if (next.runId && next.conversationId && !next.archiveId && next.state !== "archived") {
+          if (successors && next.runId && next.conversationId && !next.archiveId && next.state !== "archived") {
             const identity = JSON.stringify([next.name, next.conversationId]);
             successors.set(identity, successors.has(identity) ? null : next);
           }
         }
-        for (const id of catalog.order) if (computerOf(id) === r.computer && !keep.has(id)) {
+        if (!keep || !successors) continue;
+        for (const id of order) if (computerOf(id) === r.computer && !keep.has(id)) {
           gone.add(id);
           const previous = catalog.rows[id];
           // Coalescing into a full catalog loses the explicit removal reason.
@@ -520,7 +594,7 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
       }
       for (const u of b.upserts) {
         const id = rowId(u.computer, u.key);
-        const next = toSession(u.computer, u.key, u.row, marks);
+        const next = presentFields(toSession(u.computer, u.key, u.row, marks));
         gone.delete(id);
         put(id, next, fresh);
         upserted.push(next);
@@ -554,17 +628,34 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
       let indexed = false;
       for (const next of upserted) if (reindex(next.key, next)) indexed = true;
       for (const id of gone) if (unindex(id)) indexed = true;
-      if (indexed) setIdentityRev((n) => n + 1);
+      if (indexed) {
+        snapshot = undefined;
+        setIdentityRev((n) => n + 1);
+      }
       if (gone.size || fresh.length) {
-        for (const id of gone) { forgetCurrent(id, catalog.rows[id]); appearedAfter.delete(id); }
+        for (const id of gone) {
+          updateUnread(unreadKey(unwrap(catalog.rows[id])));
+          taskTargets.update(unwrap(catalog.rows[id]), undefined);
+          parents.update(unwrap(catalog.rows[id]), undefined);
+          forgetCurrent(id, catalog.rows[id]);
+          appearedAfter.delete(id);
+        }
         setCatalog(produce((s) => {
           for (const id of gone) delete s.rows[id];
-          const kept = gone.size ? s.order.filter((id) => !gone.has(id)) : s.order.slice();
-          const seen = new Set(kept);
-          for (const id of fresh) if (!seen.has(id) && !gone.has(id)) { kept.push(id); seen.add(id); }
-          s.order = kept;
+          // put inserts into rows immediately and records an id only on
+          // its first insertion. Deletions are deferred until this point.
+          // Keep the new order signal without re-indexing every prior page.
+          const order = unwrap(catalog.order);
+          orderStep = { sequence: orderStep.sequence + 1, from: gone.size ? -1 : order.length };
+          if (!gone.size) s.order = order.length ? order.concat(fresh) : fresh;
+          else {
+            const kept = order.filter(id => !gone.has(id));
+            for (const id of fresh) if (!gone.has(id)) kept.push(id);
+            s.order = kept;
+          }
         }));
       }
+      parents.publish();
       for (const [from, to] of resumed) {
         const next = catalog.rows[to];
         if (!next || !gone.has(from) || gone.has(to)) continue;
@@ -642,7 +733,7 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
    * and conversation — in arrival order: a binding's live row is found through
    * this index by its exact durable identity, never a catalog scan for it. The
    * index itself is maintained incrementally from each batch's upserted and
-   * removed rows ([`reindex`]/[`unindex`] above); this memo snapshots the
+   * removed rows ([`reindex`]/[`unindex`] above); the first reader snapshots the
    * winners only when the identity revision changes, so an unrelated revision —
    * a computer status, a marks or draft change — never rebuilds it, and an
    * earlier snapshot stays stable. The consumer reads the found row through
@@ -650,21 +741,54 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
    * ordered scan's first match did. Rows without a durable session ID are not
    * indexed: a binding resolves them by name, never by this identity.
    */
-  const sessionRowId = createMemo(() => {
+  const sessionRowId = () => {
     identityRev();
+    if (snapshot) return snapshot;
     const index = new Map<string, string>();
     for (const [key, list] of members) index.set(key, list[0]);
+    snapshot = index;
     return index;
-  });
+  };
 
-  return { catalog, activityTarget, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests: git.interests };
+  return { catalog, orderChange, lookupParent: parents.lookup, sectionDensity, taskTargets, activityTarget, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests: git.interests };
 }
 
 /** The app's catalog. Tests build their own with `createCatalog`. */
-export const { catalog, activityTarget, revision, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests } = createCatalog(appMarks, applyMachines);
+export const { catalog, orderChange, lookupParent, sectionDensity, taskTargets, activityTarget, revision, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests } = createCatalog(appMarks, applyMachines);
 
-/** Rows in display order. */
-export const orderedRows = createMemo(() => catalog.order.map((id) => catalog.rows[id]).filter(Boolean));
+// Membership changes replace order. Existing rows reconcile in place, so
+// consumers still get reactive rows without a signal per array slot and id.
+let seenOrder = 0;
+export const orderedRows = createMemo<Session[]>((previous) => {
+  const order = unwrap(catalog.order);
+  const { sequence, from } = orderChange();
+  const append = seenOrder + 1 === sequence && from === previous.length;
+  seenOrder = sequence;
+  return untrack(() => {
+    const rows = (append ? order.slice(from) : order).map(id => catalog.rows[id]).filter(Boolean);
+    return append ? previous.concat(rows) : rows;
+  });
+}, []);
+
+// Fleet labels use the first arrival on each computer. A computer with
+// no rows must not force a full scan on every page. The computer is part
+// of the immutable key. Keep the reactive row so its name can change.
+export function firstComputerRows(state: CatalogState, change: typeof orderChange) {
+  let sequence = 0;
+  return createMemo<Map<ComputerId, Session>>(previous => {
+    const order = unwrap(state.order), step = change();
+    const append = step.sequence === sequence + 1 && step.from >= 0;
+    sequence = step.sequence;
+    let first = append ? previous : new Map<ComputerId, Session>();
+    for (let i = append ? step.from : 0; i < order.length; i++) {
+      const computer = computerOf(order[i]);
+      if (first.has(computer)) continue;
+      if (first === previous) first = new Map(previous);
+      first.set(computer, untrack(() => state.rows[order[i]]));
+    }
+    return first;
+  }, new Map());
+}
 
 /** A computer whose stream is down shows its rows as last known. */
 export function computerOffline(computer: ComputerId): boolean {

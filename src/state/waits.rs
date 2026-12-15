@@ -545,12 +545,12 @@ pub(super) fn completed_result_since(parent: &Value, child: &Value, at: f64) -> 
     }
     #[cfg(unix)]
     let identity = crate::sqlite_file::private(&path).ok()?;
-    let db = open_at(&path, false).ok()?;
+    let mut db = open_at(&path, false).ok()?;
     #[cfg(unix)]
     crate::sqlite_file::bind_private(&db, &path, identity).ok()?;
     db.busy_timeout(Duration::ZERO).ok()?;
     let until = std::time::Instant::now() + Duration::from_millis(100);
-    db.progress_handler(1000, Some(move || std::time::Instant::now() >= until));
+    db.progress_handler(1000, Some(move || std::time::Instant::now() >= until)).ok()?;
     completed_result(&db, parent, child, at).ok()
 }
 

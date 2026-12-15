@@ -404,6 +404,7 @@ impl Dialog {
                     common_dir: self.common.clone(),
                     fingerprint: text(row, "fingerprint").into(),
                     delete_branch: branches
+                        && !review::metadata_only(row)
                         && row["merged"] == true
                         && !text(row, "branch").is_empty(),
                     ignored_fingerprint: if review::local_data(row) {
@@ -427,7 +428,12 @@ impl Dialog {
             paths: picked.iter().map(|r| text(r, "path").into()).collect(),
             branches: picked
                 .iter()
-                .filter(|r| branches && r["merged"] == true && !text(r, "branch").is_empty())
+                .filter(|r| {
+                    branches
+                        && !review::metadata_only(r)
+                        && r["merged"] == true
+                        && !text(r, "branch").is_empty()
+                })
                 .map(|r| text(r, "branch").into())
                 .collect(),
             ignored: picked
@@ -454,7 +460,7 @@ impl Dialog {
                     )
                 })
                 .collect(),
-            missing: picked.iter().any(|r| r["verdict"] == "missing"),
+            missing: picked.iter().any(|r| review::metadata_only(r)),
             consent: c.consent,
             process_warning: c.process_warning,
             button: c.button,
@@ -939,6 +945,29 @@ mod tests {
         assert_eq!(row.state, "Blocked", "never Check running programs");
         assert!(d.prepare(7, &[0], false).is_err());
     }
+    #[test]
+    fn missing_worktree_requires_a_separate_unchecked_process_confirmation() {
+        let mut row = ready("/srv/example/gone");
+        row["available"] = json!(false);
+        row["prunable"] = json!(true);
+        row["verdict"] = json!("blocked");
+        row["process_fingerprint"] = json!("manual-proof");
+        row["reasons"] = json!([{"code":"processes_unavailable","message":"Hidden paths"}]);
+        let mut d = dialog(json!({"worktrees":[row]}));
+        let view = d.view();
+        assert!(view.rows[0].selectable && !view.rows[0].checked);
+        assert!(view.rows[0].brief.contains("Git record"));
+        assert!(view.rows[0].details.contains("Hidden paths"));
+        let c = d.prepare(7, &[0], true).unwrap();
+        assert!(c.missing && c.consent.is_some() && c.process_warning.is_some());
+        assert!(c.branches.is_empty());
+        assert!(d.take_plan(&c.id, false, 0).is_err());
+        let c = d.prepare(7, &[0], true).unwrap();
+        let plan = d.take_plan(&c.id, true, 0).unwrap();
+        assert!(!plan.calls[0].1.delete_branch);
+        assert_eq!(plan.calls[0].1.process_fingerprint, "manual-proof");
+    }
+
     #[test]
     fn only_exact_reviewed_merged_branches_and_narrow_process_acceptance_are_offered() {
         let merged = ready("/srv/example/merged");

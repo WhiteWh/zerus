@@ -21,10 +21,23 @@ it("shows the durable pre-input refusal in Russian instead of a missing-delivery
     .toBe(`Сообщение не отправлено. hgs отказал до ввода текста: ${catalog[NO_COLOR_SEND as keyof typeof catalog]}`);
 });
 
+it("explains an unverified empty prompt without claiming a draft was found", () => {
+  const prompt = "terminal has a draft, dialog, or unrecognized prompt; open Terminal and return to an empty agent prompt";
+  const detail = `hgs: ${prompt}`;
+  expect(sendErrorText(detail)).toBe(sendErrorText(prompt));
+  expect(sendErrorText(detail)).toContain("Не удалось подтвердить");
+  expect(sendErrorText(detail)).toContain("обновите hgs");
+  const uncertain = `Delivery not confirmed. Check Terminal before retrying.\n${detail}`;
+  expect(sendErrorText(uncertain)).toBe(uncertain);
+  language.value = "en";
+  expect(sendErrorText(detail)).toContain("If the prompt is already empty");
+});
+
 it("translates the retained draft, dialog and unrecognized-queue reasons with the actual catalog", () => {
   for (const reason of [
     "Codex is waiting for your sandbox setup choice. Choose an option in Activity or Terminal before sending a message.",
     "terminal has a draft, dialog, or unrecognized prompt; open Terminal and return to an empty agent prompt",
+    "the terminal kept redrawing while its prompt was read; nothing was submitted",
     "agent busy: terminal queue prompt is unrecognized or contains a draft; wait for the agent or open Terminal; nothing was submitted",
     "Claude is waiting for tool or safety approval. Review the request in Activity or Terminal before sending a message.",
   ]) {

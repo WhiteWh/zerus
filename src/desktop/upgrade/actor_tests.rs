@@ -200,7 +200,7 @@ fn original_actor_child() {
             worker: None,
         })
     });
-    let result = desktop::serve(&config, Location::new(&config).unwrap(), false);
+    let result = desktop::serve(&config, Location::new(&config).unwrap(), false, false);
     if case == Case::OwnerLoan {
         assert!(
             root.join("loan-releasing").is_file(),

@@ -6,8 +6,9 @@ import { latest } from "./latest";
 // The Accounts screen and the Overview's account cards share one view from
 // the screens hub. The machine filter and the profile to select are UI state.
 
-/** Retired providers stay in the shared view for historical session marks, not account management. */
-export const activeAccounts = (rows: Account[]) => rows.filter((account) => account.provider !== "agy");
+/** Old ACP account snapshots share the provider ID but have no terminal capability. */
+export const activeAccounts = (rows: Account[]) => rows.filter(account => account.provider !== "agy"
+  || (account.members.length > 0 && account.members.every(member => member.agy_terminal === true)));
 
 export const [accountsPage, setAccountsPage] = createSignal<AccountsView>(emptyAccounts());
 const pull = latest(setAccountsPage);

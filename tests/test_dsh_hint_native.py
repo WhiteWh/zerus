@@ -349,7 +349,7 @@ class DeepSeekHint(unittest.TestCase):
             copy_tree(cls.shared_node_modules, cls.package)
         if (tree_digest(cls.package), file_digest(cls.node)) != pinned:
             raise RuntimeError('the private copy changed; it was left for inspection')
-        cls.temp = tempfile.TemporaryDirectory(prefix='hgs-dsh-hint-', dir='/tmp')
+        cls.temp = tempfile.TemporaryDirectory(prefix='hgs-dsh-hint-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp'))
         cls.root = Path(cls.temp.name)
         cls.workspace = cls.root / 'workspace'
         for folder in (cls.workspace, cls.root / 'user', cls.root / 'native', cls.root / 'recovery'):

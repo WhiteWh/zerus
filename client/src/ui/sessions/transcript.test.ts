@@ -13,6 +13,32 @@ const local = (status: "sending" | "error" | "sent", uncertain = false, extra: P
   ...extra,
 });
 
+it.each(["receipt", "history"])("shows one sent card after Resume and send, %s first", first => {
+  const project = createTranscriptProjection();
+  const scope = { run_id: "resumed", conversation_id: "conversation" };
+  const id = "00000000-0000-4000-8000-000000000021";
+  const input = { uuid: "00000000-0000-4000-8000-000000000022", prompt_id: "00000000-0000-4000-8000-000000000023" };
+  const detail = "Sync the repository";
+  const sent = local("sent", false, { ...scope, id, message_id: id, text: detail, submitted_at: 99,
+    claude_native_input: input });
+  const hook = { ...scope, type: "UserPromptSubmit", seq: 2, at: 101, detail, claude_prompt_id: input.prompt_id };
+  const body = { type: "UserMessageBody", source: "claude_transcript", conversation_id: scope.conversation_id,
+    at: 100.9, detail, message_id: input.uuid, claude_prompt_id: input.prompt_id };
+  const history = { ...scope, user_message_bodies: [body], message_events: [hook] };
+  const events = [{ type: "SessionStart", run_id: scope.run_id, seq: 1, at: 100 }, hook];
+  if (first === "receipt") project.build([], scope, [sent]);
+  else project.build(events, history, []);
+  for (const rows of [[sent], [sent], []]) {
+    const cards = project.build(events, history, rows, [], [], { terminalScope: scope })
+      .filter(item => item.kind === "user");
+    expect(cards).toMatchObject([{ id: `local-${id}`, body: detail, receipt: "Sent" }]);
+  }
+  // A separate native submission of identical text is a separate card.
+  const repeated = { ...hook, seq: 3, at: 102, claude_prompt_id: "00000000-0000-4000-8000-000000000024" };
+  expect(project.build([...events, repeated], history, [sent]).filter(item => item.kind === "user"))
+    .toMatchObject([{ id: `local-${id}` }, { id: "s3" }]);
+});
+
 it("keeps a pre-Switch Codex terminal send on its inherited parent row", () => {
   const request = "78456006-9c7c-4ee9-bab7-893489a3a29a";
   const parent = { run_id: "parent-run", conversation_id: "parent-conversation" };
@@ -787,11 +813,29 @@ describe("delayed Claude replies in desktop Activity", () => {
     expect(rows(render([prompt, stop(body, 2)], [final])).map(item => item.id)).toEqual(["s104"]);
   });
 
-  it("joins a reply to its Stop thirteen seconds later (WhiteWh fork)", () => {
+  it("joins a reply to its Stop thirteen seconds later", () => {
     const body = "The result is ready.";
     expect(rows(render([prompt, stop(body, 14)], [reply("reply", 1, body)])).map(item => item.id)).toEqual(["s104"]);
+    expect(rows(render([prompt, stop(body, 61)], [reply("reply", 1, body)])).map(item => item.id)).toEqual(["s104"]);
     expect(rows(render([prompt, stop(body, 62)], [reply("reply", 1, body)])).map(item => item.id))
       .toEqual(["pclaude_transcript:AgentMessage:reply", "s104"]);
+  });
+
+  it("keeps the original Stop once when Claude updates, replies and then finishes with the same text", () => {
+    const body = "Everything passed.";
+    const update = { ...reply("progress:thinking", 0.5, body + "\n\n"), type: "AgentThinking", display: "updates" };
+    const answer = reply("reply", 1, body);
+    const complete = stop(body, 14);
+    const projection = createActivityProjections();
+    for (const detailed of [false, true]) {
+      const view = (message_events: ActivityEvent[], provider_messages: ActivityEvent[]) =>
+        projection(false, "claude", [], { message_events, provider_messages }, [], [], [], { detailed });
+      expect(view([prompt], [update]).at(-1)).toMatchObject({ kind: "agent", label: "Progress", body });
+      expect(rows(view([prompt], [update, answer])).map(row => row.id)).toEqual(["pclaude_transcript:AgentMessage:reply"]);
+      for (const messages of [[update], [update, answer]]) {
+        expect(rows(view([prompt, complete], messages))).toEqual(rows(render([prompt, complete], [])));
+      }
+    }
   });
 
   it("joins the delayed reply with explicit same-run final metadata", () => {
@@ -1425,6 +1469,63 @@ it("keeps a Codex attachment receipt separate when the equal native prompt lacks
   ]);
 });
 
+describe("Codex terminal attachment echoes without a request binding", () => {
+  const receipt = codexTerminalAttachment;
+  const scope = { run_id: receipt.run_id, conversation_id: receipt.conversation_id };
+  const prompt = (raw: string): ActivityEvent => ({
+    type: "UserPromptSubmit", seq: 10, at: receipt.at + 0.5, run_id: scope.run_id, codex_activity_turn: "turn",
+    detail: raw, message_text: raw, message_text_truncated: false,
+  });
+
+  it.each([1, 3])("shows one authored message for %i pasted images on delivery and reopen", count => {
+    const attachments = Array.from({ length: count }, (_, index) => ({
+      ...receipt.attachments[0], index, name: "pasted-image.png", reference: `[Image #${index + 1}]`,
+    }));
+    const detail = attachments.map(file => file.reference).join("  ") + "  Проверь окно";
+    const raw = detail.replace(/\[Image #(\d)\]/g, '$& (Inspect the attached image at "/fixture/attachments/message-A123/0$1-pasted-image.png")');
+    const page = { ...receipt, detail, submitted_text: raw, attachments };
+    const summary = { ...scope, attachment_messages: [page], codex_busy_activity_matches: [] };
+    const event = prompt(raw);
+    const entry = { ...scope, request_id: page.message_id, text: detail, preview: detail, queued_at: receipt.at, attachments };
+    const live = createTranscriptProjection();
+    live.build([], scope, [], [], [], { terminalScope: scope, terminalOnly: [entry] });
+    for (const rows of [
+      live.build([event], summary, [], [], [], { terminalScope: scope, terminalOnly: [entry] }),
+      live.build([event], summary),
+      createTranscriptProjection().build([], { ...summary, message_events: [event] }),
+      buildTranscript([event], summary),
+    ]) {
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ body: detail, receiptHint: "Submitted to terminal", attachments: attachments.map(
+        ({ request_id, index }) => ({ request_id, index, image: true })),
+        codexBusyMatch: { body: raw }, echoBody: undefined });
+    }
+    expect(event.codex_terminal_request_id).toBeUndefined();
+  });
+
+  it("keeps ambiguous, incomplete, unscoped and independently identified prompts separate", () => {
+    const event = prompt(receipt.submitted_text);
+    const build = (events: ActivityEvent[], receipts: ActivityEvent[] = [receipt]) =>
+      createTranscriptProjection().build(events, { ...scope, attachment_messages: receipts });
+    for (const change of [{ run_id: "other" }, { conversation_id: "other" }, { at: 99 }, { at: 103 },
+      { codex_activity_turn: undefined }, { message_text_truncated: true }, { codex_client_id: "native-id" },
+      { codex_terminal_request_id: "78456006-9c7c-4ee9-bab7-893489a3a29b" },
+      { message_text: receipt.submitted_text.replace("message-example", "message-other") }]) {
+      expect(build([{ ...event, ...change }])).toHaveLength(2);
+    }
+    expect(build([event, { ...event, seq: 11 }])).toHaveLength(3);
+    const bound = { ...event, ...scope, seq: 11, codex_terminal_request_id: receipt.message_id };
+    expect(build([event, bound])).toHaveLength(2);
+    const second = "78456006-9c7c-4ee9-bab7-893489a3a29b";
+    const another = { ...receipt, message_id: second, attachments: [{ ...receipt.attachments[0], request_id: second }] };
+    expect(build([event], [receipt, another])).toHaveLength(3);
+    const different = { ...another, submitted_text: receipt.submitted_text.replace("message-example", "message-other") };
+    const rows = build([event, { ...prompt(different.submitted_text), seq: 11 }], [receipt, different]);
+    expect(rows).toHaveLength(2);
+    expect(rows.map(row => (row as ActivityItem).attachments?.[0].request_id)).toEqual([receipt.message_id, second]);
+  });
+});
+
 it("groups a busy Codex match for display without changing the original's delivery or losing a native prompt", () => {
   const scope = { run_id: "run", conversation_id: "conversation" };
   const request = "78456006-9c7c-4ee9-bab7-893489a3a29a";
@@ -1487,6 +1588,43 @@ it("keeps distinct equal busy sends as distinct Activity rows in one native turn
   expect(uncertain).not.toHaveProperty("codexBusyMatch");
 });
 
+it("groups only a unique, complete Kimi input with a successful terminal submission, without binding it", () => {
+  const scope = { run_id: "run", conversation_id: "conversation" };
+  const id = "request", text = "Check again";
+  const send = local("sent", false, { ...scope, id, message_id: id, text, submitted_text: text, submitted_at: 100 });
+  const hook = { run_id: scope.run_id, type: "UserPromptSubmit", detail: "", seq: 10, at: 100.3 };
+  const turn = { run_id: scope.run_id, type: "TurnStarted", seq: 11, at: 100.63, turn_origin: "user", kimi_turn_id: 58,
+    kimi_conversation_id: scope.conversation_id, detail: text, message_text: text, message_text_truncated: false };
+  const again = { ...send, id: "another", message_id: "another", submitted_at: 100.22 };
+  const twice = { ...turn, seq: 12, at: 100.95, kimi_turn_id: 59 };
+  const project = (events: ActivityEvent[], rows = [send], detailed = false) => createTranscriptProjection().build(events,
+    scope, rows, [], [], { terminalScope: scope, detailed });
+  expect(project([hook, turn])).toMatchObject([{ id: "local-request", body: text, kimiInputAt: timeText(turn.at),
+    local: { stamp: "Sent", stampHint: "Submitted to terminal" } }]);
+  expect(project([hook, turn], [send], true)).toMatchObject([
+    { id: "local-request" }, { kind: "tool" }, { id: "s11", compactNativeInput: "kimi", body: text },
+  ]);
+  expect(project([hook, turn], [])).toMatchObject([{ id: "s11", body: text }]);
+  expect(project([turn, twice])).toHaveLength(3);
+  expect(project([turn], [send, again])).toHaveLength(3);
+  expect(project([turn, twice], [send, again])).toHaveLength(4);
+  for (const change of [{ run_id: "other" }, { kimi_conversation_id: "other" }, { kimi_turn_id: -1 }, { at: 99 },
+    { at: 103 }, { turn_origin: "cron_job" }, { message_text_truncated: true }, { kimi_request_id: "foreign" },
+    { message_text: "Check again!" }, { message_text: undefined }, { source: "kimi_wire" }]) {
+    expect(project([{ ...turn, ...change }]), JSON.stringify(change)).toHaveLength(2);
+  }
+  for (const change of [{ uncertain: true }, { status: "sending" as const }, { status: "error" as const },
+    { submitted_text: "different" }, { message_id: null }, { attachments: [{ name: "test.txt" }] }]) {
+    expect(project([turn], [{ ...send, ...change }]), JSON.stringify(change)).toHaveLength(2);
+  }
+  const projection = createTranscriptProjection();
+  const build = (events: ActivityEvent[]) => projection.build(events, scope, [send], [], [], { terminalScope: scope, detailed: false });
+  expect(build([turn])).toHaveLength(1);
+  expect(build([turn, twice])).toHaveLength(3);
+  expect(build([])[0]).not.toHaveProperty("kimiInputAt");
+  expect(build([{ ...turn, ...scope, kimi_request_id: id }])).toMatchObject([{ id: "local-request", receipt: "Sent" }]);
+});
+
 it("keeps one visible copy beside an unbound Codex terminal receipt without claiming delivery", () => {
   const scope = { run_id: "run", conversation_id: "conversation" };
   const request = "78456006-9c7c-4ee9-bab7-893489a3a29b";
@@ -1520,9 +1658,9 @@ it("folds only an adjacent, unique, complete Codex input after an acknowledged t
     createTranscriptProjection().build(events, scope, local, [], [], { terminalScope: scope });
   expect(build([native])).toMatchObject([
     { id: "local-" + request, body: send.text, local: { stamp: "Sent", stampHint: "Accepted into the Codex queue" } },
-    { id: "s10", body: send.text, compactCodexInput: true },
+    { id: "s10", body: send.text, compactNativeInput: "codex" },
   ]);
-  const expectSeparate = (rows: ReturnType<typeof build>) => expect(rows.some(item => "compactCodexInput" in item)).toBe(false);
+  const expectSeparate = (rows: ReturnType<typeof build>) => expect(rows.some(item => "compactNativeInput" in item)).toBe(false);
   for (const change of [{ run_id: "other" }, { conversation_id: "other" }, { at: 99 }, { at: 114 },
     { message_text: "Different" }, { message_text_truncated: true }, { codex_client_id: "independent" }]) {
     expectSeparate(build([{ ...native, ...change }]));
@@ -1671,21 +1809,138 @@ it.each(["settled", "watch", "detached"])("retains inherited prompts around an i
       "pcodex_transcript:parent:UserPromptSubmit:parent:420"]);
 });
 
-// WhiteWh fork: Claude Code's `thinkingDisplay: "updates"` shows these blocks in
+it("orders Antigravity turns chronologically, deduplicates Stop vs agy_transcript, and folds agy_terminal_request_id", () => {
+  const scope = { run_id: "run-agy", conversation_id: "conv-agy" };
+  const reqId = "11111111-2222-4333-8444-555555555555";
+  const events: ActivityEvent[] = [
+    { ...scope, seq: 1, type: "UserPromptSubmit", at: 1000.3, detail: "hello", message_text: "hello" },
+    { ...scope, seq: 2, type: "Stop", at: 1003.6, detail: "Hello! How can I help you today?" },
+    { ...scope, seq: 3, type: "UserPromptSubmit", at: 1030.4, detail: "yo", message_text: "yo", agy_terminal_request_id: reqId },
+    { ...scope, seq: 4, type: "Stop", at: 1033.8, detail: "Yo! What's up?" },
+  ];
+  const summary = {
+    ...scope,
+    provider_messages: [
+      { source: "agy_transcript", type: "AgentMessage", at: 1000.95, message_id: "agy-step-1", agent_id: "", detail: "Hello! How can I help you today?" },
+      { source: "agy_transcript", type: "AgentMessage", at: 1030.95, message_id: "agy-step-3", agent_id: "", detail: "Yo! What's up?" },
+    ],
+  };
+  const sentLocal = local("sent", false, { ...scope, id: reqId, text: "yo", submitted_at: 1030.1 });
+  const projection = createTranscriptProjection();
+  const withLocal = projection.build(events, summary, [sentLocal]);
+  expect(withLocal).toMatchObject([
+    { kind: "user", body: "hello", receipt: "Sent" },
+    { kind: "agent", body: "Hello! How can I help you today?" },
+    { kind: "user", body: "yo" },
+    { kind: "agent", body: "Yo! What's up?" },
+  ]);
+  expect(withLocal).toHaveLength(4);
+  const settled = projection.build(events, summary, []);
+  expect(settled).toMatchObject([
+    { kind: "user", body: "hello", receipt: "Sent" },
+    { kind: "agent", body: "Hello! How can I help you today?" },
+    { kind: "user", body: "yo", receipt: "Sent" },
+    { kind: "agent", body: "Yo! What's up?" },
+  ]);
+  expect(settled).toHaveLength(4);
+});
+
+it("folds first-turn Antigravity local row sent before conversation_id existed", () => {
+  const reqId = "bf181fa4-fd49-4be7-89f3-732858ca796a";
+  const runId = "4722929c-cdff-4039-b563-1bac8e9daf94";
+  const convId = "7a0d7901-78fa-4eb2-b801-87536fa6cd25";
+  const firstLocal = local("sent", false, {
+    id: reqId,
+    run_id: runId,
+    conversation_id: "",
+    text: "First message straight from Activity tab",
+    submitted_at: 1000.1,
+  });
+  const projection = createTranscriptProjection();
+  // Poll 1: local row submitted before conversation_id exists.
+  const pending = projection.build([], { run_id: runId }, [firstLocal]);
+  expect(pending).toMatchObject([
+    { id: `local-${reqId}`, kind: "user", body: "First message straight from Activity tab" },
+  ]);
+  // Poll 2: Rust drops local row when conversation_id appears, and journal reports SessionStart + UserPromptSubmit + Stop.
+  const events: ActivityEvent[] = [
+    { run_id: runId, seq: 1, type: "SessionStart", at: 1000.7, detail: "" },
+    {
+      run_id: runId,
+      conversation_id: convId,
+      seq: 2,
+      type: "UserPromptSubmit",
+      at: 1000.9,
+      detail: "First message straight from Activity tab",
+      message_text: "First message straight from Activity tab",
+      agy_terminal_request_id: reqId,
+    },
+    { run_id: runId, seq: 3, type: "Stop", at: 1004.0, detail: "Loud and clear!" },
+  ];
+  const summary = {
+    run_id: runId,
+    conversation_id: convId,
+    provider_messages: [
+      { source: "agy_transcript", type: "AgentMessage", at: 1000.95, message_id: "agy-step-1", agent_id: "", detail: "Loud and clear!" },
+    ],
+  };
+  const settled = projection.build(events, summary, []);
+  expect(settled.filter((item) => item.kind === "user")).toHaveLength(1);
+  expect(settled).toMatchObject([
+    { id: `local-${reqId}`, kind: "user", body: "First message straight from Activity tab", receipt: "Sent" },
+    { id: "s1", kind: "tool" },
+    { kind: "agent", body: "Loud and clear!" },
+  ]);
+  const reopened = createTranscriptProjection().build(events, summary, []);
+  expect(reopened).toMatchObject([
+    { id: "s1", kind: "tool" },
+    { kind: "user", body: "First message straight from Activity tab", receipt: "Sent" },
+    { kind: "agent", body: "Loud and clear!" },
+  ]);
+});
+
+// Claude Code's `thinkingDisplay: "updates"` shows these blocks in
 // the terminal as the agent's own lines; a mid-turn answer can be one of them.
 describe("Claude thinking shown as updates", () => {
   const update: ActivityEvent = { seq: 2, type: "AgentThinking", source: "claude_transcript", display: "updates",
-    detail: "All 5274 objects are downloaded; the VPN can go back on.\n\n" };
+    detail: "All files are downloaded; the next step can start.\n\n" };
   const thinking: ActivityEvent = { seq: 3, type: "AgentThinking", source: "claude_transcript", detail: "Internal reasoning" };
   it("an update is the agent's text, private thinking stays folded", () => {
     const items = buildTranscript([update, thinking]).filter((item) => item.kind !== "context");
     expect(items.map((item) => [item.kind, (item as ActivityItem).body])).toEqual([
-      ["agent", "All 5274 objects are downloaded; the VPN can go back on."],
+      ["agent", "All files are downloaded; the next step can start."],
       ["thinking", "Internal reasoning"],
     ]);
   });
   it("the concise view keeps an update and hides private thinking", () => {
     expect(isDetailedActivityEvent(update)).toBe(false);
     expect(isDetailedActivityEvent(thinking)).toBe(true);
+    const unrelated = [thinking, { ...update, source: "agy_transcript" }, { ...update, source: undefined },
+      { ...update, agent_id: "child" }, { ...update, display: "other" }, { ...update, detail: "  " }];
+    const items = createTranscriptProjection().build([update, ...unrelated], undefined, [], [], [], { detailed: false });
+    expect(items).toMatchObject([{ kind: "agent", label: "Progress", body: update.detail!.trim() }]);
+  });
+
+  it("can identify two blocks of one Claude row even on a page without the prompt", () => {
+    const first = { ...update, message_id: "row:thinking" };
+    const next = { ...update, seq: 3, display: undefined, type: "AgentMessage", message_id: "row" };
+    expect(buildTranscript([first, next])).toMatchObject([{ kind: "agent", id: "s3" }]);
+    expect(buildTranscript([first, { ...next, message_id: "different" }])).toHaveLength(2);
+  });
+
+  it("preserves progress across turn boundaries and ambiguous, partial or unrelated replies", () => {
+    const prompt = { seq: 1, type: "UserPromptSubmit", at: 100, run_id: "a", detail: "Check" };
+    const first = { ...update, at: 101, run_id: "a", conversation_id: "one" };
+    const final = { seq: 4, type: "Stop", at: 114, run_id: "a", detail: first.detail };
+    for (const events of [
+      [first, final], [prompt, first, { ...final, at: 162 }], [prompt, first, { ...final, run_id: "b" }],
+      [prompt, first, { ...final, conversation_id: "two" }], [prompt, first, { ...final, message_text_truncated: true }],
+      [prompt, first, { ...final, message_phase: "commentary" }], [prompt, first, { ...final, source: "agy_transcript" }],
+      [prompt, first, { ...prompt, seq: 3, at: 103 }, final],
+      [prompt, { seq: 9, type: "PreToolUse" }, { seq: 10, type: "Interrupt" }, first, final],
+      [prompt, { ...first, detail: "Same prefix…\n" }, { ...final, detail: "Same prefix…" }],
+    ]) {
+      expect(buildTranscript(events).filter(item => item.kind === "agent")).toHaveLength(2);
+    }
   });
 });

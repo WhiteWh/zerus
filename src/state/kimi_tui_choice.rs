@@ -392,8 +392,11 @@ fn navigate(
                 // the pinned process owns a verified input terminal again.
                 // Task #466: the bypass-permissions warning is replaced by the
                 // same main screen after its Enter.
-                let startup = ["claude_folder_trust", "claude_bypass_warning"].contains(&string(question, "source"));
-                let settling = exiting || (key == "Enter" && startup && Instant::now() < deadline);
+                let settling = exiting
+                    || (key == "Enter"
+                        && ["claude_folder_trust", "claude_bypass_warning", agy_trust::SOURCE]
+                            .contains(&string(question, "source"))
+                        && Instant::now() < deadline);
                 if let Err(error) = input::checked_terminal(&active, false) {
                     if settling {
                         continue;

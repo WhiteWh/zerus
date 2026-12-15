@@ -80,6 +80,9 @@ export function activityText(items: TranscriptItem[], expanded: Record<string, b
       expanded[item.id] ? item.transcript : undefined, item.error,
     ]);
     if (item.kind === "context") return item.body ?? "";
+    if (item.kind === "user" && item.compactNativeInput === "kimi") return lines([
+      tr("Kimi input at %1", item.at), expanded[item.id] ? item.body : undefined,
+    ]);
     if (item.kind === "user" && item.compactTerminalReceipt) return lines([
       item.receipt, item.at, expanded[item.id] ? item.body : undefined,
     ]);

@@ -17,14 +17,19 @@ function mount(){const host=document.createElement("div");document.body.append(h
 function checkAll(host:HTMLElement){for(const box of host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')){box.checked=true;box.dispatchEvent(new Event("change",{bubbles:true}));}}
 it("shows native deletion scope and requires every discard consent before one call",async()=>{
  const {host,close}=mount();await flush();expect(native.offer).toHaveBeenCalledExactlyOnceWith("original-row");
- for(const text of ["/srv/example/hand-made","fixture","retained-branch","4.00 KiB","Changed files: 2; untracked files: 3","local/report.html"])expect(host.textContent).toContain(text);
+ for(const text of ["/srv/example/hand-made","fixture","retained-branch","4.00 KiB","Changed 2","Untracked items 3","1.00 KiB","View files…"])expect(host.textContent).toContain(text);
  expect(button(host,"Remove working folder").disabled).toBe(true);expect(native.confirm).not.toHaveBeenCalled();
  checkAll(host);expect(button(host,"Remove working folder").disabled).toBe(false);button(host,"Remove working folder").click();button(host,"Remove working folder").click();await flush();
  expect(native.confirm).toHaveBeenCalledExactlyOnceWith("original-row","original-token",{local_files:true,discard_changes:true,unchecked_processes:true,merged_branches:false});expect(native.apply).toHaveBeenCalledTimes(1);expect(close).toHaveBeenCalledTimes(1);
 });
 it("a known session or program keeps removal disabled despite all consents",async()=>{
  native.offer.mockResolvedValue({...view(),ready:false,sessions:["codex/example/live"],processes:[{pid:42,label:"report-server"}]});const {host}=mount();await flush();checkAll(host);
- expect(host.textContent).toContain("codex/example/live");expect(host.textContent).toContain("report-server (PID 42)");expect(button(host,"Remove working folder").disabled).toBe(true);button(host,"Remove working folder").click();expect(native.confirm).not.toHaveBeenCalled();
+ expect(host.textContent).toContain("Programs: 1, sessions: 1");
+ expect(host.textContent).not.toContain("report-server");
+ button(host,"View usage…").click();await flush();
+ expect(document.body.textContent).toContain("codex/example/live");expect(document.body.textContent).toContain("report-server (PID 42)");
+ button(document.body,"Close").click();await flush();
+ expect(button(host,"Remove working folder").disabled).toBe(true);button(host,"Remove working folder").click();expect(native.confirm).not.toHaveBeenCalled();
 });
 it("a lost or refused confirmation cannot be sent again from the mounted dialog",async()=>{
  native.confirm.mockRejectedValue(new Error("outcome unavailable"));const {host}=mount();await flush();checkAll(host);button(host,"Remove working folder").click();await flush();

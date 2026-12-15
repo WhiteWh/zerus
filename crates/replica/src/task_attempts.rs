@@ -879,6 +879,72 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_report_survives_reload_and_same_tick_history_only_retries() {
+        let mut doc = task();
+        send(&mut doc, ONE, "api");
+        settle(&mut doc, ONE);
+        let actor = agent("api");
+        assert!(
+            doc.report_attempt(ONE, "Result", ReportKind::Blocked, None, &actor, 22)
+                .unwrap()
+                .moves
+        );
+        assert!(!ready_for(&mut doc, ONE, "Result", &actor, 22));
+        let mut doc = TaskDoc::from_bytes(&doc.snapshot().unwrap()).unwrap();
+        let view = doc.view().unwrap();
+        assert_eq!(view.stage, Stage::Review);
+        let entries: Vec<_> = view
+            .log
+            .iter()
+            .filter(|e| e.kind == "report")
+            .map(|e| (e.report_outcome, e.report_applied))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (Some(ReportKind::Blocked), Some(true)),
+                (Some(ReportKind::Ready), Some(false))
+            ]
+        );
+        assert!(!doc.finish_agent_report(&actor, 23).unwrap());
+    }
+
+    #[cfg(not(feature = "test-without-team"))]
+    #[test]
+    fn conflicting_replica_results_and_legacy_reports_supply_no_ready_proof() {
+        let mut doc = task();
+        send(&mut doc, ONE, "api");
+        settle(&mut doc, ONE);
+        let mut peer = TaskDoc::from_bytes(&doc.snapshot().unwrap()).unwrap();
+        let actor = agent("api");
+        assert!(ready_for(&mut doc, ONE, "Result", &actor, 22));
+        peer.report_attempt(ONE, "Result", ReportKind::Blocked, None, &actor, 22)
+            .unwrap();
+        for (one, two) in [(&doc, &peer), (&peer, &doc)] {
+            let mut merged = TaskDoc::from_bytes(&one.snapshot().unwrap()).unwrap();
+            merged.import(&two.snapshot().unwrap()).unwrap();
+            assert!(merged.view().unwrap().team_report_index().is_none());
+        }
+        let index = doc.view().unwrap().team_report_index().unwrap();
+        let entry = doc
+            .doc
+            .get_list("log")
+            .get(index)
+            .unwrap()
+            .into_container()
+            .unwrap()
+            .into_map()
+            .unwrap();
+        entry.delete("report_outcome").unwrap();
+        entry.delete("report_applied").unwrap();
+        doc.doc.commit();
+        let mut legacy = TaskDoc::from_bytes(&doc.snapshot().unwrap()).unwrap();
+        let view = legacy.view().unwrap();
+        assert_eq!(view.log[index].report_outcome, None);
+        assert!(!legacy.finish_agent_report(&actor, 23).unwrap());
+    }
+
+    #[test]
     fn bounded_managed_identity_preserves_canonical_attempt_and_unknown_guards() {
         let mut document = task();
         let same = |document: &TaskDoc| {

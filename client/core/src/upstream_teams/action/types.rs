@@ -29,10 +29,8 @@ pub struct Confirmation {
     pub message: Box<crate::text::Text>,
 }
 
-/// A create's permissions as the person confirmed them: every one of the
-/// contract's five, each a boolean. Unlike the contract's `Delegations`, a
-/// missing field is never filled in with its default, so a call that names
-/// fewer cannot grant more than was shown; an unknown field is refused.
+/// A create must specify all five base permissions. Legacy callers omit
+/// autonomy entirely. No missing value may grant a permission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateDelegations {
@@ -41,6 +39,8 @@ pub struct CreateDelegations {
     pub confirm_trust: bool,
     pub resume_exited: bool,
     pub merge_accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<zerus_team_plan::model::Autonomy>,
 }
 
 /// One team action, as the webview asks for it (`{"kind": "...", ...}`).
@@ -171,7 +171,7 @@ pub enum TeamAction {
         /// the create with `template_changed` when the template it resolves
         /// is no longer that one.
         expected_template: String,
-        /// The five permissions exactly as the form shows them; they become
+        /// The permissions exactly as the form shows them; they become
         /// the team's in place of the template's.
         delegations: CreateDelegations,
     },

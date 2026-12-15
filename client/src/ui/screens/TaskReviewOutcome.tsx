@@ -1,25 +1,34 @@
 import { createMemo, Show } from "solid-js";
 import { tr } from "../../i18n";
 import { machineCards } from "../../store/machines";
+import type { Session } from "../sessions/types";
 import { projectSessions } from "../../store/taskContext";
 import { assigneeKey, outcomeLabel, quickAssignee, type QuickAssignee } from "./quick-review";
 import { reviewNext, sessionIdentity, sessionLabel, type Task } from "./tasks-ui";
 
 // Task writes use the local hgs. Its replica can read decisions made on
 // peers, but it can only verify a new check assignee on its own computer.
+const localAssignee = (session: Session) => session.computer === ""
+  ? quickAssignee(machineCards[""]?.machine_id, sessionIdentity(session)) : undefined;
+
 export const reviewSessionChoices = createMemo(() => {
-  const rows = new Map<string, { assignee: QuickAssignee; label: string } | null>();
+  const rows = new Map<string, { assignee: QuickAssignee; label: string; session: Session } | null>();
   for (const session of projectSessions()) {
-    if (session.computer !== "") continue;
-    const id = sessionIdentity(session);
-    const assignee = quickAssignee(machineCards[session.computer]?.machine_id, id);
+    const assignee = localAssignee(session);
     if (!assignee) continue;
     const key = assigneeKey(assignee);
-    rows.set(key, rows.has(key) ? null : { assignee,
-      label: sessionLabel({ host: session.computer, name: session.name, id, known: true }) });
+    rows.set(key, rows.has(key) ? null : { assignee, session,
+      label: sessionLabel({ host: session.computer, name: session.name, id: assignee.session_id, known: true }) });
   }
   return rows;
 });
+
+export function reviewSessionKey(session: Session) {
+  const assignee = localAssignee(session);
+  if (!assignee) return "";
+  const key = assigneeKey(assignee);
+  return reviewSessionChoices().get(key)?.session === session ? key : "";
+}
 
 function executorLabel(task: Task): string | undefined {
   if (task.executor.known && task.executor.id && task.executor.name) return sessionLabel(task.executor);

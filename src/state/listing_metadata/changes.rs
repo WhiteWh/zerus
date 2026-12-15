@@ -17,8 +17,8 @@ pub(super) fn qualified() -> bool {
 #[cfg(target_os = "linux")]
 pub(super) use linux::Changes;
 
-// macOS remains on the conservative advisory repair until its directory feed
-// has a separately qualified delivery/drop barrier. Production activation is off.
+// Repair can run with a pre-existing activation marker even on an unqualified
+// computer. Keep the prototype out of that path until it is qualified.
 #[cfg(not(target_os = "linux"))]
 pub(super) struct Changes;
 #[cfg(not(target_os = "linux"))]
@@ -201,3 +201,6 @@ mod linux {
     #[cfg(test)]
     mod tests;
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos;

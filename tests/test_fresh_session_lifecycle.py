@@ -93,6 +93,11 @@ class FreshLifecycle(test_pause.Harness):
             # by local status and Watch owns reconciliation on this host.
             self.assertEqual(self.binding(name)["run_id"], original["run_id"])
             self.hgs("status", "--local", "--json")
+        elif sys.platform == "linux":
+            # The first complete display snapshot may precede the worker's
+            # canonical retry. Wait for publication in this empty fixture
+            # before querying the archive preview, without repeating ls.
+            self.wait(lambda: any(blocked.glob("*.json")))
         rows = test_pause.Archive.rows(self, name)
         self.assertEqual([(row["state"], row["run_id"]) for row in rows],
                          [("archived", original["run_id"])])

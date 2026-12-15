@@ -12,6 +12,23 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Prepare the managed client data directory before opening its stores.
+///
+/// On Windows this creates missing directories with a protected private DACL
+/// (`D:P` for this user, SYSTEM and Administrators). Existing directories
+/// owned by this user are protected against future inheritance and any
+/// repairable foreign grants inherited from e.g. `%APPDATA%` are removed.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::ensure_private_dir(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
 /// Native managed metadata only. Reuse the checkpoint reader's bounded,
 /// no-follow/private/single-link checks; this selects no path or permission.
 pub fn read_private_bounded(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
@@ -229,5 +246,161 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "durable {durable}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    mod windows_private_dir_tests {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fn icacls(path: &Path, args: &[&str]) {
+            let output = std::process::Command::new("icacls")
+                .arg(path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn user_account() -> String {
+            // USERDOMAIN may be a workgroup when tests run over Windows SSH.
+            format!("*{}", windows::user_sid_string().unwrap())
+        }
+
+        fn private_parent(name: &str) -> PathBuf {
+            let dir = scratch(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            icacls(
+                &dir,
+                &[
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("{}:(OI)(CI)F", user_account()),
+                    "*S-1-5-18:(OI)(CI)F",
+                    "*S-1-5-32-544:(OI)(CI)F",
+                ],
+            );
+            dir
+        }
+
+        fn create_inheriting(path: &Path) {
+            std::fs::create_dir(path).unwrap();
+            // An elevated shell may default new objects to Administrators.
+            // These fixtures exercise the user-owned repair path.
+            icacls(path, &["/setowner", &user_account()]);
+        }
+
+        fn dacl(path: &Path) -> (Vec<u8>, bool) {
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            let file = OpenOptions::new()
+                .access_mode(windows::READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .unwrap();
+            windows::dacl_for_test(&file).unwrap()
+        }
+
+        #[test]
+        fn creates_a_protected_private_directory_even_under_a_foreign_writable_parent() {
+            let parent = private_parent("create-under-open-parent");
+            // Simulate %APPDATA% carrying an inheritable foreign Modify grant.
+            icacls(&parent, &["/grant", "*S-1-5-32-545:(OI)(CI)M"]);
+            let data = parent.join("app-data");
+            ensure_private_dir(&data).unwrap();
+            assert!(dacl(&data).1);
+            let checkpoint = data.join("organization-drive-draft.json");
+            assert_eq!(read_private_bounded(&checkpoint, 1024).unwrap(), None);
+            write_private_durable(&checkpoint, b"{\"ok\":true}").unwrap();
+            assert_eq!(
+                read_private_bounded(&checkpoint, 1024).unwrap().as_deref(),
+                Some(b"{\"ok\":true}".as_slice())
+            );
+            let _ = std::fs::remove_dir_all(&parent);
+        }
+
+        #[test]
+        fn protects_a_private_inheriting_directory_before_a_parent_grant_changes() {
+            let parent = private_parent("protect-private-inherited");
+            let data = parent.join("app-data");
+            create_inheriting(&data);
+            assert!(!dacl(&data).1);
+            let checkpoint = data.join("organization-drive-draft.json");
+            assert_eq!(read_private_bounded(&checkpoint, 1024).unwrap(), None);
+
+            ensure_private_dir(&data).unwrap();
+            let protected = dacl(&data);
+            assert!(protected.1);
+            icacls(&parent, &["/grant", "*S-1-5-32-545:(OI)(CI)M"]);
+            assert_eq!(dacl(&data), protected);
+            write_private_durable(&checkpoint, b"saved").unwrap();
+            assert_eq!(
+                read_private_bounded(&checkpoint, 1024).unwrap().as_deref(),
+                Some(b"saved".as_slice())
+            );
+            ensure_private_dir(&data).unwrap();
+            assert_eq!(dacl(&data), protected);
+            let _ = std::fs::remove_dir_all(&parent);
+        }
+
+        #[test]
+        fn repairs_an_existing_directory_that_inherited_foreign_grants_without_touching_children() {
+            let parent = private_parent("repair-inherited-data-dir");
+            icacls(&parent, &["/grant", "*S-1-5-32-545:(OI)(CI)M"]);
+            let data = parent.join("app-data");
+            // Created unprotected, inheriting the parent's foreign Modify grant.
+            create_inheriting(&data);
+            let existing_child = data.join("existing.json");
+            std::fs::write(&existing_child, b"kept").unwrap();
+            let child_dacl_before = dacl(&existing_child);
+
+            let checkpoint = data.join("organization-drive-draft.json");
+            assert!(
+                read_private_bounded(&checkpoint, 1024).is_err(),
+                "inherited foreign grant must fail private read before repair"
+            );
+
+            ensure_private_dir(&data).unwrap();
+            // Idempotent once protected and private.
+            ensure_private_dir(&data).unwrap();
+            assert_eq!(read_private_bounded(&checkpoint, 1024).unwrap(), None);
+            write_private_durable(&checkpoint, b"{\"repaired\":true}").unwrap();
+            assert_eq!(
+                read_private_bounded(&checkpoint, 1024).unwrap().as_deref(),
+                Some(b"{\"repaired\":true}".as_slice())
+            );
+            // Leaf-only repair must not rewrite pre-existing children's DACLs.
+            assert_eq!(dacl(&existing_child), child_dacl_before);
+            assert_eq!(std::fs::read(&existing_child).unwrap(), b"kept");
+            let _ = std::fs::remove_dir_all(&parent);
+        }
+
+        #[test]
+        fn refuses_an_explicit_foreign_grant_and_an_inherited_security_writer_untouched() {
+            let parent = private_parent("refuse-explicit-and-writer");
+            let explicit = parent.join("explicit");
+            create_inheriting(&explicit);
+            icacls(&explicit, &["/grant", "*S-1-5-32-545:(OI)(CI)RX"]);
+            let before = dacl(&explicit);
+            assert!(ensure_private_dir(&explicit).is_err());
+            assert_eq!(dacl(&explicit), before);
+
+            // Inherited FullControl includes WRITE_DAC / WRITE_OWNER.
+            icacls(&parent, &["/grant", "*S-1-5-32-545:(OI)(CI)F"]);
+            let writer = parent.join("inherited-writer");
+            create_inheriting(&writer);
+            let writer_before = dacl(&writer);
+            assert!(ensure_private_dir(&writer).is_err());
+            assert_eq!(dacl(&writer), writer_before);
+            let _ = std::fs::remove_dir_all(&parent);
+        }
     }
 }

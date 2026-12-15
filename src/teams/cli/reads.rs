@@ -102,6 +102,8 @@ pub(super) fn list(
 ) -> Result<Value, Problem> {
     let flags: &[&str] = if command == "journal" {
         &["--recorded-timings"]
+    } else if command == "choices" {
+        &["--pending"]
     } else {
         &[]
     };
@@ -137,7 +139,27 @@ pub(super) fn list(
             )
         }
         "inbox" => page(&identity, &team, store.inbox(&team, limit, cursor)?),
-        "cards" => page(&identity, &team, store.cards(&team, limit, cursor)?),
+        "choices" => page(
+            &identity,
+            &team,
+            store.choices(&team, limit, cursor, options.has("--pending"))?,
+        ),
+        "cards" => {
+            let cards = store.cards(&team, limit, cursor)?;
+            let rows = cards
+                .rows
+                .iter()
+                .map(|card| owner_card(&store, &team, card))
+                .collect::<Result<Vec<_>, Problem>>()?;
+            page(
+                &identity,
+                &team,
+                Page {
+                    rows,
+                    next: cards.next,
+                },
+            )
+        }
         "journal" if options.has("--recorded-timings") => {
             let recorded = if let Some(ids) = options.get("--timing-seqs") {
                 if ids.len() > 200 * 17 {
@@ -166,6 +188,20 @@ pub(super) fn list(
         "journal" => page(&identity, &team, store.journal(&team, limit, cursor)?),
         _ => Err(super::unknown(command)),
     }
+}
+
+fn owner_card(
+    store: &Store,
+    team: &str,
+    card: &crate::teams::store::Card,
+) -> Result<Value, Problem> {
+    let mut row = serde_json::to_value(card).map_err(storage)?;
+    if let Some(db) = store.db.as_ref() {
+        if let Some(choice) = crate::teams::store::choices::card_choice(db, team, card)? {
+            row["choice"] = json!(choice);
+        }
+    }
+    Ok(row)
 }
 
 fn page<T: Serialize>(
@@ -323,7 +359,7 @@ pub(super) fn waiting(
         .rows
         .into_iter()
         .map(|waiting| {
-            let mut row = serde_json::to_value(&waiting.card).map_err(storage)?;
+            let mut row = owner_card(&store, &waiting.team, &waiting.card)?;
             if let Some(object) = row.as_object_mut() {
                 object.insert("team".into(), json!(waiting.team));
                 if let Some(reference) = store.phase_card_ref(&waiting.team, waiting.card.seq)? {
@@ -357,6 +393,9 @@ pub(super) fn current(config: &Config, caller: &Caller, args: &[String]) -> Resu
     let row = store
         .member(&team, &member)?
         .ok_or_else(|| Problem::new(code::UNKNOWN_MEMBER, "Member does not exist."))?;
+    let Actor::Session { session, .. } = &identity.actor else {
+        return Err(not_found_team(&team));
+    };
     let team_row = store.team(&team)?.ok_or_else(|| not_found_team(&team))?;
     let mut reply = json!({
         "ok": true,
@@ -364,7 +403,7 @@ pub(super) fn current(config: &Config, caller: &Caller, args: &[String]) -> Resu
         "team": team,
         "revision": team_row.revision,
         "member": row,
-        "nodes": held(&store, &team, &member)?,
+        "nodes": held(&store, &team, &member, session)?,
     });
     if member == team_row.lead && team_row.status == TeamStatus::Planning {
         reply["planning"] = json!({"goal":team_row.goal,"state":store.planning(&team)?});
@@ -374,7 +413,12 @@ pub(super) fn current(config: &Config, caller: &Caller, args: &[String]) -> Resu
 
 /// A member's own live nodes. The queue is bounded by the team's cap, and this
 /// walk stops after three pages even when a page keeps growing.
-fn held(store: &Store, team: &str, member: &str) -> Result<Vec<Value>, Problem> {
+fn held(
+    store: &Store,
+    team: &str,
+    member: &str,
+    session: &SessionKey,
+) -> Result<Vec<Value>, Problem> {
     let mut found = Vec::new();
     let mut cursor: Option<Cursor> = None;
     for _ in 0..3 {
@@ -385,7 +429,16 @@ fn held(store: &Store, team: &str, member: &str) -> Result<Vec<Value>, Problem> 
             if let Some(holder) = store.attempt_holder(team, node.id)? {
                 if holder.member == member {
                     let questions = store.questions(team, node.id, holder.generation, member)?;
-                    found.push(held_view(node, holder.generation, questions)?);
+                    let db = store.db.as_ref().ok_or_else(|| not_found_team(team))?;
+                    let recent = crate::teams::store::choices::recent(
+                        db,
+                        team,
+                        node.id,
+                        Some((holder.generation, member, session)),
+                    )?;
+                    let mut view = held_view(node, holder.generation, questions)?;
+                    show_choices(&mut view, recent);
+                    found.push(view);
                 }
             }
         }
@@ -419,6 +472,10 @@ fn counts(store: &Store, team: &str) -> Result<Value, Problem> {
     let Some(db) = store.db.as_ref() else {
         return Ok(empty_counts());
     };
+    // Stage completion can move a node between state buckets. Take all
+    // counters from one snapshot so subtraction never crosses revisions.
+    let tx = db.unchecked_transaction().map_err(storage)?;
+    let db = &tx;
     let member_counts = by_state(
         db,
         "SELECT state,count(*) FROM members WHERE team=?1 GROUP BY state",
@@ -463,10 +520,25 @@ fn counts(store: &Store, team: &str) -> Result<Value, Problem> {
         "inbox": {"open": inbox},
         "cards": {"open": cards},
     });
+    // A generated check is a node for scheduling but not another
+    // deliverable. Leave the legacy counts untouched for CLI consumers.
+    let stages = by_state(
+        db,
+        "SELECT n.node_state,count(*) FROM stage_tasks s JOIN nodes n ON n.team=s.team AND n.id=s.node WHERE s.team=?1 GROUP BY n.node_state",
+        team,
+    )?;
+    if !stages.is_empty() {
+        let mut tasks = value["nodes"].clone();
+        for (state, n) in stages {
+            tasks[&state] = json!(count(&node_counts, &state).saturating_sub(n));
+        }
+        value["tasks"] = tasks;
+    }
     let notices = crate::teams::store::person_contact::unread(db, team)?;
     if notices > 0 {
         value["cards"]["lead_notices"] = json!(notices);
     }
+    tx.commit().map_err(storage)?;
     Ok(value)
 }
 
@@ -526,16 +598,25 @@ pub(super) fn evidence(
     let store = Store::open(&config.state)?;
     let identity = actor::resolve(&store, caller)?;
     let team = actor::target_team(&store, &identity, options.team()?)?;
-    actor::lead_reader(&store, &identity, &team)?;
+    let reviewer = match actor::lead_reader(&store, &identity, &team) {
+        Ok(_) => None,
+        Err(e) if e.code == code::NOT_ALLOWED => Some(&identity.actor),
+        Err(e) => return Err(e),
+    };
     // The revision, the report and every stage come from one snapshot, so a
     // window can tell evidence of the decision it shows from an older one.
-    let evidence = store.task_evidence(&team, node)?;
+    let evidence = if let Some(reviewer) = reviewer {
+        store.evidence_for(&team, node, Some(reviewer))?
+    } else {
+        store.task_evidence(&team, node)?
+    };
     let stages: Vec<Value> = evidence
         .stages
         .iter()
         .map(|stage| {
             let mut value = json!({
                 "node": stage.node,
+                "task_uuid":stage.task_uuid,
                 "kind": stage.kind,
                 "round": stage.round,
                 "state": stage.state,
@@ -555,14 +636,17 @@ pub(super) fn evidence(
             Ok::<Value, Problem>(value)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({
+    let mut result = json!({
         "ok": true,
         "actor": actor::view(&identity.actor),
         "team": team,
         "revision": evidence.revision,
+        "generation": evidence.generation,
         "node": node,
         "report": evidence.report.map(|report| json!({
             "generation": report.generation,
+            "outcome": report.outcome,
+            "attempt": report.attempt,
             "member": report.member,
             "commit": report.commit,
             "text": report.text,
@@ -570,7 +654,22 @@ pub(super) fn evidence(
         })),
         "stages": stages,
         "more_stages": evidence.more_stages,
-    }))
+    });
+    if let Some(review) = evidence.task_review {
+        result["task_review"] = review;
+    }
+    if let Some(attempt) = evidence.active_attempt {
+        result["active_attempt"] = json!(attempt);
+    }
+    show_choices(&mut result, evidence.recent);
+    Ok(result)
+}
+
+fn show_choices(value: &mut Value, recent: crate::teams::store::choices::Recent) {
+    if !recent.choices.is_empty() {
+        value["choices"] = json!(recent.choices);
+        value["more_choices"] = json!(recent.more_choices);
+    }
 }
 
 /// One selected receipt, read-only and with a fresh native source/task check.

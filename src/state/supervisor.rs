@@ -81,8 +81,9 @@ pub(super) fn spawn(
         None => {
             check_relaunch(&record)?;
             // Windows finds the program and reads npm shims itself (spec D8).
-            crate::platform::agent_command(argv)
-                .and_then(|mut command| zerus_client_core::child_environment::spawn(&mut command))
+            let mut command = crate::platform::agent_command(argv).map_err(|error| format!("{}: {error}",argv[0]))?;
+            super::model_servers::prepare_child(&mut command,&record)?;
+            zerus_client_core::child_environment::spawn(&mut command)
                 .map_err(|error| format!("{}: {error}", argv[0]))?
         }
     };

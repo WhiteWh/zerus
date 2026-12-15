@@ -59,6 +59,57 @@ impl Drop for Fixture {
     }
 }
 #[test]
+fn stopped_mac_registration_repair_uses_the_pinned_route_once() {
+    if crate::test_context::desktop_fixture() {
+        return;
+    }
+    let f = Fixture::new();
+    let helper = f.root.join("lib/zerus/install-linux-desktop-service.py");
+    fs::write(
+        &helper,
+        r#"
+import json, pathlib, sys
+root = pathlib.Path(__file__).parents[2]
+assert sys.argv[1:] == [str(root / 'bin/hgs'), '--repair-unavailable', 'b' * 64, '--json']
+with (root / 'effects').open('a') as log:
+    log.write('repair\n')
+print(json.dumps(dict(schema=1, operation='repair', repair_id='b' * 64,
+                      configuration='a' * 64, ok=True, ipc_ready=True)))
+"#,
+    )
+    .unwrap();
+    let route = Arc::new(Route::select(&f.cli).unwrap());
+    let controller = Controller::new();
+    let status = json!({"schema":1,"operation":"status","label":"com.hgdev.hgs-desktop",
+        "configuration":CONFIG,"registered":true,"selected_mode":"passive","mode_selection":"explicit",
+        "pending_restart":false,"ipc_ready":false,"repair_id":"b".repeat(64),"activation_automatic_blocked":false});
+    for (field, value) in [
+        ("pending_restart", json!(true)),
+        ("registered", json!(false)),
+        ("ipc_ready", json!(true)),
+        ("repair_id", json!("untrusted")),
+        ("activation_pending", json!("existing")),
+    ] {
+        let mut changed = status.clone();
+        changed[field] = value;
+        controller.project(&changed, false);
+        controller.record_repair(&changed, route.clone());
+        assert!(controller.view().repair_available.is_none());
+        assert!(controller.repair().is_err());
+    }
+    controller.project(&status, false);
+    controller.record_repair(&status, route.clone());
+    assert_eq!(controller.view().repair_available, Some(true));
+    assert_eq!(f.effects(), 0);
+    controller.repair().unwrap();
+    assert!(controller.repair().is_err());
+    controller.record_repair(&status, route);
+    fs::write(&helper, "raise SystemExit(1)").unwrap();
+    assert!(controller.repair().is_err());
+    assert_eq!(f.effects(), 1);
+}
+
+#[test]
 fn maintained_cli_links_pin_the_same_original_target() {
     if crate::test_context::desktop_fixture() {
         return;

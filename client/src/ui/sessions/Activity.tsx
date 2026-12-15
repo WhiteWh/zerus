@@ -1,5 +1,6 @@
 import { TaskSession, ActivityTaskLink, ActivityTasks } from "./ActivityTasks";
 import { MentionText, ActivityLink } from "./ActivityLink";
+import { copyText, holdContextSelection, textMenu } from "./activity-menu";
 import { createQueuedOriginalNavigation } from "./queued-original-navigation";
 import { DeliveryHeader, OutboxActions, OutboxScope } from "./OutboxMessage";
 import { earlierInputRefusal, EARLIER_INPUT_PENDING, sendErrorText } from "./send-error";
@@ -19,7 +20,7 @@ import { For, Show, batch, createContext, createEffect, createMemo, createSignal
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { createImageHandoff } from "./attachment-image";
 import { ImageFrame } from "./ImageFrame";
-import { attachmentFetch, attachmentMedia, attachmentOpen, attachmentPin, attachmentUnpin, copyVerbatim, inTauri } from "../../bridge";
+import { attachmentFetch, attachmentMedia, attachmentOpen, attachmentPin, attachmentUnpin, inTauri } from "../../bridge";
 import { posterUrl, visiblePoster } from "./video-poster";
 import { createVirtualizer, elementScroll, type Range } from "@tanstack/solid-virtual";
 import { followedFor, notify } from "../../store/actions";
@@ -32,7 +33,8 @@ import { createStore, reconcile } from "solid-js/store";
 import { Icon } from "../lib/icons";
 import { ToolRow, TOOL_OUTPUT, outputKey, type ProcessLinks } from "./ToolEvents";
 import { processes, processViewKey, recordedProcess } from "../../store/processes";
-import { selected, toast, contentScale, subagentOpen, setSubagentOpen, setMenu, setDetailTab, takeLatestRequest, type MenuEntry } from "../../store/ui";
+import { toast } from "../../store/notices";
+import { selected, contentScale, subagentOpen, setSubagentOpen, setMenu, setDetailTab, takeLatestRequest, type MenuEntry } from "../../store/ui";
 import { activity, processesTarget } from "../../store/session";
 import { computerOffline, orderedRows } from "../../store/catalog";
 import { desktopService } from "../../store/desktopService";
@@ -175,28 +177,16 @@ function ColumnEdge(props: { right?: boolean }) {
 }
 
 /** The text browser's menu and Activity preferences. */
-function activityMenu(e: MouseEvent) {
+function activityMenu(e: MouseEvent & { currentTarget: HTMLDivElement }) {
   if ((e.target as HTMLElement).closest("button, a, input, textarea, .col-edge")) return;
-  e.preventDefault();
-  const scroller = e.currentTarget as HTMLDivElement;
-  const text = activitySelectionText(scroller);
-  setMenu({
-    x: e.clientX, y: e.clientY, items: [
-      { label: tr("Copy"), icon: "copy", kbd: "Ctrl+C", disabled: !text, action: text ? () => copyText(text, tr("The selected text is on the clipboard")) : undefined },
-      { label: tr("Select All"), kbd: "Ctrl+A", action: () => selectActivityAll(scroller) },
-      { separator: true },
-      { label: tr("Detailed output"), checked: activityDetails(), action: () => setActivityDetails(!activityDetails()) },
-      ...columnMenuItems(),
-    ],
-  });
+  textMenu(e, [
+    { label: tr("Detailed output"), checked: activityDetails(), action: () => setActivityDetails(!activityDetails()) },
+    ...columnMenuItems(),
+  ]);
 }
 
 // ---------------------------------------------------------------------------
 // Transcript
-
-const copyText = (text: string, what: string) => {
-  void copyVerbatim(text).then(() => toast(tr("Copied"), what), () => toast(tr("Not copied"), tr("The clipboard is unavailable"), "error"));
-};
 
 const ActivityLayoutHeld = createContext<() => boolean>(() => false);
 
@@ -213,31 +203,6 @@ function layoutDisclosure(expanded: () => boolean | undefined = () => undefined,
     onExpanded?.(next);
   };
   return [open, toggle] as const;
-}
-
-// Task 248: what Qt says in its notice line when a media file cannot be opened or loads from a peer.
-onMediaNotice((text) => toast(tr("Media"), text, "info", false));
-
-/** Task 248: where the Activity's session resolves the media its agent names. */
-function useMediaScope(): () => MediaScope | undefined {
-  const session = useContext(ActivitySession);
-  return () => {
-    const current = session?.();
-    return current ? { sessionKey: current.key, computer: current.computer, cwd: current.cwdPath || current.cwdCanonical || "", machine: current.machine } : undefined;
-  };
-}
-
-/** The pictures, animations and videos a reply names, previewed under it (Qt mediaTiles). */
-function ReplyMedia(props: { text: string }) {
-  const scope = useMediaScope();
-  const refs = createMemo(() => { markdownReady(); return mediaReferences(markdownTree(props.text)); }, [], { equals: (a, b) => a.join("\n") === b.join("\n") });
-  return <MediaStrip scope={scope()} refs={refs()} />;
-}
-
-/** The pictures a tool group worked with (Qt toolMedia), under the group. */
-function ToolMedia(props: { refs: readonly string[] }) {
-  const scope = useMediaScope();
-  return <MediaStrip scope={scope()} refs={props.refs} quiet />;
 }
 
 // ---------------------------------------------------------------------------
@@ -290,6 +255,31 @@ function Waveform(props: { values: number[] }) {
     </span>
   );
   return <>{layer("rest")}{layer("played")}</>;
+}
+
+// A media file that cannot be opened, or that loads from a peer, is told in a toast.
+onMediaNotice((text) => toast(tr("Media"), text, "info", false));
+
+/** Where the Activity's session resolves the media its agent names. */
+function useMediaScope(): () => MediaScope | undefined {
+  const session = useContext(ActivitySession);
+  return () => {
+    const current = session?.();
+    return current ? { sessionKey: current.key, catalogKey: current.catalogKey, previewMiB: current.computer ? num("downloads/previewMiB") : undefined, computer: current.computer, cwd: current.cwdPath || current.cwdCanonical || "", machine: current.machine } : undefined;
+  };
+}
+
+/** The pictures, animations and videos a reply names, previewed under it. */
+function ReplyMedia(props: { text: string }) {
+  const scope = useMediaScope();
+  const refs = createMemo(() => { markdownReady(); return mediaReferences(markdownTree(props.text)); }, [], { equals: (a, b) => a.join("\n") === b.join("\n") });
+  return <MediaStrip scope={scope()} refs={refs()} />;
+}
+
+/** The pictures a tool group worked with, under the group. */
+function ToolMedia(props: { refs: readonly string[] }) {
+  const scope = useMediaScope();
+  return <MediaStrip scope={scope()} refs={props.refs} quiet />;
 }
 
 function MediaCard(props: { item: MediaMessage; scope?: AttachmentScope; sourceId?: string; postersEnabled?: boolean; expanded?: boolean; onExpanded?: (open: boolean) => void }) {
@@ -910,7 +900,7 @@ function Item(props: {
         <Show when={it.media?.length}><ToolMedia refs={it.media!} /></Show>
       </>
     }>
-      <Show when={ownMessage && (it.compactTerminalReceipt || it.compactCodexInput)} fallback={
+      <Show when={ownMessage && (it.compactTerminalReceipt || it.compactNativeInput)} fallback={
         <article data-tone={it.tone} class={`act-msg k-${it.kind}`} id={`item-${it.id}`} data-blocked-by-request={it.outbox?.blockedBy?.requestId}
           aria-label={reply ? it.label ?? tr("Agent") : undefined}
           classList={{ inherited: !!it.inherited, "act-outbox": !!it.outbox }}
@@ -925,8 +915,8 @@ function Item(props: {
           <button type="button" class="act-tools-head" aria-expanded={open()} onClick={toggleOpen}>
             <Icon name="chevron-right" size={12} class="chev" />
             <Icon name="terminal" size={13} />
-            <Show when={it.compactCodexInput} fallback={<><span title={it.receiptHint}>{it.receipt}</span><span class="act-time">{it.at}</span></>}>
-              <span title={tr("The match does not confirm delivery of the Zerus send.")}>{tr("Codex input at %1", it.at)}</span>
+            <Show when={it.compactNativeInput} fallback={<><span title={it.receiptHint}>{it.receipt}</span><span class="act-time">{it.at}</span></>}>
+              <span title={tr("The match does not confirm delivery of the Zerus send.")}>{it.compactNativeInput === "kimi" ? tr("Kimi input at %1", it.at) : tr("Codex input at %1", it.at)}</span>
             </Show>
           </button>
           <Show when={open()}><EchoBody item={it} scope={rowScope(it, props.scope)} /></Show>
@@ -1041,6 +1031,19 @@ export function paneStates(source: ActivitySource, s: Session | undefined) {
   };
 }
 
+// The bridge sends fresh JSON objects even for an attachment-only draft
+// change. Compare just the bounded inputs to Activity, without serializing
+// message bodies or keeping a second copy of the draft or transcript.
+function sameSnapshot(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v, i) => sameSnapshot(v, b[i]));
+  if (Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b, k)
+    && sameSnapshot((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
+
 /**
  * The transcript of `source` (the live follow by default). `session` is the row
  * it shows when that is not the selected session (the Team tab's coordinator).
@@ -1070,31 +1073,36 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
   const [resizing, setResizing] = createSignal(false);
   const overscan = () => activityOverscan(resizing());
   // Items keep their identity while events append, including across the virtual window.
-  const [view, setView] = createStore<{ items: TranscriptItem[]; expired: boolean; loaded: boolean; pane: ReturnType<typeof paneStates> }>({ items: [], expired: false, loaded: false, pane: paneStates(source(), s()) });
-  const local = createMemo(() => localRows(source(), s()), undefined, { equals: (a, b) => a === b || (a.length === 0 && b.length === 0) });
+  const paneState = createMemo(() => paneStates(source(), s()), undefined, { equals: sameSnapshot });
+  const [view, setView] = createStore<{ items: TranscriptItem[]; expired: boolean; loaded: boolean; pane: ReturnType<typeof paneStates> }>({ items: [], expired: false, loaded: false, pane: paneState() });
+  const local = createMemo(() => localRows(source(), s()), undefined, { equals: sameSnapshot });
   const mainComposer = createMemo(() => {
     const row = s(), view = composer.view();
     if (!row || !view?.loaded || composer.opening() || source().readOnly || row.state === "archived" || subagentOpen()
       || view.subagent || source().target()?.id !== row.key) return undefined;
     const key = draftKey({ computer: row.computer, key: row.catalogKey, name: row.name, session_id: row.sessionId ?? null, archive_id: null });
-    return view.key === key ? view : undefined;
-  });
+    if (view.key !== key) return undefined;
+    const { handle, discard_binding, queue_binding, queue_revision, terminal_only_outbox } = view;
+    return { key, handle, discard_binding, queue_binding, queue_revision, terminal_only_outbox, queue: composer.waitingMessages() };
+  }, undefined, { equals: sameSnapshot });
   const outbox = createMemo((): readonly OutboxItem[] => {
     const view = mainComposer(), row = s();
     if (!view || !row) return [];
-    const queue = composer.waitingMessages();
+    const queue = view.queue;
     const head = queue[0];
-    const proof = view.queue_binding;
+    const proof = view.discard_binding ?? view.queue_binding;
     const binding = proof && proof.handle === view.handle && proof.key === view.key
       && (view.queue_revision === undefined || proof.queue_revision === view.queue_revision)
       && proof.target.computer === row.computer && proof.target.name === row.name
       && proof.target.run_id === row.runId && proof.target.conversation_id === row.conversationId
       && JSON.stringify(proof.queue) === JSON.stringify(queue.map(item => [item.request_id, item.state]))
-      && queue.every(item => !item.target_changed && item.run_id === row.runId && item.conversation_id === row.conversationId)
+      && (view.discard_binding || queue.every(item => !item.target_changed && item.run_id === row.runId && item.conversation_id === row.conversationId))
       ? proof : undefined;
     return queue.map((item, index) => ({
       ...item,
-      handle: view.handle, binding,
+      handle: view.handle,
+      binding: view.discard_binding ? undefined : binding,
+      discard: view.discard_binding ? binding : undefined,
       requires_confirmation: index === 0 && item.state === "waiting" && item.requires_confirmation === true
         && !item.target_changed && !!item.run_id && !!item.conversation_id
         && item.run_id === row.runId && item.conversation_id === row.conversationId,
@@ -1102,7 +1110,7 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
         && item.state === "unknown" && item.can_check_delivery === true
         && !item.target_changed && !!item.run_id && !!item.conversation_id
         && item.run_id === row.runId && item.conversation_id === row.conversationId,
-      can_check_terminal: item.can_check_terminal === true && !item.target_changed && !!item.run_id && !!item.conversation_id
+      can_check_terminal: row.state === "running" && item.can_check_terminal === true && !item.target_changed && !!item.run_id && !!item.conversation_id
         && item.run_id === row.runId && item.conversation_id === row.conversationId,
       // A head that was not sent holds the rest too: say so on every message
       // behind it, instead of "waiting for the agent" with the blocker far up.
@@ -1153,7 +1161,7 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
     const items = built(), loaded = source().loaded();
     const expired = !source().hasNewerNative?.() && source().olderDone() && source().events().length > 0
       && source().summary()?.history_truncated === true;
-    const pane = paneStates(source(), s());
+    const pane = paneState();
     resetTarget();
     holdSelection();
     motion.update(() => untrack(() => {
@@ -1757,7 +1765,7 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
       <MediaViewerDialog />
       <ActivityTasks />
       <div class="act-scroll" ref={scroller} tabindex="-1" aria-busy={!placed()} onContextMenu={activityMenu} onScroll={onScroll} style={{ "overflow-anchor": "none" }}
-        onWheel={scrollIntent}
+        onMouseDown={holdContextSelection} onWheel={scrollIntent}
         onKeyDown={(e) => {
           if (e.defaultPrevented || (e.target as HTMLElement).closest("input,textarea,select,[contenteditable=true]")) return;
           const key = e.key.toLowerCase(), command = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey;
@@ -1771,7 +1779,7 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
           if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)
             && !(e.key === " " && (e.target as HTMLElement).closest("button,a"))) scrollIntent();
         }}
-        onPointerDown={(e) => { if (e.button === 0 && !(e.target as HTMLElement).closest("button,a,input,textarea,.col-edge")) {
+        onPointerDown={(e) => { if (e.button === 0 && !(e.target as HTMLElement).closest("button:not(.act-session-link),input,textarea,.col-edge")) {
           // The scrollbar releases follow. Selecting text merely pauses it;
           // the persistent range keeps ownership after pointerup.
           if (e.target === scroller) scrollIntent();

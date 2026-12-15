@@ -28,7 +28,7 @@ impl Needs {
     /// `handed` are the tasks already handed out whose observation has not
     /// moved yet (an open effect or a pending delivery): the kernel still
     /// lists them as ready, but nobody is needed for them.
-    fn select(&mut self, view: &PlanView, handed: &BTreeSet<u32>) {
+    fn select(&mut self, view: &PlanView, handed: &BTreeSet<u32>, team: &Team) {
         if self.unreadable.is_empty() {
             return;
         }
@@ -57,7 +57,7 @@ impl Needs {
             members: &members,
             ..*view
         };
-        for h in ready::handouts(&again) {
+        for h in ready::team_handouts(&again, Some(team)) {
             if let Some((role, fact)) = self.unreadable.get(&h.member) {
                 self.needed
                     .insert(h.member.clone(), (h.node, role.clone(), fact.clone()));
@@ -265,6 +265,10 @@ impl Runtime {
                 n.hold = true;
             }
         }
+        let lead_work = r.nodes.iter().any(|n| {
+            n.assignee.as_ref() == Some(&team.lead)
+                && ready::lead_work(team, n, r.phases.iter().find(|p| p.n == n.phase))
+        });
         let mut members = Vec::new();
         let mut needs = Needs::default();
         let mut readings = Vec::new();
@@ -285,7 +289,7 @@ impl Runtime {
                 // this card: decisive ends use delivery recovery (.85).
                 self.member_free(store, ports, team, (m, held), now, &mut readings)?
             } else if ready_work
-                && m.id != team.lead
+                && (m.id != team.lead || lead_work)
                 && m.state == MemberState::Active
                 && m.session.is_some()
                 && !self.ledger.pending_member(&team.id, &m.id)?
@@ -352,6 +356,9 @@ impl Runtime {
             return Ok(());
         }
         let observed_at = ports.clock_ms(now);
+        // Lead availability is checked like a member's for this explicit
+        // assignment. Member-only provider/readability rules stay separate.
+        readings.retain(|r| r.member != team.lead);
         self.record_readability(store, team, readings, observed_at)?;
         // Even a pass without ready work ends episodes that left the set.
         self.unstaffed(store, team, &raw, &all_members, &effects, observed_at)?;
@@ -369,11 +376,11 @@ impl Runtime {
                     handed.insert(id);
                 }
             }
-            needs.select(&view, &handed);
+            needs.select(&view, &handed, team);
         }
         self.unreadable_members(store, team, &needs, now)?;
         let mut first = true;
-        for h in ready::handouts(&view).into_iter().take(8) {
+        for h in ready::team_handouts(&view, Some(team)).into_iter().take(8) {
             let key = format!("handout:{}", h.node);
             let revision = store
                 .task_observation(&team.id, h.node)?
@@ -782,7 +789,7 @@ mod tests {
         needs
             .unreadable
             .insert("m1".into(), ("developer".into(), Fact::Children));
-        needs.select(&view, &BTreeSet::new());
+        needs.select(&view, &BTreeSet::new(), &team);
         assert_eq!(
             needs.needed.into_iter().collect::<Vec<_>>(),
             [("m1".to_owned(), (2, "developer".to_owned(), Fact::Children))]

@@ -1,4 +1,5 @@
 """Ordinary ls acceleration, private state and an isolated empty tmux socket."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -108,9 +109,10 @@ class ListingIndex(unittest.TestCase):
         status = enabled
         while time.monotonic()<deadline:
             status=self.call('listing-index','status','--json')
-            if status.returncode==0 and json.loads(status.stdout)['state']=='ready':
+            observed = json.loads(status.stdout) if status.returncode == 0 else None
+            if observed and observed['state'] == 'ready':
                 print(f'Listing index ready in {time.monotonic() - started:.3f}s', flush=True)
-                return
+                return observed['generation']
             time.sleep(.05)
 
         import sqlite3
@@ -544,6 +546,20 @@ class ListingIndex(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (1, ''))
         self.assertIn('Session listing is waiting for the canonical writer', result.stderr)
 
+    @contextmanager
+    def shared_reader(self):
+        # A paged request must refuse immediately when the Shared fence
+        # is busy. Keep its WAL open in tests targeting Certified instead.
+        import sqlite3
+        from contextlib import closing
+
+        path = self.state / 'listing-metadata/index.sqlite3'
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True,
+                                     isolation_level=None)) as db:
+            db.execute('BEGIN')
+            self.assertIsNotNone(db.execute('SELECT writes FROM meta WHERE id=1').fetchone())
+            yield
+
     def test_public_listing_waits_for_a_writer_and_rebuilds_its_cut(self):
         from contextlib import closing
         import sqlite3
@@ -557,7 +573,7 @@ class ListingIndex(unittest.TestCase):
             with self.subTest(paged=paged):
                 self.ready()
                 command = args + (['--paged', '--page-size', '2'] if paged else [])
-                with canonical_lock.open('rb') as writer, (cache / 'writer.lock').open('rb') as gate:
+                with self.shared_reader(), canonical_lock.open('rb') as writer, (cache / 'writer.lock').open('rb') as gate:
                     fcntl.flock(writer, fcntl.LOCK_EX)
                     fcntl.flock(gate, fcntl.LOCK_EX)
                     with closing(sqlite3.connect(cache / 'certified/index.sqlite3')) as db, db:
@@ -1316,16 +1332,15 @@ class ListingIndex(unittest.TestCase):
         (self.state / '.lock').touch(mode=0o600)
         for directory in ('metadata-cache', 'scan-cache', 'telemetry'):
             (self.state / directory).mkdir(mode=0o700)
-        self.ready(timeout=60)
+        certified = self.ready(timeout=60)
 
         index = self.state / 'listing-metadata/certified/index.sqlite3'
 
         def witness():
-            with closing(sqlite3.connect(f'file:{index}?mode=ro', uri=True, timeout=1)) as db:
-                return db.execute(
-                    'SELECT m.epoch,m.generation,m.ready,m.revision,g.high_water,g.dirs '
-                    'FROM meta m JOIN generations g ON g.generation=m.generation WHERE m.id=1'
-                ).fetchone()
+            return db.execute(
+                'SELECT m.epoch,m.generation,m.ready,m.revision,g.high_water,g.dirs '
+                'FROM meta m JOIN generations g ON g.generation=m.generation WHERE m.id=1'
+            ).fetchone()
 
         def root_stamp():
             native = self.state.stat()
@@ -1333,13 +1348,25 @@ class ListingIndex(unittest.TestCase):
             changed = divmod(native.st_ctime_ns, 1_000_000_000)
             return [native.st_dev, native.st_ino, *modified, native.st_size, list(changed)]
 
-        with (self.state / 'listing-coverage-v1/launch.lock').open('rb') as launch:
+        # Keep both WALs open through the probe. Unlike the fixed Shared
+        # fence, each Certified query must see the latest worker commit.
+        with (self.shared_reader(),
+              closing(sqlite3.connect(index.as_uri() + '?mode=ro', uri=True, timeout=1,
+                                      isolation_level=None)) as db,
+              (self.state / 'listing-coverage-v1/launch.lock').open('rb') as launch):
             # Only the already running worker can update the directory witness.
             fcntl.flock(launch, fcntl.LOCK_EX)
             self.assertTrue(worker_leased(self.state))
             pinned = witness()
             self.assertIsNotNone(pinned, 'worker has no complete initial generation')
-            self.assertEqual(pinned[1:3], (1, 1), 'worker has not certified the fresh fixture')
+            # begin() allocates a serial for every scan, including abandoned
+            # ones. Pin the first *certified* generation, before either page.
+            self.assertGreater(certified, 0)
+            self.assertEqual(pinned[1:3], (certified, 1), 'worker replaced the initial certified cut')
+            complete = db.execute('SELECT generation FROM generations WHERE complete=1 LIMIT 2').fetchall()
+            self.assertEqual(complete, [(certified,)], 'multiple bootstrap publications')
+            rows = db.execute('SELECT COUNT(*) FROM snapshots WHERE generation=?', (certified,)).fetchone()
+            self.assertEqual(rows, (count,), 'incomplete bootstrap roster')
             initial_root = root_stamp()
             self.assertEqual(json.loads(pinned[-1])[0], initial_root, 'root changed after certification')
             args = ('ls', '--json', '--local', '--no-archives', '--paged', '--page-size', '2')
@@ -1369,6 +1396,7 @@ class ListingIndex(unittest.TestCase):
                 samples.append({'status': reply.returncode, 'ms': round((time.monotonic() - start) * 1000, 1)})
                 if reply.returncode != 0:
                     self.assertEqual(reply.stdout, '')
+                    samples[-1]['reason'] = reply.stderr.strip()[-256:]
                     return False
                 body = json.loads(reply.stdout)
                 self.assertEqual(body['listing_page'], initial['listing_page'])
@@ -1398,7 +1426,7 @@ class ListingIndex(unittest.TestCase):
 
             for attempt in range(3):
                 with self.subTest(attempt=attempt):
-                    self.assertTrue(read_continuation(), 'refreshed cut refused its original continuation')
+                    self.assertTrue(read_continuation(), f'refreshed cut refused its original continuation: {samples[-1]}')
                     self.assertEqual(witness(), current)
                     self.assertTrue(worker_leased(self.state))
             print(json.dumps({'records': count, 'reads_after_refresh': samples[-3:]}), flush=True)
@@ -1457,12 +1485,27 @@ class ListingIndex(unittest.TestCase):
             record['session_end']=dict(run_id=record['run_id'],conversation_id=record['conversation_id'],reason='prompt_input_exit',at=1)
             if n==1:record['terminating']=dict(request_id='original-termination',unknown=True)
             path.unlink();path=self.state/(hashlib.sha256(record['name'].encode()).hexdigest()+'.json');path.write_text(json.dumps(record));paths.append(path)
-        self.call('listing-index','enable','--json')
+        # Bootstrap the display index while the canonical writer is held.
+        # No retirement is allowed until it is released. Measure the resident
+        # worker's independent reconciliation from that point, without ls.
+        original = [path.read_bytes() for path in paths]
+        lock = self.state / '.lock'
+        lock.touch(mode=0o600)
+        with lock.open('rb') as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            self.ready()
+            self.assertEqual([path.read_bytes() for path in paths], original)
+            self.assertFalse(list((self.state / 'archives').glob('*.json')))
         deadline=time.monotonic()+8
         while paths[0].exists() and time.monotonic()<deadline:time.sleep(.05)
         self.assertFalse(paths[0].exists(),'canonical clean exit never reconciled outside ls/recovery policy')
         self.assertTrue(paths[1].exists(),'display worker retired a pending termination')
-        self.assertEqual(len(list((self.state/'archives').glob('*.json'))),1)
+        self.assertEqual(paths[1].read_bytes(), original[1])
+        archives = list((self.state / 'archives').glob('*.json'))
+        self.assertEqual(len(archives), 1)
+        archived, expected = json.loads(archives[0].read_bytes()), json.loads(original[0])
+        for key in ('session_id', 'run_id', 'conversation_id'):
+            self.assertEqual(archived[key], expected[key])
 
     def test_explicit_pages_have_a_coverage_contract(self):
         for n in range(12):
@@ -1533,33 +1576,52 @@ class ListingIndex(unittest.TestCase):
         def replace_prompt(entry, prompt):
             record, path = entry
             record['prompt'] = prompt
-            temporary = path.parent / '.fixture-replacement'
+            # Stage outside the watched state root so only the atomic
+            # replacement itself changes the directory under test.
+            temporary = self.root / '.fixture-replacement'
             temporary.write_text(json.dumps(record))
             temporary.replace(path)
 
-        self.ready()
-        page = self.complete(*paged)['listing_page']
-        original = active()
-        self.assertEqual(page['generation'], original[1])
-        cursor = page['next_cursor']
-        self.assertIsNotNone(cursor)
-        replace_prompt(records[0], 'First saved replacement')
-        first = published_after(original)
-        self.assertEqual(first, (*original[:2], original[2] + 1))
-        with closing(sqlite3.connect(index)) as database:
-            self.assertEqual(database.execute(
-                'SELECT epoch,generation,revision FROM point_cuts WHERE position=1'
-            ).fetchone(), original)
-        stale = self.call(*ls, *paged, '--cursor', cursor)
-        self.assertNotEqual(stale.returncode, 0)
-        self.assertEqual(stale.stdout, '')
-        self.assertIn('building, stale or unavailable', stale.stderr)
+        def prepare_points(suffix):
+            page = self.complete(*paged)['listing_page']
+            original = active()
+            self.assertEqual(page['generation'], original[1])
+            cursor = page['next_cursor']
+            self.assertIsNotNone(cursor)
+            previous = original
+            for number in range(replacements):
+                prompt = ('First saved replacement', 'Independent saved replacement')[number]
+                replace_prompt(records[number], prompt + suffix)
+                current = published_after(previous)
+                if number == 0:
+                    stale = self.call(*ls, *paged, '--cursor', cursor)
+                    self.assertNotEqual(stale.returncode, 0)
+                    self.assertEqual(stale.stdout, '')
+                    self.assertIn('building, stale or unavailable', stale.stderr)
+                if current[1] != previous[1] and not suffix:
+                    # A lost feed requires a full census. Accept only the
+                    # exact successor with every row re-observed, once during
+                    # setup. Still require the entire point chain before damage.
+                    self.assertEqual(current, (previous[0], previous[1] + 1, previous[2] + len(records)))
+                    self.assertEqual(
+                        {row['name']: row['prompt'] for row in self.complete()['sessions']},
+                        {record['name']: record['prompt'] for record, _ in records},
+                    )
+                    self.assertEqual(active(), current)
+                    return None
+                self.assertEqual(current, (*previous[:2], previous[2] + 1))
+                with closing(sqlite3.connect(index)) as database:
+                    self.assertEqual(database.execute(
+                        'SELECT epoch,generation,revision FROM point_cuts WHERE position=1'
+                    ).fetchone(), previous)
+                previous = current
+            return previous
 
-        latest = first
-        if replacements == 2:
-            replace_prompt(records[1], 'Independent saved replacement')
-            latest = published_after(first)
-            self.assertEqual(latest, (*first[:2], first[2] + 1))
+        self.ready()
+        with self.shared_reader():
+            latest = prepare_points('')
+            if latest is None:
+                latest = prepare_points(' after full publication')
 
         # Hold the worker out of the precisely damaged cut until public ls
         # has read it. Its resident feed still observes the next replace.
@@ -2099,9 +2161,20 @@ class LiveListingIndex(test_pause.Harness):
         before = {name: self.binding(name) for name in names}
         self.hgs('listing-index', 'enable', '--json')
         self.ready_rows()
-        status = lambda: json.loads(self.hgs('listing-index', 'status', '--json'))
-        cut = status()
-        self.assertEqual(cut['state'], 'ready')
+
+        def ready_generation():
+            # A complete ls can precede the worker publishing ready status.
+            # Only that status carries a generation. Never retry a capture,
+            # an unavailable index or a generation mismatch.
+            deadline = time.monotonic() + 6
+            while True:
+                status = json.loads(self.hgs('listing-index', 'status', '--json'))
+                if status['state'] != 'building' or time.monotonic() >= deadline:
+                    self.assertEqual(status['state'], 'ready', status)
+                    return status['generation']
+                time.sleep(0.05)
+
+        generation = ready_generation()
         args = ('ls', '--json', '--local', '--no-archives')
         serial = json.loads(self.hgs(*args, '--paged', '--page-size', '128'))['sessions']
 
@@ -2149,8 +2222,7 @@ os.execv({str(original)!r}, [{str(original)!r}, *sys.argv[1:]])
                     self.assertEqual(len(pids), 2 if pane == failed else 1)
                     for pid in pids:
                         self.assertFalse(Path(f'/proc/{pid}').exists(), 'capture survived listing return')
-        observed = status()
-        self.assertEqual((observed['state'], observed['generation']), ('ready', cut['generation']))
+        self.assertEqual(ready_generation(), generation)
         self.assertEqual({name: self.binding(name) for name in names}, before)
 
     def test_full_mobile_mixed_private_inventory_keeps_exact_canonical_detail(self):

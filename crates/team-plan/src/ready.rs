@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::graph;
 use crate::model::{
     DepKind, Integration, MemberId, MemberState, Node, NodeId, NodeKind, NodeState, Phase,
-    PhaseKind, PhaseState,
+    PhaseKind, PhaseState, Team,
 };
 use crate::overlap::overlaps;
 
@@ -51,7 +51,7 @@ pub struct PlanView<'a> {
     pub phases: &'a [Phase],
     pub nodes: &'a [Node],
     pub members: &'a [MemberView],
-    /// The lead's member ID. The lead never takes a task.
+    /// The lead is excluded unless explicitly routed by the team policy.
     pub lead: &'a str,
     /// The team's integration mode: whether accepted work is merged into an
     /// integration branch before a hard dependency on it releases.
@@ -92,6 +92,55 @@ pub fn ready(view: &PlanView) -> Vec<NodeId> {
 /// node, two nodes whose write sets overlap are never handed out together,
 /// and a node no member qualifies for is skipped.
 pub fn handouts(view: &PlanView) -> Vec<Handout> {
+    team_handouts(view, None)
+}
+
+/// The role picker and the writer share the same delegation and pipeline
+/// checks. An eligible route still needs an eligible task and phase.
+pub fn lead_pipeline(settings: &crate::Settings, pipeline: &crate::Pipeline) -> bool {
+    let d = settings.delegations;
+    d.autonomy.is_some_and(|p| p.lead_self_accept)
+        && d.accept_results
+        && (settings.integration == Integration::None || d.merge_accepted)
+        && settings.phase_acceptance == crate::Acceptance::Lead
+        && pipeline.accept == crate::Acceptance::Lead
+        && pipeline.stages.is_empty()
+}
+
+/// Shared by the draft validator and live scheduler. A planned task needs
+/// its own phase policy as well as the team default. No check or stage is
+/// eligible, including when it would otherwise be unstaffed.
+pub fn lead_assignment(team: &Team, node: &Node, phase: Option<&Phase>) -> bool {
+    use crate::model::{Acceptance, NodeSource, PhaseMode, QUEUE_PHASE};
+    let eligible = match node.source {
+        NodeSource::Sent => node.phase == QUEUE_PHASE,
+        NodeSource::Planned => phase.is_some_and(|p| {
+            node.phase != QUEUE_PHASE
+                && node.phase == p.n
+                && p.kind == PhaseKind::Plan
+                && p.mode == PhaseMode::Standard
+                && p.acceptance == Acceptance::Lead
+        }),
+    };
+    eligible
+        && node.kind == NodeKind::Task
+        && node.stage_of.is_none()
+        && node.assignee.as_ref() == Some(&team.lead)
+        && team.bundle.pipelines.iter().any(|pipeline| {
+            pipeline.id == node.pipeline
+                && pipeline.implementer == node.role
+                && lead_pipeline(&team.settings, pipeline)
+        })
+}
+
+/// Runtime admission, including checks before accepting, merging and Done.
+pub fn lead_work(team: &Team, node: &Node, phase: Option<&Phase>) -> bool {
+    team.status == crate::model::TeamStatus::Running
+        && lead_assignment(team, node, phase)
+        && phase.is_none_or(|p| !p.paused && p.state == PhaseState::Approved)
+}
+
+pub fn team_handouts(view: &PlanView, team: Option<&Team>) -> Vec<Handout> {
     let index = Index::new(view);
     let busy = busy(view);
     let mut given: BTreeSet<&str> = BTreeSet::new();
@@ -107,7 +156,12 @@ pub fn handouts(view: &PlanView) -> Vec<Handout> {
                 && member.free
                 && !busy.contains(member.id.as_str())
                 && !given.contains(member.id.as_str())
-                && index.staffing.may_take(member, &work)
+                && (index.staffing.may_take(member, &work)
+                    || team.is_some_and(|t| {
+                        member.id == view.lead
+                            && member.id == t.lead
+                            && lead_work(t, node, index.phases.get(&node.phase).copied())
+                    }))
         });
         if let Some(member) = taker {
             given.insert(&member.id);
@@ -125,12 +179,29 @@ pub fn handouts(view: &PlanView) -> Vec<Handout> {
 /// is marked unreadable. A busy, paused or not yet created member still
 /// counts as one who could take the task.
 pub fn unstaffed(view: &PlanView, marked: &BTreeSet<MemberId>) -> Vec<Unstaffed> {
+    team_unstaffed(view, marked, None)
+}
+
+pub fn team_unstaffed(
+    view: &PlanView,
+    marked: &BTreeSet<MemberId>,
+    team: Option<&Team>,
+) -> Vec<Unstaffed> {
     let index = Index::new(view);
     index
         .ready()
         .into_iter()
         .filter_map(|node| {
             let work = index.work(node);
+            if team.is_some_and(|t| {
+                view.lead == t.lead && lead_work(t, node, index.phases.get(&node.phase).copied())
+            }) && view
+                .members
+                .iter()
+                .any(|m| m.id == view.lead && m.state != MemberState::Removed)
+            {
+                return None;
+            }
             if let Some(reason) = index.staffing.gap(&work) {
                 return Some(Unstaffed {
                     node: node.id,

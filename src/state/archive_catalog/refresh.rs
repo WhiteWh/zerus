@@ -201,7 +201,7 @@ fn open_in(state: Arc<RootPin>, writable: bool, until: Instant) -> IndexResult<C
         access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     );
     state.verify()?;
-    let db = sql(opened)?;
+    let mut db = sql(opened)?;
     if writable {
         // The writer fails fast so a concurrent rebuild is detected instead of
         // blocking on itself.
@@ -214,7 +214,7 @@ fn open_in(state: Arc<RootPin>, writable: bool, until: Instant) -> IndexResult<C
         READER_DEADLINE.with(|d| d.set(Some(until)));
         sql(db.busy_handler(Some(busy_until)))?;
     }
-    db.progress_handler(
+    sql(db.progress_handler(
         1000,
         Some(move || {
             // The existing deadline callback retains the original root handle for
@@ -222,7 +222,7 @@ fn open_in(state: Arc<RootPin>, writable: bool, until: Instant) -> IndexResult<C
             let _retained_root = &state;
             Instant::now() >= until
         }),
-    );
+    ))?;
     if writable {
         schema(&db)?;
     }
@@ -243,10 +243,10 @@ pub(super) fn search_complete(db: &Connection) -> IndexResult<bool> {
     Ok(ready(db)? && meta(db, "archive_search_errors_v2")? == "0")
 }
 fn empty(directory: &str, until: Instant) -> IndexResult<Connection> {
-    let db = sql(Connection::open_in_memory())?;
+    let mut db = sql(Connection::open_in_memory())?;
     // This view can still attach and read the native providers' databases.
     sql(db.busy_timeout(Duration::ZERO))?;
-    db.progress_handler(1000, Some(move || Instant::now() >= until));
+    sql(db.progress_handler(1000, Some(move || Instant::now() >= until)))?;
     schema(&db)?;
     put_meta(&db, "archive_scan_complete_v2", "1")?;
     put_meta(&db, "archive_directory_v2", directory)?;

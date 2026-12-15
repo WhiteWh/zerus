@@ -299,3 +299,68 @@ Unknown layouts remain blocked and can be completed in Terminal.
 No full repository task, maximum-context run, simultaneous speech recognition, remote
 client UI or other local model was qualified by this small example. Keep inference
 host memory headroom and choose model/context limits for your actual workload.
+
+## Qwen Code and Hermes Agent previews
+
+Open **Accounts → Add agent account** to install the native CLI on the
+computer that runs the session. Enable either preview in **Settings → Agents**
+on that computer or run `hgs preview qwen on` or `hgs preview hermes on` in
+a local terminal outside an agent session. Use `off` or `status` for the
+same provider to disable it or read the current setting. Previews default
+to off. Before an explicit choice, `HGS_PROVIDER_PREVIEW=qwen,hermes`
+in the environment of that computer's `hgs` process still opts in to both
+agents. A single name enables only that agent. A saved choice takes precedence
+over the environment for that provider.
+
+This switch controls account discovery and new tracked
+sessions. Turning it off leaves saved sessions available for inspection,
+stopping and exact CLI restore. The switch is required for a new launch
+through Zerus even with `HGS_TRACKING=0`. Use the native CLI directly for
+ordinary untracked work.
+
+Use Terminal to review native startup, tool approvals and questions. Both
+previews support tracked messages and Activity. Keep native confirmations
+manual. Automatic approvals, deferred sends, direct Activity answers, Teams
+and forks are outside these previews.
+
+### Qwen Code
+
+Configure the `qwen` CLI with `/auth` and use
+`hgs qwen PROJECT --new`. The native account uses `QWEN_HOME` (normally
+`~/.qwen`). Zerus also supports separate Qwen profiles. A selected
+authentication type in `settings.json` indicates configuration, without
+checking that credentials work. Qwen keeps its own approval mode unless an
+explicit override is selected.
+
+Zerus registers its tracking hooks in that account's `settings.json`.
+Activity, history and search use prompt and reply text from Qwen's chat
+log. Native context commands use `/clear` and `/compress`. When no system
+defaults or custom settings paths are present, Zerus supplies scrollback
+rendering and an ask rule for the Agent tool as defaults. User settings
+still apply.
+
+### Hermes Agent
+
+Configure the native `hermes` CLI with `hermes setup` or `hermes model`.
+For a local model, choose the custom OpenAI-compatible provider and its
+`/v1` address. Select the classic CLI display for composer support. Use
+`hgs hermes PROJECT --new`. Hermes keeps permissions in the native account
+(`HERMES_HOME`, normally `~/.hermes` or `%LOCALAPPDATA%\hermes` on Windows).
+
+Zerus supplies a separate `HERMES_MANAGED_DIR` containing tracking hooks.
+Review the exact `hgs __state hook` command for each event in Hermes. Zerus
+never grants hook consent, edits Hermes' own configuration or replaces an
+existing managed policy. Tracking refuses to overlay existing hook lists
+or ambiguous configurations.
+
+Hermes shares a runtime across clients of the same home. If it was started
+outside Zerus it may lack these hooks until that runtime exits. A new
+session uses a title containing the Zerus session and run IDs. Hooks use
+the native session record in `state.db` to match that title and the live
+run. Keep the title in Hermes unchanged. A private transcript under
+`hermes-transcripts` links the resulting conversation UUID to the exact
+native session. Use Hermes' own terminal commands for context actions.
+
+When the Hermes gateway runs as a background job of the session, Zerus
+shows it in Background and can refuse Pause until it exits. Other clients
+can share that gateway. Zerus leaves the process running.

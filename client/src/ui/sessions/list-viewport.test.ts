@@ -70,6 +70,51 @@ describe("project geometry and the session viewport", () => {
     expect(anchoredTop(old, build([rows.slice(0, 201)]), top, 720)).toBe(94 * 201 - 720);
   });
 
+  it("holds the nearby sessions when an archived parent's child returns to its own rank", () => {
+    const rows = group("a", 160);
+    const build = listLayout(false);
+    const old = build([rows]);
+    const top = 45 * 94 + 19;
+    // The parent disappears, its surviving child and compact former-parent
+    // container land far below. The next ordinary row must not leave the screen.
+    const regrouped = build([[...rows.slice(0, 45), ...rows.slice(47, 132), card("former", true), rows[46], ...rows.slice(132)]]);
+    expect(anchoredTop(old, regrouped, top, 651)).toBe(top - 188);
+    expect(anchoredTop(old, regrouped, top + 94, 651)).toBe(top + 94 - 188);
+  });
+
+  it("ignores a departing row that moves far before its removal in either direction", () => {
+    for (const strip of [false, true]) {
+      const rows = group("a", 160);
+      rows[69] = card("a69", true);
+      const build = listLayout(strip);
+      const old = build([rows]);
+      const others = [...rows.slice(0, 70), ...rows.slice(71)];
+      const top = old.start(70) + 10;
+      const after = build([others]);
+      for (const moved of [build([[rows[70], ...others]]), build([[...others, rows[70]]])]) {
+        const first = anchoredTop(old, moved, top, 550)!;
+        expect(first).toBe(top + moved.start(moved.get("a71")!) - old.start(71));
+        expect(anchoredTop(moved, after, first, 550)).toBe(top - 94);
+      }
+    }
+  });
+
+  it("prefers nearby rows even if an unrelated bulk update also changes the list size", () => {
+    const build = listLayout(false);
+    const rows = group("a", 160), old = build([rows]);
+    const top = 70 * 94 + 19;
+    const next = build([[rows[70], ...rows.slice(0, 70), ...rows.slice(71, 88)]]);
+    expect(anchoredTop(old, next, top, 550)).toBe(top);
+  });
+
+  it("does not follow a whole relocated subtree when it is the only content left in view", () => {
+    const build = listLayout(false);
+    const rows = group("a", 120), old = build([rows]);
+    const next = build([[...rows.slice(0, 30), ...rows.slice(42), ...rows.slice(31, 42)]]);
+    const top = 30 * 94 + 35;
+    expect(anchoredTop(old, next, top, 620)).toBe(top);
+  });
+
   it("reads a bounded range even deep in a 100k catalog", () => {
     const parts = Array.from({ length: 500 }, (_, i) => group(i + "-", 200));
     const build = listLayout(false);
@@ -80,5 +125,10 @@ describe("project geometry and the session viewport", () => {
     const keys = visibleKeys({ ...restored, start: i => { reads++; return restored.start(i); } }, 94 * 91_430, 700);
     expect(keys).toEqual(parts[457].slice(24, 44).map(r => r.id));
     expect(reads).toBeLessThan(32);
+    let lookups = 0;
+    const other = build([parts[0], ...parts.slice(458), ...parts.slice(1, 458)]);
+    const target = anchoredTop(restored, { ...other, get: id => { lookups++; return other.get(id); } }, 94 * 91_430, 700);
+    expect(target).toBe(94 * 91_430);
+    expect(lookups).toBe(8);
   });
 });

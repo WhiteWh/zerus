@@ -14,6 +14,7 @@ vi.mock("../../store/desk",()=>({openAbout:vi.fn()}));
 vi.mock("../../store/buildInfo",()=>({appBuildInfo:()=>undefined,refreshAppBuildInfo:vi.fn(async()=>{})}));
 vi.mock("./ZerusLogo",()=>({ZerusLogo:()=>null}));
 vi.mock("../lib/icons",()=>({Icon:()=>null}));
+import { setPage } from "../../store/ui";
 import { Rail } from "./Rail";
 import { setSetting } from "../../store/settings";
 let dispose:(()=>void)|undefined;
@@ -37,4 +38,13 @@ it("an overridden shortcut remains in the actual count tooltip",async()=>{
 it("the labeled rail also exposes the exact count in its hover tooltip",()=>{
  const t=setup(12345,"labeled");expect(t.host.querySelector(".rail-badge")?.textContent).toBe("99+");expect(t.button().getAttribute("aria-label")).toBe("Sessions — 12345 need attention");
  expect(t.button().getAttribute("data-tip")).toBe("Sessions — 12345 need attention (Ctrl+2)");
+});
+it("opens Analytics directly in both rail layouts",()=>{
+ const t=setup(0);
+ const button=t.host.querySelector<HTMLButtonElement>('[aria-label="Analytics"]')!;
+ expect(button.getAttribute("data-tip")).toBe("Analytics (Ctrl+6)");
+ t.setL("labeled");
+ expect(button.textContent).toBe("Analytics");
+ button.click();
+ expect(setPage).toHaveBeenCalledWith("analytics");
 });

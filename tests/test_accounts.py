@@ -85,6 +85,7 @@ class Accounts(unittest.TestCase):
         # Adding prints the whole listing, which asks OpenCode: start the log afresh.
         self.opencode_calls.unlink(missing_ok=True)
         scoped=json.loads(self.run_hgs('account','ls','--provider','kimi').stdout)
+        self.assertNotIn('agent_setup', scoped)
         self.assertFalse(self.opencode_calls.exists(),'a Kimi listing ran OpenCode')
         self.assertEqual({p['provider'] for p in scoped['profiles']+scoped['removed_profiles']},{'kimi'})
         self.assertEqual(sorted(p['id'] for p in scoped['profiles']),['native-kimi','work'])
@@ -690,9 +691,32 @@ for line in sys.stdin:
         for f in (self.config/'account-status').glob('*.json'):
             self.assertEqual(f.stat().st_mode & 0o777,0o600)
             self.assertNotIn('DO-NOT-EXPOSE',f.read_text());self.assertNotIn('CHANGED',f.read_text())
+    def test_disabled_previews_are_discoverable_without_starting_or_enabling_agents(self):
+        for name in ('agy', 'qwen', 'hermes'):
+            program = self.bin/name
+            program.write_text('#!/bin/sh\ntouch "' + str(self.root/'started') + '"\nexit 99\n')
+            program.chmod(0o755)
+        catalog = self.ls()
+        self.assertEqual(set(catalog['agent_setup']), {'codex', 'claude', 'kimi', 'dsh', 'opencode', 'agy', 'qwen', 'hermes'})
+        for name in ('agy', 'qwen', 'hermes'):
+            self.assertEqual(catalog['agent_setup'][name], dict(installed=True, enabled=False, installable=True))
+            self.assertFalse(any(row['provider'] == name for row in catalog['profiles']))
+            self.run_hgs('@peer', 'preview', name, 'on', ok=False)
+            self.assertEqual(json.loads(self.run_hgs('preview',name,'status','--json').stdout)['preview'], 'off')
+        self.env['HGS_PROVIDER_PREVIEW'] = 'qwen,hermes'
+        active = self.ls()
+        self.assertEqual(active['revision'], catalog['revision'])
+        for name in ('qwen', 'hermes'):
+            self.assertTrue(active['agent_setup'][name]['enabled'])
+            self.assertTrue(any(row['id'] == 'native-' + name for row in active['profiles']))
+        self.assertFalse((self.root/'started').exists())
+
     def test_explicit_agent_install_is_allowlisted_and_failed_download_never_runs(self):
         # Unix runs npm or the vendors' install.sh; Windows gets install.ps1 (src/accounts/install.rs).
         for provider,package,url in (('codex','@openai/codex',''),('claude','','https://claude.ai/install.sh'),
+                                     ('qwen','@qwen-code/qwen-code',''),('opencode','@opencode/cli@2',''),
+                                     ('agy','','https://antigravity.google/cli/install.sh'),
+                                     ('hermes','','https://hermes-agent.nousresearch.com/install.sh'),
                                      ('kimi','','https://code.kimi.com/kimi-code/install.sh'),('dsh','@deepseek-ai/dsh@0.2.2-rc.5','')):
             result=json.loads(self.run_hgs('account','install',provider,'--dry-run').stdout)
             self.assertEqual(result,{'provider':provider,'package':package,'installer_url':url,'dry_run':True})

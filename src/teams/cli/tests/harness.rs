@@ -207,12 +207,16 @@ impl Harness {
     }
 
     pub fn request_for(&self, team: &str, operation: Operation) -> Request {
+        self.request_in(&self.store(), team, operation)
+    }
+
+    pub fn request_in(&self, store: &Store, team: &str, operation: Operation) -> Request {
         let step = self.step.get() + 1;
         self.step.set(step);
         Request {
             request_id: uid(step),
             team: team.into(),
-            expected_revision: self.revision_of(team),
+            expected_revision: store.team(team).unwrap().map_or(0, |row| row.revision),
             operation,
         }
     }

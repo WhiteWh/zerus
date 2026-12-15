@@ -193,6 +193,18 @@ class PermissionMode(unittest.TestCase):
         before=self.received();self.assertEqual(self.answer(p),receipt);self.assertEqual(self.received(),before)
         self.assertEqual(self.inspect()['pending_questions'],[])
 
+    def test_after_reply_newer_send_invalidates_an_open_offer(self):
+        turn = self.record['turn_started']
+        self.record.update(input_pending_at=turn - 1, input_seen_at=turn)
+        self.write_record()
+        self.assertEqual(self.inspect()['attention_id'], self.card['question_id'])
+        # A queued message can be acknowledged before its own turn starts.
+        self.record.update(input_pending_at=turn + 1, input_seen_at=turn + 2)
+        self.write_record()
+        self.assertEqual(self.inspect()['pending_questions'], [])
+        self.answer(self.payload(), success=False)
+        self.assertEqual(self.received(), b'')
+
     def test_after_reply_quoted_offer_still_acknowledges_the_answer(self):
         # The conversation above Claude's composer quotes the answered offer.
         quoted='\n'.join(AFTER_REPLY.read_text().splitlines()[20:])

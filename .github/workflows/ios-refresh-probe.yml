@@ -1,0 +1,74 @@
+name: iOS conversation refresh probe
+
+# Opens the read-only preview conversation in the maintained app on a disposable simulator, replays unchanged
+# verified refreshes while a reader is away from the end, and fails if they flash the verified state, re-run the
+# follow logic or move the reading position (mobile/ios/Zerus/Conversation/ConversationRefreshProbe.swift).
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios-refresh-probe.yml'
+      - 'scripts/ci/ios-refresh-probe.py'
+      - 'mobile/ios/Zerus/Conversation/**'
+      - 'mobile/ios/ZerusKit/Sources/ZerusKit/Conversation.swift'
+      - 'mobile/ios/ZerusKit/Sources/ZerusKit/Demo.swift'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A fresh hosted VM only; neither PR nor manual runs consume or write caches.
+cache-mode: none
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ios-refresh-probe-pr-{0}', github.event.pull_request.number) || format('ios-refresh-probe-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      EXPECTED_SOURCE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      EXPECTED_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-26-2
+      EXPECTED_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPhone-16
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_SOURCE }}
+          persist-credentials: false
+      - name: Verify the hosted checkout and Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test -z "$(git status --porcelain)"
+          xcodebuild -version
+      - name: Rust for the project task replica
+        timeout-minutes: 3
+        run: rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Project task replica library
+        timeout-minutes: 40
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: RUSTUP_TOOLCHAIN=1.100.1 bash mobile/ios/scripts/build-replica.sh
+      - name: Refresh probe on one disposable simulator
+        timeout-minutes: 35
+        run: python3 -I -B scripts/ci/ios-refresh-probe.py
+      - name: Retain result, screenshots, video and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-refresh-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ios-refresh-probe-evidence/*.json
+            ${{ runner.temp }}/ios-refresh-probe-evidence/*.png
+            ${{ runner.temp }}/ios-refresh-probe-evidence/*.mp4
+            ${{ runner.temp }}/ios-refresh-probe-evidence/*.stdout
+            ${{ runner.temp }}/ios-refresh-probe-evidence/*.stderr
+          if-no-files-found: warn
+          retention-days: 7

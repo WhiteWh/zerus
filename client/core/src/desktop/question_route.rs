@@ -52,11 +52,12 @@ fn routed_source(agent: &str) -> Option<&'static str> {
     }
 }
 /// Person-only identities stay refused even in a mislabeled card or record.
-const PERSON_ONLY: [&str; 7] = [
+const PERSON_ONLY: [&str; 8] = [
     "claude-trust:",
     "codex-trust:",
     "codex-sandbox:",
     "kimi-trust:",
+    "agy-trust:",
     "codex-hooks-trust:",
     "kimi-cache:",
     "native-prompt:",

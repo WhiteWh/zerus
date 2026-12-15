@@ -63,16 +63,22 @@ fn a_lost_answer_is_replayed_under_the_same_id_and_writes_once() {
     // reservation stays, and the same ID replays the write once.
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
-    h.store.db.as_ref().unwrap().commit_hook(Some(move || {
-        observed.fetch_add(1, Ordering::SeqCst);
-        true
-    }));
+    h.store
+        .db
+        .as_mut()
+        .unwrap()
+        .commit_hook(Some(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            true
+        }))
+        .unwrap();
     let failed = apply(&mut h.store, &t, op.clone(), &mut row.session_request, 1000).unwrap_err();
     h.store
         .db
-        .as_ref()
+        .as_mut()
         .unwrap()
-        .commit_hook(None::<fn() -> bool>);
+        .commit_hook(None::<fn() -> bool>)
+        .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(failed.code, "storage_failed");
     let id = row.session_request.as_ref().unwrap().request_id.clone();

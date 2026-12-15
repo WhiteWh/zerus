@@ -21,7 +21,8 @@ export async function terminationCleanupSmoke(allowed: boolean) {
     const row = session(tag); require(row, "synthetic session missing: " + tag);
     actionEntries(row).end.action();
     await until(() => document.querySelector("dialog[open] .cleanup-offer-notice"), "cleanup offer refusal absent for " + tag);
-    require(!document.querySelector("dialog[open] input[type=checkbox]"), "replay offered folder removal without native ownership");
+    const box = document.querySelector<HTMLInputElement>("dialog[open] .terminate-folder input[value=keep]");
+    require(box?.checked && !box.disabled, "replay offered folder removal without native ownership");
     require(document.querySelector("dialog[open] .cleanup-offer-notice .dlg-error")?.textContent === "worktree_programs_native_origin_unavailable", "offer refusal lost its native-origin code");
     require(button("dialog[open]", "Review working folder…"), "manual review absent beside the refusal");
   }

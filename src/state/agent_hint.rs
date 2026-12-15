@@ -14,7 +14,7 @@ const REVISION: u64 = 1;
 pub(super) const FORK_REVISION_ENV: &str = "HGS_FORK_AGENT_HINT_REVISION";
 
 fn supported(record: &Value) -> bool {
-    ["claude", "codex", "kimi"].contains(&string(record, "agent"))
+    ["claude", "codex", "kimi", "agy"].contains(&string(record, "agent"))
 }
 
 fn marked(record: &Value, conversation: &str) -> bool {

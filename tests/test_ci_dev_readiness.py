@@ -27,7 +27,7 @@ class DevReadiness(unittest.TestCase):
         self.assertNotIn('checks.yml', self.build)
         self.assertIn('run_tests: false', job(self.build, 'bundle'))
         self.assertNotIn('ci-regression.yml', self.ci + self.build)
-        self.assertEqual(field(job(self.ci, 'dev-tail'), 'needs'), '[gate, qualification]')
+        self.assertEqual(field(job(self.ci, 'dev-tail'), 'needs'), '[gate, qualification, automatic]')
         arch_build = (WORKFLOWS / 'dev-arch.yml').read_text()
         self.assertIn('ZERUS_RELEASE_CHANNEL=dev', arch_build)
         self.assertIn('scripts/build-arch-package.sh --build-only', arch_build)
@@ -70,7 +70,7 @@ class DevReadiness(unittest.TestCase):
                 event=SimpleNamespace(repository=SimpleNamespace(private=private), workflow_run=SimpleNamespace(
                     event=event, path=source_path, head_branch=branch, conclusion=conclusion,
                     head_repository=SimpleNamespace(full_name=source_repository)))),
-            'vars': SimpleNamespace(DEV_UPDATES_ENABLED=enabled),
+            'vars': SimpleNamespace(DEV_DESKTOP_UPDATES_ENABLED=enabled, DEV_ANDROID_UPDATES_ENABLED=enabled),
         })
 
     def test_regression_wakes_on_success_failure_cancellation_and_schedule(self):
@@ -124,13 +124,32 @@ class DevReadiness(unittest.TestCase):
                         dict(run_id=103, event_name='schedule')):
             self.assertEqual(self.regression_evaluate(group, **context), 'ci-regression-main')
 
+    def test_paused_dev_still_selects_and_coalesces_regression(self):
+        group = yaml.load(self.regression, Loader=yaml.BaseLoader)['concurrency']['group']
+        for enabled in ('', 'false', 'true'):
+            for event_name in ('workflow_run', 'schedule'):
+                context = dict(enabled=enabled, event_name=event_name)
+                self.assertTrue(self.regression_evaluate(field(job(self.regression, 'overlap'), 'if'), **context))
+                self.assertEqual(self.regression_evaluate(group, **context), 'ci-regression-main')
+
+    def test_late_candidates_queue_by_tested_source_without_displacing_a_gate(self):
+        for workflow, names, source in [('ci-regression', ['checks'], 'needs.overlap.outputs.source'),
+                                        ('release', ['verify'], 'github.sha'),
+                                        ('nightly', ['verify', 'review'], 'github.sha')]:
+            jobs = yaml.load((WORKFLOWS / (workflow + '.yml')).read_text(), Loader=yaml.BaseLoader)['jobs']
+            for name in names:
+                self.assertEqual(jobs[name]['concurrency'], {
+                    'group': 'verify-source-${{ ' + source + ' }}',
+                    'cancel-in-progress': 'false', 'queue': 'max'})
+                self.assertEqual(jobs[name]['with']['ref'], '${{ ' + source + ' }}')
+
     def test_other_sources_cannot_enter_or_displace_main_regression(self):
         selection = field(job(self.regression, 'overlap'), 'if')
         group = yaml.load(self.regression, Loader=yaml.BaseLoader)['concurrency']['group']
         for context in (dict(event='pull_request'), dict(branch='topic'), dict(ref='refs/heads/topic'),
                         dict(repository='example/zerus'), dict(source_repository='example/zerus'),
                         dict(source_path='.github/workflows/nightly.yml'), dict(private=True),
-                        dict(enabled=''), dict(event_name='workflow_dispatch'),
+                        dict(event_name='workflow_dispatch'),
                         dict(event_name='schedule', ref='refs/heads/topic'),
                         dict(event_name='schedule', repository='example/zerus')):
             with self.subTest(context=context):

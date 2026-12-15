@@ -233,8 +233,10 @@ class DevGitHub(GitHub):
             return https(url, {host})
         return super().asset_origin(url)
 
-    def runs(self):
-        return self.api(f'/repos/{REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=20')['workflow_runs']
+    def runs(self, commit):
+        require(HEX40.fullmatch(commit), 'Invalid platform tag')
+        # A paused platform can be many pages behind the active one.
+        return self.api(f'/repos/{REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&head_sha={commit}&per_page=20')['workflow_runs']
 
     def candidate(self, run, platform, destination):
         rows = self.api(f'/repos/{REPOSITORY}/actions/runs/{run["id"]}/artifacts?per_page=100')
@@ -347,13 +349,14 @@ def publish(root, info, staging):
     atomic_json(feed, info)
 
 
-def collect(root, *, keep=3, grace_seconds=72*3600, now=None):
+def collect(root, *, platforms=PLATFORMS, keep=3, grace_seconds=72*3600, now=None):
     """Retire only dev-owned directories; grace starts after they leave the feed."""
     require(keep >= 1 and grace_seconds >= 0, 'Invalid dev retention')
     now = now or dt.datetime.now(dt.timezone.utc)
     downloads = scoped_path(root, 'downloads')
     require(not downloads.exists() or downloads.is_dir(), 'Unsafe dev downloads directory')
-    for platform in sorted(PLATFORMS):
+    for platform in sorted(platforms):
+        require(platform in PLATFORMS, 'Invalid retention platform')
         feed = scoped_path(root, 'updates', 'v2', platform, 'dev.json')
         protected = json.loads(feed.read_text())['buildId'] if feed.exists() else None
         entries = []

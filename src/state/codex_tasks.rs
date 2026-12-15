@@ -3,8 +3,8 @@
 use super::*;
 pub(super) mod history;
 mod recovery;
-pub(super) use recovery::original_main_receipt;
-pub(super) use recovery::recover_main;
+pub(super) use self::recovery::original_main_receipt;
+pub(super) use self::recovery::recover_main;
 
 const LIMIT: usize = 256;
 const FIELD: &str = "codex_native_tasks";

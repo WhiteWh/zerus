@@ -128,7 +128,7 @@ fn optional_recording_storage_fault_does_not_abort_its_canonical_source() {
     let request = h.request(timing(&h, node));
     store
         .db
-        .as_ref()
+        .as_mut()
         .unwrap()
         .authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::CreateTable { table_name, .. }
@@ -137,7 +137,7 @@ fn optional_recording_storage_fault_does_not_abort_its_canonical_source() {
                 Authorization::Deny
             }
             _ => Authorization::Allow,
-        }));
+        })).unwrap();
     let error = crate::teams::ops::apply(&mut store, &service(), &request, NOW).unwrap_err();
     assert_eq!(error.code, zerus_team_plan::problem::code::STORAGE_FAILED);
     assert_eq!(h.revision(), revision);
@@ -145,9 +145,9 @@ fn optional_recording_storage_fault_does_not_abort_its_canonical_source() {
     assert_eq!(optional_tables(&h.store()), 0);
     store
         .db
-        .as_ref()
+        .as_mut()
         .unwrap()
-        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
     // Read-only recovery first: this settled local transaction has no receipt
     // and is back in autocommit. The same original UUID can enter the kernel.
     assert!(store.db.as_ref().unwrap().is_autocommit());
@@ -395,14 +395,21 @@ fn optional_initialization_uses_no_archive_index_and_settles_a_competing_canonic
     let (h, node) = source();
     let selected = timing(&h, node);
     h.create_team(TEAM_B, "Other fixture", "zerus/team/other-fixture");
-    // Every retained archive row is produced by the canonical journal writer.
-    for n in 0..10_010 {
-        h.apply(
-            &person(),
-            Operation::RenameTeam {
-                name: format!("Fixture {n}"),
-            },
-        );
+    // Keep every canonical transaction and revision check. Reuse the seed
+    // connection instead of reopening the store twice per retained row.
+    {
+        let mut seed = h.store();
+        let actor = person();
+        for n in 0..10_010 {
+            let request = h.request_in(
+                &seed,
+                TEAM,
+                Operation::RenameTeam {
+                    name: format!("Fixture {n}"),
+                },
+            );
+            crate::teams::ops::tests::apply_fixture(&mut seed, &actor, &request, NOW).unwrap();
+        }
     }
     let mut store = h.store();
     let db = store.db.as_ref().unwrap();
@@ -449,12 +456,12 @@ fn optional_initialization_uses_no_archive_index_and_settles_a_competing_canonic
     let go = ready.clone();
     let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let entered = once.clone();
-    store.db.as_ref().unwrap().authorizer(Some(move |c:AuthContext<'_>| {
+    store.db.as_mut().unwrap().authorizer(Some(move |c:AuthContext<'_>| {
         if matches!(c.action,AuthAction::CreateTable{table_name,..} if table_name=="observed_timing_stream") && !entered.swap(true,std::sync::atomic::Ordering::SeqCst) {
             go.wait();std::thread::sleep(Duration::from_millis(100));
         }
         Authorization::Allow
-    }));
+    })).unwrap();
     let canonical = std::thread::spawn(move || {
         ready.wait();
         let start = Instant::now();

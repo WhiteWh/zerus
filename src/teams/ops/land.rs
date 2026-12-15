@@ -205,6 +205,9 @@ pub(super) fn execute(
         ));
     }
     prepared.tasks.verify()?;
+    for (node, generation, result) in &prepared.tasks.results {
+        result.ready(ctx.db, ctx.team, &ctx.node(*node)?, *generation)?;
+    }
     let repo = repository(ctx.team)?;
     let source = crate::teams::integrate::land::Read::capture(
         ctx.state,

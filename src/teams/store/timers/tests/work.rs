@@ -96,18 +96,18 @@ fn store(n: u32) -> Harness {
     generations(db(&h), reported, n);
     h
 }
-fn steps(h: &Harness, read: impl FnOnce(&Harness)) -> u64 {
+fn steps(h: &mut Harness, read: impl FnOnce(&Harness)) -> u64 {
     let count = Arc::new(AtomicU64::new(0));
     let counter = count.clone();
-    db(h).progress_handler(
+    h.store.db.as_mut().unwrap().progress_handler(
         10,
         Some(move || {
             counter.fetch_add(10, Ordering::Relaxed);
             false
         }),
-    );
+    ).unwrap();
     read(h);
-    db(h).progress_handler(0, None::<fn() -> bool>);
+    h.store.db.as_mut().unwrap().progress_handler(0, None::<fn() -> bool>).unwrap();
     count.load(Ordering::Relaxed)
 }
 type Read = (&'static str, fn(&Harness));
@@ -225,14 +225,14 @@ fn no_read_of_a_pass_grows_with_settled_history() {
     let mut table: Vec<(String, Vec<u64>)> = Vec::new();
     let mut hs: Vec<Harness> = sizes.iter().map(|n| store(*n)).collect();
     for (name, read) in LIVE {
-        let costs = hs.iter().map(|h| steps(h, read)).collect();
+        let costs = hs.iter_mut().map(|h| steps(h, read)).collect();
         table.push((format!("live {name}"), costs));
     }
     for h in &mut hs {
         stop(h);
     }
     for (name, read) in TERMINAL {
-        let costs = hs.iter().map(|h| steps(h, read)).collect();
+        let costs = hs.iter_mut().map(|h| steps(h, read)).collect();
         table.push((format!("stopped {name}"), costs));
     }
     for (name, costs) in &table {

@@ -199,14 +199,10 @@ pub(super) fn retire_switch_target(record: &Value) -> Result<()> {
 }
 
 pub(super) fn agent_home_matches(record: &Value, agent: &str) -> Result<bool> {
-    let default = if agent == "kimi" {
-        ".kimi-code".into()
-    } else {
-        format!(".{agent}")
-    };
+    let default = default_agent_home(agent);
     let resolve = |configured: Option<&str>, base: &Path| {
         let path = match configured.filter(|value| !value.is_empty()) {
-            None => home().join(&default),
+            None => default.clone(),
             Some("~") => home(),
             Some(value) if value.starts_with("~/") => home().join(&value[2..]),
             Some(value) => PathBuf::from(value),
@@ -218,7 +214,7 @@ pub(super) fn agent_home_matches(record: &Value, agent: &str) -> Result<bool> {
         };
         crate::platform::canonical(&absolute).unwrap_or(absolute)
     };
-    let current = nonempty_env(home_var(agent)?);
+    let current = optional_home_var(agent)?.and_then(nonempty_env);
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     Ok(resolve(
         record["agent_home"].as_str(),

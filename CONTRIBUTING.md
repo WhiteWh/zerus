@@ -11,27 +11,47 @@ behavior on every supported platform. Optional third-party tools can be useful
 extension proposals without belonging in the Zerus core. Deferring one does not
 commit the project to implementing it or to a particular extension API.
 
-Keep the existing `bug`, `enhancement`, `documentation` and technical labels.
-Use these additional labels to retain product decisions on issues and PRs:
+### Pull request queue
 
-| Label | Meaning |
+The [active review queue](https://github.com/ufna/zerus/pulls?q=is%3Aopen+is%3Apr+draft%3Afalse+-label%3Adeferred+-label%3Aneeds-decision+-label%3Awaiting-on-author+-label%3Ablocked)
+includes every open, non-draft PR without a hold. New contributions appear
+automatically. GitHub tracks drafts, reviews, checks and merges separately.
+Queue membership grants no approval to merge or run a workflow.
+
+When pausing review, choose **one** hold based on what would restart it.
+
+| Hold | When review resumes |
 | --- | --- |
-| `proposal` | An idea whose product scope has not been accepted. |
-| `deferred` | Retained for future consideration, without an active implementation or release commitment. |
-| `extensions` | An optional third-party integration suited to a future plugin or extension. |
-| `partially-adopted` | Part of a PR was adopted separately; the closing comment records what happened to the rest. |
+| [`deferred`](https://github.com/ufna/zerus/pulls?q=is%3Apr+is%3Aopen+label%3Adeferred) | A maintainer explicitly brings the work back. No one owes an immediate action or a delivery date. |
+| [`needs-decision`](https://github.com/ufna/zerus/pulls?q=is%3Apr+is%3Aopen+label%3Aneeds-decision) | A maintainer or product owner answers a specific scope or design question. |
+| [`waiting-on-author`](https://github.com/ufna/zerus/pulls?q=is%3Apr+is%3Aopen+label%3Awaiting-on-author) | The author responds to a concrete request for changes or information. |
+| [`blocked`](https://github.com/ufna/zerus/pulls?q=is%3Apr+is%3Aopen+label%3Ablocked) | A named dependency clears. Link the dependency in the PR. |
 
-Close deferred implementation PRs with a short explanation and retain their
-labels, commits and discussion. Use `wontfix` for work the project does not plan
-to take, rather than for an idea being kept for later. When a PR mixes a bug fix
-and an unaccepted feature, investigate and take the fix separately with author
-attribution; explain exactly what was adopted before closing the original PR.
+At triage and whenever a decision changes, use the PR discussion to identify
+the next step. Replace the previous hold or remove it when review resumes.
+For example, a PR with changes requested can still be `deferred`. A new
+commit alone does not lift that decision. Keep unrelated labels intact.
+
+Keep a deferred PR open when the same submission may resume. When archiving
+an implementation for future reference, close it with a short explanation
+and retain `deferred`, the commits and the discussion. Use `wontfix` when
+the project has decided against the work. Clear temporary holds on closure
+and reassess on reopening.
+
+### Scope and adoption
+
+Keep `bug`, `enhancement`, `documentation` and technical labels. Use
+`proposal` for unaccepted product scope and `extensions` for optional
+third-party integrations. These can coexist with a hold. Browse
+[archived proposals](https://github.com/ufna/zerus/pulls?q=is%3Apr+is%3Aclosed+label%3Aproposal+label%3Adeferred)
+and filter by `extensions` for plugin candidates.
+
+When closing a PR whose work landed separately, credit the contributor and
+link the merged PR or commit. Choose [`adopted-elsewhere`](https://github.com/ufna/zerus/pulls?q=is%3Apr+is%3Aclosed+label%3Aadopted-elsewhere)
+if the full change landed, including adaptations. Use [`partially-adopted`](https://github.com/ufna/zerus/pulls?q=is%3Apr+is%3Aclosed+label%3Apartially-adopted)
+if only part landed and explain what remains. For a bug fix bundled with an
+unaccepted feature, investigate and take the fix separately with attribution.
 Beads continues to own accepted implementation tasks and blockers.
-
-To revisit retained ideas, search GitHub for
-`is:pr is:closed label:proposal label:deferred`; add `label:extensions` to find
-plugin candidates. Search `is:pr is:closed label:partially-adopted` to find PRs
-whose fixes were taken separately.
 
 ## Local checks
 

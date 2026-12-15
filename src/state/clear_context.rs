@@ -453,7 +453,7 @@ pub(super) fn ready_for_context(record: &Value) -> bool {
 /// tools, and each working subagent with its current tool.
 pub(super) fn unavailable(record: &Value, live: bool) -> Option<String> {
     if !live { return Some("The agent is not running".into()); }
-    // WhiteWh fork: Hermes's clear and compaction are not qualified yet.
+    // Hermes's clear and compaction are not qualified yet.
     if !AGENTS.contains(&string(record,"agent")) || string(record,"agent") == "hermes" { return Some("This provider does not support native context actions".into()); }
     if string(record,"conversation_id").is_empty() { return Some("Wait for a confirmed conversation".into()); }
     if let Some(reason) = blocked(record) { return Some(reason); }
@@ -718,7 +718,7 @@ fn command_row(agent: &str, row: &str, x: usize, command: &str) -> bool {
     let after=row.chars().skip(x).collect::<String>();
     match agent {
         "codex" => input::codex_prompt(before.trim()).is_some_and(|text|text.trim()==command) && after.trim().is_empty(),
-        "claude" => [format!("❯ {command}"),format!("> {command}")].iter().any(|prompt|prompt==before.replace('\u{a0}'," ").trim()) && after.trim().is_empty(),
+        "claude" | "agy" => [format!("❯ {command}"),format!("> {command}")].iter().any(|prompt|prompt==before.replace('\u{a0}'," ").trim()) && after.trim().is_empty(),
         // Kimi 2.1 shows an argument hint such as <instruction> after the command.
         "kimi" => before.trim()==format!("│ > {command}") && after.trim().strip_suffix('│').is_some_and(|hint|{
             let hint=hint.trim();
@@ -740,6 +740,17 @@ pub(super) fn ready(record: &Value, command: &str) -> Result<bool> {
     let Some((x,y))=cursor.pair() else {return Ok(false)};
     let (Ok(x),Ok(y))=(x.parse::<usize>(),y.parse::<usize>()) else {return Ok(false)};
     let screen=kimi_tui_choice::capture(record)?;
+    if record["agent"] == "qwen" {
+        // Qwen 0.30 uses the same indentation for composer and history.
+        // Require both rules and the typed command under the actual caret.
+        if input::qwen_draft(&screen, y).as_deref() != Some(command) {
+            return Ok(false);
+        }
+        let Some(row) = screen.lines().nth(y) else { return Ok(false) };
+        let margin = if row.starts_with("  ") { 2 } else { 0 };
+        return Ok(x == margin + 2 + command.chars().count()
+            && command_row("qwen", row[margin..].trim_end_matches('\u{200b}'), x-margin, command));
+    }
     Ok(screen.lines().nth(y).is_some_and(|row|command_row(string(record,"agent"),row,x,command)))
 }
 pub(super) fn dispatch(args: &[String]) -> Result<i32> {
@@ -773,7 +784,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         input::checked_terminal(&record,true)?;
         record
     };
-    if record["pending_settings"].is_object() {return Err("Wait for the pending model settings before clearing context".into());}
+    if record["pending_settings"].is_object() && string(&record, "agent") != "agy" {return Err("Wait for the pending model settings before clearing context".into());}
     let path=absolute_root()?.join("clear_receipts").join(format!("{uuid}.json"));
     if path.exists() {return Err("This clear was already attempted. Check Terminal before trying again".into());}
     recovery::cancel_for_input(&record)?;

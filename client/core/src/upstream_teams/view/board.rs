@@ -5,7 +5,11 @@ use super::*;
 /// The member counts of `counts.members`.
 pub(super) fn team_counts(value: &Value) -> TeamCounts {
     let members = &value["members"];
-    let nodes = &value["nodes"];
+    // Older homes, and teams without generated stages, only send nodes.
+    let nodes = value
+        .get("tasks")
+        .filter(|v| v.is_object())
+        .unwrap_or(&value["nodes"]);
     TeamCounts {
         members: MemberCounts {
             total: count(members, "total"),
@@ -252,6 +256,7 @@ pub fn team(status: &Value, queue: &Value) -> TeamView {
     let team = &status["team"];
     let (groups, truncated) = board(array(queue, "rows"));
     let revision = count(team, "revision");
+    let settings = crate::upstream_teams::settings::complete(&team["settings"]);
     TeamView {
         planning: super::planning::project(status),
         plan: None,
@@ -268,10 +273,10 @@ pub fn team(status: &Value, queue: &Value) -> TeamView {
             counts: team_counts(&status["counts"]),
             home: name(team, "home"),
         },
-        settings: crate::upstream_teams::settings::complete(&team["settings"]),
+        routing_pipelines: routing_pipelines(team, settings.as_ref()),
+        settings,
         members: member_cards(status),
         member_roles: super::editing::roles(status),
-        routing_pipelines: routing_pipelines(team),
         edit_goal: super::editing::goal(status),
         groups,
         queue_pending: queue.is_null().then_some(true),
@@ -284,7 +289,10 @@ pub fn team(status: &Value, queue: &Value) -> TeamView {
     }
 }
 
-fn routing_pipelines(team: &Value) -> Vec<RoutingPipeline> {
+fn routing_pipelines(
+    team: &Value,
+    settings: Option<&zerus_team_plan::Settings>,
+) -> Vec<RoutingPipeline> {
     let bundle = &team["bundle"];
     let roles = array(bundle, "roles")
         .iter()
@@ -303,6 +311,13 @@ fn routing_pipelines(team: &Value) -> Vec<RoutingPipeline> {
                 return None;
             }
             Some(RoutingPipeline {
+                lead_assignable: settings.is_some_and(|settings| {
+                    settings.delegations.autonomy.is_some()
+                        && serde_json::from_value::<zerus_team_plan::Pipeline>(pipeline.clone())
+                            .is_ok_and(|route| {
+                                zerus_team_plan::ready::lead_pipeline(settings, &route)
+                            })
+                }),
                 id,
                 role,
                 name: text(pipeline, "name", LINE_CHARS),

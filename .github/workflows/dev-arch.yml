@@ -18,14 +18,14 @@ jobs:
     name: Arch Dev package
     if: >-
       !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'push' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true'
+      github.event_name == 'push' && github.event.repository.private == false && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true'
     cache-mode: write
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     container:
       image: archlinux@sha256:996c3a1d6b0d87b01242f6fcd8cfa3ad3eece1a67ab5c8f108e20af1d7b97bdd
     env:
-      ZERUS_DEV_BUILD_NUMBER: ${{ github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.DEV_UPDATES_ENABLED == 'true' && github.run_number || '' }}
+      ZERUS_DEV_BUILD_NUMBER: ${{ github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.DEV_DESKTOP_UPDATES_ENABLED == 'true' && github.run_number || '' }}
       CCACHE_DIR: /home/user/.cache/ccache
       CCACHE_MAXSIZE: 100M
     steps:
@@ -41,7 +41,7 @@ jobs:
       # desktop build, so it has a cache family of its own.
       - name: Arch packaging dependencies and unprivileged builder
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust nodejs npm webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh python ccache namcap desktop-file-utils
+          bash scripts/ci/install-arch-deps.sh base-devel git rust nodejs npm webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh python ccache namcap desktop-file-utils
           grep -qx 'BUILDENV=(!distcc color !ccache check !sign)' /etc/makepkg.conf ||
             { echo 'The default makepkg BUILDENV changed; review the ccache drop-in.' >&2; exit 1; }
           echo 'BUILDENV=(!distcc color ccache check !sign)' > /etc/makepkg.conf.d/ccache.conf
@@ -77,7 +77,7 @@ jobs:
         run: runuser -u user -- env ZERUS_RELEASE_CHANNEL=dev bash scripts/build-arch-package.sh --build-only
       - name: ccache statistics
         id: ccache
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ccache-start.outcome == 'success' }}
         env:
           SAVE: ${{ inputs.save_caches && steps.build.outcome == 'success' }}
           STARTED: ${{ steps.ccache-start.outputs.started }}

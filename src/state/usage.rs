@@ -106,9 +106,25 @@ pub(super) fn buckets(source: &Value, provider: &str) -> Value {
                 ("cacheWriteTokens", "cache_write"),
             ],
         ),
+        "agy" => copy(
+            &mut out,
+            source,
+            &[
+                ("input_tokens", "uncached_input"),
+                ("cache_read_tokens", "cache_read"),
+                ("output_tokens", "output"),
+            ],
+        ),
         _ => {}
     }
-    if provider != "codex" {
+    if provider == "agy" {
+        if let Some(input) = sum(&out, &["uncached_input", "cache_read"]) {
+            out["input"] = json!(input);
+        }
+        if let Some(total) = sum(&out, &["input", "output"]) {
+            out["total"] = json!(total);
+        }
+    } else if provider != "codex" {
         if let Some(input) = sum(&out, &["uncached_input", "cache_read", "cache_write"]) {
             out["input"] = json!(input);
         }
@@ -414,6 +430,22 @@ fn observe(state: &mut Value, event: &Value, provider: &str, conversation: &str)
                 }
             }
         }
+        "agy" if string(event, "source") == "MODEL"
+            && string(event, "type") == "PLANNER_RESPONSE" =>
+        {
+            let model = string(event, "model");
+            if !model.is_empty() {
+                state["model"] = json!(model);
+            }
+            let step_id = event["step_index"].as_u64().map(|n| format!("step-{n}"));
+            let sample = buckets(event, provider);
+            if !sample.as_object().is_none_or(|o| o.is_empty()) {
+                accumulate(state, sample, step_id.as_deref());
+                if let Some(n) = number(&state["last"]["input"]) {
+                    state["context"]["used"] = json!(n);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -509,10 +541,14 @@ fn scanned(path: &Path, cache_path: &Path, provider: &str, conversation: &str) -
     // Version 7 (2026-12-11, upstream merge): the per-trigger economy (upstream's
     // version 5) is counted from the start too.
     let rescan = state["version"] != 7;
+    let agy_stale = provider == "agy"
+        && state["totals"]["uncached_input"].is_number()
+        && state["totals"]["total"].is_null();
     if state["version"] != 7
         || state["fingerprint"] != fingerprint
         || offset > meta.len()
         || (state["size"] == meta.len() && state["stamp"] != stamp)
+        || agy_stale
     {
         // U38: a restarted session's history survives its old transcript, so a
         // span across the restart still reads both runs.
@@ -652,6 +688,38 @@ fn kimi_capacity(config: &str, model: &str) -> Option<u64> {
     (value > 0 && value <= 9_007_199_254_740_991).then_some(value as u64)
 }
 
+pub(crate) fn native_usage_path(record: &Value) -> Result<PathBuf> {
+    let provider = string(record, "agent");
+    let id = string(record, "conversation_id");
+    let path = if provider == "kimi" {
+        questions::wire_paths(record)?
+            .into_iter()
+            .next()
+            .ok_or("No native usage yet")?
+    } else if provider == "agy" {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Err("Native usage unavailable".into());
+        }
+        agy_statusline::normalize_transcript_path(string(record, "transcript"), id)
+            .filter(|p| p.is_absolute() && p.is_file())
+            .ok_or("Native transcript unavailable")?
+    } else {
+        if !["codex", "claude", "qwen"].contains(&provider) || uuid::Uuid::parse_str(id).is_err() {
+            return Err("Native usage unavailable".into());
+        }
+        let p = PathBuf::from(string(record, "transcript"));
+        if !p.is_absolute()
+            || !p
+                .file_name()
+                .is_some_and(|f| f.to_string_lossy().contains(id))
+        {
+            return Err("Native transcript unavailable".into());
+        }
+        p
+    };
+    Ok(path)
+}
+
 pub(super) fn read(record: &Value) -> Value {
     if let Some(value) = super::watch_index::usage(record) {
         return value;
@@ -659,25 +727,10 @@ pub(super) fn read(record: &Value) -> Value {
     let provider = string(record, "agent");
     let id = string(record, "conversation_id");
     let read = || -> Result<Value> {
-        let path = if provider == "kimi" {
-            questions::wire_paths(record)?
-                .into_iter()
-                .next()
-                .ok_or("No native usage yet")?
-        } else {
-            if !["codex", "claude"].contains(&provider) || uuid::Uuid::parse_str(id).is_err() {
-                return Err("Native usage unavailable".into());
-            }
-            let p = PathBuf::from(string(record, "transcript"));
-            if !p.is_absolute()
-                || !p
-                    .file_name()
-                    .is_some_and(|f| f.to_string_lossy().contains(id))
-            {
-                return Err("Native transcript unavailable".into());
-            }
-            p
-        };
+        if !["codex", "claude", "kimi", "agy"].contains(&provider) {
+            return Err("Native usage unavailable".into());
+        }
+        let path = native_usage_path(record)?;
         let key = format!(
             "cache-v2-{:x}",
             Sha256::digest(json!([provider, id, path]).to_string().as_bytes())
@@ -1098,6 +1151,21 @@ mod tests {
         let result = dsh(&projections);
         assert_eq!(result["totals"]["total"], 135);
         assert_eq!(result["context"]["used"], 145);
+
+        let mut agy_state = json!({"totals":{},"seen":{},"context":{}});
+        let agy_step = json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 2421,
+            "cache_read_tokens": 7807,
+            "output_tokens": 76
+        });
+        observe(&mut agy_state, &agy_step, "agy", "cid");
+        assert_eq!(agy_state["totals"]["input"], 10228);
+        assert_eq!(agy_state["totals"]["total"], 10304);
+        assert_eq!(agy_state["context"]["used"], 10228);
     }
     #[test]
     fn incremental_cache_handles_partial_append_rotation_and_kimi_mirrors() {

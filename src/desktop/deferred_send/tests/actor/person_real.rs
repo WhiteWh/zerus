@@ -92,6 +92,12 @@ fn real_cli_person_outbox_can_file_for_another_session() {
 }
 
 #[test]
+#[ignore = "Explicit HGS_TEST_BIN and examples/fake_agent, real desktop authority under private tmux"]
+fn real_cli_person_reconciles_interrupted_task() {
+    run_case("reconcile");
+}
+
+#[test]
 #[ignore = "Explicit HGS_TEST_BIN and examples/fake_agent; exercises real desktop admission and Teams CLI"]
 fn real_cli_teams_writers_recheck_the_person_request_at_commit() {
     run_case("teams");
@@ -649,6 +655,8 @@ impl World {
         });
         let phase = if commit_first {
             "person_commit"
+        } else if command.contains("recover-execution") {
+            "person_recheck"
         } else {
             "person_before_commit"
         };
@@ -768,7 +776,10 @@ impl World {
     /// A task the person sent to `name`, produced in Rust as the person's
     /// dispatch records it; no input reaches the agent.
     fn sent_task(&self, name: &str) -> String {
-        let record = self.record(name);
+        self.sent_to_identity(name, crate::teams::caller::identity(&self.record(name)))
+    }
+
+    fn sent_to_identity(&self, name: &str, session_id: String) -> String {
         let machine = crate::swarm::local_node_id(&self.f.config).unwrap();
         let tasks = zerus_replica::ProjectStore::open(
             &self.f.config.state.join("replica"),
@@ -789,7 +800,7 @@ impl World {
         let holder = zerus_replica::SessionKey {
             machine,
             session: name.into(),
-            session_id: crate::teams::caller::identity(&record),
+            session_id,
         };
         document
             .record_send(
@@ -961,6 +972,12 @@ fn private_case() {
     };
     let peer = w.launch("peer");
     tmux(&["set-option", "-g", "exit-empty", "off"]);
+    if case == "reconcile" {
+        person_reconcile(&mut w, &asked, &peer);
+        drop(server);
+        println!("PERSON_REQUEST_REAL_EXECUTED");
+        return;
+    }
     if case == "outbox" {
         person_outbox(&mut w, &asked, &peer);
         drop(server);
@@ -1356,6 +1373,51 @@ fn person_outbox(w: &mut World, asked: &str, peer: &str) {
     w.agent_sends(peer, asked, "A new input from another session", "");
     assert!(w.person_request(asked).is_null());
     assert_ne!(w.agent(asked, &file).code, 0);
+}
+
+fn person_reconcile(w: &mut World, asked: &str, peer: &str) {
+    // Same label, two distinct runs. Only the old identity has disappeared.
+    let active = w.sent_task(peer);
+    let old = w.sent_to_identity(peer, format!("run_id:{}", uuid::Uuid::new_v4()));
+    let command = |reference: &str| {
+        let (ran, value) = w.agent_json(asked, &format!("hgs task get {reference} --json"));
+        assert_eq!(ran.code, 0, "{}", ran.err);
+        let t = &value["task"];
+        let guard = json!({"schema":1,"decision":"done","stage_at":t["stage_at"],
+            "history_revision":t["history_revision"], "dispatch_id":t["dispatch_id"],
+            "machine":t["session"]["machine"], "session_id":t["session"]["session_id"]});
+        format!("printf '%s' '{guard}' | hgs task recover-execution {reference} --json")
+    };
+    let current = command(&active);
+    let done = command(&old);
+    let before = w.log(&old);
+    assert_ne!(w.agent(asked, &done).code, 0);
+    w.bound(asked, "Close the reviewed interrupted task.");
+    let live = w.agent(asked, &current);
+    assert!(
+        live.code != 0 && live.err.contains("missing local executor"),
+        "{}",
+        live.err
+    );
+    for action in ["requeue", "cancel"] {
+        assert_ne!(w.agent(asked, &done.replace("done", action)).code, 0);
+    }
+    let refused = w.race_at(asked, peer, &done, "reconcile-revoked", false);
+    assert_ne!(refused.code, 0);
+    assert_eq!(w.log(&old), before);
+    let id = w.bound(asked, "Please finish closing the reviewed task.");
+    let closed = w.race(asked, peer, &done, "reconcile-authorized");
+    assert_eq!(closed.code, 0, "{}", closed.err);
+    let response: Value = serde_json::from_str(&closed.out).unwrap();
+    assert_eq!(response["task"]["stage"], "done");
+    let log = w.log(&old);
+    let added = &log[before.len()..];
+    assert_eq!(added.len(), 2);
+    assert_eq!((&*added[0].kind, &*added[1].kind), ("report", "stage"));
+    for row in added {
+        assert!(matches!(&row.actor, zerus_replica::Actor::Agent(own) if own.session == asked));
+        assert_eq!(row.person_request.as_ref().unwrap().request_id, id);
+    }
 }
 
 /// S3: use the real desktop producer and CLI on both sides of the state lock.

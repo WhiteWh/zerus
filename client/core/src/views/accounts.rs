@@ -151,6 +151,8 @@ pub struct Profile {
     pub label: String,
     pub provider: String,
     pub native: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agy_terminal: bool,
     pub installed: bool,
     pub is_default: bool,
     pub home: String,
@@ -363,13 +365,13 @@ pub fn hosts(fleet: &[FleetEntry]) -> Vec<Host> {
         .collect()
 }
 
-/// Every computer runs every agent but Antigravity (AccountCatalog::launchable).
-/// WhiteWh fork: a Windows computer runs DeepSeek through the host's named
-/// pipe (owner, 2026-11-13, task #34) and OpenCode 2's shared service (owner,
-/// 2026-12-04), like a POSIX one.
+/// Every computer runs every agent (AccountCatalog::launchable); Antigravity
+/// follows upstream's preview gate. WhiteWh fork: a Windows computer runs
+/// DeepSeek through the host's named pipe (owner, 2026-11-13, task #34) and
+/// OpenCode 2's shared service (owner, 2026-12-04), like a POSIX one.
 pub fn launchable(entry: &FleetEntry, provider: &str) -> bool {
-    let _ = entry;
-    provider != "agy"
+    let _ = (entry, provider);
+    true
 }
 
 /// A `profiles` row's ref.
@@ -467,11 +469,7 @@ pub fn refs(fleet: &[FleetEntry], state: &AccountsState) -> Vec<(UsageRef, bool)
         };
         for raw in items(data, "profiles").iter().take(PROFILES_PER_HOST) {
             let r = usage_ref(&entry.computer, raw);
-            if r.id != "native-agy"
-                && flag(raw, "installed")
-                && !r.id.is_empty()
-                && launchable(entry, &r.provider)
-            {
+            if flag(raw, "installed") && !r.id.is_empty() && launchable(entry, &r.provider) {
                 out.push((r, reachable(entry)));
             }
         }
@@ -964,6 +962,7 @@ fn profile(entry: &FleetEntry, raw: &Value, state: &AccountsState) -> Profile {
         machine,
         label: text(raw, "label"),
         native: flag(raw, "native"),
+        agy_terminal: flag(raw, "agy_terminal"),
         installed,
         is_default: flag(raw, "is_default"),
         gateway: text(raw, "gateway"),
@@ -1093,9 +1092,7 @@ pub fn host_profiles(
     let mut out = Vec::new();
     for provider in &providers {
         for raw in &rows {
-            if text(raw, "provider") != *provider
-                || matches!(text(raw, "id").as_str(), "" | "native-agy")
-            {
+            if text(raw, "provider") != *provider || text(raw, "id").is_empty() {
                 continue;
             }
             let mut p = profile(entry, raw, state);
@@ -1108,7 +1105,10 @@ pub fn host_profiles(
 
 /// AccountCatalog::named.
 fn named(label: &str) -> bool {
-    !label.is_empty() && label != "Default account" && label != "Native DeepSeek account"
+    !label.is_empty()
+        && label != "Default account"
+        && label != "Native DeepSeek account"
+        && label != "Native Antigravity account"
 }
 
 /// Whether the account is signed out. A plan-bound reply's `status` describes
@@ -1466,7 +1466,7 @@ pub fn project(
                 .iter()
                 .all(|field| items(data, field).len() <= PROFILES_PER_HOST);
         for raw in items(data, "profiles").iter().take(PROFILES_PER_HOST) {
-            if text(raw, "id") != "native-agy" && launchable(entry, &text(raw, "provider")) {
+            if launchable(entry, &text(raw, "provider")) {
                 let p = profile(entry, raw, state);
                 evidence.push(p.clone());
                 all.push(p);
@@ -1476,7 +1476,7 @@ pub fn project(
             .iter()
             .take(PROFILES_PER_HOST)
         {
-            if text(raw, "id") != "native-agy" && launchable(entry, &text(raw, "provider")) {
+            if launchable(entry, &text(raw, "provider")) {
                 evidence.push(profile(entry, raw, state));
             }
         }
@@ -3093,7 +3093,7 @@ mod tests {
         let mut windows = entry("", "live", 0);
         windows.platform = Some("windows".into());
         assert!(launchable(&windows, "dsh") && launchable(&windows, "opencode"));
-        assert!(launchable(&windows, "codex") && !launchable(&windows, "agy"));
+        assert!(launchable(&windows, "codex") && launchable(&windows, "agy"));
         let shown = ids(&host_profiles(&windows, &catalog, &state, &agents));
         assert!(
             shown.contains(&"native-dsh".to_owned())
@@ -3114,9 +3114,9 @@ mod tests {
     }
 
     // AccountCatalog::launchable: every computer, whatever its platform, runs
-    // every agent but Antigravity.
+    // every agent.
     #[test]
-    fn every_computer_runs_every_agent_but_antigravity() {
+    fn every_computer_runs_every_agent() {
         for (name, platform) in [
             ("", None),
             ("", Some("windows")),
@@ -3127,14 +3127,13 @@ mod tests {
             let mut computer = entry(name, "live", 0);
             computer.platform = platform.map(str::to_owned);
             for provider in [
-                "codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode",
+                "codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode", "agy",
             ] {
                 assert!(
                     launchable(&computer, provider),
                     "{name} {platform:?} {provider}"
                 );
             }
-            assert!(!launchable(&computer, "agy"), "{name} {platform:?}");
         }
     }
 

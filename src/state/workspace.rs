@@ -68,7 +68,7 @@ fn empty(state: &str) -> Value {
 
 #[cfg(test)]
 thread_local! {
-    /// How many git processes this thread asked for (P1.1 tests).
+    /// How many git processes this thread asked for.
     static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -220,8 +220,8 @@ pub(super) fn search_scopes(cwd: &str, deadline: Instant) -> Option<Value> {
         return None;
     }
     let canonical = crate::platform::canonical(Path::new(cwd)).ok();
-    // P1.1: `git -C` in a folder that does not exist only fails.
-    if !Path::new(cwd).is_dir() {
+    // `git -C` in a folder that does not exist only fails.
+    if missing_directory(cwd) {
         return Some(json!({"cwd_canonical":canonical,"git_root":""}));
     }
     let (ok, root) = git(cwd, &["rev-parse", "--show-toplevel"], deadline)?;
@@ -237,15 +237,24 @@ fn kept_entry(cache: &Value, now: f64) -> Value {
     entry
 }
 
+// A transient filesystem or permission error does not prove a folder is gone.
+fn missing_directory(cwd: &str) -> bool {
+    match fs::metadata(cwd) {
+        Ok(meta) => !meta.is_dir(),
+        Err(e) => matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+    }
+}
+
 fn cached(cwd: &str, deadline: Instant) -> Value {
     if !valid_path(cwd) {
         return empty("unavailable");
     }
-    // P1.1: a folder that does not exist is no repository. `git -C` fails
-    // there with the same row fields; deleted team and worktree folders made
-    // every listing spawn it once their 15 s window passed. Nothing is
-    // cached, so a folder that appears again is checked by the next listing.
-    if !Path::new(cwd).is_dir() {
+    // A folder that does not exist is no repository. `git -C` fails there
+    // with the same row fields; deleted team and worktree folders and absent
+    // drives made every listing spawn it once their 15 s window passed.
+    // Nothing is cached, so a folder that appears again is checked by the
+    // next listing.
+    if missing_directory(cwd) {
         return empty("not_repo");
     }
     let path = root()
@@ -353,6 +362,7 @@ mod metadata_cache_tests {
         let far = Instant::now() + Duration::from_secs(60);
         for _ in 0..3 {
             assert_eq!(cached(&missing, far), empty("not_repo"));
+            assert_eq!(search_scopes(&missing, far).unwrap()["git_root"], "");
         }
         assert_eq!(GIT_CALLS.with(|calls| calls.get()), 0);
         // An entry an older build wrote for it does not hold past 15 s either.

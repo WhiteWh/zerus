@@ -22,6 +22,19 @@ fn fixture(name: &str) -> Value {
 
 const TEAM: &str = "00000000-0000-4000-8000-00000000beef";
 
+#[test]
+fn team_progress_counts_the_reported_parent_once_during_review() {
+    let status: Value = serde_json::from_str(include_str!(
+        "../../../../../crates/team-plan/fixtures/cli-status.json"
+    ))
+    .unwrap();
+    let mut counts = status["counts"].clone();
+    assert_eq!(board::team_counts(&counts).nodes.reported, 1);
+    assert_eq!(board::team_counts(&counts).nodes.in_progress, 0);
+    counts.as_object_mut().unwrap().remove("tasks");
+    assert_eq!(board::team_counts(&counts).nodes.in_progress, 1);
+}
+
 fn group<'a>(view: &'a TeamView, state: &str) -> &'a BoardGroup {
     view.groups
         .iter()
@@ -1237,6 +1250,27 @@ fn handwritten_routing_offers_only_pipelines_whose_implementer_is_a_bundle_role(
         .routing_pipelines
         .iter()
         .all(|choice| choice.id != "ghostly" && choice.role != "ghost"));
+}
+
+#[test]
+fn routing_offers_the_lead_only_for_explicitly_delegated_direct_work() {
+    let catalog = zerus_team_plan::builtin();
+    let mut pipeline = catalog.pipelines[0].clone();
+    pipeline.stages.clear();
+    pipeline.accept = zerus_team_plan::Acceptance::Lead;
+    let mut status = fixture("status");
+    status["team"]["bundle"] = json!({"roles": catalog.roles, "pipelines": [pipeline]});
+    status["team"]["settings"] = json!(zerus_team_plan::Settings::default());
+    let choice = |s: &Value| {
+        let view = super::board::team(s, &Value::Null);
+        json!(&view.routing_pipelines[0])
+    };
+    assert!(choice(&status).get("lead_assignable").is_none());
+    status["team"]["settings"]["delegations"]["autonomy"] =
+        json!(zerus_team_plan::model::Autonomy::NEW_TEAM);
+    assert_eq!(choice(&status)["lead_assignable"], true);
+    status["team"]["bundle"]["pipelines"][0]["accept"] = json!("person");
+    assert!(choice(&status).get("lead_assignable").is_none());
 }
 
 /// zerus-63rru.199 (C10): the product's status carries the team's home, so

@@ -321,21 +321,25 @@ fn failed_commit_is_not_reported_as_durable_retention() {
     let intent = f.intent();
     let inserts = Arc::new(AtomicUsize::new(0));
     let observed = inserts.clone();
-    f.store.db.update_hook(Some(
-        move |action: rusqlite::hooks::Action, _database: &str, table: &str, _row: i64| {
-            if action == rusqlite::hooks::Action::SQLITE_INSERT
-                && table == "desktop_termination_outcomes"
-            {
-                observed.fetch_add(1, Ordering::AcqRel);
-            }
-        },
-    ));
-    f.store.db.commit_hook(Some(|| true));
-    let result = frontend(&mut f.store, permit(&intent));
-    f.store.db.commit_hook(None::<fn() -> bool>);
     f.store
         .db
-        .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        .update_hook(Some(
+            move |action: rusqlite::hooks::Action, _database: &str, table: &str, _row: i64| {
+                if action == rusqlite::hooks::Action::SQLITE_INSERT
+                    && table == "desktop_termination_outcomes"
+                {
+                    observed.fetch_add(1, Ordering::AcqRel);
+                }
+            },
+        ))
+        .unwrap();
+    f.store.db.commit_hook(Some(|| true)).unwrap();
+    let result = frontend(&mut f.store, permit(&intent));
+    f.store.db.commit_hook(None::<fn() -> bool>).unwrap();
+    f.store
+        .db
+        .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>)
+        .unwrap();
     assert_eq!(inserts.load(Ordering::Acquire), 1);
     assert_eq!(result["accepted"], false);
     assert_eq!(result["durable"], false);

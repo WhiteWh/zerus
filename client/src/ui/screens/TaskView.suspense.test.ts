@@ -7,7 +7,7 @@ import { createComponent, createRenderEffect, Suspense } from "solid-js";
 import { render } from "solid-js/web";
 
 const state = vi.hoisted(() => ({ read: vi.fn(), adopt: vi.fn(), rows: [] as { uuid: string }[] }));
-vi.mock("../../store/taskContext", () => ({ taskProject: () => ({ id: "p1" }), projectTasks: () => state.rows, findTaskSession: () => () => undefined }));
+vi.mock("../../store/taskContext", () => ({ withExecutor: (task: unknown) => task, taskProject: () => ({ id: "p1" }), projectTasks: () => state.rows, findTaskSession: () => () => undefined }));
 vi.mock("../../store/tasks", () => ({ tasks: { loaded: () => true, tasks: () => [], adopt: state.adopt } }));
 vi.mock("../../store/taskNavigation", async () => {
   const { createSignal } = await import("solid-js");
@@ -15,6 +15,7 @@ vi.mock("../../store/taskNavigation", async () => {
   return { selectedTask, setSelectedTask };
 });
 vi.mock("../../store/ui", () => ({ setSelectedKey: vi.fn(), setDetailTab: vi.fn() }));
+vi.mock("../../store/actions", () => ({ notify: vi.fn() }));
 vi.mock("./task-view-read", () => ({ readSelectedTask: state.read }));
 vi.mock("./tasks-ui", () => ({ executorRef: () => undefined, projectTask: (task: unknown) => task }));
 vi.mock("./TaskInspector", () => ({ TaskInspector: (props: { task: { uuid: string } }) => {
@@ -72,5 +73,9 @@ it("shows the read failure in place of the task", async () => {
   setSelectedTask({ project: "p1", uuid: "c" }); await flush();
   pending.reject(new Error("no task c in this project")); await flush();
   expect(host.querySelector(".tv [role=status]")?.textContent).toBe("This task could not be read.");
+  host.querySelector<HTMLButtonElement>(".tv-activity")!.click();
+  const ui = await import("../../store/ui");
+  expect(ui.setDetailTab).toHaveBeenCalledWith("activity");
+  expect(ui.setSelectedKey).not.toHaveBeenCalled();
   expect(probe.detached()).toBe(false); probe.stop();
 });

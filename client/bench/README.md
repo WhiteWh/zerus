@@ -106,7 +106,46 @@ This fixed scenario shares its fixture with `src/store/list-refresh.perf.test.ts
 It mounts the panel, applies 500 projects, sends 100 unchanged and working
 pairs and switches from one project back to all 20 times. The report's
 `samples` are milliseconds. `filter` and `clear` measure synchronous work.
-`clearFrames` includes the same clear plus two animation frame callbacks.
+`filterFirstFrame` and `clearFirstFrame` include the first animation callback.
+`filterFrames` and `clearFrames` include both callbacks from the same start.
+Set `VITE_BENCH_MENU=1` for the build to add ten real project menu opens,
+keyboard wrapping, selection and clearing. `menuOpen` measures the synchronous
+click and `menuFirstFrame` includes the first animation callback. Set
+`VITE_BENCH_MIXED=1` to include compact rows and parent links.
+The next 20 selections each pick a session in a different project.
+`select`, `selectFirstFrame` and `selectFrames` measure the corresponding
+intervals with the task store loaded. `taskLookup` then times resolving
+the selected executor. This excludes the detail pane and native IPC.
+The benchmark checks the two extra rows at first display and the six-row
+buffer after scrolling to the end of the list.
+
+### Session catalog pages
+
+Use the same entry point and set `VITE_BENCH_PAGES=2000`, `50000` or
+`100000` on the **build** command. This replaces the filter sequence with
+1,000-row upsert batches across 500 projects. Allow a 300-second timeout
+when testing a previous build. The default order fills one project at a
+time. Set `VITE_BENCH_SCATTER=1` to cycle through the projects in
+round-robin order. `VITE_BENCH_PAGE_SIZE` selects the number of new
+sessions per page (default 1,000). `VITE_BENCH_LIVE=1` also alternates
+the first mounted card between working and idle on each subsequent page.
+Set `VITE_BENCH_EMPTY_HOST=1` to add a second live computer with no rows
+on any page. This exercises the missing-label fallback used by the
+machine menu, search and archive. Use the same row count with the option
+off for the single-computer control.
+The benchmark verifies its key and badge at the first animation callback.
+`samples.visibleStatus` measures from applying that page through the DOM
+check. The next batch is only issued after this check. Compare total
+loading time as well as the latency distribution when changing page size.
+
+`samples.append` times synchronous store and list work. The next callback
+is included in `appendFirstFrame`. The first page waits for a second
+callback and verifies the visible viewport. `shownMs` ends after the final
+callback, before the move check. The harness verifies counts at every
+page and checks the selected session after a move and a filter switch.
+This tests the mounted list with decoded synthetic batches. It excludes
+IPC, JSON parsing, time waiting for delivery and native catalog work. Animation callbacks alone do
+not verify compositor presentation.
 Check both tails and monitor host load. The runner also checks rendered rows,
 the end of the list, a selection across projects and the collapsed strip.
 The [Linux measurements](../../docs/benchmarks/2026-12-13-refresh.md#mounted-project-switches)

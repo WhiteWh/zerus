@@ -1083,6 +1083,46 @@ fn poll_until(runtime: &mut Runtime, what: &str, done: impl Fn(&Runtime) -> bool
 }
 
 #[test]
+fn dashboard_controls_reach_existing_local_and_remote_watches() {
+    let fake = Fake::new(json!({
+        "":{"runs":[[{"lines":[hello(),snapshot(0,true,vec![]),meta(json!(["lab"]))]},{"serve":true}]]},
+        "lab":{"runs":[[{"lines":[hello(),snapshot(0,true,vec![]),meta(json!([]))]},{"serve":true}]]}
+    }));
+    let mut runtime = fake.start("epoch");
+    poll_until(&mut runtime, "two live streams", |r| {
+        r.computers.len() == 2
+            && r.computers
+                .values()
+                .all(|c| c.status == ComputerStatus::Live)
+    });
+    let mut command = json!({"op":"fleet_dashboard","request_id":"r","refresh":true});
+    assert_eq!(request(&mut runtime, &command)["accepted"], false);
+    for (visible, refresh) in [(true, false), (true, true), (false, false)] {
+        command["visible"] = json!(visible);
+        command["refresh"] = json!(refresh);
+        assert_eq!(request(&mut runtime, &command)["sent"], 2);
+    }
+    let controls = |host: &str| {
+        fake.log()
+            .into_iter()
+            .filter(|v| v["host"] == host && v["stdin"]["topic"] == "catalog.meta")
+            .map(|v| v["stdin"].clone())
+            .collect::<Vec<_>>()
+    };
+    poll_until(&mut runtime, "dashboard controls", |_| {
+        controls("").len() == 3 && controls("lab").len() == 3
+    });
+    for host in ["", "lab"] {
+        let sent = controls(host);
+        assert_eq!(sent[0]["interval_ms"], 2000);
+        assert_eq!(sent[0]["op"], "subscribe");
+        assert!(sent[0]["refresh"].is_null());
+        assert_eq!(sent[1]["refresh"], true);
+        assert_eq!(sent[2]["op"], "unsubscribe");
+    }
+}
+
+#[test]
 fn a_peer_wait_is_shown_with_its_source_and_reconnect_ends_only_that_wait() {
     let fake = Fake::new(json!({
         "":{"runs":[[{"lines":[hello(),snapshot(0,true,vec![]),meta(json!(["slow.example"]))]},{"serve":true}]]},

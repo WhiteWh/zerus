@@ -115,7 +115,7 @@ function geometry() {
     kind: element.dataset.meta, text: element.textContent, title: element.title, aria: element.getAttribute("aria-label"),
     ...box(element), clientWidth: element.clientWidth, scrollWidth: element.scrollWidth,
   }));
-  check(getComputedStyle(identity).userSelect === "text", "metadata group remains selectable");
+  check(getComputedStyle(identity).userSelect === "none", "account metadata does not start a text selection");
   check(heading.textContent === heading.title && heading.getAttribute("aria-label") === heading.title, "full account label remains in DOM, tooltip and accessibility");
   check(getComputedStyle(heading).whiteSpace === "nowrap" && getComputedStyle(titleMain).flexWrap === "nowrap", "account label and title row never wrap");
   if (hidden) {

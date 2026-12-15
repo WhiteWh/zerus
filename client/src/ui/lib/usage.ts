@@ -240,7 +240,7 @@ export function rateLimitNotice(u: Usage, now: number, tooltip = false) {
 }
 
 /** AccountUsage::tooltip (AccountUsage.h:197-219). */
-export function accountTooltip(u: Usage, now: number) {
+export function accountTooltip(u: Usage, now: number, precise = false) {
   const lines: string[] = [];
   const provider = providerName(u.provider);
   if (provider) lines.push(provider);
@@ -256,8 +256,9 @@ export function accountTooltip(u: Usage, now: number) {
   for (const b of u.balances) lines.push(b.kind === "Total" ? tr("Balance: %1 %2", b.balance, b.currency).trim() : `${balanceKind(b.kind)}: ${b.balance} ${b.currency}`);
   if (balanceLow(u)) lines.push(tr("DeepSeek reports the balance is too low for API calls."));
   if (u.checked_at !== null) {
-    if (u.seeded) lines.unshift(tr("Checked %1", clock(u.checked_at)));
-    else lines.push(tr("Updated %1", clock(u.checked_at)));
+    const checked = precise ? dayTime(u.checked_at, true) : clock(u.checked_at);
+    if (u.seeded) lines.unshift(tr("Checked %1", checked));
+    else lines.push(tr("Updated %1", checked));
   }
   if (u.refreshing) lines.push(tr("Updating… Previous values remain visible."));
   else if (u.refresh_error) lines.push(tr("Update failed. Showing the last available values."));

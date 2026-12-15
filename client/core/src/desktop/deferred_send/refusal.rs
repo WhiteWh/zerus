@@ -252,6 +252,7 @@ mod tests {
             request_id: v.plan.request_id.clone(),
             status: SUBMITTED.into(),
             input_sha256: v.plan.input_sha256.clone(),
+            claude_native_input: None,
         });
         assert!(
             !receipt.valid(),

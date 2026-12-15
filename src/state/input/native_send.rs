@@ -507,7 +507,7 @@ fn snapshot(name: &str, raw: &[u8]) -> Option<Candidate> {
     if direct.as_ref().is_some_and(|r| {
         string(r, "run_id") == guard.expected_run_id
             && string(r, "conversation_id") == guard.expected_conversation_id
-            && (!r["pending_settings"].is_object() || !ready(r))
+            && (string(r, "agent") == "agy" || !r["pending_settings"].is_object() || !ready(r))
     }) {
         return None;
     }
@@ -534,7 +534,7 @@ fn snapshot(name: &str, raw: &[u8]) -> Option<Candidate> {
     }
     let record = records.pop()?;
     // The common zero-pending case performs no proof, receipt or slot work.
-    if !record["pending_settings"].is_object() || !ready(&record) {
+    if string(&record, "agent") == "agy" || !record["pending_settings"].is_object() || !ready(&record) {
         return None;
     }
     if !std::fs::symlink_metadata(

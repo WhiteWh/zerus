@@ -463,10 +463,10 @@ pub(super) fn read_bounded(name: &str, bytes: u64) -> Result<Value> {
 pub(super) fn read_id(id: &str) -> Result<Value> {
     let path = id_record_path(id).ok_or("invalid session ID")?;
     let bytes = record_bytes(&path, None).map_err(|e| not_found(id, e))?;
-    let name = serde_json::from_slice::<Value>(&bytes)
-        .map(|value| string(&value, "name").to_owned())
+    let record: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("{id}: invalid saved binding: {e}"))?;
-    verify_at(&path, &name, &bytes)
+    let name = string(&record, "name").to_owned();
+    verify_record(&path, &name, record)
 }
 
 /// Shared byte bound for live ID records and their archived copies. Retained
@@ -638,8 +638,12 @@ fn read_at(path: &Path, name: &str, limit: Option<u64>) -> Result<Value> {
 
 /// The record in `bytes`, read from `path` as `name`, verified.
 pub(super) fn verify_at(path: &Path, name: &str, bytes: &[u8]) -> Result<Value> {
-    let mut record: Value = serde_json::from_slice(bytes)
+    let record: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("{name}: invalid saved binding: {e}"))?;
+    verify_record(path, name, record)
+}
+
+fn verify_record(path: &Path, name: &str, mut record: Value) -> Result<Value> {
     if !record.is_object()
         || record["version"] != 1
         || string(&record, "name") != name
@@ -1151,7 +1155,16 @@ fn records_inner(mut issues: Option<&mut super::listing_metadata::DisplayIssueCa
             if value["rename_shadow"] == true {
                 return Ok(None);
             }
-            read_at(&label_record_path(string(&value, "name")), string(&value, "name"), None).map(Some)
+            let name = string(&value, "name").to_owned();
+            let selected = label_record_path(&name);
+            // The locked display census verifies the namespace again at
+            // the end. Reuse this decode only for the exact routed file.
+            // A shadowed path must still resolve through the label route.
+            if strict && selected == path {
+                verify_record(&path, &name, value).map(Some)
+            } else {
+                read_at(&selected, &name, None).map(Some)
+            }
         })();
         match loaded {
             Ok(Some(record)) => result.push(record),

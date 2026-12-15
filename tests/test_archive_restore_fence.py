@@ -210,9 +210,7 @@ class ArchiveRestoreSource(pause.Harness):
         return page
 
     def archive_actions(self, archive_id):
-        result = self.ordinary_listing()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        body = json.loads(result.stdout)
+        body = self.ready_listing()
         self.assertIsNot(body["archive_page"].get("catalog_complete"), False, body)
         [row] = [row for row in body["sessions"] if row.get("archive_id") == archive_id]
         return row["allowed_actions"]

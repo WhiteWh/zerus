@@ -640,3 +640,76 @@ fn a_refused_check_waits_for_a_delayed_holder_close_and_reviews_once() {
         service.join().await.unwrap();
     });
 }
+
+#[test]
+fn lost_stop_reply_uses_the_settled_original_once_and_releases_a_missing_result() {
+    if crate::test_context::isolated_desktop_fixture() {
+        return;
+    }
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        let f = program_fixture();
+        let (service, _cache) = connected(&f).await;
+        let actions = crate::actions::Actions::new(f.0.join("marks"));
+        let key = crate::actions::Lane::key(&capture().target, &Action::Terminate);
+        let _release = Release(f.0.clone());
+        for case in [
+            "complete", "wrong", "unknown", "missing", "unarmed", "expired",
+        ] {
+            let hold = Arc::new(actions.begin(key.clone(), &Action::Terminate).unwrap());
+            let context = Context::new_supported(service.clone(), hold).unwrap();
+            let (source, input, completion, mutation) = gated_refusal(&f.0, context, None);
+            fs::write(f.0.join("program-holder-release"), b"release").unwrap();
+            let lookup = f.0.join("stop-lookup");
+            let reply = if case == "missing" {
+                json!({"found":false})
+            } else {
+                json!({"found":true, "report":stop::Report {
+                    request_id: input.request_id.clone(),
+                    binding: if case == "wrong" { "b".repeat(64) } else { input.binding() },
+                    state: if case == "unknown" { stop::State::Unknown } else { stop::State::Complete },
+                    members: vec![],
+                }})
+            };
+            fs::write(f.0.join("stop-reply"), serde_json::to_vec(&reply).unwrap()).unwrap();
+            if case == "unarmed" {
+                mutation.armed.store(false, Ordering::Release);
+            }
+            if case == "expired" {
+                source.abandon();
+            }
+            let mut stopped = super::super::pipeline::fixture_stopped(
+                source.clone(),
+                input.clone(),
+                completion,
+                mutation,
+                Err("lost reply".into()),
+            );
+            stopped.reconcile();
+            if matches!(case, "unarmed" | "expired") {
+                assert!(!lookup.exists());
+            } else {
+                assert_eq!(
+                    stop::Input::decode(&fs::read(&lookup).unwrap()).unwrap(),
+                    input
+                );
+                fs::remove_file(lookup).unwrap();
+            }
+            assert!(!stopped.can_force());
+            if case == "complete" {
+                assert!(stopped.current());
+                assert_eq!(stopped.report().unwrap().state, stop::State::Complete);
+                stopped.close().unwrap();
+            } else {
+                assert!(stopped.report().is_err());
+                assert!(!stopped.current(), "the holder must retire before expiry");
+                let until = Instant::now() + Duration::from_secs(5);
+                while stopped.physical_retirement() != run::Retirement::Retired {
+                    assert!(Instant::now() < until, "the holder never released");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        service.join().await.unwrap();
+    });
+}

@@ -3,6 +3,7 @@
 #[cfg(windows)]
 mod nvidia;
 
+mod gpu;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -297,7 +298,10 @@ pub fn snapshot(root: &Path) -> Value {
     let (total, used) = memory
         .map(|(total, used)| (Some(total), Some(used)))
         .unwrap_or((None, None));
+    let graphics = gpu::sample();
     let metrics = json!({
+        "gpu_percent":graphics.percent, "gpu_shared_memory":graphics.shared,
+        "vram_total_bytes":graphics.memory.map(|m| m.0), "vram_used_bytes":graphics.memory.map(|m| m.1),
         "sampled_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
         "platform": std::env::consts::OS,
         "cpu_percent":percent, "cpu_interval_seconds":interval, "cpu_state":cpu_state,

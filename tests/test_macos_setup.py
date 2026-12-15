@@ -45,6 +45,7 @@ case "$1" in
       *) exit 0 ;;
     esac ;;
   bootstrap) basename "$3" .plist >> "$state" ;;
+  kickstart) test "$2" = "gui/$(id -u)/com.hgdev.hgs-desktop" && rm "$HOME/stopped" ;;
   bootout) grep -vx "${2##*/}" "$state" > "$state.next"; mv "$state.next" "$state" ;;
 esac
 """
@@ -73,6 +74,8 @@ sys.path.insert(0, {str(ROOT / "tests")!r})
 from test_macos_desktop_service import Commands
 binary = Path(os.environ.get("HGS_EXECUTABLE", sys.argv[0]))
 command = Commands(Path(os.environ["HOME"]), binary)
+if (Path(os.environ["HOME"]) / "stopped").exists():
+    command.stopped = "\\tstate = not running\\n\\tlast exit code = 0\\n"
 if sys.argv[1:] == ["desktop", "fixture-launchctl-print"]:
     command.loaded = True
     result = command(["launchctl", "print", "gui/fixture/desktop"])
@@ -158,6 +161,22 @@ print(result.stdout, end="")
                 self.assertEqual(before[path], after[path])
         repeated = self.launchctl_calls()[calls:]
         self.assertFalse([call for call in repeated if call.split()[0] in {"bootout", "kickstart", "bootstrap"}], repeated)
+
+    @unittest.skipUnless(sys.platform == "darwin", "LaunchAgents are installed on macOS only")
+    def test_same_path_channel_switch_can_recover_through_plain_setup(self):
+        self.run_setup()
+        original = self.agent("desktop").read_bytes()
+        binary = self.app / "Contents/MacOS/hgs"
+        replacement = binary.with_name("new-cli")
+        shutil.copy2(binary, replacement)
+        replacement.replace(binary)
+        (self.home / "stopped").touch()
+        calls = len(self.launchctl_calls())
+        self.run_setup()
+        mutations = [call for call in self.launchctl_calls()[calls:] if not call.startswith("print ")]
+        self.assertEqual(mutations, [f"kickstart gui/{os.getuid()}/com.hgdev.hgs-desktop"])
+        self.assertEqual(self.agent("desktop").read_bytes(), original)
+        self.assertFalse((self.home / "stopped").exists())
 
     def test_mobile_connector_install_stands_alone(self):
         for other in ("--workers", "--autostart", "--remove"):

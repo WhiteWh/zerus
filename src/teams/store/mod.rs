@@ -5,6 +5,7 @@
 mod tests;
 
 pub(crate) mod actor_reads;
+pub(crate) mod choices;
 mod cross;
 mod guards;
 pub(crate) use guards::Guard;

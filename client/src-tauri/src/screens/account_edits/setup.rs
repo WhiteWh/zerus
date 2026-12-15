@@ -18,10 +18,42 @@ pub(super) struct Plan {
     selected: Option<Binding>,
     label: String,
 }
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
+struct AgentSetup {
+    installed: bool,
+    enabled: bool,
+    installable: bool,
+}
+
+#[derive(Default, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum SetupAction {
+    #[default]
+    Account,
+    Install,
+    EnablePreview,
+}
+
+fn capabilities(catalog: &Value, provider: &str) -> Option<AgentSetup> {
+    serde_json::from_value(catalog["agent_setup"][provider].clone()).ok()
+}
+
+fn native_only(provider: &str) -> bool {
+    matches!(provider, "agy" | "hermes" | "opencode")
+}
+
+fn installable(provider: &str, setup: Option<AgentSetup>) -> bool {
+    setup.map_or_else(
+        || matches!(provider, "codex" | "claude" | "kimi" | "dsh"),
+        |s| s.installable && !s.installed,
+    )
+}
+
 struct HostPlan {
     binding: HostBinding,
     saved: Vec<Value>,
     providers: Vec<String>,
+    agent_setup: BTreeMap<String, AgentSetup>,
     machine: String,
 }
 #[derive(Clone, Serialize)]
@@ -38,6 +70,7 @@ pub struct SetupHost {
     label: String,
     online: bool,
     providers: Vec<String>,
+    agent_setup: BTreeMap<String, AgentSetup>,
     saved: Vec<Saved>,
     listed: Vec<String>,
     deepseek_installed: bool,
@@ -54,6 +87,8 @@ pub struct SetupView {
 #[derive(Deserialize)]
 pub struct SetupRequest {
     handle: String,
+    #[serde(default)]
+    action: SetupAction,
     #[serde(default)]
     host: String,
     #[serde(default)]
@@ -185,16 +220,35 @@ impl Screens {
                 .iter()
                 .find(|e| e.computer == host.computer)
                 .ok_or(account_actions::CHANGED)?;
-            let providers: Vec<String> = ["codex", "claude", "kimi", "qwen", "dsh", "opencode"]
-                .into_iter()
-                .filter(|p| accounts::launchable(entry, p))
-                .map(str::to_owned)
-                .collect();
+            let mut agent_setup = BTreeMap::new();
+            let mut providers = Vec::new();
+            for p in [
+                "codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes",
+            ] {
+                if !accounts::launchable(entry, p) {
+                    continue;
+                }
+                if let Some(info) = capabilities(catalog, p) {
+                    agent_setup.insert(p.to_owned(), info);
+                } else if !catalog["agent_setup"].is_null()
+                    || (matches!(p, "qwen" | "agy" | "hermes")
+                        && !["profiles", "removed_profiles"].iter().any(|field| {
+                            catalog[*field].as_array().is_some_and(|rows| {
+                                rows.iter().any(|r| {
+                                    r["provider"] == p && (p != "agy" || r["agy_terminal"] == true)
+                                })
+                            })
+                        }))
+                {
+                    // Older hosts offer only actions their catalog already proves.
+                    continue;
+                }
+                providers.push(p.to_owned());
+            }
             let saved: Vec<_> = catalog["removed_profiles"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|row| row["provider"] != "agy" && row["id"] != "native-agy")
                 .take(256)
                 .collect();
             shown.push(SetupHost {
@@ -203,6 +257,7 @@ impl Screens {
                 label: host.label.clone(),
                 online: host.online,
                 providers: providers.clone(),
+                agent_setup: agent_setup.clone(),
                 saved: saved
                     .iter()
                     .map(|row| {
@@ -226,7 +281,6 @@ impl Screens {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|r| r["provider"] != "agy" && r["id"] != "native-agy")
                     .filter_map(|r| r["id"].as_str().map(str::to_owned))
                     .take(256)
                     .collect(),
@@ -241,6 +295,7 @@ impl Screens {
                 binding,
                 saved: saved.iter().map(|r| row_evidence(r)).collect(),
                 providers,
+                agent_setup,
                 machine: host.name.clone(),
             });
         }
@@ -267,11 +322,18 @@ impl Screens {
             match kind {
                 SetupKind::Login
                     if !m.installed
-                        || !["codex", "claude", "kimi", "qwen"].contains(&m.provider.as_str()) =>
+                        || !["codex", "claude", "kimi", "qwen", "agy", "hermes"]
+                            .contains(&m.provider.as_str()) =>
                 {
                     return Err("Sign-in is unavailable for this account.".into())
                 }
-                SetupKind::Install if m.installed || m.provider == "opencode" => {
+                SetupKind::Install
+                    if m.installed
+                        || !installable(
+                            &m.provider,
+                            host.agent_setup.get(&m.provider).copied(),
+                        ) =>
+                {
                     return Err("An installer is unavailable for this account.".into())
                 }
                 SetupKind::Start
@@ -378,15 +440,47 @@ impl Screens {
         if !host.providers.iter().any(|p| p == provider) {
             return Err(account_actions::CHANGED.into());
         }
-        if matches!(
-            plan.kind,
-            SetupKind::Login | SetupKind::Install | SetupKind::Start
-        ) || (plan.kind == SetupKind::Add && request.saved.is_empty() && provider != "dsh")
+        let info = host.agent_setup.get(provider).copied();
+        let install = plan.kind == SetupKind::Install || request.action == SetupAction::Install;
+        let enable = request.action == SetupAction::EnablePreview;
+        if request.action != SetupAction::Account
+            && (plan.kind != SetupKind::Add
+                || !request.saved.is_empty()
+                || !request.api_key.is_empty()
+                || !request.label.is_empty())
+        {
+            return Err(account_actions::CHANGED.into());
+        }
+        if install
+            && (!installable(provider, info) || (plan.kind == SetupKind::Add && info.is_none()))
+        {
+            return Err(account_actions::CHANGED.into());
+        }
+        if enable
+            && (!host.binding.computer.is_local()
+                || !matches!(provider, "agy" | "qwen" | "hermes")
+                || !info.is_some_and(|s| !s.enabled && s.installed))
+        {
+            return Err(account_actions::CHANGED.into());
+        }
+        if !install && !enable && info.is_some_and(|s| !s.enabled || !s.installed) {
+            return Err(account_actions::CHANGED.into());
+        }
+        if install
+            || matches!(plan.kind, SetupKind::Login | SetupKind::Start)
+            || (plan.kind == SetupKind::Add
+                && !enable
+                && request.saved.is_empty()
+                && provider != "dsh"
+                && !native_only(provider))
         {
             host.binding.terminal_call("login", "")?;
         }
         self.catalog_begin(&host.binding.computer, |v| {
             host.binding.verify(v)?;
+            if capabilities(v, provider) != info {
+                return Err(account_actions::CHANGED.into());
+            }
             if let Some(b) = &plan.selected {
                 b.verify(v)?;
             }
@@ -400,7 +494,30 @@ impl Screens {
             if let Some(b) = &plan.selected {
                 b.verify(&catalog)?;
             }
+            // Install and preview state can change without an accounts revision.
+            if capabilities(&catalog, provider) != info {
+                return Err(account_actions::CHANGED.into());
+            }
             match plan.kind {
+                SetupKind::Add if enable => {
+                    crate::agy_preview::set_preview(&self.0.hgs, provider, true)?;
+                    catalog = host.binding.read(&self.0.hgs)?;
+                    if !capabilities(&catalog, provider).is_some_and(|s| s.enabled) {
+                        return Err("Refresh Accounts to check the preview state.".into());
+                    }
+                }
+                SetupKind::Add if install => {
+                    notices.extend(setup_terminal(
+                        dir,
+                        &self.0.hgs,
+                        &host.binding.terminal_call("install", provider)?.args,
+                    )?);
+                    notices.push(format!(
+                        "Finish installing {} on {}, then refresh Accounts.",
+                        accounts::provider_name(provider),
+                        host.machine
+                    ));
+                }
                 SetupKind::Add if !request.saved.is_empty() => {
                     let saved = host
                         .saved
@@ -425,6 +542,19 @@ impl Screens {
                     )?;
                     notices.push(format!("DeepSeek API key saved on {}.", host.machine));
                 }
+                SetupKind::Add if native_only(provider) => {
+                    let id = format!("native-{provider}");
+                    if !catalog["profiles"].as_array().is_some_and(|rows| {
+                        rows.iter().any(|r| {
+                            r["id"] == id
+                                && r["provider"] == provider
+                                && (provider != "agy" || r["agy_terminal"] == true)
+                        })
+                    }) {
+                        return Err(account_actions::CHANGED.into());
+                    }
+                    profile = Some(format!("{}\u{1f}{id}", host.binding.computer.0));
+                }
                 SetupKind::Add if provider == "dsh" => {
                     if !policy::valid_label(&request.label) {
                         return Err("Enter an account name.".into());
@@ -443,6 +573,8 @@ impl Screens {
                         )?;
                         profile = Some(format!("{}\u{1f}native-dsh", host.binding.computer.0));
                         notices.push(format!("DeepSeek API key saved on {}.", host.machine));
+                    } else if info.is_some() {
+                        return Err(account_actions::CHANGED.into());
                     } else {
                         if let Some(note) = setup_terminal(
                             dir,
@@ -620,14 +752,19 @@ pub fn account_setup_open(
     state.setup_open(&source.pump(), kind, &account, &profile)
 }
 #[cfg(feature = "live")]
-#[tauri::command(async)]
-pub fn account_setup_apply(
+#[tauri::command]
+pub async fn account_setup_apply(
     app: tauri::AppHandle,
     state: State<'_, Screens>,
     source: State<'_, crate::commands::AppState>,
     request: SetupRequest,
 ) -> Result<SetupResult, String> {
-    state.setup_apply(&source.pump(), &crate::data_dir(&app), request)
+    let screens = state.inner().clone();
+    let pump = source.pump();
+    let dir = crate::data_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || screens.setup_apply(&pump, &dir, request))
+        .await
+        .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 pub fn account_setup_close(state: State<'_, Screens>, handle: String) {
@@ -691,6 +828,7 @@ mod tests {
     fn request(handle: String) -> SetupRequest {
         SetupRequest {
             handle,
+            action: SetupAction::Account,
             host: String::new(),
             provider: "codex".into(),
             saved: String::new(),
@@ -702,6 +840,106 @@ mod tests {
             ollama_prepare: String::new(),
         }
     }
+    #[test]
+    fn setup_discovery_is_independent_of_profiles_and_rechecks_install_and_preview_state() {
+        let (screens, pump, binding) = fixture();
+        let change = |provider: &str, installed: bool, enabled: bool| {
+            screens
+                .lock()
+                .accounts
+                .catalogs
+                .get_mut(&binding.computer)
+                .unwrap()
+                .data
+                .as_mut()
+                .unwrap()["agent_setup"][provider] =
+                serde_json::json!({"installed":installed,"enabled":enabled,"installable":true});
+        };
+        for p in [
+            "codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes", "other",
+        ] {
+            change(p, p != "hermes", !matches!(p, "agy" | "hermes" | "qwen"));
+        }
+        let opened = screens.setup_open(&pump, SetupKind::Add, "", "").unwrap();
+        assert_eq!(
+            opened.hosts[0].providers,
+            ["codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes"]
+        );
+        assert!(!opened.hosts[0].agent_setup["agy"].enabled);
+        let mut req = request(opened.handle);
+        req.provider = "hermes".into();
+        req.label.clear();
+        req.action = SetupAction::Install;
+        change("hermes", true, false);
+        assert!(
+            matches!(screens.setup_apply(&pump, std::path::Path::new("unused"), req), Err(msg) if msg == account_actions::CHANGED)
+        );
+        let opened = screens.setup_open(&pump, SetupKind::Add, "", "").unwrap();
+        let mut req = request(opened.handle);
+        req.provider = "qwen".into();
+        req.label.clear();
+        req.action = SetupAction::EnablePreview;
+        change("qwen", true, true);
+        assert!(
+            matches!(screens.setup_apply(&pump, std::path::Path::new("unused"), req), Err(msg) if msg == account_actions::CHANGED)
+        );
+        assert!(!screens.0.edits.0.lock().unwrap().busy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enable_refresh_then_view_existing_native_profile_never_creates_or_logs_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hgs = dir.path().join("hgs");
+        let before = serde_json::json!({"revision":"r1","setup_revision":true,"profiles":[],
+            "agent_setup":{"hermes":{"enabled":false,"installed":true,"installable":true}}});
+        let mut after = before.clone();
+        after["agent_setup"]["hermes"]["enabled"] = Value::Bool(true);
+        after["profiles"] = serde_json::json!([{"id":"native-hermes","provider":"hermes",
+            "label":"Hermes Agent","native":true,"installed":true,"home":"/example/home"}]);
+        std::fs::write(dir.path().join("catalog"), before.to_string()).unwrap();
+        std::fs::write(dir.path().join("enabled"), after.to_string()).unwrap();
+        std::fs::write(
+            &hgs,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  "--expect-machine 11111111-1111-4111-8111-111111111111 account ls") cat catalog ;;
+  "preview hermes on --json")
+    mv enabled catalog || exit 1
+    echo '{"ok":true,"preview":"on"}' ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&hgs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (screens, pump, binding) = super::super::tests::fixture_at(hgs);
+        screens
+            .lock()
+            .accounts
+            .catalogs
+            .get_mut(&binding.computer)
+            .unwrap()
+            .data = Some(before);
+        let opened = screens.setup_open(&pump, SetupKind::Add, "", "").unwrap();
+        let mut req = request(opened.handle);
+        req.provider = "hermes".into();
+        req.label.clear();
+        req.action = SetupAction::EnablePreview;
+        let result = screens.setup_apply(&pump, dir.path(), req).unwrap();
+        assert!(result.profile.is_none());
+        let next = screens.setup_open(&pump, SetupKind::Add, "", "").unwrap();
+        assert!(next.hosts[0].agent_setup["hermes"].enabled);
+        assert_eq!(next.hosts[0].listed, ["native-hermes"]);
+        let mut req = request(next.handle);
+        req.provider = "hermes".into();
+        req.label.clear();
+        let opened = screens.setup_apply(&pump, dir.path(), req).unwrap();
+        assert_eq!(opened.profile.as_deref(), Some("\u{1f}native-hermes"));
+    }
+
     #[test]
     fn add_snapshots_are_bounded_and_an_unoffered_host_consumes_without_io() {
         let (screens, pump, _) = fixture();

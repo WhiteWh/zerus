@@ -2,6 +2,7 @@
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -25,7 +26,7 @@ class StablePolicy(unittest.TestCase):
         self.env = dict(GITHUB_REPOSITORY='ufna/zerus', GITHUB_REF='refs/heads/main',
                         GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_SHA='a' * 40,
                         REQUESTED_SOURCE_COMMIT='a' * 40, REQUESTED_VERSION='0.3.0',
-                        REQUESTED_VERSION_CODE='15000', REQUESTED_CI_RUN_ID='123',
+                        REQUESTED_VERSION_CODE='15000', REQUESTED_CI_RUN_ID='123', REQUESTED_CI_ATTEMPT='1',
                         REQUESTED_SIGNING_CERT_SHA256='b' * 64, GITHUB_RUN_ID='124', GITHUB_RUN_ATTEMPT='1')
         self.request = C.context(self.env)
         self.run = dict(id=123, path='.github/workflows/ci.yml', event='push', head_branch='main',
@@ -33,85 +34,135 @@ class StablePolicy(unittest.TestCase):
                         repository=dict(full_name='ufna/zerus'), status='completed', conclusion='success',
                         workflow_id=17, run_attempt=1)
         self.workflow = dict(id=17, path='.github/workflows/ci.yml')
-        self.jobs = json.loads((ROOT / 'tests/fixtures/android-stable-main-ci.json').read_text())['jobs']
+        self.old = json.loads((ROOT / 'tests/fixtures/android-stable-main-ci.json').read_text())['jobs']
+        self.gates = C.RUST_GATES[0]
+        self.release_checks = C.release_cli_checks((ROOT / '.github/workflows/checks.yml').read_text())
+        self.jobs = [{**job, 'name': job['name'].replace('source and Rust 1.99', 'Rust 1.100.1')
+                      .replace('Rust 1.99', 'Rust 1.100.1')} for job in self.old]
+        self.jobs.append(dict(self.jobs[0], id=120153349999, name='Trusted main checks / Fast checks'))
 
-    def test_pending_qualification_preserves_the_original_main_commit_and_checks_all_suites(self):
-        for status in ("pending", "queued", "in_progress", "waiting"):
-            with self.subTest(status=status), patch.object(C, 'source_check') as source, \
-                    patch.object(C, 'json_api', side_effect=[dict(self.run, status=status, conclusion=None),
-                                                           self.run, self.run, self.workflow,
-                                                           dict(total_count=len(self.jobs), jobs=self.jobs)]), \
-                    patch.object(C.time, 'sleep') as sleep:
-                C.wait_for_qualification(self.env)
-                source.assert_called_once_with(self.request)
-                sleep.assert_called_once_with(60)
+    def test_one_preflight_read_binds_the_successful_attempt_without_waiting(self):
+        with patch.object(C, 'source_check', return_value=(self.gates, self.release_checks)) as source, \
+                patch.object(C, 'json_api', side_effect=[
+                    self.run, self.workflow, dict(total_count=len(self.jobs), jobs=self.jobs)]) as api, \
+                patch.object(C.time, 'sleep', side_effect=AssertionError):
+            C.qualify(self.env)
+        source.assert_called_once_with(self.request)
+        self.assertEqual(api.call_count, 3)
+        self.assertEqual(api.call_args.args[0], 'actions/runs/123/attempts/1/jobs?per_page=100&page=1')
 
-    def test_wait_rejects_wrong_runs_failures_and_missing_gates_before_protected_admission(self):
-        for change in (dict(id=125), dict(head_sha="d" * 40), dict(head_branch="other"),
-                       dict(head_repository=dict(full_name="other/repo")), dict(path="other.yml"),
-                       dict(status="unknown"), dict(conclusion="cancelled"), dict(conclusion="failure")):
-            with self.subTest(change=change), patch.object(C, 'source_check'), \
-                    patch.object(C, 'json_api', return_value=dict(self.run, **change)), \
-                    patch.object(C.time, 'sleep') as sleep, patch.object(C, 'main_ci') as ci:
-                with self.assertRaises(ValueError):
-                    C.wait_for_qualification(self.env)
-                sleep.assert_not_called()
-                ci.assert_not_called()
-        with patch.object(C, 'source_check'), patch.object(C, 'json_api', side_effect=[
-                self.run, self.run, self.workflow, dict(total_count=len(self.jobs)-1, jobs=self.jobs[:-1])]):
+    def test_pending_or_failed_qualification_refuses_without_requesting_release(self):
+        for status in ('pending', 'queued', 'requested', 'in_progress', 'waiting', 'unknown', 'completed'):
+            run = dict(self.run, status=status, conclusion='failure' if status == 'completed' else None)
+            with self.subTest(status=status), patch.object(C, 'source_check', return_value=(self.gates, self.release_checks)), \
+                    patch.object(C, 'json_api', return_value=run) as api, \
+                    patch.object(C.time, 'sleep', side_effect=AssertionError), self.assertRaises(ValueError):
+                C.qualify(self.env)
+            api.assert_called_once()
+        with patch.object(C, 'source_check', return_value=(self.gates, self.release_checks)), patch.object(C, 'json_api', side_effect=[
+                self.run, self.workflow, dict(total_count=len(self.jobs)-1, jobs=self.jobs[:-1])]):
             with self.assertRaises(ValueError):
-                C.wait_for_qualification(self.env)
+                C.qualify(self.env)
 
-    def test_wait_expires_without_extending_the_candidate_deadline(self):
-        with patch.object(C, 'source_check'), patch.object(C.time, 'monotonic', side_effect=[0, 0, 10799, 10800]), \
-                patch.object(C, 'json_api', return_value=dict(self.run, status='pending', conclusion=None)), \
-                patch.object(C.time, 'sleep') as sleep, patch.object(C, 'main_ci') as ci:
-            with self.assertRaises(ValueError):
-                C.wait_for_qualification(self.env)
-            sleep.assert_called_once_with(1)
-            ci.assert_not_called()
+    def test_admission_rejects_replaced_or_missing_attempt_before_any_generation(self):
+        for attempt in (None, True, 2):
+            with self.subTest(attempt=attempt), patch.object(C, 'source_check', return_value=(self.gates, self.release_checks)), \
+                    patch.object(C, 'json_api', return_value=dict(self.run, run_attempt=attempt)) as api, \
+                    patch.object(C, 'run_root') as root, self.assertRaisesRegex(ValueError, 'attempt changed'):
+                C.admit(self.env)
+            root.assert_not_called()
+            api.assert_called_once()
 
-    def test_real_shaped_gate_fixture_agrees_with_both_checked_in_workflows(self):
+    def test_selected_full_rerun_cannot_borrow_a_previous_attempts_fast_check(self):
+        request = C.context({**self.env, 'REQUESTED_CI_ATTEMPT': '2'})
+        jobs = [dict(job, run_attempt=2) for job in self.jobs]
+        run = dict(self.run, run_attempt=2)
+        with patch.object(C, 'json_api', side_effect=[
+                run, self.workflow, dict(total_count=len(jobs), jobs=jobs)]) as api:
+            ci = C.main_ci(request, float('inf'), (self.gates, self.release_checks))
+        self.assertEqual(ci['run_attempt'], 2)
+        self.assertEqual(api.call_args.args[0], 'actions/runs/123/attempts/2/jobs?per_page=100&page=1')
+        next(job for job in jobs if job['name'].endswith(' / Fast checks'))['run_attempt'] = 1
+        with self.assertRaisesRegex(ValueError, 'Every exact full-matrix'):
+            C.validate_ci(run, self.workflow, jobs, request, self.gates)
+
+    def test_advanced_main_uses_selected_version_and_refuses_merged_side_branch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'repo'
+            root.mkdir()
+            env = dict(PATH=os.environ['PATH'], HOME=temp, GIT_CONFIG_NOSYSTEM='1')
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'user.name=Fixture', '-c',
+                                                'user.email=fixture@example.invalid', *args],
+                                               cwd=root, env=env, text=True).strip()
+            git('init', '-q', '--initial-branch=main')
+            for name, value in {
+                'mobile/android/app/build.gradle.kts': 'val stableVersionName = "0.3.0"\n',
+                'mobile/android/VERSION_CODE': '15000\n',
+                '.github/workflows/checks.yml': ''.join('    name: ' + text + '\n' for text in C.RUST_GATES[1]),
+            }.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(value)
+            git('add', '.')
+            source = git('commit-tree', git('write-tree'), '-m', 'qualified release')
+            side = git('commit-tree', git('write-tree'), '-p', source, '-m', 'untrusted branch')
+            (root / 'mobile/android/VERSION_CODE').write_text('15001\n')
+            (root / '.github/workflows/checks.yml').write_text(
+                '  cli-parallel:\n' + ''.join('    name: ' + text + '\n' for text in self.gates))
+            git('add', '.')
+            head = git('commit-tree', git('write-tree'), '-p', source, '-p', side, '-m', 'new main')
+            git('update-ref', 'HEAD', head)
+            request = C.context({**self.env, 'GITHUB_SHA': head, 'REQUESTED_SOURCE_COMMIT': source})
+            with patch.object(C, 'ROOT', root):
+                self.assertEqual(C.source_check(request), (C.RUST_GATES[1], ()))
+                self.assertEqual(C.source_check(dict(request, source_commit=head, version_code=15001)), (self.gates, self.release_checks))
+                with self.assertRaisesRegex(ValueError, 'first-parent'):
+                    C.source_check(dict(request, source_commit=side))
+                with self.assertRaisesRegex(ValueError, 'trusted main dispatch'):
+                    C.source_check(dict(request, workflow_commit=source))
+                with self.assertRaisesRegex(ValueError, 'committed VERSION_CODE'):
+                    C.source_check(dict(request, version_code=15001))
+                (root / 'untracked').touch()
+                with self.assertRaisesRegex(ValueError, 'clean source'):
+                    C.source_check(request)
+
+    def test_gate_names_agree_with_both_checked_in_workflows(self):
         ci = (ROOT / '.github/workflows/ci.yml').read_text()
         checks = (ROOT / '.github/workflows/checks.yml').read_text()
         def name(text, key):
             return re.search(r'(?m)^  ' + key + r':\n    name: (.+)$', text)[1]
         expected = {name(ci, 'gate'), name(ci, 'automatic') + ' / ' + name(checks, 'gate')}
         self.assertTrue(expected <= {job['name'] for job in self.jobs})
-        self.assertEqual(len(self.jobs), 14)
-        checked_names = set(re.findall(r'(?m)^    name: (.+)$', checks))
-        current = [{**j, 'name': j['name'].replace('Rust 1.99', 'Rust 1.100.1')} for j in self.jobs]
-        fixture_names = {j['name'].split(' / ', 1)[-1] for j in current if ' / ' in j['name']}
-        self.assertLessEqual(fixture_names, checked_names)
-        self.assertNotIn('Arch desktop', fixture_names)
-        self.assertNotIn('macOS desktop', fixture_names)
-        self.assertEqual(C.validate_ci(self.run, self.workflow, self.jobs, self.request)['run_id'], 123)
-        wrong_nested = [{**job, 'name': name(ci, 'automatic') + ' / ' + name(ci, 'gate')}
-                        if job['name'] != name(ci, 'gate') else job for job in self.jobs]
-        with self.assertRaises(ValueError):
-            C.validate_ci(self.run, self.workflow, wrong_nested, self.request)
+        checked_names = re.findall(r'(?m)^    name: (.+)$', checks)
+        self.assertEqual(C.reviewed_gates(checked_names), self.gates)
+        fixture_names = {j['name'].split(' / ', 1)[-1] for j in self.jobs if ' / ' in j['name']}
+        self.assertLessEqual(fixture_names, set(checked_names))
+        self.assertEqual(C.validate_ci(self.run, self.workflow, self.jobs, self.request, self.gates)['run_id'], 123)
 
-    def test_rust_gate_versions_are_complete_and_never_mixed(self):
-        current = [{**j, 'name': j['name'].replace('Rust 1.99', 'Rust 1.100.1')} for j in self.jobs]
-        self.assertEqual(C.validate_ci(self.run, self.workflow, current, self.request)['run_id'], 123)
-        # Previously qualified sources retain their original, complete gate names.
-        self.assertEqual(C.validate_ci(self.run, self.workflow, self.jobs, self.request)['run_id'], 123)
-        rust = [j for j in current if 'Rust 1.100.1' in j['name']]
-        mixed = [{**j, 'name': j['name'].replace('Rust 1.100.1', 'Rust 1.99')}
-                 if 'Quick checks' in j['name'] else j for j in current]
-        unknown = [{**j, 'name': j['name'].replace('Rust 1.100.1', 'Rust 1.101.0')} for j in current]
-        skipped = [{**j, 'conclusion': 'skipped'} if j in rust else j for j in current]
-        for jobs in (mixed, unknown, skipped, current + rust, current + self.jobs):
-            with self.subTest(jobs=jobs), self.assertRaises(ValueError):
-                C.validate_ci(self.run, self.workflow, jobs, self.request)
+    def test_split_gates_are_mandatory_and_historical_layouts_cannot_substitute(self):
+        previous = [{**j, 'name': j['name'].replace('Rust 1.99', 'Rust 1.100.1')} for j in self.old]
+        for group, jobs in zip(C.RUST_GATES, (self.jobs, previous, self.old)):
+            self.assertEqual(C.validate_ci(self.run, self.workflow, jobs, self.request, group)['run_id'], 123)
+            for other in C.RUST_GATES:
+                if other != group:
+                    with self.assertRaises(ValueError):
+                        C.validate_ci(self.run, self.workflow, jobs, self.request, other)
+        for name in self.gates:
+            target = next(j for j in self.jobs if j['name'].endswith(' / ' + name))
+            rest = [j for j in self.jobs if j != target]
+            for changed in ([], [target, target], [dict(target, run_attempt=2)], [dict(target, conclusion='skipped')],
+                            [dict(target, name=target['name'] + ' unknown')]):
+                with self.subTest(gate=name, changed=changed), self.assertRaises(ValueError):
+                    C.validate_ci(self.run, self.workflow, rest + changed, self.request, self.gates)
 
     def test_exact_trusted_main_dispatch_and_stable_values(self):
         self.assertEqual(C.context(self.env)['ci_run_id'], 123)
         C.stable_identity('val stableVersionName = "0.3.0"\n', '15000\n', self.request)
         for key, value in [('GITHUB_REPOSITORY', 'example/zerus'), ('GITHUB_REF', 'refs/pull/1/head'),
-                           ('GITHUB_EVENT_NAME', 'pull_request_target'), ('GITHUB_SHA', 'c' * 40),
+                           ('GITHUB_EVENT_NAME', 'pull_request_target'), ('GITHUB_SHA', 'c' * 39), ('REQUESTED_SOURCE_COMMIT', 'refs/heads/main'),
                            ('REQUESTED_VERSION', '0.3.1-dev.12'), ('REQUESTED_VERSION_CODE', '0'),
-                           ('REQUESTED_VERSION_CODE', '2100000001'), ('REQUESTED_CI_RUN_ID', '../123'),
+                           ('REQUESTED_VERSION_CODE', '2100000001'), ('REQUESTED_CI_RUN_ID', '../123'), ('REQUESTED_CI_ATTEMPT', '0'),
                            ('GITHUB_RUN_ATTEMPT', '0'), ('REQUESTED_SIGNING_CERT_SHA256', ''),
                            ('REQUESTED_SIGNING_CERT_SHA256', 'B' * 64)]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
@@ -126,7 +177,7 @@ class StablePolicy(unittest.TestCase):
                 C.stable_identity(text, code, self.request)
 
     def test_successful_exact_full_push_ci_and_both_gates(self):
-        self.assertEqual(C.validate_ci(self.run, self.workflow, self.jobs, self.request),
+        self.assertEqual(C.validate_ci(self.run, self.workflow, self.jobs, self.request, self.gates),
                          dict(run_id=123, run_attempt=1, workflow_id=17))
         changes = [('id', 125), ('path', '.github/workflows/checks.yml'), ('event', 'workflow_dispatch'),
                    ('event', 'pull_request'), ('head_branch', 'feature'), ('head_sha', 'c' * 40),
@@ -135,30 +186,47 @@ class StablePolicy(unittest.TestCase):
                    ('workflow_id', 18), ('run_attempt', True)]
         for key, value in changes:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                C.validate_ci({**self.run, key: value}, self.workflow, self.jobs, self.request)
+                C.validate_ci({**self.run, key: value}, self.workflow, self.jobs, self.request, self.gates)
         for jobs in [[], self.jobs[:1], self.jobs + self.jobs[:1],
                      [{**j, 'conclusion': 'skipped'} for j in self.jobs],
                      [{**j, 'run_attempt': 2} for j in self.jobs]]:
             with self.subTest(jobs=jobs), self.assertRaises(ValueError):
-                C.validate_ci(self.run, self.workflow, jobs, self.request)
+                C.validate_ci(self.run, self.workflow, jobs, self.request, self.gates)
 
     def test_reduced_dev_cannot_qualify_stable_and_full_nightly_release_can(self):
         for missing in ('Windows client, desktop and portable zip', 'iOS core tests and simulator build'):
             changed = [{**j, 'conclusion': 'skipped'} if j['name'].endswith(missing) else j for j in self.jobs]
             with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, 'Every exact full-matrix'):
-                C.validate_ci(self.run, self.workflow, changed, self.request)
+                C.validate_ci(self.run, self.workflow, changed, self.request, self.gates)
         for file, event in [('nightly.yml', 'schedule'), ('nightly.yml', 'workflow_dispatch'),
                             ('release.yml', 'workflow_dispatch')]:
             run = {**self.run, 'path': '.github/workflows/' + file, 'event': event}
             workflow = {**self.workflow, 'path': run['path']}
             jobs = [{**j, 'name': j['name'].replace('Trusted main checks / ', 'verify / ')}
                     for j in self.jobs if j['name'] != 'CI gate']
-            self.assertEqual(C.validate_ci(run, workflow, jobs, self.request)['run_id'], 123)
+            self.assertEqual(C.validate_ci(run, workflow, jobs, self.request, self.gates)['run_id'], 123)
             if file == 'nightly.yml' and event == 'workflow_dispatch':
                 reviewed = [{**j, 'name': j['name'].replace('verify / ', 'review / ')} for j in jobs]
-                self.assertEqual(C.validate_ci(run, workflow, reviewed, self.request)['run_id'], 123)
+                self.assertEqual(C.validate_ci(run, workflow, reviewed, self.request, self.gates)['run_id'], 123)
             with self.assertRaises(ValueError):
-                C.validate_ci(run, workflow, jobs[:-1], self.request)
+                C.validate_ci(run, workflow, jobs[:-1], self.request, self.gates)
+
+    def test_stable_split_cli_requires_all_suites_on_the_qualified_attempt(self):
+        run = dict(self.run, path='.github/workflows/release.yml', event='workflow_dispatch')
+        workflow = dict(self.workflow, path=run['path'])
+        jobs = [dict(j, name=j['name'].replace('Trusted main checks / ', 'verify / '))
+                for j in self.jobs if j['name'] != 'CI gate']
+        self.assertEqual(self.release_checks, ('CLI Rust tests (ubuntu-24.04)', 'CLI Rust tests (macos-15)',
+                                               'CLI native contracts (ubuntu-24.04)'))
+        self.assertEqual(C.release_cli_checks('  cli-units:'), self.release_checks[:2])
+        for name in self.release_checks:
+            unit = dict(jobs[0], name='verify / ' + name)
+            for invalid in ([], [dict(unit, conclusion='skipped')], [dict(unit, run_attempt=2)], [unit, unit]):
+                with self.assertRaises(ValueError):
+                    C.validate_ci(run, workflow, jobs + invalid, self.request, self.gates, release_checks=self.release_checks)
+            jobs.append(unit)
+        with patch.object(C, 'json_api', side_effect=[run, workflow, dict(total_count=len(jobs), jobs=jobs)]):
+            self.assertEqual(C.main_ci(self.request, float('inf'), (self.gates, self.release_checks))['run_id'], 123)
 
     def test_full_ci_refusal_precedes_any_generation_or_signing_allocation(self):
         with patch.object(C, 'source_check'), patch.object(C, 'main_ci', side_effect=ValueError('CI refused')), \
@@ -171,7 +239,7 @@ class StablePolicy(unittest.TestCase):
     def test_incomplete_pagination_never_admits_ci(self):
         responses = [self.run, self.workflow, {'total_count': 101, 'jobs': self.jobs}]
         with patch.object(C, 'json_api', side_effect=responses), self.assertRaisesRegex(ValueError, 'Incomplete'):
-            C.main_ci(self.request, float('inf'))
+            C.main_ci(self.request, float('inf'), (self.gates, self.release_checks))
 
     def test_sealed_apk_requires_same_package_stable_version_code_and_reviewed_signer(self):
         info = dict(package_name='app.zerus.mobile', version_name='0.3.0', version_code=15000,
@@ -528,6 +596,31 @@ class CommandCustody(unittest.TestCase):
             self.run_command()
         self.signal.assert_not_called();self.child.wait.assert_not_called();self.assert_unknown_retained()
 
+    def test_missing_native_tool_stops_before_signing_or_gradle(self):
+        self.private.rmdir()
+        request = dict(source_commit='a' * 40, version='0.5.0')
+        env = dict(PATH='/synthetic/bin', JAVA_HOME_17_X64='/synthetic/jdk', ANDROID_HOME='/synthetic/sdk',
+                   CARGO_HOME='/other', RUSTUP_HOME='/other', **{key: 'unused' for key in C.SECRETS})
+        calls = []
+
+        def run(argv, cwd, child_env, log, end):
+            self.assertFalse(set(C.SECRETS) & child_env.keys())
+            self.assertNotIn('ZERUS_ANDROID_SIGNING_PROPERTIES', child_env)
+            self.assertNotIn('/other', child_env.values())
+            calls.append(log.name)
+            if log.name == 'cargo-ndk.log':
+                raise ValueError('tool failed')
+
+        with patch.object(C, 'admission', return_value=(self.root, dict(self.data, request=request))), \
+                patch.object(C, 'source_check'), patch.object(C, 'extract_source'), \
+                patch.object(C, 'command', side_effect=run), patch.object(C, 'signing_inputs') as signing, \
+                patch.object(C, 'generation_survivors', return_value=[]), self.assertRaisesRegex(ValueError, 'tool failed'):
+            C.build(env)
+        self.assertEqual(calls, ['archive.log', 'sdk.log', 'rustup.log', 'cargo-ndk.log'])
+        signing.assert_not_called()
+        self.assertFalse(self.private.exists())
+        self.assertFalse((self.root / 'candidate').exists())
+
     def test_first_command_refusal_prevents_signing_sealing_or_follow_on_command(self):
         request = dict(source_commit='a' * 40, version='0.3.0', version_code=15000,
                        signing_cert_sha256='b' * 64, run_id=124, run_attempt=1, ci_run_id=123)
@@ -544,6 +637,33 @@ class CommandCustody(unittest.TestCase):
         self.assertFalse((self.root / 'candidate').exists())
 
 class WorkflowBoundary(unittest.TestCase):
+    def test_stable_stages_the_same_native_tools_as_android_ci_before_signing(self):
+        private = Path('/synthetic/stable/private')
+        sdk = Path('/synthetic/sdk')
+        env = dict(PATH='/synthetic/bin', HOME=str(private / 'home'), ANDROID_HOME=str(sdk))
+        with patch.object(C, 'command') as command:
+            C.prepare_toolchain(private, env, 12345)
+        checks = (ROOT / '.github/workflows/checks.yml').read_text()
+        dev = (ROOT / '.github/workflows/dev-android.yml').read_text()
+        sdk_call, rust_call, ndk_call = command.call_args_list
+        self.assertEqual(sdk_call.args[0][0], str(sdk / 'cmdline-tools/latest/bin/sdkmanager'))
+        self.assertEqual(rust_call.args[0][-1], '--no-self-update')
+        for text in [checks, dev]:
+            self.assertIn('sdkmanager" ' + ' '.join(repr(p) for p in sdk_call.args[0][1:]), text)
+            self.assertIn(' '.join(rust_call.args[0][:-1]), text)
+            self.assertIn(' '.join(ndk_call.args[0]), text)
+        self.assertEqual(sdk_call.args[0][-1], 'ndk;28.2.13676358')
+        self.assertEqual(rust_call.args[0][-2], 'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android')
+        self.assertEqual(ndk_call.args[0], ['cargo', '+1.100.1', 'install', 'cargo-ndk', '--version', '4.1.2', '--locked'])
+        self.assertEqual(env['RUSTUP_HOME'], str(private / 'rustup'))
+        self.assertEqual(env['CARGO_HOME'], str(private / 'cargo'))
+        self.assertIn(str(private / 'cargo/bin'), env['PATH'].split(os.pathsep))
+        for call in command.call_args_list:
+            self.assertEqual(call.args[1:3], (private, env))
+            self.assertEqual(call.args[3].parent, private)
+            self.assertEqual(call.args[4], 12345)
+        self.assertEqual(len({call.args[3] for call in command.call_args_list}), 3)
+
     def test_signer_exists_only_after_admission_in_protected_read_only_no_cache_job(self):
         text = (ROOT / '.github/workflows/android-release.yml').read_text()
         self.assertIn('  workflow_dispatch:\n', text)
@@ -551,9 +671,15 @@ class WorkflowBoundary(unittest.TestCase):
         for condition in ["github.repository == 'ufna/zerus'", "github.ref == 'refs/heads/main'",
                           "github.event_name == 'workflow_dispatch'"]:
             self.assertIn(condition, text)
-        wait, protected = text.split("\n  android:\n", 1)
-        self.assertIn('android-stable-candidate.py wait', wait)
-        self.assertNotRegex(wait, r'(?m)^ +environment:|secrets\.')
+        qualification, protected = text.split("\n  android:\n", 1)
+        self.assertIn('android-stable-candidate.py qualify', qualification)
+        self.assertNotIn('android-stable-candidate.py wait', text)
+        self.assertIn('timeout-minutes: 5', qualification)
+        self.assertEqual(text.count('fetch-depth: 0'), 2)
+        self.assertEqual(text.count('ref: ${{ github.sha }}'), 2)
+        self.assertNotIn('ref: ${{ inputs.source_commit }}', text)
+        self.assertEqual(text.count('REQUESTED_CI_ATTEMPT: ${{ inputs.ci_run_attempt }}'), 2)
+        self.assertNotRegex(qualification, r'(?m)^ +environment:|secrets\.')
         self.assertIn('needs: qualification', protected)
         self.assertIn("needs.qualification.result == 'success'", protected)
         self.assertIn('environment: release', protected)
@@ -579,6 +705,7 @@ class WorkflowBoundary(unittest.TestCase):
                           'gh release', 'make_latest', 'ANDROID_STORE_PASSWORD=']:
             self.assertNotIn(forbidden, source)
         build = source.split('\ndef build(env):\n', 1)[1].split('\ndef cleanup(env):\n', 1)[0]
+        self.assertLess(build.index('prepare_toolchain('), build.index('signing_inputs('))
         self.assertLess(build.index('mapping_upload('), build.index('sealer.seal('))
         self.assertLess(build.index('validate_apk(info, request)'), build.index('frozen_mapping(sealer, candidate / apk.name'))
         self.assertLess(build.index('frozen_mapping(sealer, candidate / apk.name'), build.index('cleanup_private('))

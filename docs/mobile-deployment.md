@@ -56,7 +56,7 @@ Keep credentials and `--check` reports private.
 
 The first **Start connector** arms automatic start for that workspace, and so
 does a connector Zerus finds running. From then on, each time Zerus starts it
-starts the connector once: at login if **Settings → About → Start Zerus at
+starts the connector once: at login if **Settings → Background service → Start Zerus at
 login** is on or a Startup shortcut opens Zerus, otherwise when you open Zerus.
 An upgrade never starts a connector nobody started, and a different workspace
 starts nothing until its own connector has run. **Settings → Mobile connection**

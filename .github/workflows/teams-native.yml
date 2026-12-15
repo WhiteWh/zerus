@@ -39,6 +39,7 @@ on:
       - 'scripts/ci/kimi-native-manifests/**'
       - 'scripts/ci/check-no-person-fixture.py'
       - 'scripts/ci/install-tmux.sh'
+      - 'scripts/ci/install-tmux-deps.sh'
       - 'tests/test_teams_native.py'
       - 'tests/teams_native_fixture.py'
       - 'tests/model_api_fixture.py'
@@ -66,6 +67,7 @@ on:
       - 'scripts/ci/kimi-native-manifests/**'
       - 'scripts/ci/check-no-person-fixture.py'
       - 'scripts/ci/install-tmux.sh'
+      - 'scripts/ci/install-tmux-deps.sh'
       - 'tests/test_teams_native.py'
       - 'tests/teams_native_fixture.py'
       - 'tests/model_api_fixture.py'
@@ -76,9 +78,10 @@ permissions:
 cache-mode: none
 
 # Pull requests: one run per PR, and a new head cancels the older run; closing the
-# PR cancels the rest (pr-closed.yml). Main pushes and manual runs stay independent.
+# PR cancels the rest (pr-closed.yml). Keep one active main contract and replace only its pending push.
+# Manual runs retain independent slots.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('teams-native-pr-{0}', github.event.pull_request.number) || format('teams-native-run-{0}', github.run_id) }}
+  group: ${{ github.event_name == 'pull_request' && format('teams-native-pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && 'teams-native-main' || format('teams-native-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -95,7 +98,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Linux tmux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config
+        run: bash scripts/ci/install-tmux-deps.sh
       - name: Pinned tmux
         shell: bash
         run: |
@@ -165,7 +168,7 @@ jobs:
       - name: Refuse an unreviewed runner architecture before building
         run: python -c "import runpy; runpy.run_path('scripts/ci/kimi-native.py')['target']()"
       - name: Linux tmux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config
+        run: bash scripts/ci/install-tmux-deps.sh
       - name: Build the existing pinned tmux release privately
         shell: bash
         run: bash scripts/ci/install-tmux.sh "$RUNNER_TEMP/kimi-tmux"

@@ -152,6 +152,27 @@ class WatchStream(unittest.TestCase):
         meta = stream.next(lambda f: f['t'] == 'snapshot' and f['topic'] == 'catalog.meta')
         return stream, hello, snapshot, meta
 
+    def test_dashboard_metrics_share_the_catalog_stream_and_stop_on_release(self):
+        stream, _, _, _ = self.start()
+
+        def fast(frame):
+            return (frame.get('topic') == 'catalog.meta'
+                    and frame['value']['metrics'].get('dashboard_interval_ms') == 2000)
+
+        sub = dict(topic='catalog.meta', interval_ms=2000)
+        stream.send(op='subscribe', **sub)
+        first = stream.next(fast, timeout=5)
+        second = stream.next(fast, timeout=5)
+        self.assertGreater(second['value']['metrics']['sampled_at'], first['value']['metrics']['sampled_at'])
+        self.assertEqual(sum(f.get('topic') == 'catalog' and f['t'] == 'snapshot' and f['last']
+                             for f in stream.seen), 1)
+        stream.send(op='subscribe', refresh=True, **sub)
+        stream.next(fast, timeout=5)
+        stream.send(op='unsubscribe', **sub)
+        stream.send(op='ping', id='released')
+        stream.next(lambda f: f['t'] == 'pong' and f['id'] == 'released')
+        stream.quiet(fast, 2.6)
+
     def test_hello_catalog_snapshot_and_meta_match_the_listing_then_eof_ends_the_stream(self):
         stream, hello, snapshot, meta = self.start()
         self.assertEqual((hello['v'], hello['t'], hello['seq']), (1, 'hello', 1))

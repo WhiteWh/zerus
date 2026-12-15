@@ -223,7 +223,36 @@ pub enum ContextMode {
     Fresh,
 }
 
-/// What the person lets the team decide without them. All on for a new team.
+/// Explicit per-team choices. Missing fields are refused inside an opted-in
+/// policy. Omission of the entire policy keeps legacy teams unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Autonomy {
+    pub lead_self_accept: bool,
+    pub answer_recommended: bool,
+    /// Explicit additional scope. A formatting-only policy has no such grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_minutes: Option<u8>,
+}
+
+impl Autonomy {
+    /// Defaults to show in a new-team proposal, never a migration default.
+    pub const NEW_TEAM: Self = Self {
+        lead_self_accept: true,
+        answer_recommended: true,
+        choice_minutes: Some(10),
+    };
+    pub fn choice_delay_ms(self) -> Option<i64> {
+        match self.choice_minutes {
+            Some(m @ (5 | 10 | 15 | 30 | 60)) => Some(i64::from(m) * 60_000),
+            _ => None,
+        }
+    }
+
+    pub const ANSWER_TIMEOUT_MS: i64 = 10 * 60 * 1000;
+}
+
+/// What the person lets the team decide without them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Delegations {
@@ -237,6 +266,8 @@ pub struct Delegations {
     pub resume_exited: bool,
     /// Accepting a result merges it into the integration branch.
     pub merge_accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<Autonomy>,
 }
 
 impl Default for Delegations {
@@ -247,6 +278,7 @@ impl Default for Delegations {
             confirm_trust: true,
             resume_exited: true,
             merge_accepted: true,
+            autonomy: None,
         }
     }
 }

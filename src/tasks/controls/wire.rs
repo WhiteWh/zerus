@@ -177,6 +177,7 @@ pub(crate) fn read(action: &str, bytes: &[u8]) -> Result<Command, String> {
     if bytes.len() > REQUEST_BYTES {
         return Err("task-control request exceeds 16 KiB".into());
     }
+    let bytes = crate::state::without_bom(bytes);
     let parsed = match action {
         "plan" => {
             let p: PlanRequest = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;

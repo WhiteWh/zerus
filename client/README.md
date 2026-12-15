@@ -392,6 +392,24 @@ build child is elevated or non-interactive, and WebView2 refused with
 manual steps above are the remaining check for the in-window session list and
 Activity, from the owner's normal desktop.
 
+### Desktop settings catalog
+
+With the Vite server above on port 1437, run the real Settings screen in
+WebKitGTK against synthetic data. The check covers both languages, six widths,
+keyboard navigation, search, section headings and control overflow.
+
+```sh
+for suffix in '' '?ru'; do
+  dbus-run-session -- /usr/bin/python3 client/scripts/menu-smoke.py \
+    --title 'Zerus Settings catalog regression (synthetic)' \
+    --url "http://127.0.0.1:1437/scripts/settings-catalog-smoke.html$suffix" || exit 1
+done
+```
+
+Open the same page in a browser with `?preview&section=appearance` to inspect
+a single section. Append `&ru` for Russian. The automated navigation and draft
+tests live in `src/ui/screens/Settings.render.test.ts`.
+
 ## Headless runs
 
 Development windows never open on a desktop someone is using. On Linux run the
@@ -1867,10 +1885,27 @@ transitions, delivery status changes and queue edits while reading. Omit
 `&narrow` to exercise the same send at normal width.
 
 Use `scripts/activity-conversation-preview.html?editor` to check the session
-message field. At 100% scale the default height is 144 px. Drag the grip to
-customize it or double-click the grip to restore the default. The fixture
+message field. At 100% scale the default height is 144 px. Drag anywhere on
+the upper edge above the four Activity buttons to adjust the field height.
+Double-click the edge to restore the default. The fixture
 checks resizing, caret visibility after a long edit and editing near the start
 without jumping back to the end. Add `&narrow` to exercise wrapped text.
+
+Dragging across desktop controls, status text and timestamps leaves them
+unselected. Message bodies, agent questions, transcripts and tool output
+support text selection. Text fields retain normal selection and editing.
+Run the same preview with `?working&editor` to check the live indicator,
+timer and composer controls, or `?stress&tools` for code and command output.
+
+Run `scripts/activity-conversation-preview.html?attachments` through
+`scripts/menu-smoke.py` with `--title "Zerus Activity conversation preview"`
+and `--paint-column 510` (use `160` with `&narrow`). The fixture pastes a
+synthetic image, opens its preview, removes it and exercises Undo with a
+message already queued. It checks the painted card, reading position, focus
+and transcript rebuild count. A fixed-height slot reserves the editor's space
+while a draft change replaces the textarea to reset native undo. Without the
+slot, WebKit can expand the viewport and clamp the scroll position for one
+frame, especially when reading just above Latest.
 
 Switching sessions or returning to the Activity tab restores the visible message
 and its viewport offset. A view left at the end continues following new events;

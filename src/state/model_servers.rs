@@ -1236,6 +1236,18 @@ pub(crate) fn logs(config: &Config, server: &Server, model: Option<&str>, lines:
 /// agent configuration. OpenCode has no per-session provider contract yet, so a
 /// model server does not offer it; a global provider entry would break the
 /// session scope.
+
+/// Upstream's supervisor binds a model server's key in the agent's child
+/// process. The fork's launch writes it to a private secrets file that
+/// `apply_session_secrets` loads before the agent starts, so there is
+/// nothing left to bind here.
+pub(super) fn prepare_child(
+    _command: &mut std::process::Command,
+    _record: &Value,
+) -> std::result::Result<(), String> {
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct SessionSettings {
     pub env: Vec<String>,

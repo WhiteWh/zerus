@@ -265,12 +265,17 @@ pub(super) fn validate(
             return Err(invalid("Only the service creates pipeline stages."));
         }
         validation::route_valid(ctx.team, &n.role, &n.pipeline)?;
+        if let Some(previous) = old.iter().find(|node| node.id == n.id) {
+            queue::preserve_review(ctx, &previous.pipeline, &n.pipeline)?;
+        }
         if let Some(id) = &n.assignee {
             let member = ctx.member(id)?;
-            if member.id == ctx.team.lead
-                || member.role != n.role
-                || member.state == MemberState::Removed
-            {
+            let eligible = if member.id == ctx.team.lead {
+                zerus_team_plan::ready::lead_assignment(ctx.team, &n.node(phase.n), Some(phase))
+            } else {
+                member.role == n.role
+            };
+            if !eligible || member.state == MemberState::Removed {
                 return Err(invalid(
                     "The assignee must be a member of the draft task's role.",
                 ));

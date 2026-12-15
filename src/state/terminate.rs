@@ -1,6 +1,7 @@
 //! Explicit stop-and-archive. `kill`/`forget` retain their removal semantics.
 use super::*;
 use std::time::{Duration, Instant};
+use zerus_client_core::end_action::FolderChoice;
 
 pub(super) mod saved;
 
@@ -9,6 +10,16 @@ pub(super) const SESSION_CHANGED: &str = "session changed before termination; re
 pub(super) fn dispatch(args: &[String], dry: bool) -> Result<i32> { dispatch_scoped(args,dry,None,false) }
 
 pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session_action::Scope>, forget: bool) -> Result<i32> {
+    dispatch_with_folder(args, dry, scope, forget, None)
+}
+
+pub(super) fn dispatch_with_folder(
+    args: &[String],
+    dry: bool,
+    scope: Option<&session_action::Scope>,
+    forget: bool,
+    choice: Option<FolderChoice>,
+) -> Result<i32> {
     let (name, expected_run) = match args {
         [name] => (name.as_str(), None),
         [name, flag, run] if flag == "--expected-run-id" && !run.is_empty() => {
@@ -75,6 +86,9 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
             if !dry {
                 // Pin the tmux instance, never resolve a reusable name a second time.
                 // The writer lock prevents a concurrent HGS rename/relaunch here.
+                // Pin Keep before terminal teardown can race the supervisor's
+                // archive hook. Never let a failed pin turn into ordinary cleanup.
+                worktree_lifecycle::prepare_choice(&record, choice)?;
                 if let Some(scope)=scope {scope.changing();}
                 #[cfg(target_os = "linux")]
                 let owned = match &verified {
@@ -104,6 +118,9 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
                 );
             }
             require_exit_without_terminal(&record, scope, forget)?;
+            if !dry {
+                worktree_lifecycle::prepare_choice(&record, choice)?;
+            }
         }
         (record, verified, own)
     };
@@ -177,7 +194,11 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
             }
         } else {
             drop(_guard);
-            super::worktree_lifecycle::after_archive(&archived, string(&archived, "archive_id"));
+            worktree_lifecycle::after_termination(
+                &archived,
+                string(&archived, "archive_id"),
+                choice,
+            );
             if let Some(scope) = scope {
                 scope.result_record(&archived);
             } else {
@@ -211,7 +232,7 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
     let id = archive::save(&record)?;
     let archived = archive::read_archive(name,&id)?;
     drop(_guard);
-    super::worktree_lifecycle::after_archive(&record, &id);
+    worktree_lifecycle::after_termination(&record, &id, choice);
     if let Some(scope)=scope {scope.result_record(&archived);} else {println!("hgs: terminated and archived {name} ({id})");}
     Ok(0)
 }

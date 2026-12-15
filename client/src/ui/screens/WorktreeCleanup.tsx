@@ -6,10 +6,12 @@ import { MachineLabel } from "../components/MachineLabel";
 import { Icon } from "../lib/icons";
 import type { Inspection, ProgramStopResult } from "../../store/terminationCleanup";
 import { terminationCleanupInspect } from "../../bridge";
-import { cleanup, cleanupDialog, closeCleanup, openCleanup, clearCleanupResults, dismissCleanup, groupCleanupRows, checkCleanup, removeCleanup, emptyConsents, type CleanupRow } from "../../store/terminationCleanup";
+import { cleanup, cleanupDialog, closeCleanup, openCleanup, clearCleanupResults, dismissCleanup, groupCleanupRows, checkCleanup, inspectStop, removeCleanup, emptyConsents, type CleanupRow } from "../../store/terminationCleanup";
 import { activityLabel } from "../../store/backgroundTasks";
 import { anyCleanupRestore, cleanupRestoring, restoreCleanupRow } from "../../store/cleanupNotices";
 import { tr } from "../../i18n";
+import { SessionPicker } from "../sessions/SessionPicker";
+import type { Session } from "../sessions/types";
 import { RemoveAnywayDialog } from "../sessions/RemoveAnywayDialog";
 import { ForceStopDialog } from "../sessions/ForceStopDialog";
 import { programReviewMessage } from "../sessions/program-review";
@@ -31,6 +33,12 @@ function stopResult(result: ProgramStopResult | undefined, hasRequest: boolean) 
 }
 /** setup-batch-cleanup, Terminate variant. Opening displays recorded outcomes. */
 export default function WorktreeCleanup() {
+  return <Show when={cleanupDialog()?.manual} keyed fallback={<CleanupReview />}>
+    {(id) => <RemoveAnywayDialog id={id} close={closeCleanup} />}
+  </Show>;
+}
+
+function CleanupReview() {
   let dialog!: HTMLDialogElement;
   const origin = cleanupDialog()?.origin;
   const [selected, setSelected] = createSignal(cleanupDialog()?.selected);
@@ -61,7 +69,7 @@ export default function WorktreeCleanup() {
   });
   const [live, setLive] = createSignal<{ key: string; state: "loading" | "ready" | "failed"; review?: Inspection["review"]; stop?: ProgramStopResult }>();
   let reading = false, disposed = false;
-  const read = (checkStop = false) => {
+  const read = () => {
     const key = liveKey();
     if (!key || reading || disposed) return;
     const [id, , path] = JSON.parse(key) as [string, number, string];
@@ -72,7 +80,7 @@ export default function WorktreeCleanup() {
       if (liveKey() === key) setLive({ key, ...result });
       else read(); // The selection moved on; read the row selected now.
     };
-    (retainedStop() ? terminationCleanupInspect(id, "", 0, checkStop) : terminationCleanupInspect(id)).then(
+    (retainedStop() ? inspectStop(id) : terminationCleanupInspect(id)).then(
       (inspection) => settle(inspection.path === path
         ? { state: inspection.inspection_failed ? "failed" : "ready", review: inspection.review, stop: inspection.program_stop_result ?? undefined }
         : { state: "failed" }),
@@ -95,12 +103,11 @@ export default function WorktreeCleanup() {
   const stopMessage = () => {
     const stop = retainedStop();
     if (!stop) return undefined;
+    if (stop.releasing) return tr("Waiting for Zerus to release the working folder…");
     const helper = current()?.program_retirement === "holder_unavailable" ? tr("The retained program helper is unavailable.") : undefined;
     const action = !stop.can_check || liveState()?.state === "failed"
       ? tr("Zerus cannot verify this folder on its original computer. Open Worktrees to inspect it there.")
-      : stop.has_request
-        ? tr("Choose Check again to read the original stop result and see which programs use the folder now.")
-        : tr("Choose Check again to see which programs use the folder now.");
+      : stop.can_review ? tr("Choose Remove folder to check the folder and confirm removal.") : "";
     return [stopResult(liveState()?.stop, stop.has_request), helper, action].filter(Boolean).join(" ");
   };
   const blockerIndex = createMemo(() => {
@@ -193,10 +200,11 @@ export default function WorktreeCleanup() {
           </tr>
         ); }}</For></tbody></table>
         <div class="row bc-actions">
+          <Show when={retainedStop()?.can_review}><button class="btn small danger" disabled={cleanup().busy || anyCleanupRestore()} onClick={() => setManual(current())}>{tr("Remove folder…")}</button></Show>
           <Show when={!retainedStop() && currentFolder()?.rows.find((row) => row.can_remove_anyway)}>{(row) => <button class="btn small danger" disabled={cleanup().busy || anyCleanupRestore()} onClick={() => setManual(row())}>{tr("Remove anyway…")}</button>}</Show>
           <button class="btn small" disabled={retainedStop() ? !canCheckStop() : cleanup().busy || anyCleanupRestore() || !current()?.can_check} onClick={() => {
             const row = current();
-            if (retainedStop()) { if (canCheckStop()) read(true); }
+            if (retainedStop()) { if (canCheckStop()) read(); }
             else if (row?.can_check) void checkCleanup(row.id);
           }}>{tr("Check again")}</button>
           <For each={retainedStop() ? [] : currentFolder()?.rows.filter((row) => row.can_force)}>{(row) => <button class="btn small danger" disabled={cleanup().busy || anyCleanupRestore()} onClick={() => setForce(row)} title={row.source?.name ?? row.label}>{tr("Force stop…")}<Show when={(currentFolder()?.rows.filter((member) => member.can_force).length ?? 0) > 1}>{" "}<span class="ell bc-name">{row.source?.name ?? row.label}</span></Show></button>}</For>
@@ -253,6 +261,45 @@ export default function WorktreeCleanup() {
   </>;
 }
 
+/** Inspection reports names, including sessions no longer in the catalog.
+ * Keep those names visible. Only an unambiguous local match can be opened. */
+function RelatedSessions(props: { computer: string; names: string[]; close: () => void }) {
+  const [selected, setSelected] = createSignal<Session>();
+  const related = createMemo(() => {
+    const names = new Set(props.names.filter(name => typeof name === "string"));
+    const matches = new Map<string, Session | null>();
+    for (const row of Object.values(catalog.rows)) {
+      if (row.computer === props.computer && names.has(row.name) && !row.archiveId && row.state !== "archived")
+        matches.set(row.name, matches.has(row.name) ? null : row);
+    }
+    const rows: Session[] = [], missing: string[] = [];
+    for (const name of names) {
+      const row = matches.get(name);
+      if (row) rows.push(row);
+      else missing.push(name);
+    }
+    return { rows, missing };
+  });
+  const open = (row?: Session) => {
+    if (!row || !related().rows.includes(row)) return;
+    props.close();
+    closeCleanup();
+    setSelectedKey(row.key);
+    setDetailTab("activity");
+    setPage("sessions");
+  };
+  return <>
+    <Show when={related().rows.length} fallback={
+      <Show when={!related().missing.length}><div class="ip-state">{tr("No related sessions.")}</div></Show>
+    }>
+      <SessionPicker sessions={related().rows} label={tr("Related sessions")} placeholder={tr("Find a session")}
+        onSelection={row => setSelected(row)} onOpen={open} />
+      <button class="btn small" disabled={!selected()} onClick={() => open(selected())}>{tr("Open session")}</button>
+    </Show>
+    <For each={related().missing}>{name => <span class="dim ell" title={name}>{name} ({tr("Unavailable")})</span>}</For>
+  </>;
+}
+
 /** The mockup's read-only setup-inspect surface; the CLI bounds every page. */
 export type InspectionRow = Pick<CleanupRow, "id" | "path" | "label" | "computer" | "machine" | "branch" | "reason" | "details">;
 export function CleanupInspection(props: { row: InspectionRow; close: () => void; panel?: boolean; enabled?: boolean; read?: (id: string, file?: string, offset?: number) => Promise<Inspection> }) {
@@ -262,9 +309,6 @@ export function CleanupInspection(props: { row: InspectionRow; close: () => void
   const [details, setDetails] = createSignal(false);
   const [mode, setMode] = createSignal("uncommitted");
   const [selectedFile, setSelectedFile] = createSignal(0);
-  const [selectedSession, setSelectedSession] = createSignal<string>();
-  const session = () => Object.values(catalog.rows).find((r) => r.computer === props.row.computer && r.name === selectedSession());
-  const openSession = () => { const row = session(); if (!row) return; props.close(); closeCleanup(); setSelectedKey(row.key); setDetailTab("activity"); setPage("sessions"); };
   const [local, setLocal] = createSignal({ file: ".", offset: 0 });
   const [readAt, setReadAt] = createSignal<string>();
   const read = async (id: string, file = "", offset = 0) => {
@@ -284,7 +328,9 @@ export function CleanupInspection(props: { row: InspectionRow; close: () => void
         <Show when={tab() === "changes"}><Dropdown class="field" aria-label={tr("Changes mode")} value={mode()} onChange={(value) => setMode(value)} options={[{ value: "uncommitted", label: tr("Uncommitted changes") }, { value: "base", label: tr("Compare files with base") }]} /><div class="ip-state">{data()?.files?.length ? `${data()?.files?.length} changed files${data()?.files_partial ? " (partial)" : ""}` : tr("No changed files.")}</div><table class="su-table ip-files"><thead><tr><th>{tr("Changed file")}</th><th>{tr("State")}</th></tr></thead><tbody><For each={data()?.files}>{(f, index) => <tr classList={{ on: selectedFile() === index() }} onClick={() => setSelectedFile(index())} onDblClick={() => { setLocal({ file: f.path, offset: 0 }); setTab("local"); }}><td class="mono ell">{f.path}</td><td class="mono">{f.status}</td></tr>}</For></tbody></table><pre class="ip-diff mono">{text()?.text ?? text()?.error ?? ""}</pre></Show>
         <Show when={tab() === "commits"}><pre class="ip-diff mono grow">{data()?.commits?.text ?? data()?.commits?.error ?? tr("No additional commits.")}</pre></Show>
         <Show when={tab() === "local"}><div class="notice warn"><Icon name="triangle-alert" size={14} /><span>{tr("Outside Git. Removing this folder deletes these files too.")}</span></div><div class="row"><button class="btn small" onClick={() => setLocal({ file: ".", offset: 0 })}>{tr("Browse all files")}</button><button class="btn small" disabled={file.loading || file()?.file?.next_offset === undefined} onClick={() => setLocal({ ...local(), offset: file()?.file?.next_offset ?? 0 })}>{tr("Next")}</button></div><Show when={!file.loading} fallback={<div class="ip-state">{tr("Loading…")}</div>}><Show when={!file.error} fallback={<div class="ip-state">{String(file.error)}</div>}><table class="su-table ip-files"><thead><tr><th>{tr("Local file / folder")}</th><th>{tr("Size")}</th></tr></thead><tbody><For each={file()?.file?.entries}>{(f) => <tr onDblClick={() => { if (!f.symlink) setLocal({ file: f.path, offset: 0 }); }}><td class="mono ell">{f.path}{f.directory ? "/" : ""}</td><td>—</td></tr>}</For></tbody></table><Show when={file()?.file?.text !== undefined || file()?.file?.binary}><pre class="ip-diff mono">{file()?.file?.binary ? tr("Binary file; text preview is unavailable.") : file()?.file?.text}{file()?.file?.truncated ? "\nPreview is truncated." : ""}</pre></Show></Show></Show></Show>
-        <Show when={tab() === "sessions"}><Show when={data()?.review?.sessions?.length} fallback={<div class="ip-state">{tr("No related sessions.")}</div>}><ul class="ip-sessions" role="listbox" aria-label={tr("Related sessions")}><For each={data()?.review?.sessions?.filter((s) => typeof s === "string")}>{(s) => <li role="option" aria-selected={selectedSession() === s} classList={{ on: selectedSession() === s }} onClick={() => setSelectedSession(s)} onDblClick={openSession}><Icon name="message-square" size={13} class="dim" />{s}</li>}</For></ul><button class="btn small" disabled={!session()} onClick={openSession}>{tr("Open session")}</button></Show></Show>
+        <Show when={tab() === "sessions"}>
+          <RelatedSessions computer={props.row.computer} names={data()?.review?.sessions ?? []} close={props.close} />
+        </Show>
       </Show></Show></div><div class="ip-status hint parts"><Show when={readAt()}>{(time) => <span>{tr("Updated %1", time())}</span>}</Show><span>{props.row.machine}</span><span>{tr("Local Git refs")}</span></div>
     </section>;
   if (props.panel) return body;

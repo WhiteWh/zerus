@@ -178,7 +178,7 @@ class DeepSeekAnswers(unittest.TestCase):
 class DeepSeekAnswerBridge(unittest.TestCase):
     def test_optional_uuid_echo_legacy_shape_and_consumed_live_question(self):
         root = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory(prefix='zda-', dir='/tmp') as private:
+        with tempfile.TemporaryDirectory(prefix='zda-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp')) as private:
             result = subprocess.run(['node', str(root / 'tests/fixtures/dsh-answer-host.mjs'),
                                      (root / 'src/dsh/bridge.mjs').as_uri(), private],
                                     text=True, capture_output=True, timeout=15)

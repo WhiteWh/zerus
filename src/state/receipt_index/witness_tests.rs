@@ -99,18 +99,24 @@ fn bulk(catalog: &Catalog, rows: i64) {
     transaction.commit().unwrap();
 }
 /// SQLite VM steps of `f` on this connection (counted, never interrupted).
-fn steps<T>(catalog: &Catalog, f: impl FnOnce() -> T) -> (T, usize) {
+fn steps<T>(catalog: &mut Catalog, f: impl FnOnce(&Catalog) -> T) -> (T, usize) {
     let counter = Arc::new(AtomicUsize::new(0));
     let seen = counter.clone();
-    catalog.db.progress_handler(
-        100,
-        Some(move || {
-            seen.fetch_add(100, Ordering::Relaxed);
-            false
-        }),
-    );
-    let result = f();
-    catalog.db.progress_handler(100, None::<fn() -> bool>);
+    catalog
+        .db
+        .progress_handler(
+            100,
+            Some(move || {
+                seen.fetch_add(100, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+    let result = f(catalog);
+    catalog
+        .db
+        .progress_handler(100, None::<fn() -> bool>)
+        .unwrap();
     (result, counter.load(Ordering::Relaxed))
 }
 
@@ -189,7 +195,7 @@ fn a_quiet_source_keeps_its_old_token_while_another_source_grows() {
 #[test]
 fn a_count_publication_records_a_mismatch_and_that_walk_never_reseals_it() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     for n in 1..=2 {
         put(
             &catalog,
@@ -242,7 +248,7 @@ fn a_count_publication_records_a_mismatch_and_that_walk_never_reseals_it() {
 #[test]
 fn a_mismatch_recorded_during_a_walk_outlives_that_walk() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     // More originals than one step examines, so the walk spans steps.
     for n in 1..=150 {
         put(
@@ -355,7 +361,7 @@ fn a_schema_change_voids_the_token_and_a_silent_loss_under_it_is_recorded() {
 /// by the inspection budget.
 fn bounded_read(rows: i64) -> (usize, usize) {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     let mut left = rows;
     while left > 0 {
         let chunk = left.min(100_000);
@@ -363,10 +369,10 @@ fn bounded_read(rows: i64) -> (usize, usize) {
         left -= chunk;
     }
     assert_eq!(catalog.witness().unwrap(), Witnessed::Agreed);
-    let (verified, fresh) = steps(&catalog, || catalog.coverage_verified());
+    let (verified, fresh) = steps(&mut catalog, Catalog::coverage_verified);
     assert!(verified);
     bulk(&catalog, 100);
-    let (verified, appended) = steps(&catalog, || catalog.coverage_verified());
+    let (verified, appended) = steps(&mut catalog, Catalog::coverage_verified);
     assert!(verified);
     // A question page under the production inspection budget.
     let question = value(1, "conversation", "run", "", 1.0);

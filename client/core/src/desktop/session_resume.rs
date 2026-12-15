@@ -75,7 +75,7 @@ pub const RECEIPT_INVALID: &str = "session_resume_receipt_invalid";
 pub const AGENT_REFUSED: &str = "session_resume_agent_refused";
 /// The agents this kind takes: terminal agents whose resume starts a
 /// terminal and whose send types into it.
-pub const AGENTS: [&str; 5] = ["claude", "kimi", "codex", "qwen", "hermes"];
+pub const AGENTS: [&str; 6] = ["claude", "kimi", "codex", "qwen", "hermes", "agy"];
 /// Of [`AGENTS`], those whose resumed session shows only on its terminal
 /// that it takes a message: a resumed Codex stays pending until its first
 /// message. The send's own effect-free observation (`hgs send <session>
@@ -731,6 +731,7 @@ impl Receipt {
                 o.request_id == self.binding.send_request_id
                     && o.status == deferred_send::SUBMITTED
                     && Some(&o.input_sha256) == self.bound_sha256.as_ref()
+                    && o.valid_attribution(&self.binding.session, &self.binding.conversation_id)
             })
             // The send may start only after a recorded resume: without the
             // resume's own receipt there is no resumed run to bind.

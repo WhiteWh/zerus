@@ -148,12 +148,15 @@ class ClearContext(unittest.TestCase):
   if success:self.assertEqual(r.returncode,0,r.stderr);return json.loads(r.stdout)
   self.assertNotEqual(r.returncode,0);return r.stderr
  def inspect(self,*args):
-  result=subprocess.run([str(test_input.HGS),'inspect',self.name,*args],env=self.env,text=True,capture_output=True,timeout=12)
+  result=test_input.run_with_helpers(self,[str(test_input.HGS),'inspect',self.name,*args],env=self.env,text=True,capture_output=True,timeout=12)
   self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
  def hook(self,event,*,from_agent=False):
   env=dict(self.env,HGS_SESSION=self.name,HGS_RUN_ID=self.run_id)
   from_agent=from_agent or self.record['agent']=='claude'
-  result=hook_caller_fixtures.run(self,event,env) if from_agent else subprocess.run([str(test_input.HGS),'__state','hook'],env=env,input=json.dumps(event),text=True,capture_output=True,timeout=12)
+  if from_agent:
+   result=hook_caller_fixtures.run(self,event,env)
+  else:
+   result=test_input.run_with_helpers(self,[str(test_input.HGS),'__state','hook'],env=env,input=json.dumps(event),text=True,capture_output=True,timeout=12)
   self.assertEqual(result.returncode,0,result.stderr)
  def usage_history(self,sid,tokens,cache):
   path=self.root/('rollout-'+sid+'.jsonl')
@@ -277,6 +280,12 @@ class ClearContext(unittest.TestCase):
    self.tmux('send-keys', '-t', self.pane, '-l', '/clear')
    self.tmux('send-keys', '-t', self.pane, 'Enter')
    self.wait_for(lambda: (self.root/'native-cleared').exists())
+   # The marker precedes show(). Wait for tmux to apply the reset frame
+   # directly so the first hgs operation after /clear is still send.
+   def reset_visible():
+    frame = self.tmux('capture-pane', '-p', '-t', self.pane)
+    return '>_ OpenAI Codex (v0.162.0)' in frame and '/clear' not in frame and '? for shortcuts' in frame
+   self.wait_for(reset_visible)
 
   def submit(conversation, mode):
    body = dict(request_id=str(uuid.uuid4()), expected_run_id=self.run_id,
@@ -525,7 +534,12 @@ class ResumedClearContext(unittest.TestCase):
   staged.write_text(f'#!/bin/sh\n{argv} < clear-hook-event > clear-hook-out 2>&1\n'
                     'printf "%s\\n" "$?" > clear-hook-status\nmv clear-hook-status clear-hook-result\n')
   staged.chmod(0o700);staged.replace(self.root/'clear-hook-command')
-  self.wait_for(result.exists)
+  # The pinned fixture runs a real hook. Give its atomic status the
+  # same bound as hook() above, including the archive cleanup work.
+  def progress():
+   return 'SessionStart files: '+', '.join(name for name in ('command','running','out','status')
+                                            if (self.root/('clear-hook-'+name)).exists())
+  self.wait_until(result.exists,12,progress)
   self.assertEqual(result.read_text().strip(),'0',(self.root/'clear-hook-out').read_text())
   return new
  def assert_cleared(self,new):

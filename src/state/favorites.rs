@@ -127,7 +127,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if bytes.len() > 8192 {
         return Err(USAGE.into());
     }
-    let request: Request = serde_json::from_slice(super::without_bom(&bytes)).map_err(|_| USAGE)?;
+    let request: Request = serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(|_| USAGE)?;
     if !session_id::canonical(&request.session_id)
         || request.expected_revision < 0
         || !valid(&request.run_id, 128)

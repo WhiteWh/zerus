@@ -6,10 +6,9 @@ import { buildTranscript } from "./transcript";
 import type { ActivityEvent } from "../../types";
 import type { ActivityItem } from "./types";
 
-// Task 248: the media an agent names, found as Qt finds them
-// (ActivityView.cpp markdown's media hook and toolMedia; MediaViewer.h MediaFiles::kind).
-describe("agent-named media (task 248)", () => {
-  it("reads a reference's path and kind as Qt's MediaFiles", () => {
+// The media an agent names: a reply's file links and a tool group's pictures.
+describe("agent-named media", () => {
+  it("reads a reference's path and its kind by extension", () => {
     expect(referencePath("file:///work/shots/home.png")).toBe("/work/shots/home.png");
     expect(referencePath("file:///C:/work/shot.png")).toBe("C:/work/shot.png");
     expect(referencePath("src/ui/shot.png:12:3")).toBe("src/ui/shot.png");
@@ -33,7 +32,7 @@ describe("agent-named media (task 248)", () => {
     expect(mediaReferences(tree)).toEqual(["/work/shots/home.png", "shots/after.webp", "assets/spin.gif", "demo/run.mp4", "t/cell.jpg"]);
   });
 
-  it("finds at most four pictures a tool group worked with, never a video (Qt toolMedia)", () => {
+  it("finds at most four pictures a tool group worked with, never a video", () => {
     expect(toolMedia([
       "<path>/work/out/chart.png</path>\n<type>image</type>",
       "Wrote C:\\work\\out\\diff.jpg and /work/out/chart.png",
@@ -65,10 +64,10 @@ describe("agent-named media (task 248)", () => {
     expect((buildTranscript([events[0]])[0] as ActivityItem).media).toBeUndefined();
   });
 
-  it("words a tile's state as Qt's notes", () => {
+  it("words a tile's state", () => {
     expect(mediaNote(undefined, "arch")).toBe("Loading…");
     expect(mediaNote({ state: "ready", code: "", detail: "" }, "arch")).toBe("");
-    expect(mediaNote({ state: "click", code: "", detail: "" }, "arch")).toBe("On arch, click to play");
+    expect(mediaNote({ state: "click", code: "", detail: "" }, "arch")).toBe("From arch");
     expect(["unknown_folder", "missing", "too_large", "offline", "not_media"].map((code) => mediaNote({ state: "error", code, detail: "" }, "arch")))
       .toEqual(["The session folder is unknown", "Not found on this computer", "Too large for a preview", "arch is offline", "This picture cannot be shown."]);
     expect(mediaNote({ state: "error", code: "failed", detail: "hgs: no such file" }, "arch")).toBe("hgs: no such file");

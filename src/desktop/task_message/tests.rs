@@ -3065,7 +3065,7 @@ mod actor {
                 }
                 // The work each read does, in SQLite VM steps, before and
                 // after 4096 retained terminal records.
-                let work = |db: &rusqlite::Connection, sql: &str, params: &[&dyn ToSql]| {
+                let work = |db: &mut rusqlite::Connection, sql: &str, params: &[&dyn ToSql]| {
                     let count = Arc::new(AtomicUsize::new(0));
                     let counter = count.clone();
                     db.progress_handler(
@@ -3074,13 +3074,15 @@ mod actor {
                             counter.fetch_add(1, Ordering::Relaxed);
                             false
                         }),
-                    );
+                    )
+                    .unwrap();
                     let mut query = db.prepare(sql).unwrap();
                     let rows = query
                         .query_map(params, |r| r.get::<_, String>(0))
                         .unwrap()
                         .count();
-                    db.progress_handler(0, None::<fn() -> bool>);
+                    drop(query);
+                    db.progress_handler(0, None::<fn() -> bool>).unwrap();
                     (rows, count.load(Ordering::Relaxed))
                 };
                 // The same listing without the index predicate: the probe
@@ -3089,8 +3091,8 @@ mod actor {
                     inputs::REVIEWABLE.replace("state NOT IN('removed','released') AND ", "");
                 let mut before = Vec::new();
                 for sql in [inputs::REVIEWABLE, scanning.as_str()] {
-                    before.push(work(&f.store.db, sql, &first));
-                    before.push(work(&f.store.db, sql, &next));
+                    before.push(work(&mut f.store.db, sql, &first));
+                    before.push(work(&mut f.store.db, sql, &next));
                 }
                 let tx = f
                     .store
@@ -3115,8 +3117,8 @@ mod actor {
                 tx.commit().unwrap();
                 let mut after = Vec::new();
                 for sql in [inputs::REVIEWABLE, scanning.as_str()] {
-                    after.push(work(&f.store.db, sql, &first));
-                    after.push(work(&f.store.db, sql, &next));
+                    after.push(work(&mut f.store.db, sql, &first));
+                    after.push(work(&mut f.store.db, sql, &next));
                 }
                 assert_eq!((before[0].0, before[1].0), (2, 1));
                 assert_eq!((after[0].0, after[1].0), (2, 1));
@@ -4279,12 +4281,15 @@ mod reservation_budget {
         assert_eq!(budget(&store.db), (0, 0, 0));
         let steps = Arc::new(AtomicUsize::new(0));
         let counted = steps.clone();
-        store.db.progress_handler(
-            1,
-            Some(move || counted.fetch_add(1, Ordering::Relaxed) > 2000),
-        );
+        store
+            .db
+            .progress_handler(
+                1,
+                Some(move || counted.fetch_add(1, Ordering::Relaxed) > 2000),
+            )
+            .unwrap();
         ledger::startup(&mut store.db).unwrap();
-        store.db.progress_handler(0, None::<fn() -> bool>);
+        store.db.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert!(
             steps.load(Ordering::Relaxed) < 2000,
             "matching live accounting must not inspect history"
@@ -4417,40 +4422,46 @@ mod reservation_budget {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn held_original_custody_keeps_the_entire_charge_until_its_exact_release() {
-        let (_temp, location, mut store, epoch) = fixture();
-        let v = original(&location.configuration, &epoch);
-        let (record, held) = super::running(&mut store, &location, &v, &epoch);
-        let before = budget(&store.db);
-        assert_eq!((before.0, before.2), (1, 1));
-        assert!(matches!(
-            crate::desktop::custody::probe(&location, &record),
-            crate::desktop::custody::Observation::Held
-        ));
-        let row = ledger::load(&store.db, key(&v)).unwrap().unwrap();
-        retired(&mut store, &row);
-        assert_eq!(
-            budget(&store.db),
-            before,
-            "retiring an original is not its physical release"
-        );
-        let row = ledger::load(&store.db, key(&v)).unwrap().unwrap();
-        assert!(!row.receipt.drained);
-        drop(held);
-        let observed = crate::desktop::custody::probe(&location, &record);
-        assert!(matches!(
-            observed,
-            crate::desktop::custody::Observation::Released { .. }
-        ));
-        let tx = store
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        ledger::drained(tx, row, observed).unwrap();
-        assert_eq!(budget(&store.db), (0, 0, 0));
-        let saved = retained(&store.db);
-        ledger::startup(&mut store.db).unwrap();
-        assert_eq!(retained(&store.db), saved);
-        assert_eq!(budget(&store.db), (0, 0, 0));
+        for delayed_release in [false, true] {
+            let (_temp, location, mut store, epoch) = fixture();
+            let v = original(&location.configuration, &epoch);
+            let (record, held) = super::running(&mut store, &location, &v, &epoch);
+            let before = budget(&store.db);
+            assert_eq!((before.0, before.2), (1, 1));
+            assert!(matches!(
+                crate::desktop::custody::probe(&location, &record),
+                crate::desktop::custody::Observation::Held
+            ));
+            let row = ledger::load(&store.db, key(&v)).unwrap().unwrap();
+            retired(&mut store, &row);
+            assert_eq!(
+                budget(&store.db),
+                before,
+                "retiring an original is not its physical release"
+            );
+            let row = ledger::load(&store.db, key(&v)).unwrap().unwrap();
+            assert!(!row.receipt.drained);
+            let observed = crate::desktop::custody::observe_test_release(
+                &location,
+                &record,
+                held,
+                delayed_release,
+                || {
+                    assert_eq!(budget(&store.db), before);
+                    assert!(!ledger::load(&store.db, key(&v)).unwrap().unwrap().receipt.drained);
+                },
+            );
+            let tx = store
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            ledger::drained(tx, row, observed).unwrap();
+            assert_eq!(budget(&store.db), (0, 0, 0));
+            let saved = retained(&store.db);
+            ledger::startup(&mut store.db).unwrap();
+            assert_eq!(retained(&store.db), saved);
+            assert_eq!(budget(&store.db), (0, 0, 0));
+        }
     }
     #[test]
     fn a_thirty_third_valid_row_is_corruption_not_unbounded_roster_work() {

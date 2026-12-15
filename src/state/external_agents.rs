@@ -119,7 +119,7 @@ fn codex_parent(meta: &Value, parent: &str) -> bool {
 }
 
 fn provider(event: &Value) -> Option<&'static str> {
-    // WhiteWh fork: hgs's own translation of a Hermes hook names its session.
+    // Hgs's own translation of a Hermes hook names its session.
     if !string(event, "hermes_session_id").is_empty() {
         return Some("hermes");
     }
@@ -268,6 +268,10 @@ fn route_from(record: &mut Value, event: &Value, source: impl Fn(&Value) -> Opti
                     ".kimi-code"
                 } else if agent == "codex" {
                     ".codex"
+                } else if agent == "qwen" {
+                    ".qwen"
+                } else if agent == "hermes" {
+                    ".hermes"
                 } else {
                     ".claude"
                 })

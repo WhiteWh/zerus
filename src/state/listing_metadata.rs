@@ -28,6 +28,8 @@ pub(super) mod worker;
 #[allow(dead_code)]
 mod pages;
 pub(crate) use pages::{Reader as ListingReader, RevisionGap};
+#[cfg(target_os = "linux")]
+pub(crate) use watch::SavedProgress;
 pub(crate) use watch::{SavedChange, WatchCut, WatchIndexDisabled, WatchWalk};
 #[cfg(test)]
 pub(crate) use watch::pause as pause_watch_paging;

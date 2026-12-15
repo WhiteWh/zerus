@@ -109,8 +109,13 @@ final class ConversationModel {
     var activityVerified = false
     var historyCached = false
     var historyTruncated = false
-    var events: [Event] = [] { didSet { app.retainOutbox() } }
-    var questions: [Question] = []
+    var events: [Event] = [] {
+        didSet {
+            app.retainOutbox()
+            if events != oldValue { rowsRevision &+= 1 }
+        }
+    }
+    var questions: [Question] = [] { didSet { if questions != oldValue { rowsRevision &+= 1 } } }
     /// When the verified question projection was last installed, in monotonic milliseconds; 0 means never
     /// (zerus-a4mub.25). It only dates the expanded question's presence; it never grants an answer.
     var questionCheckedAt: Int64 = 0
@@ -122,6 +127,9 @@ final class ConversationModel {
     var contextNotice = ""
     /// Bumped when a frame or window publishes, so views can rescroll without diffing rows.
     var revision = 0
+    /// Bumped only when the displayed rows or questions actually change. A poll that returns the same
+    /// conversation leaves it alone, so the reading position is not pulled to the bottom on every refresh.
+    var rowsRevision = 0
 
     // MARK: History
 
@@ -616,6 +624,16 @@ final class ConversationModel {
                                   indexComplete: historyComplete && !changed, indexing: historyIndexing)
         }
         if let guarded { historyWindows[key] = guarded }
+        // A poll can change action permissions or timestamps without changing a row. Reuse only
+        // the matching presentation and publish the incoming inspection's authority immediately.
+        // A changed question or history still waits for its own merge before controls are enabled.
+        if frame.presentation == nil, verified, activityVerified, let previous = activeFrame,
+           previous.target == frame.target, let shown = previous.presentation,
+           previous.questions == frame.questions, previous.events == frame.events,
+           shown.messages == normalizedOutgoing.filter({ $0.belongs(to: frame.target) }),
+           shown.questions == QuestionTracking.restore(messageState, frame.target, frame.questions) {
+            frame.presentation = shown
+        }
         activeFrame = frame
         activeFrameVerified = verified
         if frame.presentation == nil {
@@ -623,9 +641,10 @@ final class ConversationModel {
             historyCached = activity != nil
         }
         if let prepared = frame.presentation {
-            events = prepared.events
-            outgoing = prepared.messages
-            questions = prepared.questions
+            // Equal assignments still invalidate observers, which re-laid out every row on each poll.
+            if events != prepared.events { events = prepared.events }
+            if outgoing != prepared.messages { outgoing = prepared.messages }
+            if questions != prepared.questions { questions = prepared.questions }
             activity = frame.raw
             activityVerified = verified
             if verified { noteQuestionProjection(frame.raw) }

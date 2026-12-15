@@ -4,7 +4,7 @@ use crate::teams::{ops::Operation, store::timers::Gate};
 
 const QUESTION: &str = "Which width exactly?";
 const ANSWER: &str = "Keep the old width, carefully.";
-const TEXT_ONE: &str = "1 answer from your lead waits. Read it with: hgs team current";
+const TEXT_ONE: &str = "1 team answer waits. Read it with: hgs team current";
 
 struct Asked {
     w: World,
@@ -82,7 +82,7 @@ fn two_replies_before_one_doorbell_are_counted_in_one_message() {
     assert_eq!(a.w.effects.rang.len(), 1);
     assert_eq!(
         a.w.effects.rang[0].text,
-        "2 answers from your lead wait. Read them with: hgs team current"
+        "2 team answers wait. Read them with: hgs team current"
     );
     a.answer();
     a.w.answers(T0 + 2 * MINUTE);

@@ -41,7 +41,7 @@ class ThirdPartyNoticesTest {
             assertEquals(it[0], 3, it.size)
             assertTrue(it[2], File(licenses, it[2]).readText().contains("Copyright"))
         }
-        assertEquals(listOf("checker-qual.txt", "commonmark-java.txt", "libyuv.txt", "autolink-java.txt", "protobuf.txt").sorted(),
+        assertEquals(listOf("commonmark-java.txt", "libyuv.txt", "autolink-java.txt", "protobuf.txt").sorted(),
             notices.texts.keys.sorted())
     }
 

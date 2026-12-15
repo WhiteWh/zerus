@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 pub(crate) use super::provider_messages::{Tail as TranscriptTail, TailRead};
+pub(crate) use super::scan_cache::enter_listing_worker;
 
 /// Internal first-page terminal rows awaiting ownership resolution by Watch.
 pub(crate) const UNCLAIMED_TERMINAL: &str = "_watch_unclaimed_terminal";
@@ -39,7 +40,7 @@ pub(crate) fn native(name: &str) -> bool {
 
 /// Activity synthesized by an owned native adapter replaces its current bounded window.
 pub(crate) fn replaces_history(name: &str) -> bool {
-    if retired_agy::named(name) {
+    if retired_agy::exists(name) {
         return true;
     }
     native(name)
@@ -48,7 +49,7 @@ pub(crate) fn replaces_history(name: &str) -> bool {
 /// `hgs inspect NAME --after AFTER --skip-processes`.
 pub(crate) fn inspect(name: &str, after: i64) -> Result<Value> {
     local_sessions()?;
-    if retired_agy::named(name) {
+    if retired_agy::exists(name) {
         return retired_agy::inspect(name);
     }
     if opencode::exists(name) {
@@ -396,7 +397,7 @@ pub(crate) fn native_rows() -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn needs_liveness_read(row: &Value) -> bool {
     row["runtime_state"] != "stopped"
         || row["attached"].as_i64() != Some(0)
@@ -437,7 +438,9 @@ pub(crate) fn probe(rows: &[&Value]) -> Result<Probe> {
         if row["tracked"] != true || native(name) {
             continue;
         }
-        #[cfg(target_os = "linux")]
+        // The structure comparison below still catches a terminal that
+        // appeared after the listing, including a resumed saved session.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !needs_liveness_read(row) {
             continue;
         }
@@ -488,12 +491,22 @@ pub(crate) fn probe(rows: &[&Value]) -> Result<Probe> {
 /// The session a binding file holds and the journal name its Activity rows
 /// carry; None for a rename's shadow or a file that is no binding.
 pub(crate) fn binding_identity(path: &Path) -> Option<(String, String)> {
-    let value: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let name = string(&value, "name");
-    if value["rename_shadow"] == true || name.is_empty() {
+    // The full listing reads the body separately. Skip nested tools and job
+    // histories when all we need is the mapping from journal to session.
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        name: String,
+        #[serde(default)]
+        journal_name: Value,
+        #[serde(default)]
+        rename_shadow: Value,
+    }
+    let value: Identity = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if value.rename_shadow == true || value.name.is_empty() {
         return None;
     }
-    Some((name.to_owned(), journal::journal_name(&value).to_owned()))
+    let journal = value.journal_name.as_str().filter(|s| !s.is_empty()).unwrap_or(&value.name).to_owned();
+    Some((value.name, journal))
 }
 
 #[cfg(test)]
@@ -533,7 +546,7 @@ mod tests {
         assert!(!settled, "the original child's actual exit still settles the observation");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn only_live_or_working_rows_need_a_canonical_liveness_read() {
         let stopped = json!({"runtime_state":"stopped","attached":0,"process_work":{"count":0}});

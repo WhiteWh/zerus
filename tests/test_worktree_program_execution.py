@@ -445,12 +445,14 @@ class ProgramExecution(test_pause.Harness):
             removal = record.name.startswith('cleanup-')
             command = 'program-cleanup-status' if removal else 'program-stop-status'
             saved = json.loads(record.read_text())['input']
-            status = subprocess.run([str(self.image), 'worktrees', command, '--json'],
-                                    input=compact(saved), env=self.env, text=True, capture_output=True, timeout=8)
-            self.assertEqual(status.returncode, 0, status.stderr)
-            receipt = json.loads(status.stdout)
-            self.assertTrue(receipt['found'])
-            self.assertEqual(receipt['report']['state'], 'removed' if removal else 'complete')
+            for prefix in ('', '\ufeff'):
+                status = subprocess.run([str(self.image), 'worktrees', command, '--json'],
+                                        input=prefix + compact(saved), env=self.env, text=True,
+                                        capture_output=True, timeout=8)
+                self.assertEqual(status.returncode, 0, status.stderr)
+                receipt = json.loads(status.stdout)
+                self.assertTrue(receipt['found'])
+                self.assertEqual(receipt['report']['state'], 'removed' if removal else 'complete')
 
     def test_a_journal_symlink_below_the_selected_state_refuses_without_a_signal(self):
         alias = self.root / 'selected-state'

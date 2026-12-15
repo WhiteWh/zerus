@@ -22,6 +22,7 @@ class Commands:
     def __init__(self, home, binary):
         self.calls = []
         self.gui, self.loaded, self.pid = True, False, 4321
+        self.stopped = None
         self.config = "a" * 64
         self.destination = home / "Library/LaunchAgents" / (installer.LABEL + ".plist")
         self.argv = [str(binary), "desktop", "serve", "--config-dir", str(home / "config $literal"),
@@ -150,6 +151,10 @@ class Commands:
             if self.during_probe:
                 self.during_probe()
             output = json.dumps(self.status)
+            if self.stopped:
+                output = json.dumps({"running": False, "configuration": self.config, "lifecycle": {
+                    "abi": installer.ABI, "configuration": self.config, "ipc_ready": False,
+                    "phase": "unavailable", "pid": None}})
         elif argv[0] == "launchctl":
             if argv[1] == "print":
                 if argv[2].count("/") == 1:
@@ -158,13 +163,17 @@ class Commands:
                     code = 0 if self.loaded else 113
                     output = "\tpath = " + self.printed_path + "\n\tprogram = " + self.printed_argv[0]
                     output += "\n\targuments = {\n" + "".join("\t\t" + arg + "\n" for arg in self.printed_argv)
-                    output += "\t}\n\tpid = " + str(self.pid) + "\n"
+                    output += "\t}\n" + (self.stopped or f"\tpid = {self.pid}\n")
+            elif argv[1] == "kickstart":
+                assert self.loaded and len(argv) == 3 and argv[2].endswith("/" + installer.LABEL)
+                self.stopped = None
             elif argv[1] == "bootout":
                 self.loaded = False
             elif argv[1] == "bootstrap":
                 self.printed_path = argv[3]
                 self.printed_argv = plistlib.loads(Path(argv[3]).read_bytes())["ProgramArguments"]
                 self.loaded = True
+                self.stopped = None
                 self.status["lifecycle"]["mode"] = "background" if "--background" in self.printed_argv else "passive"
             if self.after_action is not None and self.after_action[0] == argv[1]:
                 _, callback = self.after_action
@@ -237,6 +246,8 @@ class MacDesktopService(ReviewControls, unittest.TestCase):
         self.command.calls.clear()
         result = self.install(mode="background", activation_id=request)
         self.assertEqual((result["phase"], result["result"]), ("unknown", None))
+        self.command.stopped = "\tstate = not running\n\tlast exit code = 0\n"
+        self.assertIsNone(self.install(status_only=True)["repair_id"])
         self.assertEqual(self.command.mutations(), [])
         with self.assertRaisesRegex(installer._activation.Refusal, "original_pending"):
             self.install(mode="background", activation_id=str(uuid.uuid4()))
@@ -688,6 +699,93 @@ class MacDesktopService(ReviewControls, unittest.TestCase):
         self.existing(); self.command.loaded = True
         self.assertEqual(self.install(), "ready")
         self.assertEqual(self.command.mutations(), [])
+
+    def test_setup_recovers_a_stopped_job_after_same_path_replacement(self):
+        self.install()
+        original = self.command.destination.read_bytes()
+        self.binary.unlink()
+        self.binary.write_text("replacement Dev CLI at the Stable path")
+        self.binary.chmod(0o755)
+        for stopped, expected in [
+                ("\tstate = not running\n\tlast exit code = 0\n", ["kickstart"]),
+                ("\tjob state = spawn failed\n\tlast exit code = 78: EX_CONFIG\n", ["bootout", "bootstrap"])]:
+            with self.subTest(stopped=stopped):
+                self.command.calls.clear()
+                self.command.stopped = stopped
+                self.assertEqual(self.install(check_only=True), "checked")
+                self.assertIsNotNone(self.install(status_only=True)["repair_id"])
+                self.assertEqual(self.command.mutations(), [])
+                self.assertEqual(self.install(), "ready")
+                self.assertEqual([cmd[1] for cmd in self.command.mutations()], expected)
+                self.assertEqual(self.command.destination.read_bytes(), original)
+                self.assertIsNone(self.install(status_only=True)["repair_id"])
+
+    def test_repair_only_starts_the_observed_job_and_keeps_mode_and_grant(self):
+        self.install()
+        for mode in ("passive", "background"):
+            self.install(mode=mode)
+            self.command.calls.clear()
+            self.command.stopped = "\tstate = not running\n\tlast exit code = 0\n"
+            original = self.mode_record().read_bytes()
+            grant = self.command.grant.copy()
+            repair = self.install(status_only=True)["repair_id"]
+            self.assertTrue(repair)
+            receipt = self.install(repair_id=repair)
+            self.assertEqual(receipt["repair_id"], repair)
+            self.assertTrue(receipt["ipc_ready"])
+            self.assertEqual(self.mode_record().read_bytes(), original)
+            self.assertEqual(self.command.grant, grant)
+            with self.assertRaises(installer.Refusal):
+                self.install(repair_id=repair)
+            self.assertEqual(self.command.mutations(), [
+                ["launchctl", "kickstart", f"gui/{os.getuid()}/{installer.LABEL}"]])
+
+    def test_repair_requires_a_fresh_inactive_job_and_valid_caller(self):
+        self.install()
+        self.command.calls.clear()
+        self.command.stopped = "\tjob state = spawn failed\n\tlast exit code = 78: EX_CONFIG\n"
+        repair = self.install(status_only=True)["repair_id"]
+        self.command.refuse_caller = True
+        with self.assertRaises(installer.Refusal):
+            self.install(repair_id=repair)
+        self.command.refuse_caller = False
+        with self.assertRaises(installer.Refusal):
+            self.install(repair_id=repair, restart=True)
+        self.command.after_action = ("print", lambda: setattr(self.command, "stopped", None))
+        with self.assertRaises(installer.Refusal):
+            self.install(repair_id=repair)
+        self.assertEqual(self.command.mutations(), [])
+
+    def test_repair_never_adopts_a_running_starting_or_custom_job(self):
+        self.install()
+        self.command.calls.clear()
+        for state in ("\tstate = waiting\n", "\tjob state = running\n\tlast exit code = 78: EX_CONFIG\n",
+                      "\tstate = running\n\tlast exit code = 78: EX_CONFIG\n",
+                      "\tpid = 4321\n\tjob state = spawn failed\n", "\t\tlast exit code = 78: EX_CONFIG\n"):
+            self.command.stopped = state
+            self.assertIsNone(self.install(status_only=True)["repair_id"])
+        self.command.stopped = "\tstate = not running\n\tlast exit code = 0\n"
+        repair = self.install(status_only=True)["repair_id"]
+        self.command.printed_argv[0] = "/another/service"
+        with self.assertRaises(installer.Refusal):
+            self.install(repair_id=repair)
+        self.assertEqual(self.command.mutations(), [])
+
+    def test_unloaded_registration_can_be_restored_but_not_created_by_repair(self):
+        self.install()
+        self.command.calls.clear()
+        self.command.loaded = False
+        self.command.stopped = "unloaded"
+        repair = self.install(status_only=True)["repair_id"]
+        self.assertTrue(repair)
+        self.assertTrue(self.install(repair_id=repair)["ipc_ready"])
+        self.assertEqual([cmd[1] for cmd in self.command.mutations()], ["bootstrap"])
+        self.install(remove=True)
+        self.command.calls.clear()
+        with self.assertRaises(installer.Refusal):
+            self.install(repair_id=repair)
+        self.assertEqual(self.command.mutations(), [])
+        self.assertFalse(self.command.destination.exists())
 
     def test_second_install_keeps_all_registration_files_and_the_running_service(self):
         self.assertEqual(self.install(), "ready")

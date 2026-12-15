@@ -4,6 +4,7 @@ import type { Outcome, Target } from "../types";
 import type { Session } from "../ui/sessions/types";
 import { ModelPicker, catalogSupported, markCatalogFavorite, markFavorite, type PickerView } from "../ui/sessions/opencode-models";
 import { effortChoices, modelChoices, settingsView, text, type ModelChoice, type ModelContext } from "../ui/sessions/session-model-settings";
+import { terminalPromptError } from "../ui/sessions/send-error";
 import { tr } from "../i18n";
 
 export interface ModelsPort {
@@ -175,7 +176,10 @@ export function createSessionModels(port: ModelsPort) {
         }
         change.scheduled = false; change.blocked = true;
         const stale = automatic && ["pending settings changed; refresh before applying", "pending settings target changed; refresh before applying"].includes(detail);
-        if (!stale) port.notice(tr("Model settings for %1: %2", change.target.name, out.detail));
+        if (!stale) {
+          const message = out.outcome === "failed" ? terminalPromptError(out.detail) ?? out.detail : out.detail;
+          port.notice(tr("Model settings for %1: %2", change.target.name, message));
+        }
         return;
       }
       const r = out.receipt as Record<string, unknown>;

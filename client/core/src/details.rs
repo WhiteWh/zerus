@@ -18,6 +18,8 @@ pub struct PrivateStore {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Details {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backend: String,
     pub run_id: String,
     pub conversation_id: String,
     pub auth_required: bool,
@@ -233,6 +235,7 @@ pub fn parse_details(target: &Target, exit: Exit) -> Option<Details> {
         })
         .unwrap_or_default();
     Some(Details {
+        backend: text(&value, "backend"),
         run_id,
         conversation_id,
         auth_required: flag(&value, "auth_required"),

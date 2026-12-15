@@ -1402,7 +1402,9 @@ mod tests {
     pub(crate) fn scratch() -> PathBuf {
         let path =
             std::env::temp_dir().join(format!("zerus-drive-controller-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
+        // Match desktop startup even when Windows would assign new folders
+        // to Administrators by default.
+        crate::fsx::ensure_private_dir(&path).unwrap();
         path
     }
 
@@ -1543,6 +1545,11 @@ mod tests {
     }
 
     fn unknown_publication(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        // Use the Windows checkpoint writer so even an elevated test process
+        // creates a user-owned record before simulating a lost result.
+        #[cfg(windows)]
+        crate::fsx::write_private_durable(path, bytes)?;
+        #[cfg(not(windows))]
         crate::fsx::write_private_atomic(path, bytes, true)?;
         Err(std::io::Error::other("injected parent barrier failure"))
     }

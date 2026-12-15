@@ -25,6 +25,7 @@ export const COMMANDS: readonly Command[] = [
   { id: "go.projects", group: trNoop("Go to"), title: trNoop("Go to Projects"), scope: "window" },
   { id: "go.machines", group: trNoop("Go to"), title: trNoop("Go to Machines"), scope: "window" },
   { id: "go.accounts", group: trNoop("Go to"), title: trNoop("Go to Accounts"), scope: "window" },
+  { id: "go.analytics", group: trNoop("Go to"), title: trNoop("Go to Analytics"), scope: "window" },
   { id: "go.settings", group: trNoop("Go to"), title: trNoop("Open Settings"), scope: "window" },
   { id: "go.anywhere", group: trNoop("Go to"), title: trNoop("Go to…"), scope: "window" },
   { id: "help.shortcuts", group: trNoop("Go to"), title: trNoop("Keyboard shortcuts"), scope: "window" },
@@ -56,7 +57,7 @@ export const command = (id: string) => COMMANDS.find((c) => c.id === id);
 
 const COMMON: Record<string, string[]> = {
   "go.overview": ["Ctrl+1"], "go.sessions": ["Ctrl+2"], "go.projects": ["Ctrl+3"],
-  "go.machines": ["Ctrl+4"], "go.accounts": ["Ctrl+5"], "go.settings": ["Ctrl+,"],
+  "go.machines": ["Ctrl+4"], "go.accounts": ["Ctrl+5"], "go.analytics": ["Ctrl+6"], "go.settings": ["Ctrl+,"],
   "go.anywhere": ["Ctrl+K"], "help.shortcuts": ["F1", "Ctrl+/"],
   "session.nextAttention": ["Alt+Shift+Down"], "session.previousAttention": ["Alt+Shift+Up"],
   "session.new": ["Ctrl+N"], "session.rename": ["F2"], "session.search": ["Ctrl+F"],

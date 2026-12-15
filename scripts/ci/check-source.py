@@ -56,6 +56,9 @@ def main():
     # only that known syntax warning in actionlint.
     for workflow in (ROOT / ".github/workflows").glob("*.yml"):
         for line in workflow.read_text(encoding="utf-8").splitlines():
+            # actionlint 1.7.12 also predates the Actions concurrency queue enum.
+            if re.match(r"^\s*queue:", line) and line != "      queue: max":
+                raise SystemExit(f"{workflow.name}: only literal job-level queue: max is supported.")
             match = re.match(r"^( *)cache-mode:\s*([^#]*)(?:#.*)?$", line)
             if match and (len(match[1]) not in {0, 4} or
                           match[2].strip() not in {"read", "write", "write-only", "none"}):

@@ -402,6 +402,11 @@ impl<L: Launcher> Host<L> {
     }
 
     fn answer(self: &Arc<Self>, op: Op) -> Result<Value, ErrorBody> {
+        #[cfg(all(windows, zerus_tab_fixture))]
+        if let Op::Paste { target, .. } | Op::SendKeys { target, .. } = &op {
+            let session = self.find(target)?;
+            crate::observe_tab(&op, &self.pane_info(&session), || session.capture(false));
+        }
         match op {
             Op::CreateSession(request) => payload(&self.create(request)?),
             Op::LaunchStatus { launch_id } => payload(&self.launch_status(&launch_id)?),

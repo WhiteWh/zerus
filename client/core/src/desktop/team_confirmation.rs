@@ -23,6 +23,10 @@ pub struct Labels {
     pub branch: Option<String>,
     pub computer: Option<String>,
     pub card_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<zerus_team_plan::choice::View>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_review: Option<crate::upstream_teams::evidence::TaskReview>,
     pub kept_route: Option<KeptRoute>,
 }
 
@@ -231,16 +235,76 @@ pub fn card(review: &team_person::Review, labels: &Labels) -> Option<Prompt> {
     card_action(
         &review.team_name,
         &review.card_kind,
+        review.intent.plan.card,
         &review.intent.plan.decision,
         labels,
     )
     .map(|prompt| prompt.with(text!("Team ID: %1", review.intent.plan.team.as_str())))
 }
 
-fn card_action(team: &str, kind: &str, decision: &str, labels: &Labels) -> Option<Prompt> {
+fn card_action(
+    team: &str,
+    kind: &str,
+    card: u64,
+    decision: &str,
+    labels: &Labels,
+) -> Option<Prompt> {
     let team = visible(team);
     let related = task(labels, None);
     let mut prompt = match (kind, decision) {
+        ("implementation_choice", id) => {
+            let choice = labels.choice.as_ref()?;
+            if !choice.consistent()
+                || choice.card != card
+                || !matches!(choice.state.as_str(), "manual" | "waiting")
+                || labels.task.as_ref()?.number != choice.node.to_string()
+            {
+                return None;
+            }
+            let selected = choice.display.options.iter().find(|o| o.id == id)?;
+            Prompt::new(
+                text!("Answer design question"),
+                text!("Answer the question about %1 for team “%2”.", related, team),
+            )
+            .with(Text::verbatim(visible(&choice.display.prompt)))
+            .with(text!(
+                "Your choice is “%1” (%2).",
+                visible(&selected.label),
+                id
+            ))
+        }
+        ("task_review", "approve" | "reject") => {
+            let packet = labels.task_review.as_ref()?;
+            if !packet.pending_personal(card) || labels.task.as_ref()?.stage {
+                return None;
+            }
+            let prompt = if decision == "approve" {
+                Prompt::new(
+                    text!("Approve and accept"),
+                    text!(
+                        "Approve the review and accept the result of %1 for team “%2”.",
+                        related,
+                        team
+                    ),
+                )
+                .with(text!("The team’s merge settings still apply."))
+            } else {
+                Prompt::new(
+                    text!("Return for rework"),
+                    text!(
+                        "Reject the result of %1 for team “%2” and return it for rework.",
+                        related,
+                        team
+                    ),
+                )
+            };
+            prompt
+                .with(text!("Review criterion — “%1”", visible(&packet.criterion)))
+                .with(text!("Commit %1", packet.commit.as_deref()?))
+                .with(text!("Attempt %1", packet.attempt.as_deref()?))
+                .with(text!("Report %1", visible(packet.report_id.as_deref()?)))
+        }
+        ("task_review", _) => return None,
         ("integration", "approve") => Prompt::new(
             text!("Approve merge"),
             text!(
@@ -743,8 +807,8 @@ fn team_action(change: &TeamAction, team: &str, labels: &Labels) -> Option<Promp
                 team
             ),
         ),
-        Decide { decision, .. } => {
-            return card_action(team, labels.card_kind.as_deref()?, decision, labels)
+        Decide { card, decision } => {
+            return card_action(team, labels.card_kind.as_deref()?, *card, decision, labels)
         }
         // Plan validation checks the message's plain text and size. Its
         // separate line keeps the exact body, including embedded line feeds.
@@ -829,6 +893,26 @@ fn permission_lines(values: [bool; 5]) -> Vec<Text> {
     ]
 }
 
+fn autonomy_lines(lines: &mut Vec<Text>, policy: Option<zerus_team_plan::model::Autonomy>) {
+    let Some(policy) = policy else { return };
+    lines.push(text!(
+        "The lead accepting their own work on eligible tasks is %1.",
+        permitted(policy.lead_self_accept)
+    ));
+    lines.push(text!(
+        "Automatically using the recommended report format after 10 minutes is %1.",
+        permitted(policy.answer_recommended)
+    ));
+    if let Some(minutes) = policy.choice_minutes {
+        lines.push(text!(
+            "Automatically choosing the lead’s recommendation for routine design questions after %1 minutes is %2.",
+            i64::from(minutes), permitted(policy.answer_recommended)
+        ));
+    } else {
+        lines.push(text!("Design questions require your answer."));
+    }
+}
+
 fn settings_lines(lines: &mut Vec<Text>, settings: &zerus_team_plan::model::Settings) {
     use zerus_team_plan::model::{Approval, Routing};
     let d = &settings.delegations;
@@ -839,6 +923,7 @@ fn settings_lines(lines: &mut Vec<Text>, settings: &zerus_team_plan::model::Sett
         d.resume_exited,
         d.merge_accepted,
     ]));
+    autonomy_lines(lines, d.autonomy);
     lines.push(text!(
         "Sending tasks to the queue is %1.",
         permitted(settings.queue)
@@ -1067,6 +1152,7 @@ fn details(lines: &mut Vec<Text>, change: &TeamAction, labels: &Labels) {
                 delegations.resume_exited,
                 delegations.merge_accepted,
             ]));
+            autonomy_lines(lines, delegations.autonomy);
         }
         AddMember {
             agent,

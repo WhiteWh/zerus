@@ -6,6 +6,7 @@ use super::*;
 use fs2::FileExt;
 use std::fs::{self, OpenOptions};
 use std::time::{Duration, Instant};
+use zerus_client_core::end_action::FolderChoice;
 
 const AFTER_ARCHIVE_GIT_TIME: Duration = Duration::from_secs(5);
 pub(super) const OWNERSHIP_GIT_TIME: Duration = Duration::from_secs(3);
@@ -364,13 +365,36 @@ pub(super) fn restore(record: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The session writer has already checked the run and conversation. Never
+/// accept a renderer path or create ownership for an unowned checkout.
+pub(super) fn prepare_choice(record: &Value, choice: Option<FolderChoice>) -> Result<()> {
+    let owner = &record["worktree_owner"];
+    if choice.is_none() || string(owner, "id").is_empty() {
+        return Ok(());
+    }
+    if choice != Some(FolderChoice::Keep)
+        || for_folder(Path::new(string(record, "launch_dir"))).as_ref() != Some(owner)
+    {
+        return Err("Working folder ownership changed. Check the session again.".into());
+    }
+    super::worktree_maintenance::protect(owner)
+}
+
 /// Archive success must never become a failed termination because cleanup was
 /// skipped or could not be confirmed. Emit a separate, machine-readable outcome.
 pub(super) fn after_archive(record: &Value, archive_id: &str) {
-    if terminating::pending(record) {
+    after_termination(record, archive_id, None);
+}
+
+pub(super) fn after_termination(record: &Value, archive_id: &str, choice: Option<FolderChoice>) {
+    if terminating::pending(record) || choice == Some(FolderChoice::Keep) {
         return;
     }
-    if !super::worktree_maintenance::policy().is_ok_and(|p| p.enabled && p.after_session) {
+    // A requested manual review only emits a retained archive receipt.
+    // The automatic policy never grants or suppresses that separate review.
+    let manual = choice == Some(FolderChoice::Review);
+    if !manual && !super::worktree_maintenance::policy().is_ok_and(|p| p.enabled && p.after_session)
+    {
         return;
     }
     let folder = Path::new(string(record, "launch_dir"));
@@ -405,10 +429,13 @@ pub(super) fn after_archive(record: &Value, archive_id: &str) {
             }
             let original=&record["worktree_owner"];
             let expected=string(original,"id");
-            if expected.is_empty() || original["path"]!=json!(path) || original["common_dir"]!=json!(common) {
+            if manual || expected.is_empty() || original["path"]!=json!(path) || original["common_dir"]!=json!(common) {
                 return Err("Not a verified Zerus-created checkout at session launch; review the folder manually".into());
             }
             launch_owned = true;
+            if super::worktree_maintenance::protected(original)? {
+                return Ok(Value::Null);
+            }
             let args = vec![
                 "--path".into(),
                 path.to_string_lossy().into_owned(),

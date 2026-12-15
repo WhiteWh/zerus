@@ -12,6 +12,11 @@ use zerus_client_core::drafts::outbox::{self, Entry, State};
 use zerus_client_core::send::{BlockFacts, block_reason};
 use zerus_client_core::{Action, Outcome, Target, ViewRow};
 
+mod cold;
+pub use cold::ColdQueue;
+pub(super) use cold::QueueCompact;
+use cold::Offer;
+
 const CHECK_INTERVAL: f64 = 3.0;
 const AUTO_OFFER_SECONDS: f64 = 15.0 * 60.0;
 const CONFIRM_UNAVAILABLE: &str = "Check the current session and the first waiting message before confirming.";
@@ -60,6 +65,12 @@ const QUEUE_UNAVAILABLE: &str = zerus_client_core::source!(
 );
 const QUEUE_TARGET_CHANGED: &str =
     zerus_client_core::source!("The original session changed. The draft is still in the editor.");
+pub(super) const STOPPED_QUEUE: &str = zerus_client_core::source!(
+    "Session stopped. Remove the old messages from Queue before sending this draft."
+);
+const PREVIOUS_QUEUE: &str = zerus_client_core::source!(
+    "Queue still has messages from an earlier run. Remove them before sending this draft."
+);
 const QUEUE_OLD_HOST: &str = zerus_client_core::source!(
     "Update hgs on this computer to queue messages. The draft stays in the editor."
 );
@@ -198,6 +209,9 @@ pub struct ClearedWaiting {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WaitingRemovalIntent {
+    Discard {
+        binding: QueueBinding,
+    },
     Change {
         binding: QueueBinding,
         action: QueueAction,
@@ -354,6 +368,9 @@ pub(super) fn view(
                 && entry.draft_key == key
                 && context.is_some_and(|ctx| {
                     ctx.online
+                        && ctx.row.state == "running"
+                        && ctx.row.process_state == "running"
+                        && ctx.details.as_deref().is_some_and(|d| d["terminal_supported"] != false)
                         && !ctx.session.archived()
                         && ctx.session.subagent.is_none()
                         && in_context(entry, ctx)
@@ -435,7 +452,7 @@ fn claude_delivery_head(
 }
 
 fn supported_agent(agent: &str) -> bool {
-    matches!(agent, "codex" | "kimi" | "opencode" | "claude" | "dsh" | "deepseek")
+    matches!(agent, "codex" | "kimi" | "opencode" | "claude" | "dsh" | "deepseek" | "agy")
 }
 
 fn codex_work_phase(phase: Option<&str>) -> bool {
@@ -605,6 +622,12 @@ impl Composers {
         if ctx.verified_fresh_send() && c.outbox.is_empty() {
             return ManualSend::Direct;
         }
+        if !c.outbox.is_empty() && Self::can_offer_start(hub, ctx) {
+            return ManualSend::Blocked(STOPPED_QUEUE.into());
+        }
+        if self.discard_binding(hub, ctx).is_some() {
+            return ManualSend::Blocked(PREVIOUS_QUEUE.into());
+        }
         // Recovery asks for consent before offering input. Retained Activity
         // from the stopped run can still describe an earlier native queue.
         if Self::can_offer_start(hub, ctx) || ctx.session.subagent.is_some() || ctx.session.archived() {
@@ -622,7 +645,8 @@ impl Composers {
         // A later Activity frame or catalog update can replace the initial run.
         // Recheck the binding at Send as well as when accepting a fresh read.
         let stale_first = details["first_message_can_send"] == true
-            && ctx.row.agent == "codex" && details["conversation_id"].as_str().unwrap_or_default().is_empty()
+            && matches!(ctx.row.agent.as_str(), "codex" | "agy")
+            && details["conversation_id"].as_str().unwrap_or_default().is_empty()
             && (ctx.session.name != ctx.row.name || !first_input_details(&ctx.row, details));
         if supported && (ctx.awaiting_outbox_details || stale_first) {
             return ManualSend::Blocked(
@@ -831,7 +855,7 @@ impl Composers {
                 if let Some(details) = ready.filter(|_| dispatch) {
                     let work = me.clone();
                     (me.0.deps.spawn)(Box::new(move || {
-                        work.dispatch_head(key, entry, &details, route_revision);
+                        work.dispatch_head(key, entry, &details, route_revision, Offer::Automatic);
                     }));
                 }
             }
@@ -869,7 +893,7 @@ impl Composers {
         hub.outbox_scan.is_some() || hub.outbox_rescan_at.is_some() || hub.composers.iter().any(|(key, c)| {
             c.outbox
                 .first()
-                .is_some_and(|head| can_probe(head) && &head.draft_key == key
+                .is_some_and(|head| (can_probe(head) || c.queue_compact.is_some()) && &head.draft_key == key
                     && !c.needs_confirmation(head, *now, hub.outbox_route_revision))
         })
     }
@@ -900,7 +924,7 @@ impl Composers {
                     && c.storage_error.is_none()
                     && c.outbox
                         .first()
-                        .is_some_and(|head| can_probe(head) && &head.draft_key == *key
+                        .is_some_and(|head| (can_probe(head) || c.queue_compact.is_some()) && &head.draft_key == *key
                             && !c.needs_confirmation(head, now, route_revision))
             })
             .min_by(|(_, a), (_, b)| a.queue_check_at.total_cmp(&b.queue_check_at))
@@ -911,6 +935,7 @@ impl Composers {
         let key = key.clone();
         let entry = c.outbox[0].clone();
         let revision = c.outbox_revision;
+        let compacting = c.queue_compact.is_some();
         hub.outbox_probe = true;
         drop(hub);
         let me = self.clone();
@@ -924,6 +949,10 @@ impl Composers {
             }));
             let mut hub = me.lock();
             hub.outbox_probe = false;
+            if compacting {
+                me.continue_queue_compact(hub, key, entry, result.ok().flatten());
+                return;
+            }
             if hub.outbox_route_revision != route_revision
                 || hub.composers.get(&key).is_none_or(|c| c.outbox_revision != revision)
             {
@@ -936,7 +965,12 @@ impl Composers {
                         me.settle_head_locked(&mut hub, key, entry, Some(outcome), State::Unknown);
                     }
                 } else {
-                    me.reserve_head(&mut hub, key, entry, result);
+                    if me.offer_cold_queue(&mut hub, &entry, &result) {
+                        drop(hub);
+                        me.changed();
+                    } else {
+                        me.reserve_head(&mut hub, key, entry, result, Offer::Automatic);
+                    }
                 }
             }
         }));
@@ -1122,12 +1156,12 @@ impl Composers {
                     && details["pending_questions"].as_array().is_some_and(Vec::is_empty)))
     }
 
-    fn eligible_details(&self, row: &ViewRow, target: &Target, details: &Value) -> bool {
+    fn eligible_details(&self, row: &ViewRow, target: &Target, details: &Value, consent: bool) -> bool {
         guarded_supported(&row.agent, details)
             && exact_input_details(row, (&target.run_id, &target.conversation_id), details)
             && details["pending_questions_complete"] != false
             && details["pending_questions"].as_array().is_none_or(Vec::is_empty)
-            && !zerus_client_core::cache::expired(details, self.now())
+            && (consent || !zerus_client_core::cache::expired(details, self.now()))
             && block_reason(
                 &BlockFacts {
                     online: true,
@@ -1153,10 +1187,14 @@ impl Composers {
             && matches!(details["phase"].as_str(), Some("idle" | "working" | "tool"))
             && matches!(details["activity"].as_str(), Some("idle" | "busy"))
             && details["pending_questions"].as_array().is_some_and(Vec::is_empty)
-            && self.eligible_details(row, target, details)
+            && self.eligible_details(row, target, details, false)
     }
 
     fn guarded_send_details(&self, row: &ViewRow, target: &Target, details: &Value) -> bool {
+        self.guarded_details(row, target, details, false)
+    }
+
+    fn guarded_details(&self, row: &ViewRow, target: &Target, details: &Value, consent: bool) -> bool {
         let phase = row.phase.as_deref();
         let idle = phase == Some("idle") && details["phase"] == "idle" && details["activity"] == "idle";
         let questions_clear = details["pending_questions_complete"] == true
@@ -1181,7 +1219,7 @@ impl Composers {
             && matches!(details["activity"].as_str(), Some("idle" | "busy"));
         details["codex_clear_send_pending"] != true
             && (idle || interrupted || codex_queue || working)
-            && self.eligible_details(row, target, details)
+            && self.eligible_details(row, target, details, consent)
             && (dsh_agent(&row.agent) || super::send::previous_message_pending(
                 row,
                 (&target.run_id, &target.conversation_id),
@@ -1193,11 +1231,11 @@ impl Composers {
             && (!dsh_agent(&row.agent) || details["dsh_outbox_ready"] == true)
     }
 
-    fn reserve_head(&self, hub: &mut Hub, key: String, entry: Entry, details: serde_json::Value) {
+    fn reserve_head(&self, hub: &mut Hub, key: String, entry: Entry, details: Value, offer: Offer) {
         let Some(row) = self.outbox_row(&entry) else {
             return;
         };
-        if hub.closed || !self.entry_ready(&entry, &row, &details) {
+        if hub.closed || !self.offer_ready(&entry, &row, &details, &offer) {
             return;
         }
         let Some(c) = hub.composers.get_mut(&key) else {
@@ -1247,7 +1285,7 @@ impl Composers {
                 me.outbox_changed();
                 let work = me.clone();
                 (me.0.deps.spawn)(Box::new(move || {
-                    work.dispatch_head(key, offered, &details, route_revision);
+                    work.dispatch_head(key, offered, &details, route_revision, offer);
                 }));
             }
         });
@@ -1259,6 +1297,7 @@ impl Composers {
         entry: Entry,
         details: &serde_json::Value,
         route_revision: u64,
+        offer: Offer,
     ) {
         // Once this reservation has answered, there is only one attempt.
         // With no matching receipt, the queue stops at the original message.
@@ -1267,7 +1306,8 @@ impl Composers {
             !hub.closed
                 && hub.composers.get(&key).is_some_and(|c| {
                     c.outbox.first().is_some_and(|head| {
-                        head.state == State::Reserved && head.request_id == entry.request_id
+                        head.state == State::Reserved
+                            && head.request_id == entry.request_id
                             && head.target == entry.target
                     })
                 })
@@ -1275,38 +1315,83 @@ impl Composers {
         if !ready {
             return;
         }
+        let declined = |key, entry| {
+            if matches!(offer, Offer::Compacted(_)) {
+                self.compact_failed(&mut self.lock(), key, entry);
+            } else {
+                self.settle_head(key, entry, None);
+            }
+        };
         let permitted = {
             let hub = self.lock();
             hub.outbox_route_revision == route_revision && hub.composers.get(&key)
                 .is_some_and(|c| c.offer_in_time(&entry, self.now(), route_revision))
         };
         if !permitted {
-            self.settle_head(key, entry, None);
+            declined(key, entry);
             return;
         }
+        // Re-read after the durable reservation. A modal may have stayed open
+        // while another input, question or session replaced the selected one.
+        let fresh;
+        let details = if matches!(offer, Offer::Full | Offer::Compact(_)) {
+            fresh = self.check_outbox(&entry);
+            let Some(details) = &fresh else {
+                declined(key, entry);
+                return;
+            };
+            details
+        } else {
+            details
+        };
         let outcome = if let Some(row) = self.outbox_row(&entry) {
-            if row.name != entry.target.name || !self.entry_ready(&entry, &row, details)
+            if row.name != entry.target.name
+                || !self.offer_ready(&entry, &row, details, &offer)
                 || self.lock().outbox_route_revision != route_revision
             {
-                self.settle_head(key, entry, None);
+                declined(key, entry);
                 return;
             }
-            let action = if row.agent == "codex" && codex_terminal_offer(details)
+            let action = if let Offer::Compact(progress) = offer {
+                self.start_queue_compact(key, entry, route_revision, *progress);
+                return;
+            } else if let Offer::Compacted(id) = offer {
+                Action::Send {
+                    text: entry.text.clone(),
+                    attachments: entry.attachments.clone(),
+                    agent_id: None,
+                    expected_compaction_id: Some(id),
+                    queue_when_unconfirmed: false,
+                }
+            } else if row.agent == "codex" && codex_terminal_offer(details)
                 && matches!(row.phase.as_deref(), Some("working" | "tool"))
             {
                 Action::SendWhenNativeAccepts { text: entry.text.clone(), attachments: entry.attachments.clone() }
             } else if entry.state == State::Reserved && row.agent == "codex"
                 && (row.phase.as_deref() == Some("idle") || codex_work_phase(row.phase.as_deref()))
-                && details["codex_ordered_manual_turn_send"] == true {
-                Action::SendToOrderedCodexTurn { text: entry.text.clone(), attachments: entry.attachments.clone() }
+                && details["codex_ordered_manual_turn_send"] == true
+            {
+                Action::SendToOrderedCodexTurn {
+                    text: entry.text.clone(),
+                    attachments: entry.attachments.clone(),
+                }
             } else if (row.agent == "codex" && codex_work_phase(row.phase.as_deref()))
                 || idle_codex_queue(&entry, &row, details)
             {
-                Action::SendToCodexQueue { text: entry.text.clone(), attachments: entry.attachments.clone() }
+                Action::SendToCodexQueue {
+                    text: entry.text.clone(),
+                    attachments: entry.attachments.clone(),
+                }
             } else if self.native_queue_details(&row, &entry.target, details) {
-                Action::SendToNativeQueue { text: entry.text.clone(), attachments: entry.attachments.clone() }
+                Action::SendToNativeQueue {
+                    text: entry.text.clone(),
+                    attachments: entry.attachments.clone(),
+                }
             } else if terminal_native_route(&row.agent, details) {
-                Action::SendWhenNativeAccepts { text: entry.text.clone(), attachments: entry.attachments.clone() }
+                Action::SendWhenNativeAccepts {
+                    text: entry.text.clone(),
+                    attachments: entry.attachments.clone(),
+                }
             } else {
                 receipt_action(&entry)
             };
@@ -1571,6 +1656,7 @@ impl Composers {
         if hub.closed || !c.loaded || c.renaming || c.busy() || c.queue_writing || c.outbox_damaged
             || c.storage_error.is_some() || c.outbox.len() < 2 || head.state != State::Unknown
             || !ctx.online || ctx.awaiting_outbox_details || ctx.session.archived()
+            || ctx.row.state != "running" || ctx.row.process_state != "running"
             || ctx.session.subagent.is_some() || head.draft_key != *key
             || head.catalog_key != ctx.session.key || head.target != target(&ctx)
             || head.target.run_id.is_empty() || head.target.conversation_id.is_empty()
@@ -1583,12 +1669,56 @@ impl Composers {
         Some(QueueBinding::snapshot(hub, c, head.target.clone()))
     }
 
+    /// The local queue can outlive its terminal. Discarding one original
+    /// cannot authorize an edit, a retry, or an offer to a different run.
+    pub(super) fn discard_binding(&self, hub: &Hub, ctx: &Context) -> Option<QueueBinding> {
+        let c = hub.composers.get(&ctx.key)?;
+        let head = c.outbox.first()?;
+        let row = &ctx.row;
+        let run = row.run_id.as_deref()?;
+        let conversation = row.conversation_id.as_deref()?;
+        let stopped = matches!(row.state.as_str(), "stopped" | "paused")
+            && matches!(row.process_state.as_str(), "" | "exited");
+        let previous = run != head.target.run_id && row.state == "running";
+        if (!stopped && !previous) || hub.closed || !c.loaded || c.busy() || c.queue_writing
+            || reserved(c) || c.outbox_damaged || c.storage_error.is_some()
+            || !ctx.outbox_candidate() || !ctx.online || ctx.facts.clearing || ctx.facts.terminating
+            || ctx.facts.start_send_waiting || ctx.facts.updating || row.parent.is_some()
+            || ctx.session.name != row.name || run.is_empty() || conversation.is_empty()
+            || head.target.computer != ctx.session.computer
+            || c.outbox.iter().any(|e| e.draft_key != ctx.key || e.target != head.target)
+        {
+            return None;
+        }
+        // A name alone cannot establish continuity after resume. The
+        // selected durable session, catalog row and queue owner must agree.
+        match ctx.key.split_once("\nid:") {
+            Some((computer, id)) if computer == ctx.session.computer
+                && zerus_client_core::creation::canonical_uuid(id)
+                && ctx.session.session_id.as_deref() == Some(id)
+                && row.session_id.as_deref() == Some(id)
+                && row.name.split_once('/')?.0 == head.target.name.split_once('/')?.0 => {}
+            None if stopped && c.outbox.iter().all(|e| in_context(e, ctx)) => {}
+            _ => return None,
+        }
+        if run == head.target.run_id && conversation != head.target.conversation_id {
+            return None; // A context clear has its own restore and removal proof.
+        }
+        Some(QueueBinding::snapshot(hub, c, Target {
+            computer: ctx.session.computer.clone(),
+            name: row.name.clone(),
+            run_id: run.into(),
+            conversation_id: conversation.into(),
+        }))
+    }
+
     /// Produced and checked under the dispatch lock. The snapshot binds the
     /// whole order, including any non-waiting barrier ahead of the selection.
     pub(super) fn queue_binding(&self, hub: &Hub, ctx: &Context) -> Option<QueueBinding> {
         let c = hub.composers.get(&ctx.key)?;
         if hub.closed || !c.loaded || c.outbox.is_empty() || c.busy() || c.queue_writing
             || reserved(c) || c.outbox_damaged || c.storage_error.is_some()
+            || ctx.row.state != "running" || ctx.row.process_state != "running"
             || !ctx.outbox_candidate() || !ctx.online || ctx.awaiting_outbox_details
             || ctx.facts.inspect_error || ctx.facts.clearing || ctx.facts.terminating
             || !ctx.details.as_deref().is_some_and(|details| ctx.exact_outbox_details(details))
@@ -1610,6 +1740,14 @@ impl Composers {
         let mut clear_head = None;
         let mut change = None;
         let restore = match intent {
+            Some(WaitingRemovalIntent::Discard { binding }) => {
+                let current = self.context(&hub).and_then(|ctx| self.discard_binding(&hub, &ctx));
+                if binding.handle != handle || current.as_ref() != Some(&binding) {
+                    let _ = done.send(Err(QUEUE_CHANGED.into()));
+                    return;
+                }
+                false
+            }
             Some(WaitingRemovalIntent::Change { binding, action }) => {
                 let current = self.context(&hub).and_then(|ctx| self.queue_binding(&hub, &ctx));
                 if binding.handle != handle || current.as_ref() != Some(&binding)

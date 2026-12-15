@@ -196,6 +196,22 @@ describe("session model settings", () => {
       expect(port.apply).toHaveBeenCalledTimes(1); expect(port.notice).toHaveBeenCalledTimes(1);
     }
   });
+  it("explains a blocked automatic effort change once and leaves the pending choice visible", async () => {
+    const { store, port, rows } = setup();
+    const i = context({ pending_model: "model-a", pending_effort: "low", pending_settings_id: "pending-1" });
+    const detail = "hgs: terminal has a draft, dialog, or unrecognized prompt; open Terminal and return to an empty agent prompt";
+    port.apply.mockResolvedValue({ outcome: "failed", detail });
+    store.setContext(i); store.observe(rows(i)); await tick();
+    store.setContext(i); store.observe(rows(i)); await tick();
+    expect(port.apply).toHaveBeenCalledTimes(1);
+    expect(port.notice).toHaveBeenCalledWith(expect.stringContaining("could not verify an empty prompt"));
+    expect(port.notice).toHaveBeenCalledWith(expect.stringContaining("update hgs on the session computer"));
+    expect(store.view()?.hint).toContain("Pending: model-a  low\nCurrent: model-a  high");
+    // A separate manual attempt with an uncertain outcome retains its evidence.
+    port.apply.mockResolvedValue({ outcome: "uncertain", detail });
+    store.open(); await store.apply();
+    expect(port.notice).toHaveBeenLastCalledWith(expect.stringContaining(detail));
+  });
   it("an uncertain manual change cannot auto-apply a newly observed pending identity", async () => {
     const { store, port, rows } = setup();
     store.setContext(context()); store.open(); store.chooseModel("model-b");

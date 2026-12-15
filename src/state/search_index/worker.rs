@@ -121,6 +121,12 @@ fn workload(
         })();
         let status = match attempt {
             Ok(status) => status,
+            Err(error) if error == catalog::DISCOVERY_BUSY => {
+                // A foreground slice still owns its iterator. No worker
+                // cursor advanced. Keep this connection and the same deadline.
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
             Err(error) if contention(&error) => {
                 // A failed census commit may have advanced its native iterator.
                 // Drop it and reopen from incomplete coverage; never skip paths
@@ -232,13 +238,14 @@ mod tests {
 
     fn discovered_metadata_fixture(count: usize) -> (tempfile::TempDir, Store) {
         let (temp, store) = metadata_fixture(count);
-        store
-            .discover(
-                temp.path(),
-                &DiscoveryBudget::interactive(),
-                &AtomicBool::new(false),
-            )
+        let discovery = DiscoveryBudget {
+            deadline: Instant::now() + Duration::from_secs(2),
+            ..DiscoveryBudget::interactive()
+        };
+        let progress = store
+            .discover(temp.path(), &discovery, &AtomicBool::new(false))
             .unwrap();
+        assert_eq!(progress.staged, count);
         (temp, store)
     }
 
@@ -249,7 +256,7 @@ mod tests {
         let (temp, mut store) = metadata_fixture(3);
         let delay_setup = Arc::new(AtomicBool::new(false));
         let delay = delay_setup.clone();
-        store.index.connection().update_hook(Some(
+        store.index.connection_mut().update_hook(Some(
             move |action: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
                 if table == "meta"
                     && action == rusqlite::hooks::Action::SQLITE_INSERT
@@ -258,7 +265,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(40));
                 }
             },
-        ));
+        )).unwrap();
 
         let cancel = AtomicBool::new(false);
         for _ in 0..8 {
@@ -289,23 +296,26 @@ mod tests {
         let (temp, mut store) = discovered_metadata_fixture(50);
         let touched = Arc::new(Mutex::new(BTreeSet::new()));
         let collect = touched.clone();
-        store.index.connection().update_hook(Some(
+        store.index.connection_mut().update_hook(Some(
             move |_: rusqlite::hooks::Action, _: &str, table: &str, id: i64| {
                 if table == "catalog_queue" {
                     collect.lock().unwrap().insert(id);
                 }
             },
-        ));
-        let mut budget = Budget::interactive();
-        budget.files = 8;
+        )).unwrap();
+        let budget = Budget {
+            files: 8,
+            deadline: Instant::now() + Duration::from_secs(2),
+            ..Budget::interactive()
+        };
         let progress = store
             .prepare_metadata(temp.path(), &budget, &AtomicBool::new(false))
             .unwrap();
         store
             .index
-            .connection()
-            .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
-        assert!(progress.visited_paths > 0);
+            .connection_mut()
+            .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>).unwrap();
+        assert!((1..=budget.files).contains(&progress.visited_paths));
         assert!(
             touched.lock().unwrap().len() <= progress.visited_paths,
             "preparation dirtied rows outside its page"
@@ -370,11 +380,49 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(200));
         store.index.connection().execute_batch("ROLLBACK").unwrap();
+        // A slow foreground slice may also own the discovery iterator.
+        // Release both resources before waiting for background completion.
+        drop(store);
         assert_eq!(
             received.recv_timeout(Duration::from_secs(5)).unwrap(),
             Ok(true)
         );
         child.join().unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_foreground_census_yields_to_the_worker_on_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let foreground = Store::open(&state.join("content-search-v1")).unwrap();
+        // Stop after a single entry even on a fast local filesystem.
+        let slice = DiscoveryBudget {
+            entries: 1,
+            deadline: Instant::now() + Duration::from_secs(2),
+            ..DiscoveryBudget::interactive()
+        };
+        let progress = foreground
+            .discover(state, &slice, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(progress.entries, 1);
+        assert!(!progress.complete);
+        assert!(guard(state, "discovery.lock").unwrap().is_none());
+
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let original =
+                    super::super::super::repositories::directory::Directory::open(state).unwrap();
+                sent.send(workload(state, &original, || {})).unwrap();
+            });
+            let early = received.recv_timeout(Duration::from_millis(200));
+            drop(foreground);
+            assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Ok(true)
+            );
+        });
     }
 
     #[test]
@@ -412,17 +460,25 @@ mod tests {
         }
         let mut store = Store::open(&state.join("content-search-v1")).unwrap();
         let cancel = AtomicBool::new(false);
-        store
-            .discover(state, &DiscoveryBudget::interactive(), &cancel)
-            .unwrap();
+        // Measure the commit count for a full page. A cold filesystem can
+        // exhaust an interactive slice before even the first row is read.
+        let discovery = DiscoveryBudget {
+            deadline: Instant::now() + Duration::from_secs(2),
+            ..DiscoveryBudget::interactive()
+        };
+        assert_eq!(store.discover(state, &discovery, &cancel).unwrap().staged, 30);
         let commits = Arc::new(AtomicUsize::new(0));
         let count = commits.clone();
-        store.index.connection().commit_hook(Some(move || {
+        store.index.connection_mut().commit_hook(Some(move || {
             count.fetch_add(1, Ordering::Relaxed);
             false
-        }));
-        let result = store.prepare_metadata(state, &Budget::interactive(), &cancel);
-        store.index.connection().commit_hook(None::<fn() -> bool>);
+        })).unwrap();
+        let preparation = Budget {
+            deadline: Instant::now() + Duration::from_secs(2),
+            ..Budget::interactive()
+        };
+        let result = store.prepare_metadata(state, &preparation, &cancel);
+        store.index.connection_mut().commit_hook(None::<fn() -> bool>).unwrap();
         assert_eq!(result.unwrap().visited_paths, 30);
         assert!(
             commits.load(Ordering::Relaxed) <= 8,

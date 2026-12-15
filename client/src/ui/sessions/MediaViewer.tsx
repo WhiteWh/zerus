@@ -1,37 +1,53 @@
-import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { closeMediaViewer, mediaTile, mediaUrl, mediaViewer, openMedia, openMediaExternally, previewMedia, type MediaScope, type MediaViewerFile } from "../../store/media";
 import { MEDIA_TILE, mediaClock, mediaKind, mediaName, mediaNote } from "./media";
 import { Icon } from "../lib/icons";
 import { tr } from "../../i18n";
 
-// Task 248: Qt's media previews (ActivityView mediaTiles: a 320 x 180 tile per
-// picture, animation or video an agent names, its name on a dark strip and a
-// play mark on a video) and its MediaViewer window (a picture or animation at
+// Media previews (a 320 x 180 tile per picture, animation or video an agent
+// names, its name on a dark strip and a play mark on a video) and the media
+// viewer (a picture or animation at
 // up to 1280 x 860, or a player with Pause/Play, a position slider and the
 // time; Open in default app; Close). The viewer is an in-app dialog.
 
 function MediaTile(props: { scope: MediaScope; href: string; quiet?: boolean }) {
   const [broken, setBroken] = createSignal(false);
-  createEffect(() => previewMedia(props.scope, props.href));
+  const [visible, setVisible] = createSignal(false);
+  let tileButton!: HTMLButtonElement;
+  onMount(() => {
+    if (typeof IntersectionObserver === "undefined") { setVisible(true); return; }
+    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting));
+    observer.observe(tileButton);
+    onCleanup(() => observer.disconnect());
+  });
+  createEffect(() => {
+    const scope = props.scope, href = props.href;
+    if (visible()) {
+      const cancel = untrack(() => previewMedia(scope, href));
+      if (cancel) onCleanup(cancel);
+    }
+  });
   const tile = () => mediaTile(props.scope, props.href);
   const kind = () => tile()?.kind && tile()!.kind !== "none" ? tile()!.kind! : mediaKind(props.href);
   const url = () => tile()?.state === "ready" && tile()?.token ? mediaUrl(tile()!.token!) : "";
-  const note = () => broken() ? tr("This picture cannot be shown.") : mediaNote(tile() as never, props.scope.machine);
+  const note = () => broken() ? tr("This picture cannot be shown.") : mediaNote(tile(), props.scope.machine);
+  const manual = () => tile()?.state === "click";
   const name = () => tile()?.name || mediaName(props.href);
   // A guessed picture (a tool group's) that is not on this computer is not
   // shown: only a picture the agent named says "Not found".
   const hidden = () => props.quiet && tile()?.state === "error" && (tile() as { code?: string } | undefined)?.code === "missing";
   return (
     <Show when={!hidden()}>
-    <button class="media-tile" classList={{ video: kind() === "video", empty: !url() || broken() }} data-media={props.href}
+    <button ref={tileButton} disabled={!tile() || tile()?.state === "loading"} class="media-tile" classList={{ manual: manual(), video: kind() === "video", empty: !url() || broken() }} data-media={props.href}
       style={{ width: `${MEDIA_TILE.width}px`, height: `${MEDIA_TILE.height}px` }} title={props.href}
-      aria-label={kind() === "video" ? tr("Play %1", name()) : tr("Open %1", name())} onClick={() => openMedia(props.scope, props.href)}>
+      aria-label={manual() ? tr("Download %1", name()) : kind() === "video" ? tr("Play %1", name()) : tr("Open %1", name())} onClick={() => openMedia(props.scope, props.href)}>
       <Show when={url() && !broken()}>
         <Show when={kind() === "video"} fallback={<img src={url()} alt="" draggable={false} onError={() => setBroken(true)} />}>
           <video src={`${url()}#t=0.1`} muted playsinline preload="metadata" onError={() => setBroken(true)} />
         </Show>
       </Show>
-      <Show when={kind() === "video"}><span class="media-play" aria-hidden="true"><svg viewBox="0 0 48 48" width="44" height="44"><path d="M18 12L36 24L18 36Z" /></svg></span></Show>
+      <Show when={manual()}><span class="media-download"><Icon name="download" size={16} />{tr("Download")}</span></Show>
+      <Show when={kind() === "video" && !manual()}><span class="media-play" aria-hidden="true"><svg viewBox="0 0 48 48" width="44" height="44"><path d="M18 12L36 24L18 36Z" /></svg></span></Show>
       <Show when={note()}><span class="media-note">{note()}</span></Show>
       <span class="media-name ell">{name()}</span>
     </button>
@@ -72,7 +88,7 @@ function Player(props: { file: MediaViewerFile }) {
   );
 }
 
-/** Qt's MediaViewer as an in-app dialog. */
+/** The media viewer, an in-app dialog. */
 export function MediaViewerDialog() {
   return (
     <Show when={mediaViewer()} keyed>
@@ -107,7 +123,7 @@ export function MediaViewerDialog() {
   );
 }
 
-/** Qt's "Video message" dialog (ActivityView::playVoice): the round video at a larger size with Play / pause. */
+/** The "Video message" dialog: the round video at a larger size with Play / pause. */
 export function VideoMessageDialog(props: { url: string; onClose: () => void }) {
   let dialog: HTMLDialogElement | undefined, video: HTMLVideoElement | undefined;
   const [position, setPosition] = createSignal(0);

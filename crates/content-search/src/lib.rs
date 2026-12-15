@@ -178,6 +178,12 @@ impl Index {
         &self.db
     }
 
+    /// Tests install SQLite hooks to bound the work of the adapter.
+    #[cfg(feature = "test-support")]
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+
     /// Use a dedicated, private connection, never an authoritative hgs DB.
     /// The caller creates the directory 0700 and files 0600 (owner ACL on
     /// Windows), rejects links and removes/rebuilds a damaged index. No WAL or

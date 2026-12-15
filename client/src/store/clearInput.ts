@@ -20,14 +20,14 @@ export interface ClearInputPort {
 type Shown = Pick<Session, "key" | "catalogKey" | "computer" | "name" | "sessionId" | "status">;
 
 /** The agents whose composer hgs can read and clear (`input::composer::supported`). */
-const READABLE = new Set(["claude", "codex", "kimi", "qwen", "hermes"]);
+const READABLE = new Set(["claude", "codex", "kimi", "qwen", "hermes", "agy"]);
 
 /**
  * The composer read target of a shown session: a live run of an agent whose
  * composer can be read. Any other session is never polled (zerus-wkj9l.2).
  */
-export function composerTarget(s: Pick<Session, "computer" | "name" | "runId" | "conversationId" | "state" | "cmd"> | undefined): Target | undefined {
-  if (!s || !s.runId || s.state === "archived" || !READABLE.has(s.cmd)) return undefined;
+export function composerTarget(s: (Pick<Session, "computer" | "name" | "runId" | "conversationId" | "state" | "cmd"> & Partial<Pick<Session, "backend">>) | undefined): Target | undefined {
+  if (!s || !s.runId || s.state === "archived" || s.backend === "agy" || !READABLE.has(s.cmd)) return undefined;
   return { computer: s.computer, name: s.name, run_id: s.runId, conversation_id: s.conversationId ?? "" };
 }
 

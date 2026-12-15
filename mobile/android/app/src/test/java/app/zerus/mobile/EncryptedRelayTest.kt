@@ -788,10 +788,17 @@ class EncryptedRelayTest {
     @Test fun aCancelDuringMembershipNeverPostsAndStaysLocal()=runBlocking {
         MockWebServer().use { server ->
             val posts=AtomicInteger()
+            val entered=CountDownLatch(1)
+            val release=CountDownLatch(1)
             server.dispatcher=object:Dispatcher() {
                 override fun dispatch(r:RecordedRequest):MockResponse {
                     if(r.method=="POST" && r.path=="/v2/requests") { posts.incrementAndGet();return MockResponse().setBody("{}") }
-                    if(r.path!!.startsWith("/v2/membership")) return MockResponse().setBody(history().toString()).setBodyDelay(5,TimeUnit.SECONDS)
+                    if(r.method=="GET" && r.path!!.startsWith("/v2/membership")) {
+                        val response=MockResponse().setBody(history().toString())
+                        entered.countDown()
+                        check(release.await(5,TimeUnit.SECONDS))
+                        return response
+                    }
                     return MockResponse().setResponseCode(500)
                 }
             }
@@ -799,8 +806,15 @@ class EncryptedRelayTest {
             val store=MemoryWorkspaceJournal();store.create(connection,state());val api=RelayApi(workspace=store)
             val attempt=SendAttempt()
             val job=launch(Dispatchers.IO) { runCatching { api.submit(connection,sendTarget(connection),"send",sendPayload(),"request-one",attempt) } }
-            assertNotNull(server.takeRequest(2,TimeUnit.SECONDS))
-            job.cancelAndJoin()
+            // Cancel during the membership GET and let the server finish
+            // immediately afterwards, even when a test assertion fails.
+            try {
+                assertTrue(entered.await(2,TimeUnit.SECONDS))
+                assertTrue(job.isActive)
+                job.cancelAndJoin()
+            } finally {
+                release.countDown()
+            }
             assertEquals(0,posts.get());assertEquals(TransportStage.Local,attempt.stage)
             assertEquals("failed",SendSettlement.status(attempt.stage,null))
         }

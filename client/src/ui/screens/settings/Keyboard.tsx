@@ -4,6 +4,7 @@ import {
   resetAll, setKeys, terminalRule, terminalSafe, type Sequence,
 } from "../../../store/shortcuts";
 import { SectionHead } from "./ui";
+import { CatalogSearch } from "../../components/CatalogSearch";
 import { tr, trNoop } from "../../../i18n";
 
 // Settings > Keyboard (tray/src/KeyboardSettings.cpp): every command by group
@@ -38,10 +39,22 @@ export function KeyboardSection() {
   const [selected, setSelected] = createSignal<string | undefined>();
   const [editing, setEditing] = createSignal<{ id: string; slot: number } | undefined>();
   const [confirmAll, setConfirmAll] = createSignal(false);
-  const list = createMemo(groups);
+  const [query, setQuery] = createSignal("");
+  const commands = groups();
+  const list = createMemo(() => {
+    const needle = query().trim().toLowerCase();
+    if (!needle) return commands;
+    return commands.map(({ group, commands }) => ({
+      group,
+      commands: commands.filter(c =>
+        [group, tr(group), c.title, tr(c.title), ...keys(c.id).map(sequence => nativeText(sequence))]
+          .some(label => label.toLowerCase().includes(needle))),
+    })).filter(group => group.commands.length);
+  });
   // One tab stop: the selected row (the first until one is); arrows move it.
   const order = createMemo(() => list().flatMap((g) => g.commands.map((c) => c.id)));
-  const current = () => selected() ?? order()[0];
+  const visibleSelection = createMemo(() => order().find(id => id === selected()));
+  const current = () => visibleSelection() ?? order()[0];
   const rows = new Map<string, HTMLTableRowElement>();
   const move = (id: string | undefined) => { if (!id) return; setSelected(id); rows.get(id)?.focus(); };
   const rowKey = (e: KeyboardEvent, id: string) => {
@@ -56,11 +69,17 @@ export function KeyboardSection() {
   return (
     <>
       <SectionHead title={trNoop("Keyboard")} />
+      <div class="set-actions kb-tools">
+        <CatalogSearch label={tr("Find a command or shortcut")} value={query()} onChange={setQuery} openFirst={() => move(order()[0])} />
+        <button class="btn" disabled={!visibleSelection()} title={tr("Restore the default chords of the selected command")}
+          onClick={() => { const id = visibleSelection(); if (id) reset(id); }}>{tr("Reset")}</button>
+        <button class="btn" onClick={() => setConfirmAll(true)}>{tr("Reset all")}</button>
+      </div>
       <div class="set-table-wrap kb-wrap">
         <table class="set-table kb-table" role="grid" aria-label={tr("Keyboard shortcuts")}>
           <thead><tr><th>{tr("Command")}</th><th>{tr("Shortcut")}</th><th>{tr("Alternate")}</th></tr></thead>
           <tbody>
-            <For each={list()}>
+            <For each={list()} fallback={<tr class="set-table-empty"><td colSpan={3}>{tr("No matching commands")}</td></tr>}>
               {(g) => (
                 <>
                   <tr class="set-table-group"><td colSpan={3}>{tr(g.group)}</td></tr>
@@ -80,10 +99,6 @@ export function KeyboardSection() {
             </For>
           </tbody>
         </table>
-      </div>
-      <div class="set-actions">
-        <button class="btn" disabled={!selected()} title={tr("Restore the default chords of the selected command")} onClick={() => { const id = selected(); if (id) reset(id); }}>{tr("Reset")}</button>
-        <button class="btn" onClick={() => setConfirmAll(true)}>{tr("Reset all")}</button>
       </div>
       <p class="set-foot">{terminalRule()} {tr("Chords marked ✓ work in Terminal.")}</p>
       <p class="set-foot">{tr("Double-click a shortcut, or press Enter on it, to change it.")}</p>

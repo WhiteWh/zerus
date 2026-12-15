@@ -65,7 +65,8 @@ fn parse(bytes: &[u8]) -> Result<Input> {
         bytes.len() as u64 <= MAX_INPUT_BYTES,
         "presence input is too large"
     );
-    let input: Input = serde_json::from_slice(bytes).context("invalid presence input")?;
+    let input: Input = serde_json::from_slice(crate::state::without_bom(bytes))
+        .context("invalid presence input")?;
     ensure!(
         input.idle_seconds.is_finite() && (0.0..=MAX_IDLE_SECONDS).contains(&input.idle_seconds),
         "idle_seconds must be a non-negative number of seconds"

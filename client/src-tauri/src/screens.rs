@@ -991,14 +991,14 @@ impl Screens {
         self.publish();
     }
 
-    /// The accounts view. `force` is Refresh: forced `ls` and inspects,
-    /// ignored while account reads run (Qt's `reload`). A pull while neither
-    /// Overview nor Accounts shows starts nothing.
+    /// Refresh forces the catalog and inspects. The Dashboard can request
+    /// limits during a catalog poll, sharing in-flight inspects. Accounts
+    /// keeps Qt's busy guard. Hidden screens skip ordinary pulls.
     pub fn accounts(&self, force: bool) -> Revisioned<AccountsView> {
         let runs = {
             let now = self.now();
             let mut hub = self.current();
-            if force && !hub.accounts.reading() {
+            if force && (hub.visible.contains(&Screen::Overview) || !hub.accounts.reading()) {
                 self.accounts_due(&mut hub, now, true)
             } else if !force && hub.accounts_shown() {
                 self.accounts_due(&mut hub, now, false)
@@ -2347,6 +2347,22 @@ mod tests {
             .filter_accounts(true, Some(&[ComputerId::local()]));
         h.drain();
         assert_eq!(h.count("account ls"), 3);
+    }
+
+    #[test]
+    fn dashboard_refresh_during_catalog_poll_still_requests_limits() {
+        let h = harness(local_accounts(), true);
+        h.screens.set_visible(Screen::Overview, true);
+        h.drain();
+        h.at(31_000);
+        h.screens.tick();
+        assert_eq!(h.queued(), 1);
+        h.screens.accounts(true);
+        assert_eq!(h.queued(), 3, "the running catalog and two inspects");
+        h.drain();
+        for call in INSPECTS {
+            assert_eq!(h.count(call), 2, "{call}");
+        }
     }
 
     #[test]

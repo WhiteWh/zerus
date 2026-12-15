@@ -3,6 +3,7 @@
 import gc
 import json
 import os
+import select
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,6 +19,50 @@ import test_watch as watch
 
 @unittest.skipUnless(sys.platform == "linux" and fixtures.TMUX, "requires a private Linux tmux")
 class InputListingCustody(unittest.TestCase):
+    def test_claude_inspect_helpers_settle_before_removing_the_receipt_database(self):
+        from test_claude_settings import ClaudeSettings
+
+        case = ClaudeSettings("test_inspect_offers_the_pickers_catalog_and_its_notice")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        run = subprocess.run
+        writers = []
+
+        def observe(argv, **kwargs):
+            if argv == [str(fixtures.HGS), "inspect", case.name]:
+                # Retain exactly the lifetime descriptor a detached receipt
+                # indexer would inherit, including before it takes its lease.
+                for fd in kwargs.get("pass_fds", ()):
+                    writers.append(os.dup(fd))
+            return run(argv, **kwargs)
+
+        try:
+            with patch.object(subprocess, "run", side_effect=observe):
+                case.inspect()
+            self.assertEqual(len(writers), 1)
+            helpers = case._input_helpers
+            # The actual inspect writer still keeps the channel open after
+            # the fixture closes its own end. Clearing it permits teardown.
+            helpers.close_writer()
+            self.assertFalse(select.select([helpers.reader], [], [], 0)[0])
+            os.close(writers.pop())
+            remove = shutil.rmtree
+            observed = []
+
+            def before_remove(path, *args, **kwargs):
+                if Path(path) == case.root:
+                    observed.append(helpers.settled)
+                return remove(path, *args, **kwargs)
+
+            with patch.object(shutil, "rmtree", side_effect=before_remove):
+                case.tearDown()
+            self.assertEqual(observed, [True])
+        finally:
+            for writer in writers:
+                os.close(writer)
+            if case._listing_worker.gate is not None:
+                case.tearDown()
+
     def test_raw_watch_uses_the_owned_publisher_reaped_before_root_removal(self):
         case = watch.WatchStream("test_hello_catalog_snapshot_and_meta_match_the_listing_then_eof_ends_the_stream")
         case.setUp()

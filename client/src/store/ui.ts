@@ -1,12 +1,13 @@
-import { countBlocks } from "./countBlocks";
-import { batch, createMemo, createSignal, untrack } from "solid-js";
+import { stableBlocks, countRow } from "./countBlocks";
+import { batch, mapArray, createEffect, createMemo, createSignal, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
-import { catalog, computerConnected, orderedRows } from "./catalog";
+import { catalog, computerConnected, orderedRows, sectionDensity } from "./catalog";
 import { documentVisibility } from "./visibility";
 import { countedAttention, filterActive, filterAttention, isActive, isWorking, needsAttention } from "./attention";
 import { settings, settingsReady, setSetting, num } from "./settings";
 import { createRowDensity, ROW_DENSITY_KEY } from "./rowDensity";
 import { collapseTeams } from "./collapsed-teams";
+import type { Profile } from "../types";
 import type { Session, Status } from "../ui/sessions/types";
 import type { FolderScope } from "../ui/sessions/scope-filters";
 import { trNoop } from "../i18n";
@@ -22,7 +23,7 @@ export type MenuEntry =
   | { separator: true }
   | { heading: string };
 
-export type Page = "dashboard" | "sessions" | "projects" | "machines" | "accounts" | "settings" | "waiting" | "newteam" | "catalog" | "designer" | "modelservers" | "brokers";
+export type Page = "dashboard" | "sessions" | "projects" | "machines" | "accounts" | "analytics" | "settings" | "waiting" | "newteam" | "catalog" | "designer" | "modelservers" | "brokers";
 export type StateFilter = "all" | "attention" | "active" | "paused" | "archived";
 /** The Zerus mark's motion; the owner chose the two-turn spin-up (2026-10-27). */
 export type LogoMotion = "spin";
@@ -30,9 +31,21 @@ export type LogoMotion = "spin";
 // A unit test in the node environment has no location: no query then.
 const params = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
 
-const PAGES: Page[] = ["dashboard", "sessions", "projects", "machines", "accounts", "settings", "waiting"];
+const PAGES: Page[] = ["dashboard", "sessions", "projects", "machines", "accounts", "analytics", "settings", "waiting"];
 // `?page=settings` opens a screen (headless screenshots), as in the mockup.
 export const [page, setPage] = createSignal<Page>(PAGES.find((p) => p === params.get("page")) ?? "sessions");
+// An Accounts shortcut applies to just this visit, even if a lazy import is
+// still loading when the user leaves. Direct rail and keyboard visits start unfiltered.
+export type UsageProfile = Pick<Profile, "id" | "provider" | "label" | "machine"> & { host?: string };
+const [analyticsProfile, setAnalyticsProfile] = createSignal<UsageProfile>();
+export { analyticsProfile };
+export function showProfileUsage({ id, provider, label, machine, host }: UsageProfile) {
+  batch(() => {
+    setAnalyticsProfile({ id, provider, label, machine, host });
+    setPage("analytics");
+  });
+}
+createEffect(() => { if (page() !== "analytics") setAnalyticsProfile(undefined); });
 const [selectedKey, setSelectedKeyRaw] = createSignal<string | undefined>();
 export { selectedKey };
 /** Task View belongs to an explicit task navigation, not the next session. */
@@ -89,6 +102,7 @@ export function setTeamCollapsed(id: string, collapsed: boolean) {
   void setSetting(COLLAPSED_TEAMS_KEY, collapseTeams([...collapsedTeams()], id, collapsed));
 }
 const rowDensity = createRowDensity({
+  sectionDensity,
   stored: () => settings[ROW_DENSITY_KEY], ready: settingsReady,
   save: (keys) => setSetting(ROW_DENSITY_KEY, keys),
   keys: (key) => (catalog.rows[key] ?? archivedRow(key))?.compactKeys,
@@ -97,6 +111,7 @@ export const compactRows = new Proxy<Record<string, boolean>>({}, {
   get: (_target, key) => typeof key === "string" ? rowDensity.get(key) : undefined,
 });
 export const setCompactRows = rowDensity.set;
+export const compactSection = rowDensity.section;
 export const expandCompactRows = rowDensity.expandAll;
 export const hasCompactRows = rowDensity.any;
 // Strip geometry (SessionCardDelegate.h SessionStrip): tile side 84, strip 98.
@@ -109,7 +124,12 @@ export const toggleSessionsList = () => setSessionsToggleTick((tick) => tick + 1
 /** Task 243: the skin draws one title bar (`chrome: unified`); App says so, the sessions list hides completely then. */
 export const [unifiedChrome, setUnifiedChrome] = createSignal(false);
 // sessionKey is a transient highlight, independent of conversation selection.
-type Menu = { x: number; y: number; items: MenuEntry[]; sessionKey?: string };
+export type ProjectOptions = { length: number; at: (index: number) => MenuEntry };
+type Menu = {
+  x: number; y: number; items: MenuEntry[]; sessionKey?: string; projects?: ProjectOptions;
+  /** A text menu owns the selection it was opened for, including keyboard Copy. */
+  copySelection?: () => void;
+};
 // Keep the logical snapshot synchronous for guarded asynchronous menu reads.
 // Only its painted layer waits for the native child to acknowledge hiding.
 export const [menu, rememberMenu] = createSignal<Menu | undefined>();
@@ -239,9 +259,11 @@ export function listedByFilter(s: Session, f: StateFilter): boolean {
   return (f === "attention" || f === "active") && s.state !== "archived" && s.key === readSelectionKey() && s.key === selectedKey();
 }
 
-const countParts = createMemo(() => countBlocks(orderedRows(), (rows) => {
+export const orderedRowBlocks = createMemo<Session[][]>(old => stableBlocks(orderedRows(), old), []);
+const countParts = createMemo(mapArray(orderedRowBlocks, rows => createMemo(() => {
   let all = 0, active = 0, attention = 0, working = 0, paused = 0;
-  for (const s of rows) {
+  for (const row of rows) {
+    const s = countRow(row);
     all++;
     const connected = computerConnected(s.computer);
     const workingNow = isWorking(s, connected);
@@ -251,8 +273,19 @@ const countParts = createMemo(() => countBlocks(orderedRows(), (rows) => {
     if (s.status === "paused") paused++;
   }
   return { all, active, attention, working, paused };
-}));
-export const counts = createMemo(() => countParts()());
+})));
+export const counts = createMemo(() => {
+  const total = { all: 0, active: 0, attention: 0, working: 0, paused: 0 };
+  for (const part of countParts()) {
+    const values = part();
+    total.all += values.all;
+    total.active += values.active;
+    total.attention += values.attention;
+    total.working += values.working;
+    total.paused += values.paused;
+  }
+  return total;
+});
 
 export const STATUS_LABEL: Record<Status, string> = {
   attention: trNoop("Needs attention"),

@@ -9,7 +9,9 @@
      rule with the session list's handle in sessions.css). */
   .insp-resize { position: absolute; z-index: 3; top: 0; bottom: 0; left: 0; width: 8px; cursor: col-resize; touch-action: none; outline: none; }
   .insp-resize > i { left: 1px; }
-  .insp-resize:hover > i, .insp-resize:focus-visible > i, .insp-resize.dragging > i { opacity: 1; }
+  .insp-resize:hover > i,
+  :where(:root:not([data-pointer-focus])) .insp-resize:focus-visible > i,
+  .insp-resize.dragging > i { opacity: 1; }
   .insp-resize.dragging > i { transition: none; }
   .inspector.leaving .insp-resize { display: none; }
   .insp-tabs { padding: 0 6px 0 8px; border-bottom: 1px solid var(--z-color-divider); align-items: center; height: 34px; }
@@ -58,8 +60,6 @@
   :root:not([data-reduce-motion="1"]) .advisor-meta {
     transition: grid-template-rows var(--z-motion-base) var(--ease), opacity var(--z-motion-fast);
   }
-  dialog.dlg.advisor-picker { width: 540px; height: min(510px, calc(100vh - 64px)); overflow: hidden; }
-  .advisor-picker > form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .advisor-picker-body { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 10px; margin: 4px 16px 10px; overflow: auto; }
   .advisor-picker-summary, .advisor-picker-review { display: grid; gap: 5px; overflow-wrap: anywhere; }
   dialog.dlg.advisor-picker:has(.advisor-picker-review) { height: fit-content; }
@@ -127,7 +127,6 @@
   .insp-tabs .tab.on, .insp-tabs > .icon-btn { flex-shrink: 0; }
   .insp-tabs .tab-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .insp-resize > i { position: absolute; top: 35%; bottom: 35%; width: 3px; border-radius: 2px; background: var(--z-color-accent); opacity: 0; }
-  .inspector .usage { user-select: text; }
   .work-main { min-width: min(360px, 100%); }
   /* Task 206: the Compact skins' side panel, one scroll of Qt's collapsible sections. */
   /* Task 354: the Compact panel's top is its collapse button alone, with no

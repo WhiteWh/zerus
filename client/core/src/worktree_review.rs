@@ -266,9 +266,16 @@ pub fn data_size(bytes: f64) -> String {
     format!("{:.2} {}", value / 1024.0, UNITS[unit])
 }
 
+/// A guarded review keeps its blocked verdict until process consent.
+/// This describes the action only and never makes a row selectable.
+pub fn metadata_only(row: &Value) -> bool {
+    row["verdict"] == "missing"
+        || (row["available"] == false && row["prunable"] == true && process_reviewable(row))
+}
+
 /// The size column.
 pub fn size(row: &Value) -> String {
-    if text(row, "verdict") == "missing" {
+    if metadata_only(row) {
         return "Metadata only".into();
     }
     if row.get("disk_bytes").is_none() {
@@ -288,10 +295,11 @@ pub fn size(row: &Value) -> String {
 /// The row's summary, as separate parts the view lays out (Qt joined them
 /// with a dot, which the new client's UI does not use).
 pub fn summary(row: &Value) -> Vec<String> {
-    if text(row, "verdict") == "missing" {
-        return vec!["Folder is gone; forget its Git record".into()];
-    }
-    let mut parts = vec![integration(row)];
+    let mut parts = vec![if metadata_only(row) {
+        "Folder is gone; forget its Git record".into()
+    } else {
+        integration(row)
+    }];
     if local_data(row) && text(row, "ignored_fingerprint").is_empty() {
         parts.push("Update Zerus on this computer to review local files before cleanup".into());
     }
@@ -342,13 +350,11 @@ pub fn decision(row: &Value) -> Vec<String> {
         return leftover_decision(row);
     }
     let mut lines = vec![format!("Code: {} (local Git refs).", integration(row))];
-    if text(row, "verdict") == "missing" {
+    if metadata_only(row) {
         lines.push(
             "The folder is already gone. Cleanup only forgets its Git worktree record.".into(),
         );
-        return lines;
-    }
-    if row.get("changes").is_some() && row.get("untracked").is_some() {
+    } else if row.get("changes").is_some() && row.get("untracked").is_some() {
         let (changes, untracked) = (count(row, "changes"), count(row, "untracked"));
         lines.push(if changes > 0 || untracked > 0 {
             format!("Unsaved work: {changes} changed and {untracked} untracked files.")
@@ -913,6 +919,25 @@ mod tests {
         assert_eq!(data_size(512.0), "512 bytes");
         assert_eq!(integration(&json!({"merged": true})), "Merged");
         assert_eq!(integration(&json!({})), "Integration not verified");
+    }
+
+    #[test]
+    fn missing_record_with_hidden_paths_stays_out_of_automatic_candidates() {
+        let mut row = linked("blocked");
+        row["available"] = json!(false);
+        row["prunable"] = json!(true);
+        row["reasons"] = json!([{"code":"processes_unavailable","message":"Protected process"}]);
+        assert!(!metadata_only(&row));
+        row["process_fingerprint"] = json!("manual-only");
+        assert!(metadata_only(&row));
+        assert!(process_reviewable(&row));
+        assert!(!removable(&row) && !exit_cleanup_ready(&row));
+        assert_eq!(size(&row), "Metadata only");
+        assert!(summary_line(&row).contains("Git record"));
+        assert!(decision(&row)
+            .iter()
+            .any(|line| line == "Protected process"));
+        assert!(!exit_cleanup_ready(&without_permission_denials(&row)));
     }
 
     #[test]

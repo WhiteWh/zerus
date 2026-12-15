@@ -31,7 +31,7 @@ fn names(page: &Page) -> Vec<String> {
 #[test]
 fn twelve_thousand_foreign_receipts_do_not_fill_the_target_window() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     let transaction = catalog.db.unchecked_transaction().unwrap();
     for n in 1..=12_000 {
         let record = value(
@@ -88,9 +88,33 @@ fn twelve_thousand_foreign_receipts_do_not_fill_the_target_window() {
 }
 
 #[test]
+fn a_page_never_leaves_its_work_limit_on_the_connection() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
+    let scope = scope("wanted", "run", "");
+    for cursor in ["invalid cursor", ""] {
+        assert_eq!(
+            catalog.page(&scope, cursor, 3, true).is_ok(),
+            cursor.is_empty()
+        );
+        // This unrelated statement exceeds the page's SQLite work limit.
+        let count: i64 = catalog
+            .db
+            .query_row(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+                 SELECT COUNT(*) FROM n",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 10_000);
+    }
+}
+
+#[test]
 fn pages_keep_the_original_snapshot_while_new_receipts_arrive() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     for n in 1..=10 {
         put(
             &catalog,
@@ -151,7 +175,7 @@ fn pages_keep_the_original_snapshot_while_new_receipts_arrive() {
 #[test]
 fn namespaces_children_and_initial_runs_stay_separate() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     for source in Source::ALL {
         put(&catalog, source, &value(1, "wanted", "run", "", 1.0));
     }
@@ -217,7 +241,7 @@ fn namespaces_children_and_initial_runs_stay_separate() {
 #[test]
 fn missing_corrupt_and_rebound_originals_are_explicit_errors() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     let original = value(1, "wanted", "run", "", 1.0);
     let path = put(&catalog, Source::Terminal, &original);
     let locator = catalog
@@ -265,7 +289,7 @@ fn bounded_migration_resumes_without_rewriting_history_or_sequences() {
     let corrupt = directory.join("corrupt.json");
     fs::write(&corrupt, b"{").unwrap();
     let mut migration = migration::Migration::new(temp.path()).unwrap();
-    let catalog = Catalog::open(temp.path(), false).unwrap();
+    let mut catalog = Catalog::open(temp.path(), false).unwrap();
     // A slow or descheduled runner can end the first slice before any row is
     // inserted. Step until the first rows appear, bounded, and check each
     // step's row delta so a batch can never exceed its 64-entry budget.
@@ -352,7 +376,7 @@ fn unavailable_index_does_not_change_authoritative_receipt_persistence() {
     assert!(!path.parent().unwrap().exists(), "proof capture must never create a receipt namespace");
     persist(&path, &value).unwrap();
     assert_eq!(read_original(&path).unwrap(), value);
-    if let Ok(catalog) = Catalog::open(temp.path(), false) {
+    if let Ok(mut catalog) = Catalog::open(temp.path(), false) {
         assert!(catalog
             .page(&scope("wanted", "run", ""), "", 100, true)
             .is_err());
@@ -362,7 +386,7 @@ fn unavailable_index_does_not_change_authoritative_receipt_persistence() {
 #[test]
 fn committed_registration_never_rewrites_originals_and_refreshes_file_stamps() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     let mut receipt = value(1, "wanted", "run", "", 1.0);
     receipt["status"] = json!("in_progress");
     let path = put(&catalog, Source::Terminal, &receipt);
@@ -408,12 +432,66 @@ fn committed_registration_never_rewrites_originals_and_refreshes_file_stamps() {
     }
 }
 
+// These tests require both snapshots to exercise the exact-delta path. A
+// preempted CI thread can spend the entire production scan budget off CPU.
+#[cfg(unix)]
+thread_local! {
+    pub(super) static SCAN_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(unix)]
+struct ScanBudget(Option<Duration>);
+
+#[cfg(unix)]
+impl ScanBudget {
+    fn set(limit: Duration) -> Self {
+        Self(SCAN_BUDGET.replace(Some(limit)))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ScanBudget {
+    fn drop(&mut self) {
+        SCAN_BUDGET.set(self.0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exhausted_directory_scan_skips_the_optimization_and_preserves_delivery() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
+    let receipt = value(1, "wanted", "run", "", 1.0);
+    let directory = temp.path().join("input_receipts");
+    fs::create_dir_all(&directory).unwrap();
+    let mut migration = migration::Migration::new(temp.path()).unwrap();
+    while !migration.step().unwrap() {}
+    let mut snapshot = || {
+        catalog
+            .page(&scope("wanted", "run", ""), "", 100, true)
+            .unwrap()
+    };
+    assert_eq!(snapshot().metadata["catalog_complete_at_snapshot"], true);
+    let path = directory.join(format!("{}.json", string(&receipt, "request_id")));
+    let original = receipt.to_string();
+    let _budget = ScanBudget::set(Duration::ZERO);
+    let before = before_commit(&path);
+    assert!(before.is_none());
+    atomic(&path, &original).unwrap();
+    assert!(remember_committed(&path, &receipt, before.as_ref()));
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    let page = snapshot();
+    assert_eq!(page.locators.len(), 1);
+    assert_eq!(page.metadata["catalog_complete_at_snapshot"], false);
+}
+
 #[cfg(unix)]
 #[test]
 fn committed_registration_advances_only_its_exact_directory_delta() {
+    let _budget = ScanBudget::set(Duration::from_secs(2));
     for existing in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let catalog = Catalog::open(temp.path(), true).unwrap();
+        let mut catalog = Catalog::open(temp.path(), true).unwrap();
         let directory = temp.path().join("input_receipts");
         fs::create_dir_all(&directory).unwrap();
         let mut receipt = value(1, "wanted", "run", "", 1.0);
@@ -481,9 +559,10 @@ fn committed_registration_advances_only_its_exact_directory_delta() {
 #[cfg(unix)]
 #[test]
 fn concurrent_unregistered_original_prevents_complete_stamp_advance() {
+    let _budget = ScanBudget::set(Duration::from_secs(2));
     for existing in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let catalog = Catalog::open(temp.path(), true).unwrap();
+        let mut catalog = Catalog::open(temp.path(), true).unwrap();
         let directory = temp.path().join("input_receipts");
         fs::create_dir_all(&directory).unwrap();
         let mut receipt = value(1, "wanted", "run", "", 1.0);
@@ -525,9 +604,10 @@ fn concurrent_unregistered_original_prevents_complete_stamp_advance() {
 #[cfg(unix)]
 #[test]
 fn stale_complete_ledger_missing_a_prior_original_cannot_be_restamped() {
+    let _budget = ScanBudget::set(Duration::from_secs(2));
     for existing in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let catalog = Catalog::open(temp.path(), true).unwrap();
+        let mut catalog = Catalog::open(temp.path(), true).unwrap();
         let indexed = value(1, "wanted", "run", "", 1.0);
         let indexed_path = put(&catalog, Source::Terminal, &indexed);
         let mut migration = migration::Migration::new(temp.path()).unwrap();
@@ -569,8 +649,9 @@ fn stale_complete_ledger_missing_a_prior_original_cannot_be_restamped() {
 #[cfg(unix)]
 #[test]
 fn replacing_a_foreign_filename_cannot_inherit_complete_coverage() {
+    let _budget = ScanBudget::set(Duration::from_secs(2));
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     let receipt = value(1, "wanted", "run", "", 1.0);
     let path = put(&catalog, Source::Terminal, &receipt);
     let old = put(
@@ -619,7 +700,7 @@ fn replacing_a_foreign_filename_cannot_inherit_complete_coverage() {
 fn failed_registration_of_new_and_final_originals_retains_incomplete_coverage() {
     for existing in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let catalog = Catalog::open(temp.path(), true).unwrap();
+        let mut catalog = Catalog::open(temp.path(), true).unwrap();
         let mut receipt = value(1, "wanted", "run", "", 1.0);
         let directory = temp.path().join("input_receipts");
         fs::create_dir_all(&directory).unwrap();
@@ -675,7 +756,7 @@ fn failed_registration_of_new_and_final_originals_retains_incomplete_coverage() 
 #[test]
 fn a_lost_row_invalidates_cursors_and_is_rediscovered_without_original_changes() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     let one = put(
         &catalog,
         Source::Terminal,
@@ -1065,7 +1146,7 @@ fn a_guarded_cache_with_a_cut_change_upgrade_recovers_its_frontier() {
         )
         .unwrap();
     drop(catalog);
-    let recovered = Catalog::open(temp.path(), true).unwrap();
+    let mut recovered = Catalog::open(temp.path(), true).unwrap();
     let rows: Vec<i64> = recovered
         .db
         .prepare("SELECT change FROM receipt_rows ORDER BY seq")
@@ -1171,7 +1252,7 @@ fn a_first_prompt_pin_keeps_coverage_while_a_real_rebind_invalidates() {
 #[test]
 fn a_lost_witness_or_stale_verification_turns_coverage_incomplete_and_the_walk_repairs_it() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     put(
         &catalog,
         Source::Terminal,
@@ -1247,7 +1328,7 @@ fn a_lost_witness_or_stale_verification_turns_coverage_incomplete_and_the_walk_r
 #[test]
 fn a_stale_but_consistent_verification_stays_complete() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     put(
         &catalog,
         Source::Terminal,
@@ -1294,7 +1375,7 @@ fn a_stale_but_consistent_verification_stays_complete() {
 #[test]
 fn unseeded_rows_or_a_behind_frontier_are_not_complete_and_repair_restarts_cursors() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     put(
         &catalog,
         Source::Terminal,
@@ -1339,7 +1420,7 @@ fn unseeded_rows_or_a_behind_frontier_are_not_complete_and_repair_restarts_curso
     assert_eq!(broken.metadata["migration_complete"], false);
     let stale_cursor = broken.metadata["next_cursor"].as_str().unwrap().to_owned();
     drop(catalog);
-    let repaired = Catalog::open(temp.path(), true).unwrap();
+    let mut repaired = Catalog::open(temp.path(), true).unwrap();
     let rows: Vec<i64> = repaired
         .db
         .prepare("SELECT change FROM receipt_rows ORDER BY seq")
@@ -1379,7 +1460,7 @@ fn unseeded_rows_or_a_behind_frontier_are_not_complete_and_repair_restarts_curso
     let stale_cursor = broken.metadata["next_cursor"].as_str().unwrap().to_owned();
     let behind_epoch = epoch(&repaired);
     drop(repaired);
-    let repaired = Catalog::open(temp.path(), true).unwrap();
+    let mut repaired = Catalog::open(temp.path(), true).unwrap();
     let frontier: String = repaired
         .db
         .query_row(
@@ -1466,7 +1547,7 @@ fn reconciliation_keeps_missing_bindings_and_publishes_gaps_for_every_source() {
 #[test]
 fn restarting_reconciliation_preserves_present_originals_and_heals_lost_rows() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     let mut paths = Vec::new();
     for n in 1..=140 {
         paths.push(put(
@@ -1528,7 +1609,7 @@ mod proven_pin;
 #[path = "witness_tests.rs"]
 mod witness_token;
 fn changed_work_at(
-    catalog: &Catalog,
+    catalog: &mut Catalog,
     scope: &Scope,
     cursor: &str,
     limit: usize,
@@ -1536,22 +1617,28 @@ fn changed_work_at(
 ) -> (ChangedPage, usize) {
     let work = Arc::new(AtomicUsize::new(0));
     let counter = work.clone();
-    catalog.db.progress_handler(
-        1,
-        Some(move || {
-            counter.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    );
+    catalog
+        .db
+        .progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
     let page = catalog.changed_page(scope, cursor, limit, files).unwrap();
-    catalog.db.progress_handler(0, None::<fn() -> bool>);
+    catalog
+        .db
+        .progress_handler(0, None::<fn() -> bool>)
+        .unwrap();
     (page, work.load(Ordering::Relaxed))
 }
 
 #[test]
 fn changed_pages_keep_work_bounded_and_honor_the_files_filter() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut catalog = Catalog::open(temp.path(), true).unwrap();
     let transaction = catalog.db.unchecked_transaction().unwrap();
     let directory = catalog.state.join(Source::Terminal.directory());
     let insert = |n: u128, conversation: &str, run: &str, first: bool, files: bool| {
@@ -1584,7 +1671,7 @@ fn changed_pages_keep_work_bounded_and_honor_the_files_filter() {
 
     let wanted = scope("wanted", "run", "");
     // The initial-message query must not scan the whole same-run directory.
-    let (page, work) = changed_work_at(&catalog, &wanted, "", 100, false);
+    let (page, work) = changed_work_at(&mut catalog, &wanted, "", 100, false);
     println!("CHANGED WORK {work}");
     assert!(
         work < 5_000,
@@ -1593,7 +1680,7 @@ fn changed_pages_keep_work_bounded_and_honor_the_files_filter() {
     assert!(page.rows.len() <= 100);
 
     // files=true must not hand text-only receipts to the attachment importer.
-    let (files_page, files_work) = changed_work_at(&catalog, &wanted, "", 1, true);
+    let (files_page, files_work) = changed_work_at(&mut catalog, &wanted, "", 1, true);
     assert!(
         files_work < 5_000,
         "{files_work} SQLite VM steps for files=true"
@@ -1608,14 +1695,20 @@ fn changed_pages_keep_work_bounded_and_honor_the_files_filter() {
     );
 
     // The initial message is delivered once, before its run's regular receipts.
-    let (first, _) = changed_work_at(&catalog, &scope("oneway-conv", "oneway", ""), "", 1, false);
+    let (first, _) = changed_work_at(
+        &mut catalog,
+        &scope("oneway-conv", "oneway", ""),
+        "",
+        1,
+        false,
+    );
     assert_eq!(first.rows.len(), 1);
     assert_eq!(
         first.rows[0].locator.id,
         uuid::Uuid::from_u128(40_001).to_string()
     );
     let (second, _) = changed_work_at(
-        &catalog,
+        &mut catalog,
         &scope("oneway-conv", "oneway", ""),
         &first.cursor,
         1,

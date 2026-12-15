@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -83,29 +84,37 @@ class NativeQueueTiming(unittest.TestCase):
         mode = self.root / "capture-mode"
         capture = self.root / "capture-pids"
         after_enter = self.root / "unexpected-send-capture"
-        self.script("tmux", f"""#!{sys.executable}
+        # Plain capture, pane identity probes and styled capture share one 600 ms
+        # budget. Only captures need the Python fault injector.
+        tmux = [transport.TMUX, "-S", str(self.socket), "-f", "/dev/null"]
+        self.script("tmux", f"""#!/bin/sh
+if [ "$1" = capture-pane ]; then
+    exec {shlex.quote(str(self.bin / 'capture-fixture'))} "$@"
+fi
+exec {shlex.join(tmux)} "$@"
+""")
+        self.script("capture-fixture", f"""#!{sys.executable} -S
 import os
-from pathlib import Path
-import subprocess
 import sys
 import time
-root = Path({str(self.root)!r})
-if sys.argv[1] == "capture-pane":
-    mode = root / "capture-mode"
-    received = root / "received"
-    if not mode.exists() and received.exists() and received.read_bytes().endswith(b"\\r"):
-        (root / "unexpected-send-capture").touch()
-        time.sleep(2)
-    if mode.exists() and os.getpid() == os.getpgrp():
-        kind = mode.read_text()
-        if kind != "styled" or "-e" in sys.argv:
-            helper = subprocess.Popen(["sleep", "10"])
-            (root / "capture-pids").write_text(f"{{os.getpid()}} {{helper.pid}}")
-            if kind == "oversize":
-                if len(os.write(1, b"x" * (512 * 1024 + 4096))) == 0:
-                    raise RuntimeError("fixture did not write")
-            time.sleep(10)
-os.execv({transport.TMUX!r}, [{transport.TMUX!r}, "-S", {str(self.socket)!r}, "-f", "/dev/null", *sys.argv[1:]])
+mode = {str(mode)!r}
+received = {str(self.root / "received")!r}
+if not os.path.exists(mode) and os.path.exists(received):
+    with open(received, "rb") as stream:
+        if stream.read().endswith(b"\\r"):
+            open({str(after_enter)!r}, "w").close()
+            time.sleep(2)
+if os.path.exists(mode) and os.getpid() == os.getpgrp():
+    with open(mode) as stream:
+        kind = stream.read()
+    if kind != "styled" or "-e" in sys.argv:
+        helper = os.posix_spawnp("sleep", ["sleep", "10"], os.environ)
+        with open({str(capture)!r}, "w") as stream:
+            stream.write(f"{{os.getpid()}} {{helper}}")
+        if kind == "oversize" and not os.write(1, b"x" * (512 * 1024 + 4096)):
+            raise RuntimeError("fixture did not write")
+        time.sleep(10)
+os.execv({transport.TMUX!r}, [*{tmux!r}, *sys.argv[1:]])
 """)
         request = self.payload(text="Private capture fixture")
         receipt = self.send(request)

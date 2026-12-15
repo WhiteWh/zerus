@@ -672,23 +672,13 @@ impl Pump {
 
     /// Membership only: do not clone another complete row snapshot while
     /// bounded service pages flow through the existing mirror and coalescer.
-    pub fn service_catalog_finish(
-        &self,
-        computer: &ComputerId,
-        seen: &std::collections::BTreeSet<String>,
-    ) {
+    pub fn service_catalog_finish(&self, computer: &ComputerId, seen: impl Fn(&str) -> bool) {
         let missing: Vec<String> = self
             .lock()
             .mirror
             .computers
             .get(&computer.0)
-            .map(|rows| {
-                rows.rows
-                    .keys()
-                    .filter(|key| !seen.contains(*key))
-                    .cloned()
-                    .collect()
-            })
+            .map(|rows| rows.rows.keys().filter(|key| !seen(key)).cloned().collect())
             .unwrap_or_default();
         for key in missing {
             self.push(Change::Remove {

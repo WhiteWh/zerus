@@ -20,12 +20,7 @@ pub fn invocation(host: &str, remote: &str, destination: &Path) -> Result<Invoca
     {
         return Err("Choose a configured remote machine for this download.".into());
     }
-    // A Windows peer's drive path (`D:/...` or `D:\...`), as `hgs download`
-    // itself accepts (WhiteWh fork, owner 2026-11-17).
-    let drive = remote.len() > 2
-        && remote.as_bytes()[0].is_ascii_alphabetic()
-        && remote.as_bytes()[1] == b':'
-        && matches!(remote.as_bytes()[2], b'/' | b'\\');
+    let drive = matches!(remote.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
     if !(remote.starts_with('/') || remote.starts_with("~/") || drive)
         || remote.len() > 32768
         || remote.chars().any(char::is_control)
@@ -122,9 +117,40 @@ pub fn download(
     remote: &str,
     destination: &Path,
 ) -> Result<(), String> {
-    let invocation = invocation(host, remote, destination)?;
+    download_with_limit(hgs, environment, host, remote, destination, None)
+}
+
+/// The CLI checks the remote file before any preview content is requested.
+/// Older clients reject the extra argument, leaving the explicit action available.
+pub fn download_with_limit(
+    hgs: &Path,
+    environment: &[(&str, &str)],
+    host: &str,
+    remote: &str,
+    destination: &Path,
+    limit: Option<u64>,
+) -> Result<(), String> {
+    let mut invocation = invocation(host, remote, destination)?;
+    if let Some(bytes) = limit {
+        if bytes == 0 || bytes > 64 << 20 {
+            return Err("Manual download required.".into());
+        }
+        invocation
+            .args
+            .extend(["--preview-max-bytes".into(), bytes.to_string()]);
+    }
     let exit = run_limited(hgs, &invocation, environment, LIMIT).map_err(|_| INVALID_RESPONSE)?;
-    answer(host, remote, destination, exit)
+    answer(host, remote, destination, exit)?;
+    if let Some(limit) = limit {
+        if std::fs::metadata(destination)
+            .map_err(|_| UNCONFIRMED)?
+            .len()
+            > limit
+        {
+            return Err(UNCONFIRMED.into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

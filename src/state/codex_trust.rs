@@ -323,10 +323,18 @@ mod tests {
     }
     #[test]
     fn folder_access_reads_shortcuts_without_changing_the_back_choice() {
-        for (screen, launch) in [(OVERVIEW, "/work/example"), (OVERVIEW_GIT, "/work/repository/subdir")] {
+        for (screen, captured, launch) in [
+            (OVERVIEW, include_str!("../../tests/fixtures/codex-folder-trust-0174.txt"), "/work/example"),
+            (OVERVIEW_GIT, include_str!("../../tests/fixtures/codex-folder-trust-git-root-0174.txt"), "/work/repository/subdir"),
+        ] {
             let mut record = record();
             record["launch_dir"] = json!(launch);
             let original = produced(&record, screen).unwrap();
+            // The narrower 0.174 disclosure and the separate Ctrl+C shortcut
+            // leave the Back choice and its question identity intact.
+            assert_eq!(produced(&record, captured).unwrap(), original);
+            assert!(!settled(captured));
+            assert!(!settled(&captured.replace(TITLE, "Trust this folder?")));
             for footer in ["enter continue · esc back · ^c quit", "Ctrl+C to quit · Escape to back · Return to continue"] {
                 let updated = screen.replace("enter continue · esc back", footer);
                 assert_eq!(produced(&record, &updated).unwrap(), original);

@@ -97,24 +97,23 @@ fn answering_a_member_question_removes_it_from_the_count() {
 #[test]
 fn cancelled_archive_growth_does_not_grow_the_count_read() {
     let mut h = queue();
-    let measure = |store: &Store| {
+    let measure = |store: &mut Store| {
         use std::sync::{
             atomic::{AtomicUsize, Ordering::Relaxed},
             Arc,
         };
         let rows = store.teams(1, None).unwrap().rows;
-        let db = store.db.as_ref().unwrap();
         let steps = Arc::new(AtomicUsize::new(0));
         let counted = steps.clone();
-        db.progress_handler(
+        store.db.as_mut().unwrap().progress_handler(
             1,
             Some(move || {
                 counted.fetch_add(1, Relaxed);
                 false
             }),
-        );
+        ).unwrap();
         let p = store.team_progress(&rows).unwrap().remove(TEAM).unwrap();
-        db.progress_handler(0, None::<fn() -> bool>);
+        store.db.as_mut().unwrap().progress_handler(0, None::<fn() -> bool>).unwrap();
         assert_eq!((p.accepted, p.tasks), (0, 0));
         steps.load(Relaxed)
     };
@@ -122,12 +121,12 @@ fn cancelled_archive_growth_does_not_grow_the_count_read() {
         let node = h.add(&person(), n);
         h.cancel_fact(node);
     }
-    let before = measure(&h.store);
+    let before = measure(&mut h.store);
     for n in 101..=200 {
         let node = h.add(&person(), n);
         h.cancel_fact(node);
     }
-    let after = measure(&h.store);
+    let after = measure(&mut h.store);
     assert!(
         after <= before + 20,
         "cancelled archive scan grew: {before} -> {after}"

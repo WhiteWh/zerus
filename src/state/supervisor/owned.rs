@@ -189,6 +189,7 @@ pub(in crate::state) fn spawn(
     #[cfg(target_os = "macos")]
     native::admit_root().map_err(|e| e.to_string())?;
     let mut command = crate::platform::agent_command(argv).map_err(|e| e.to_string())?;
+    crate::state::model_servers::prepare_child(&mut command,&record)?;
     original.check()?;
     domain.current()?;
     let child = zerus_client_core::child_environment::spawn(&mut command)

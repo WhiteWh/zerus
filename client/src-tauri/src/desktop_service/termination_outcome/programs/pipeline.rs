@@ -6,6 +6,12 @@ use zerus_client_core::worktree_programs::stop::{Input, Kind, Report, State};
 use zerus_client_core::{worktree_programs::Manifest, Action, Target};
 
 pub(crate) use crate::termination_cleanup::ProgramView;
+/// Missing launch ownership permits a fresh manual review after archive.
+/// It can never create a program holder or an executable offer.
+pub(crate) enum Review {
+    Manual(Capture),
+    Programs(Offer),
+}
 pub(crate) struct Offer {
     source: Arc<Source>,
     capture: Capture,
@@ -18,15 +24,18 @@ impl Offer {
         capture: Capture,
         running: Arc<crate::actions::Running>,
         pending: Arc<Pending>,
-    ) -> Result<Self, String> {
+    ) -> Result<Review, String> {
+        if capture.owner_id.is_empty() {
+            return Ok(Review::Manual(capture));
+        }
         let hold: Arc<dyn Send + Sync> = running.clone();
         let source = selected.program_source(&capture, hold)?;
-        Ok(Self {
+        Ok(Review::Programs(Self {
             source,
             capture,
             running,
             pending,
-        })
+        }))
     }
     pub(crate) fn native(
         source: crate::desktop_ownership::NativeSource,
@@ -35,17 +44,25 @@ impl Offer {
         running: Arc<crate::actions::Running>,
         pending: Arc<Pending>,
         read: Arc<dyn Send + Sync>,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Review>, String> {
         let hold: Arc<dyn Send + Sync> = Arc::new((running.clone(), read));
-        let Some((capture, source)) = Source::inspect_native(source, target, machine, hold)? else {
+        let context = super::native::NativeContext::selected(source, hold)?;
+        let Some(capture) = context.inspect(target, machine)? else {
             return Ok(None);
         };
-        Ok(Some(Self {
+        if capture.owner_id.is_empty() {
+            return Ok(Some(Review::Manual(capture)));
+        }
+        let source = Source::from_inspection(context, &capture)?;
+        Ok(Some(Review::Programs(Self {
             source,
             capture,
             running,
             pending,
-        }))
+        })))
+    }
+    pub(crate) fn remaining_millis(&self) -> u64 {
+        self.source.remaining_millis()
     }
     pub(crate) fn capture(&self) -> &Capture {
         &self.capture
@@ -289,6 +306,11 @@ impl Continuation {
             }
         }
     }
+    pub(crate) fn abandon_after_join(&self) {
+        if self.original_call_joined() {
+            self.source.abandon();
+        }
+    }
     pub(crate) fn close(&self) -> Result<(), String> {
         self.source.close()
     }
@@ -357,6 +379,32 @@ pub(crate) struct Stopped {
     attempt: StopAttempt,
 }
 impl Stopped {
+    /// Called once by the original publisher, before any removal is attempted.
+    /// Neither a retained row nor a later Check again can reach this path.
+    pub(crate) fn reconcile(&mut self) {
+        if self.report().is_ok_and(|report| {
+            matches!(
+                report.state,
+                State::Complete | State::Incomplete | State::Refused
+            )
+        }) {
+            return;
+        }
+        if self.continuation.original_call_joined() {
+            self.attempt.reconcile(&self.continuation.source);
+        }
+        if !self
+            .report()
+            .is_ok_and(|report| report.state == State::Complete)
+        {
+            self.abandon_after_drain();
+        }
+    }
+    pub(crate) fn abandon_after_drain(&self) {
+        if self.attempt.mutation.drained() == run::Retirement::Retired {
+            self.continuation.abandon_after_join();
+        }
+    }
     /// Presentation DATA only. Publication still waits for physical retirement.
     pub(crate) fn normal_refusal(&self) -> bool {
         matches!(self.attempt.input.stop, Kind::Normal)
@@ -667,6 +715,37 @@ fn fixture_original(
     }
 }
 
+#[cfg(test)]
+pub(super) fn fixture_stopped(
+    source: Arc<Source>,
+    input: Input,
+    completion: Arc<run::Completion>,
+    mutation: super::source::Mutation,
+    result: Result<Report, String>,
+) -> Stopped {
+    Stopped {
+        continuation: Continuation {
+            source,
+            capture: input.manifest.capture.clone(),
+            done: Done::Native(NativeDone {
+                original: String::new(),
+                archive: String::new(),
+                confirmation: String::new(),
+                call: Weak::new(),
+                completion,
+            }),
+            outcome: Outcome::Failed {
+                detail: "inert display fixture".into(),
+            },
+        },
+        attempt: StopAttempt {
+            input,
+            result,
+            mutation,
+        },
+    }
+}
+
 /// Fixture-only (zerus-1y897.6): a known normal refusal on a source whose
 /// holder close is delayed. With `expired`, its source deadline first passes;
 /// nothing reads its currentness yet, so its owner is not cancelled.
@@ -685,27 +764,7 @@ pub(super) fn assert_delayed_close(
         state: State::Refused,
         members: Vec::new(),
     };
-    let stopped = Stopped {
-        continuation: Continuation {
-            source,
-            capture: input.manifest.capture.clone(),
-            done: Done::Native(NativeDone {
-                original: String::new(),
-                archive: String::new(),
-                confirmation: String::new(),
-                call: Weak::new(),
-                completion,
-            }),
-            outcome: Outcome::Failed {
-                detail: "inert display fixture".into(),
-            },
-        },
-        attempt: StopAttempt {
-            input,
-            result: Ok(report),
-            mutation,
-        },
-    };
+    let stopped = fixture_stopped(source, input, completion, mutation, Ok(report));
     if !expired {
         crate::termination_cleanup::assert_real_delayed_close_check(stopped, release);
         return;

@@ -11,11 +11,6 @@ import { tr, trNoop } from "../../../i18n";
 import { createNotificationPreferences } from "./notification-preferences";
 import { GLOBAL_HINT, GLOBAL_LABEL, globalBusy, globalRouting, setGlobalRouting } from "../../../store/questionRouting";
 
-// Settings > Sessions (tray/src/SettingsPage.h:97-107,
-// QuestionNotificationSettings.h) as the approved mockup lays it out
-// (design/webui/src/screens/settings/General.tsx), plus the client's Reduce
-// motion: Qt reads workspace/reduceMotion but offers no control for it.
-
 const toggle = (key: string) => (on: boolean) => void setSetting(key, on);
 
 /** This computer runs Windows (the session host of SettingsPage.h:251-258 is Windows only). */
@@ -35,12 +30,12 @@ export function SessionsSection() {
   return (
     <>
       <SectionHead title={trNoop("Sessions")} />
-      <Group>
+      <Group anchor="session-list" title={trNoop("Session list")}>
         <ToggleRow label={trNoop("Compact session rows")} checked={flag("workspace/compact")} onChange={toggle("workspace/compact")} />
         <ToggleRow label={trNoop("Expand the collapsed session list on hover")} checked={flag("workspace/expandSessionsOnHover")} onChange={toggle("workspace/expandSessionsOnHover")} />
         <ToggleRow label={trNoop("Hide projects without active sessions")} checked={flag("workspace/hideEmptyProjects")} onChange={toggle("workspace/hideEmptyProjects")} />
-        <ToggleRow label={trNoop("Animate working sessions")} checked={flag("workspace/animateActivity")} onChange={toggle("workspace/animateActivity")}
-          hint={motionReduced() ? tr("Reduce motion is on, so working sessions hold still.") : undefined} />
+      </Group>
+      <Group anchor="account-marks" title={trNoop("Account labels")}>
         <ToggleRow label={trNoop("Show account labels on session cards")} checked={flag("sessions/showAccountMarks")} onChange={toggle("sessions/showAccountMarks")}
           hint={trNoop("Choose which accounts to show in Color and mark on the Accounts screen.")} />
         <Row label={trNoop("Account marks")} for="set-account-marks" disabled={!flag("sessions/showAccountMarks")}
@@ -48,14 +43,18 @@ export function SessionsSection() {
           <Select id="set-account-marks" value={text("sessions/accountMarks")} disabled={!flag("sessions/showAccountMarks")} onChange={(value) => void setSetting("sessions/accountMarks", value)}
             options={[{ value: "letter", label: trNoop("First letter") }, { value: "emoji", label: trNoop("Emoji when set") }]} />
         </Row>
+      </Group>
+      <Group anchor="children" title={trNoop("Child sessions and subagents")}>
         <ToggleRow label={trNoop("Start new child sessions as compact rows")} checked={flag("sessions/compactNewChildren")} onChange={toggle("sessions/compactNewChildren")}
           hint={trNoop("A session that another session launches or adopts appears collapsed under its parent. Expanding a row keeps it expanded.")} />
+        <ToggleRow label={trNoop("Show completed subagents")} checked={flag("workspace/showCompletedSubagents")} onChange={toggle("workspace/showCompletedSubagents")}
+          hint={trNoop("Include agents whose latest turn has finished in the session list and its counts. Agents with unknown status remain visible. Plan & agents keeps working agents in view and folds the others behind their count.")} />
+      </Group>
+      <Group anchor="questions" title={trNoop("Questions and notifications")}>
         <Show when={globalRouting() !== undefined}>
           <ToggleRow label={GLOBAL_LABEL} checked={globalRouting() === true} onChange={(on) => void setGlobalRouting(on)}
             disabled={globalBusy()} hint={GLOBAL_HINT} />
         </Show>
-        <ToggleRow label={trNoop("Show completed subagents")} checked={flag("workspace/showCompletedSubagents")} onChange={toggle("workspace/showCompletedSubagents")}
-          hint={trNoop("Include agents whose latest turn has finished in the session list and its counts. Agents with unknown status remain visible. Plan & agents keeps working agents in view and folds the others behind their count.")} />
         <ToggleRow label={trNoop("Notify about optional questions")} checked={notifications.checked()} onChange={(on)=>void notifications.change(on)}
           disabled={notifications.disabled()}
           hint={trNoop("Off by default. Shows a system notification once for each new optional question, which the agent keeps working without. It is withdrawn when the questions are answered or skipped, or the session is marked as read. Questions that need an answer always notify.")} />
@@ -80,14 +79,6 @@ export function SessionsSection() {
           <button class="btn small" disabled={notifications.busy() || notification()?.running} onClick={()=>void notifications.check()}>{tr("Check result")}</button>
         </Show>
       </Group>
-      <Group title={trNoop("Motion")}>
-        <ToggleRow label={trNoop("Reduce motion")} checked={flag("workspace/reduceMotion")} onChange={toggle("workspace/reduceMotion")}
-          hint={<>
-            {tr("Stops endless motion: the Zerus mark, working sessions, loading indicators and the playing video note. Panels and menus appear without animating.")}
-            <Show when={systemOnly()}><br />{tr("The system asks for reduced motion, so Zerus reduces it whatever this setting says.")}</Show>
-          </>} />
-      </Group>
-      <p class="set-foot">{tr("Closing Zerus keeps agents running. Projects and the arrangement of your workspace are saved on this device.")}</p>
     </>
   );
 }

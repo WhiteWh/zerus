@@ -354,6 +354,18 @@ pair it fetched in `HGS_TEST_CONPTY_DIR`
 ([CI](ci-and-aur.md#windows-client-desktop-and-portable-zip)); the `windows-host`
 job runs the [real agents](#real-agents).
 
+## Native DeepSeek on Windows
+
+The optional keyless `tests/test_windows_dsh.py` runs the candidate CLI with
+a private user profile. Set `HGS_TEST_BIN` to the candidate `hgs.exe` and
+`HGS_DSH_TEST_BIN` to a reviewed test-only npm `dsh.cmd` beside its own
+`node.exe`. From `tests` run `python -X utf8 -m unittest -v test_windows_dsh`.
+It creates two conversations, checks the same resident host serves both,
+reads their listing and Activity and checks each local web address without
+opening a browser. It sends no model requests. Cleanup requires the recorded
+process birth and the exact private Node executable. The Windows Rust tests
+also exercise pipe access control, deadlines and uncertain replies.
+
 ## Real agents
 
 `tests/test_windows_native_agents.py` runs real Claude Code (`NativeWindowsClaude`)

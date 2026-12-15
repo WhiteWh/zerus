@@ -416,11 +416,20 @@ fn apply_inner(db: &mut Connection, source: &Source, frame: &Frame) -> Result<Ap
                 snapshot.page as i64 == old.next_page && snapshot.cursor == old.cursor,
                 "non-contiguous snapshot"
             );
-            for item in snapshot.items.as_ref().context("snapshot has no items")? {
-                let item: watch::CatalogItem = serde_json::from_value(item.clone())?;
-                let json = row_json(&item)?;
-                tx.execute("INSERT INTO desktop_catalog_rows(generation,key,json,bytes,approval) VALUES(?1,?2,?3,?4,?5)",
-                    params![stage, item.key, json, charge(&item.key, &json), approvals::approval_phase(&item.row) as i64])?;
+            {
+                let mut insert = tx.prepare_cached(INSERT_ROW)?;
+                for item in snapshot.items.as_ref().context("snapshot has no items")? {
+                    // The watch object already owns the row. Borrow it and
+                    // retain the typed decoder for other wire shapes.
+                    if let (Some(key), Some(row)) =
+                        (item.get("key").and_then(Value::as_str), item.get("row"))
+                    {
+                        insert_row(&mut insert, stage, key, row)?;
+                    } else {
+                        let item: watch::CatalogItem = serde_json::from_value(item.clone())?;
+                        insert_row(&mut insert, stage, &item.key, &item.row)?;
+                    }
+                }
             }
             tx.execute("UPDATE desktop_catalog_sources SET staged=?2,next_page=?3,cursor=?4,complete=0 WHERE computer=?1",
                 params![source.computer, stage, old.next_page + 1, snapshot.cursor])?;
@@ -763,29 +772,52 @@ fn check_frame(frame: &Frame) -> Result<()> {
 fn charge(key: &str, json: &str) -> i64 {
     (key.len() + json.len() + 64) as i64
 }
+const INSERT_ROW: &str =
+    "INSERT INTO desktop_catalog_rows(generation,key,json,bytes,approval) VALUES(?1,?2,?3,?4,?5)";
+
+fn insert_row(
+    insert: &mut rusqlite::Statement<'_>,
+    stage: i64,
+    key: &str,
+    row: &Value,
+) -> Result<()> {
+    let json = checked_row_json(key, row)?;
+    insert.execute(params![
+        stage,
+        key,
+        json,
+        charge(key, &json),
+        approvals::approval_phase(row) as i64
+    ])?;
+    Ok(())
+}
+
 fn row_json(item: &watch::CatalogItem) -> Result<String> {
-    text(&item.key, 2048)?;
-    let name = item
-        .row
+    checked_row_json(&item.key, &item.row)
+}
+
+fn checked_row_json(key: &str, row: &Value) -> Result<String> {
+    text(key, 2048)?;
+    let name = row
         .get("name")
         .and_then(Value::as_str)
         .context("catalog row has no name")?;
     text(name, 1024)?;
     ensure!(
-        item.key == watch::catalog_key(&item.row).context("invalid catalog key")?,
+        key == watch::catalog_key(row).context("invalid catalog key")?,
         "catalog key/row identity mismatch"
     );
     for field in ["run_id", "conversation_id"] {
-        if let Some(value) = item.row.get(field).filter(|v| !v.is_null()) {
+        if let Some(value) = row.get(field).filter(|v| !v.is_null()) {
             let value = value.as_str().context("non-string catalog identity")?;
             if !value.is_empty() {
                 text(value, 1024)?;
             }
         }
     }
-    let json = serde_json::to_string(&item.row)?;
+    let json = serde_json::to_string(row)?;
     ensure!(
-        charge(&item.key, &json) as usize <= PAGE_BYTES,
+        charge(key, &json) as usize <= PAGE_BYTES,
         "catalog row too large"
     );
     Ok(json)

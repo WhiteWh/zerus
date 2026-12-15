@@ -395,6 +395,33 @@ pub(in crate::state) fn codex_terminal_prompt(
     .then(|| string(&receipt, "request_id").to_owned())
 }
 
+pub(in crate::state) fn agy_terminal_prompt(
+    record: &Value,
+    event: &Value,
+    previously_seen: &Value,
+) -> Option<String> {
+    let submitted = record["input_pending_at"].as_f64()?;
+    if record["agent"] != "agy"
+        || event["hook_event_name"] != "UserPromptSubmit"
+        || event["session_id"] != record["conversation_id"]
+        || string(record, "conversation_id").is_empty()
+        || !string(event, "agent_id").is_empty()
+        || !string(event, "keep_warm").is_empty()
+        || previously_seen.as_f64().unwrap_or(0.0) >= submitted
+        || !record["input_seen_at"].as_f64().is_some_and(|at| at > submitted)
+    {
+        return None;
+    }
+    let receipt = stored_receipt(record)?;
+    (receipt["status"] == "submitted"
+        && receipt["transport"] == "terminal"
+        && receipt.get("origin").is_none()
+        && (string(&receipt, "conversation_id").is_empty()
+            || receipt["conversation_id"] == record["conversation_id"])
+        && hook_text("agy", event) == receipt["submitted_text"].as_str())
+    .then(|| string(&receipt, "request_id").to_owned())
+}
+
 /// Claim the first matching native hook while this exact guarded request
 /// still owns Terminal's input. A queued hook can reuse the current turn's
 /// Claude prompt ID, so that ID alone cannot identify the Activity row.

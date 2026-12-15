@@ -96,7 +96,7 @@ fn a_screen_with_a_control_character_or_over_the_bound_is_no_frame() {
     assert_eq!(shape(&parse("claude", &format!("{screen}\t")).unwrap()), shape(&parse("claude", &screen).unwrap()));
 }
 #[test]
-fn only_claude_has_a_layout() {
+fn claude_panels_do_not_cross_agent_boundaries() {
     for agent in ["codex", "kimi", ""] {
         assert!(parse(agent, &fixture(LIMITS)).is_none());
     }
@@ -868,5 +868,83 @@ fn refusing_mutations_give_no_frame() {
         ("gap in the numbering", screen.replace("  2. Stop", "  3. Stop")),
     ] {
         assert!(parse("claude", &changed).is_none(), "{what}");
+    }
+}
+
+#[test]
+fn kimi_choices_preserve_option_groups_and_exclude_the_launcher() {
+    let described = include_str!("../../../tests/fixtures/kimi-folder-trust.txt");
+    let plain = include_str!("../../../tests/fixtures/kimi-project-trust-2.10.txt");
+    let old = parse("kimi", described).unwrap();
+    assert_eq!(old.options.len(), 2);
+    assert_eq!(old.options[1].description, ["Exit Kimi Code. Asked again next launch."]);
+    for (screen, first, last) in [
+        (described, "Trust this folder", "Don't trust"),
+        (plain, "Trust and continue", "Exit"),
+    ] {
+        let current = parse("kimi", screen).unwrap();
+        assert!(current.answerable());
+        assert_eq!(current.confirm(), "select");
+        assert_eq!(current.selected, Some(0));
+        assert_eq!(current.options[1].label, last);
+        let moved = screen.replace(&format!("❯ {first}"), &format!("  {first}"))
+            .replace(&format!("     {last}"), &format!("   ❯ {last}"));
+        let next = parse("kimi", &format!("launcher text\n{moved}")).unwrap();
+        assert_eq!(next.selected, Some(1));
+        assert_eq!(next.fingerprint, current.fingerprint);
+        let changed = parse("kimi", &screen.replace(first, "Start with new settings")).unwrap();
+        assert_ne!(changed.fingerprint, current.fingerprint);
+        assert!(changed.answerable());
+        assert!(!parse("kimi", &screen.replace("Enter select", "Enter edit")).unwrap().answerable());
+    }
+}
+
+#[test]
+fn only_complete_unambiguous_kimi_panels_are_answerable() {
+    let plain = include_str!("../../../tests/fixtures/kimi-project-trust-2.10.txt");
+    for screen in [
+        include_str!("../../../tests/fixtures/kimi-folder-trust-2.1-clipped-80x24.txt"),
+        include_str!("../../../tests/fixtures/kimi-folder-trust-2.2-page-80x16.txt"),
+        include_str!("../../../tests/fixtures/kimi-folder-trust-2.2-page-80x12.txt"),
+        include_str!("../../../tests/fixtures/kimi-folder-trust-2.2-enlarge-80x8.txt"),
+        include_str!("../../../tests/fixtures/kimi-question-clipped-80x24.txt"),
+        &plain.replace("     Exit", "   ❯ Exit"),
+        &plain.replace("settings.", "setti…"),
+        &plain.replace("❯ ", "  "),
+        &format!("{plain}\n  › composer"),
+    ] {
+        assert!(parse("kimi", screen).is_none(), "{screen}");
+    }
+    let menu = "────────────────────────────\n  Where next?\n\n   → [1] Alpha\n     [2] Beta\n\n  ↑↓ navigate  ↵ choose\n────────────────────────────";
+    let frame = parse("kimi", menu).unwrap();
+    assert!(frame.answerable());
+    assert!(!parse("kimi", &menu.replace("↵ choose", "Space toggle  ↵ choose")).unwrap().answerable());
+    assert_eq!(frame.options[0].label, "Alpha");
+    assert_eq!(frame.options[1].label, "Beta");
+    assert_eq!(parse("kimi", &menu.replace('→', "▶")).unwrap(), frame);
+    assert!(!parse("kimi", &menu.replace("Alpha", "[ ] Alpha")).unwrap().answerable());
+}
+
+#[test]
+fn codex_choices_require_one_numbered_list_at_startup() {
+    let screen = include_str!("../../../tests/fixtures/codex-folder-trust-0167.txt");
+    let frame = parse("codex", screen).unwrap();
+    assert!(frame.answerable());
+    assert_eq!(frame.options[1].label, "Back to Agent Command Center");
+    let moved = screen.replace("› 1.", "  1.").replace("  2.", "› 2.");
+    let other = parse("codex", &moved).unwrap();
+    assert_eq!(other.selected, Some(1));
+    assert_eq!(frame.fingerprint, other.fingerprint);
+    assert!(parse("codex", screen.split("enter continue").next().unwrap()).unwrap().answerable());
+    assert!(!parse("codex", &screen.replace("enter continue", "enter expand")).unwrap().answerable());
+    for screen in [
+        screen.replace("› 1.", "  1."),
+        screen.replace("  2.", "› 2."),
+        screen.replace("  2.", "  3."),
+        format!("› earlier message\n{screen}"),
+        format!("• previous reply\n{screen}"),
+        format!("{screen}\n› draft"),
+    ] {
+        assert!(parse("codex", &screen).is_none(), "{screen}");
     }
 }

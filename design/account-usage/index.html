@@ -1,0 +1,2499 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:"
+    />
+    <title>Zerus — Token usage</title>
+    <style>
+      /* Zerus Dark, client/src/skin/skins/zerus-dark.json */
+      :root {
+        color-scheme: dark;
+        --page: #161b21;
+        --panel: #1c2229;
+        --line: #333c47;
+        --muted: #a2adbc;
+        --text: #e8edf4;
+        --accent: #8bdfc0;
+        --active: #233d35;
+        --hover: #2b3540;
+        --warn: #edbd77;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--page);
+        color: var(--text);
+        font:
+          14px/1.45 "Ubuntu Sans",
+          Ubuntu,
+          system-ui,
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      main,
+      header {
+        width: min(1360px, 100%);
+        margin: auto;
+        padding: 0 clamp(14px, 3vw, 48px);
+      }
+      header,
+      .line,
+      .group,
+      .row,
+      .segment,
+      button,
+      .chip,
+      .label {
+        display: flex;
+        align-items: center;
+      }
+      header,
+      .line,
+      .row {
+        justify-content: space-between;
+      }
+      header {
+        height: 60px;
+        color: var(--muted);
+        gap: 8px;
+      }
+      .group,
+      .line,
+      .row {
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .group {
+        gap: 8px;
+      }
+      .logo {
+        width: 26px;
+        height: 26px;
+        color: var(--accent);
+        margin-right: 2px;
+      }
+      .crumb {
+        color: #697885;
+        padding: 0 3px;
+      }
+      strong,
+      h1,
+      h2,
+      h3,
+      b {
+        font-weight: 600;
+        margin: 0;
+        color: var(--text);
+      }
+      h1 {
+        font-size: clamp(20px, 2.4vw, 27px);
+        letter-spacing: -0.7px;
+      }
+      h2 {
+        font-size: 17px;
+      }
+      h3 {
+        font-size: 14px;
+      }
+      small,
+      .sub,
+      .label {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .label {
+        font-size: 13px;
+        gap: 7px;
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+        background: var(--panel);
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        padding: 7px 12px;
+      }
+      button,
+      select {
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      button {
+        gap: 7px;
+        justify-content: center;
+      }
+      button:hover,
+      select:hover {
+        background: var(--hover);
+        color: var(--text);
+      }
+      button:focus-visible,
+      select:focus-visible,
+      input:focus-visible,
+      tr:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      button svg,
+      .label svg {
+        height: 16px;
+        width: 16px;
+        flex: none;
+      }
+      button.link {
+        color: var(--accent);
+        border: 0;
+        background: none;
+        padding: 2px 3px;
+      }
+      button.link:hover {
+        text-decoration: underline;
+      }
+      button.primary {
+        color: #113526;
+        background: var(--accent);
+        border-color: transparent;
+        font-weight: 600;
+      }
+      button.primary:hover {
+        background: #a5edd4;
+      }
+      button.on,
+      .chip {
+        color: var(--accent);
+        background: var(--active);
+        border-color: #3a6253;
+      }
+      button.plain {
+        border-color: transparent;
+        background: none;
+        padding: 4px 6px;
+      }
+      button.plain:hover {
+        background: var(--hover);
+      }
+      .sample {
+        color: var(--muted);
+        border: 1px dashed #495462;
+        border-radius: 6px;
+        padding: 3px 8px;
+        font-size: 12px;
+      }
+      .heading {
+        margin: 12px 0 17px;
+      }
+      .segment {
+        background: #141a20;
+        border: 1px solid var(--line);
+        padding: 3px;
+        border-radius: 9px;
+        overflow: auto;
+        max-width: 100%;
+        gap: 2px;
+      }
+      .segment button {
+        border: 0;
+        background: none;
+        color: var(--muted);
+        font-size: 13px;
+        padding: 5px 11px;
+        border-radius: 6px;
+        flex: 1;
+      }
+      .segment button:hover {
+        color: var(--text);
+      }
+      .segment button.on {
+        background: #2b3d3c;
+        color: var(--accent);
+        box-shadow: 0 1px 3px #0001;
+      }
+      .plot {
+        display: grid;
+        grid-template-columns: 52px minmax(0, 1fr);
+        height: 212px;
+        margin: 6px 0 20px;
+        position: relative;
+      }
+      .scale,
+      .canvas {
+        position: relative;
+      }
+      .tick {
+        position: absolute;
+        right: 9px;
+        transform: translateY(50%);
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .grid {
+        position: absolute;
+        width: 100%;
+        border-top: 1px dashed #35404b;
+      }
+      .grid.base {
+        border-top-style: solid;
+        border-color: #465462;
+      }
+      .bars {
+        display: flex;
+        position: absolute;
+        inset: 0;
+        gap: 0;
+      }
+      .bar {
+        background: transparent;
+        flex: 1;
+        min-width: 0;
+        display: block;
+        position: relative;
+        height: 100%;
+        padding: 0;
+        border: 0;
+        border-radius: 4px;
+      }
+      .bar:hover,
+      .bar:focus-visible,
+      .bar.selected {
+        background: #ffffff0b;
+      }
+      .bar.selected {
+        outline: 1px solid var(--accent);
+      }
+      .stack {
+        position: absolute;
+        bottom: 0;
+        left: 15%;
+        width: 70%;
+        border-radius: 4px 4px 0 0;
+        display: flex;
+        flex-direction: column-reverse;
+        overflow: hidden;
+      }
+      .bar:hover .stack,
+      .bar:focus-visible .stack {
+        filter: brightness(1.13);
+      }
+      .ghost .stack {
+        opacity: 0.36;
+      }
+      .x {
+        position: absolute;
+        top: calc(100% + 6px);
+        left: 50%;
+        transform: translateX(-50%);
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .gap {
+        background: repeating-linear-gradient(130deg, #edbd771c 0 2px, transparent 2px 7px);
+      }
+      .live {
+        outline: 1px dashed #84939a;
+        outline-offset: -1px;
+      }
+      .tooltip {
+        position: fixed;
+        z-index: 5;
+        pointer-events: none;
+        background: #10161dfc;
+        padding: 12px 15px;
+        box-shadow: 0 12px 32px #0005;
+        border: 1px solid #495462;
+        border-radius: 10px;
+        min-width: 222px;
+        max-width: 96vw;
+        font-size: 13px;
+      }
+      .tooltip .row {
+        margin-top: 5px;
+        flex-wrap: nowrap;
+        gap: 15px;
+      }
+      .tooltip .sub {
+        margin-top: 7px;
+        color: var(--warn);
+      }
+      .table-top {
+        padding-bottom: 16px;
+      }
+      .scroll {
+        overflow: auto;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        min-width: 825px;
+        white-space: nowrap;
+        text-align: right;
+        font-size: 13px;
+      }
+      th {
+        background: #191f26;
+        color: var(--muted);
+        font-weight: 400;
+        border-top: 1px solid #303844;
+      }
+      td,
+      th {
+        padding: 11px 12px;
+        border-bottom: 1px solid #2c343e;
+      }
+      td:first-child,
+      th:first-child {
+        text-align: left;
+        padding-left: 22px;
+      }
+      th:last-child,
+      td:last-child {
+        padding-right: 22px;
+      }
+      th button {
+        border: 0;
+        background: none;
+        padding: 0;
+        font-size: 12px;
+        width: 100%;
+        justify-content: flex-end;
+      }
+      th:first-child button {
+        justify-content: flex-start;
+      }
+      th button:hover {
+        color: var(--accent);
+        background: none;
+      }
+      tbody tr {
+        cursor: pointer;
+      }
+      tbody tr:hover {
+        background: #242c34;
+      }
+      tbody tr:last-child td {
+        border-bottom: 0;
+      }
+      tbody td:first-child .group {
+        flex-wrap: nowrap;
+        gap: 10px;
+      }
+      td b {
+        font-size: 14px;
+      }
+      .share {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 10px;
+      }
+      .track {
+        width: clamp(45px, 6vw, 92px);
+        height: 6px;
+        border-radius: 4px;
+        background: #36404b;
+        overflow: hidden;
+      }
+      .track div {
+        height: 100%;
+        background: var(--accent);
+        border-radius: inherit;
+      }
+      .share span {
+        min-width: 52px;
+      }
+      dialog {
+        color: var(--text);
+        width: min(530px, 95vw);
+        padding: 20px 22px;
+        max-height: 92vh;
+        box-shadow: 0 20px 70px #0005;
+      }
+      dialog::backdrop {
+        background: #050a10ae;
+      }
+      dialog section {
+        margin: 15px 0;
+      }
+      dialog p {
+        font-size: 14px;
+        line-height: 1.55;
+        color: #c5cfdb;
+      }
+      dialog .row {
+        padding: 8px 0;
+      }
+      dialog h3 {
+        margin: 14px 0 7px;
+      }
+      dialog hr {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin: 14px 0;
+      }
+      html {
+        overflow-y: scroll;
+      }
+      header,
+      .heading,
+      .filters,
+      .toolbar,
+      .toptable,
+      .strip,
+      .inline,
+      .identity,
+      .tag,
+      .picker-nav,
+      .pager,
+      .status,
+      .item-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: nowrap;
+        min-width: 0;
+      }
+      header .group {
+        flex-wrap: nowrap;
+      }
+      .heading,
+      .filters,
+      .toptable,
+      .toolbar {
+        justify-content: space-between;
+      }
+      .heading {
+        margin: 8px 0 15px;
+      }
+      .heading h1 {
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .heading > .tag {
+        width: fit-content;
+      }
+      .filters {
+        height: 40px;
+        margin-bottom: 12px;
+      }
+      .filters button,
+      .toolbar button,
+      .dates,
+      .toptable .segment button {
+        font-size: 13px;
+      }
+      .filters > button,
+      .dates {
+        height: 36px;
+      }
+      .dates {
+        width: 232px;
+        justify-content: space-between;
+        flex: none;
+      }
+      .strip {
+        overflow-x: auto;
+        scrollbar-width: thin;
+        flex: 1;
+      }
+      .strip button {
+        flex: none;
+        padding: 3px 7px;
+        font-size: 12px;
+        height: 31px;
+      }
+      #head button svg,
+      .header-icon svg {
+        width: 18px;
+        height: 18px;
+      }
+      .ghost-button {
+        visibility: hidden;
+      }
+      .warn {
+        color: var(--warn);
+        background: #342d25;
+        border-color: #554433;
+      }
+      .panel,
+      dialog,
+      .pop {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 13px;
+      }
+      .panel {
+        margin-bottom: 16px;
+      }
+      .kpis {
+        display: grid;
+        grid-template-columns: 1.12fr 1fr 1fr 1.1fr;
+        border-bottom: 1px solid var(--line);
+        padding: 17px 0;
+      }
+      .metric {
+        min-width: 0;
+        padding: 0 clamp(12px, 1.55vw, 24px);
+      }
+      .metric + .metric {
+        border-left: 1px solid var(--line);
+      }
+      .metric .sub,
+      .ell,
+      .metric button,
+      .metric .label {
+        display: block;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+      .metric .sub,
+      .metric button {
+        font-size: 12px;
+        height: 20px;
+        line-height: 20px;
+        text-align: left;
+        max-width: 100%;
+      }
+      .metric button.link {
+        padding: 0;
+      }
+      .value {
+        font-size: clamp(20px, 2.1vw, 30px);
+        font-weight: 600;
+        letter-spacing: -0.7px;
+        line-height: 1.3;
+        margin: 5px 0;
+        white-space: nowrap;
+      }
+      .metric:first-child .value {
+        color: var(--accent);
+      }
+      .chart {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 348px;
+      }
+      .chart-main {
+        min-width: 0;
+        padding: 18px 22px 22px;
+      }
+      .legend {
+        border-left: 1px solid var(--line);
+        padding: 15px 19px 12px;
+        min-width: 0;
+      }
+      .legend .line {
+        height: 25px;
+        flex-wrap: nowrap;
+      }
+      .legend .line button {
+        padding: 2px;
+      }
+      .ring {
+        display: grid;
+        place-items: center;
+        height: 124px;
+      }
+      .donut {
+        border-radius: 50%;
+        width: 112px;
+        height: 112px;
+        display: grid;
+        place-items: center;
+      }
+      .center {
+        width: 89px;
+        height: 89px;
+        border-radius: 50%;
+        background: var(--panel);
+        display: grid;
+        place-content: center;
+        text-align: center;
+      }
+      .center b {
+        font-size: 21px;
+        letter-spacing: -0.5px;
+      }
+      .legend-list {
+        height: 160px;
+      }
+      .legend-list button,
+      .reason {
+        width: 100%;
+        height: 32px;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 84px 58px;
+        gap: 6px;
+        align-items: center;
+        text-align: right;
+        font-size: 12px;
+        border: 1px solid transparent;
+        padding: 0 6px;
+      }
+      .legend-list button:hover {
+        background: #29323d;
+      }
+      .legend-list .picked {
+        background: var(--active);
+        border-color: #3a6253;
+      }
+      .legend-list button > span:first-child,
+      .reason > span:first-child {
+        text-align: left;
+      }
+      .legend-list .dim {
+        opacity: 0.62;
+      }
+      .reason {
+        color: var(--muted);
+      }
+      .reason .ell {
+        padding-left: 12px;
+      }
+      .legend-list .identity {
+        font-size: 12px;
+        gap: 5px;
+      }
+      .legend-list .avatar,
+      .legend-list .agent-logo {
+        width: 15px;
+        height: 15px;
+        font-size: 10px;
+      }
+      .swatch {
+        width: 9px;
+        height: 9px;
+        border-radius: 3px;
+        background: var(--c);
+        flex: none;
+        display: inline-block;
+      }
+      .plot {
+        height: 226px !important;
+        margin: 24px 0 20px !important;
+      }
+      .table-tools {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 12px 20px;
+      }
+      .table-tools input {
+        padding: 6px 9px;
+        width: 210px;
+      }
+      .toptable {
+        padding: 16px 20px 0;
+      }
+      .pager {
+        font-size: 12px;
+        color: var(--muted);
+        justify-content: flex-end;
+        white-space: nowrap;
+      }
+      .pager button {
+        padding: 5px;
+      }
+      table {
+        table-layout: fixed;
+        min-width: 930px;
+      }
+      th:first-child {
+        width: 25%;
+      }
+      th:nth-child(3) {
+        width: 15%;
+      }
+      td {
+        height: 60px;
+        padding-block: 6px;
+      }
+      td.muted,
+      th.muted {
+        color: #8e9ba8;
+      }
+      .identity {
+        max-width: 100%;
+        color: var(--text);
+        font-size: 13px;
+        min-width: 0;
+        font-weight: 500;
+        overflow: hidden;
+      }
+      .tag {
+        color: var(--c);
+        border-radius: 5px;
+        background: color-mix(in srgb, var(--c) 14%, transparent);
+        font-size: 12px;
+        font-weight: 500;
+        padding: 2px 7px;
+        gap: 4px;
+        max-width: 100%;
+        white-space: nowrap;
+      }
+      .tag svg {
+        width: 13px;
+        height: 13px;
+      }
+      .avatar {
+        display: grid;
+        place-content: center;
+        background: var(--c);
+        color: #152128;
+        font-weight: 700;
+        width: 20px;
+        height: 20px;
+        flex: none;
+        font-size: 12px;
+        border-radius: 50%;
+      }
+      .agent-logo,
+      button .agent-logo {
+        width: 18px;
+        height: 18px;
+        flex: none;
+      }
+      .item-meta {
+        height: 21px;
+        margin-top: 3px;
+        gap: 5px;
+        color: var(--muted);
+        font-size: 11px;
+        overflow: hidden;
+        white-space: nowrap;
+      }
+      .item-meta .tag,
+      .item-meta .identity {
+        font-size: 11px;
+        padding-block: 1px;
+      }
+      .item-meta .agent-logo,
+      .item-meta .avatar {
+        width: 14px;
+        height: 14px;
+        font-size: 10px;
+      }
+      .item-meta .identity {
+        gap: 4px;
+        color: var(--muted);
+      }
+      .item-meta .tag {
+        max-width: 55%;
+      }
+      .pop {
+        position: fixed;
+        z-index: 10;
+        box-shadow:
+          0 16px 54px #0008,
+          0 1px 5px #0005;
+        background: #202830;
+        padding: 16px;
+        overflow: auto;
+        max-height: calc(100dvh - 16px);
+        width: min(466px, 100vw - 16px);
+      }
+      .pop input,
+      .pop select,
+      dialog select {
+        min-width: 0;
+        width: 100%;
+        background: #151c23;
+      }
+      .pop label {
+        display: block;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .pop label input,
+      .pop label select {
+        margin-top: 4px;
+        font-size: 14px;
+      }
+      .pop .line {
+        flex-wrap: nowrap;
+      }
+      .date-fields,
+      .picker-body {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+        gap: 14px;
+        margin-top: 12px;
+      }
+      .date-fields label {
+        margin-bottom: 8px;
+      }
+      .pop nav button {
+        width: 100%;
+        border: 0;
+        justify-content: space-between;
+        padding: 8px 9px;
+        background: transparent;
+        font-size: 13px;
+        gap: 4px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .pop nav button:hover {
+        background: var(--hover);
+      }
+      .pop nav .on {
+        background: var(--active);
+      }
+      .pop .actions,
+      .actions {
+        margin-top: 14px;
+      }
+      .error {
+        color: #ff9ca8;
+        font-size: 12px;
+      }
+      .pop.picker {
+        width: min(568px, 100vw - 16px);
+      }
+      .picker-body {
+        grid-template-columns: 138px minmax(0, 1fr);
+      }
+      .picker-body nav {
+        border-right: 1px solid var(--line);
+        padding-right: 8px;
+      }
+      .picker-nav button {
+        font-size: 12px;
+      }
+      .choices {
+        height: 330px;
+        overflow: auto;
+        margin: 8px 0;
+        scrollbar-width: thin;
+      }
+      .choices label {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        min-height: 40px;
+        padding: 5px 7px;
+        border-radius: 7px;
+        cursor: pointer;
+      }
+      .choices label:has(:checked) {
+        background: var(--active);
+      }
+      .choices label:hover {
+        background: var(--hover);
+      }
+      .choices input[type="checkbox"] {
+        width: 16px;
+        height: 16px;
+        flex: none;
+        accent-color: var(--accent);
+        margin: 0;
+      }
+      .choices label > div {
+        min-width: 0;
+      }
+      .choices .item-meta {
+        margin-top: 1px;
+      }
+      .empty {
+        text-align: center;
+        padding: 24px;
+        color: var(--muted);
+      }
+      .storage-row {
+        padding: 16px 20px;
+        border-top: 1px solid var(--line);
+        display: grid;
+        grid-template-columns: 1fr 110px 180px 34px 34px;
+        gap: 10px;
+        align-items: center;
+      }
+      .storage-row button {
+        padding: 7px;
+      }
+      .storage-hero {
+        padding: 22px;
+      }
+      .meter {
+        display: flex;
+        height: 12px;
+        overflow: hidden;
+        border-radius: 10px;
+        margin: 16px 0 4px;
+        background: var(--line);
+      }
+      .storage-row .track {
+        width: 100%;
+        margin-top: 6px;
+      }
+      .actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      button.danger {
+        background: #462b35;
+        color: #ffacb4;
+      }
+      dialog .fields {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+        margin: 18px 0;
+      }
+      dialog .fields label {
+        display: grid;
+      }
+      @media (max-width: 1050px) {
+        .heading,
+        .toptable {
+          flex-direction: column;
+          align-items: stretch;
+        }
+        .chart {
+          grid-template-columns: minmax(0, 1fr) 315px;
+        }
+        .legend {
+          padding: 15px 12px 12px;
+        }
+        .chart-main {
+          padding: 15px;
+        }
+        .chart-main .toolbar {
+          display: grid;
+          gap: 7px;
+        }
+        .plot {
+          height: 194px !important;
+        }
+      }
+      @media (max-width: 830px) {
+        .kpis {
+          grid-template-columns: 1fr 1fr;
+          row-gap: 14px;
+        }
+        .metric:nth-child(3) {
+          border: 0;
+        }
+        .chart {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .chart-main .toolbar {
+          display: flex;
+        }
+        .legend {
+          border-left: 0;
+          border-top: 1px solid var(--line);
+          display: grid;
+          grid-template-columns: 35% minmax(0, 1fr);
+          grid-template-rows: 25px 160px;
+          gap: 4px;
+        }
+        .legend .line {
+          grid-column: 1/-1;
+        }
+        .ring {
+          height: 160px;
+        }
+        .plot {
+          height: 180px !important;
+        }
+        .storage-row {
+          grid-template-columns: minmax(0, 1fr) 95px 35px 35px;
+          gap: 6px;
+          padding: 12px;
+        }
+        .policy {
+          grid-row: 2;
+          grid-column: 1/-1;
+        }
+      }
+      @media (max-width: 680px) {
+        header {
+          height: 48px;
+        }
+        header .group {
+          gap: 4px;
+        }
+        .crumb,
+        .brand,
+        .wide,
+        .warn span {
+          display: none;
+        }
+        .heading .toolbar,
+        .chart-main .toolbar {
+          flex-direction: column;
+          align-items: stretch;
+        }
+        .heading .toolbar .segment,
+        .heading .toolbar .dates {
+          width: 100%;
+        }
+        .filters {
+          gap: 4px;
+        }
+        .strip {
+          display: none;
+        }
+        .filters button {
+          padding: 6px 8px;
+        }
+        .filters > button:first-child {
+          max-width: 39%;
+        }
+        .filters > .warn {
+          margin-left: auto;
+        }
+        .toptable,
+        .table-tools {
+          padding-inline: 10px;
+        }
+        .toptable .segment,
+        .heading .segment {
+          flex-wrap: wrap;
+        }
+        .toptable .segment button,
+        .toolbar .segment button {
+          padding: 6px 7px;
+          font-size: 12px;
+        }
+        .metric .sub,
+        .metric button,
+        .metric .label {
+          font-size: 11px;
+        }
+        .value {
+          font-size: 19px;
+        }
+        .chart-main {
+          padding: 12px;
+        }
+        .plot {
+          grid-template-columns: 40px minmax(0, 1fr) !important;
+          height: 154px !important;
+          margin-top: 15px !important;
+        }
+        .x {
+          font-size: 10px !important;
+        }
+        .legend {
+          grid-template-columns: 1fr;
+          grid-template-rows: 25px 116px 160px;
+        }
+        .ring {
+          height: 116px;
+        }
+        .table-tools input {
+          width: 45%;
+        }
+        table {
+          min-width: 0;
+        }
+        td,
+        th {
+          padding-inline: 4px !important;
+        }
+        td:first-child,
+        th:first-child {
+          padding-left: 10px !important;
+          width: 52%;
+        }
+        td:nth-child(3),
+        th:nth-child(3) {
+          width: 21%;
+          padding-right: 10px !important;
+        }
+        td b {
+          font-size: 12px;
+        }
+        .track {
+          display: none;
+        }
+        .picker-body {
+          grid-template-columns: 1fr;
+        }
+        .picker-body nav {
+          display: flex;
+          overflow: auto;
+          gap: 4px;
+          padding: 0 0 5px;
+          border-right: none;
+        }
+        .picker-body nav button {
+          flex: none;
+          width: auto;
+        }
+        .choices {
+          height: 240px;
+        }
+      }
+      @media (max-width: 430px) {
+        main,
+        header {
+          padding-inline: 9px;
+        }
+        .sample {
+          font-size: 10px;
+        }
+        header .logo {
+          width: 21px;
+        }
+        .pop {
+          padding: 10px;
+        }
+        .date-fields {
+          grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+          gap: 6px;
+        }
+        .date-fields input {
+          padding-inline: 3px;
+        }
+        .metric {
+          padding: 0 8px;
+        }
+        .metric .value {
+          font-size: 17px;
+        }
+        .filters > button:first-child {
+          max-width: 34%;
+        }
+      }
+      .badge-count:not(:empty) {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 18px;
+        height: 18px;
+        padding-inline: 5px;
+        border-radius: 99px;
+        background: color-mix(in srgb, currentColor 14%, transparent);
+        font-size: 11px;
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <header id="head"></header>
+    <main id="app"></main>
+    <div id="pop" role="dialog" hidden></div>
+    <dialog id="dialog"></dialog>
+    <div id="tip" class="tooltip" hidden></div>
+    <script>
+      "use strict"
+      // Local synthetic fixture only. No imports, storage, platform APIs or network.
+      const $ = (id) => document.getElementById(id)
+      const H = 3600000,
+        D = H * 24,
+        now = Date.parse("2026-12-14T11:20Z")
+      const day = (n) => new Date(n).toISOString().slice(0, 10)
+      const stamp = (date) => Date.parse(date + "T00:00Z")
+      const pad = (n) => String(n).padStart(2, "0")
+      // The order is shared by the bars, ring, filters, table and inspector.
+      const palette = ["#80c5ff", "#be9aef", "#78d5b3", "#ecbb78", "#8494a6"]
+      const INPUT = 0,
+        OUTPUT = 1,
+        CACHE_READ = 2,
+        CACHE_WRITE = 3
+      const accounts = ["Studio", "Personal", "Research", "Lab", "?"]
+      const colors = ["#80c5ff", "#78d5b3", "#be9aef", "#edaa79", "#97a5b6"]
+      const sessions = [
+        ["worker-index", "Zerus", "Arch", "Studio", "Codex", "gpt-6.3-astra", 1.3],
+        ["catalog-sync", "Zerus", "Mac", "Personal", "Codex", "gpt-6.3-astra", 1.35],
+        ["release-check", "Orbit", "Arch", "Research", "Claude", "claude-opus-5-5", 1.6],
+        ["mobile-shell", "Orbit", "Mac", "Lab", "Claude", "claude-sonnet-5-4", 0.8],
+        ["theme-editor", "Studio UI", "Mac", "Studio", "Codex", "gpt-6.3-astra", 0.7],
+        ["cache-tests", "Zerus", "Arch", "Research", "Claude", "claude-sonnet-5-4", 0.55],
+        ["nightly-build", "Orbit", "Arch", "Personal", "Codex", "gpt-6.3-astra", 0.45],
+        ["docs-review", "Studio UI", "Mac", "Lab", "Claude", "claude-opus-5-4", 0.26],
+        ["recovery", "Zerus", "Arch", "?", "Codex", "gpt-6.3-astra", 0.21],
+      ]
+      const dimensions = ["account", "session", "project", "machine", "provider", "model"]
+      const start = stamp("2026-11-12"),
+        gap = stamp("2026-12-13")
+      const facts = []
+      let seed = 75217
+      function rand() {
+        seed = (1664525 * seed + 1013904223) >>> 0
+        return seed / 4294967296
+      }
+      for (let t = start; t < now; t += H) {
+        const hour = (t / H + 3) % 24
+        if (t === gap) continue
+        sessions.forEach(([session, project, machine, account, provider, model, weight], i) => {
+          const at = t + Math.floor(rand() * 60) * 60000
+          if (at > now) return
+          const peak = hour === 15 && i === 0
+          const activity = [
+            0.21, 0.1, 0.07, 0.07, 0.1, 0.12, 0.17, 0.26, 0.41, 0.8, 1.3, 1.15, 0.88, 0.61, 1.24, 1.45, 1.1, 0.71, 0.83,
+            0.68, 0.78, 0.62, 0.48, 0.33,
+          ][hour]
+          if (!peak && rand() > (i === 8 ? 0.28 : 0.65)) return
+          if (session === "catalog-sync" && hour < 12) account = "Studio"
+          const size = peak ? 246000 : Math.ceil(18700 * activity * weight * (0.4 + rand() * 1.7))
+          const input = Math.round(size * (0.13 + 0.19 * rand()))
+          const read = Math.round(size * (0.54 + 0.41 * rand()))
+          const write = provider === "Claude" ? Math.round(size * 0.13) : null
+          const output = Math.round(size * (0.1 + 0.17 * rand()))
+          const count = [input, output, read, write]
+          const reasoning = provider === "Codex" ? Math.round(output * (0.3 + rand() * 0.45)) : null
+          facts.push({ at, session, account, provider, model, project, machine, count, reasoning })
+        })
+      }
+
+      // Fill a large synthetic catalog with sparse usage. No private data.
+      const names = [
+        "Atlas",
+        "Ember",
+        "Glyph",
+        "Helix",
+        "Nova",
+        "Slate",
+        "Radar",
+        "Signal",
+        "Canvas",
+        "Harbor",
+        "Link",
+        "Delta",
+        "Cedar",
+        "Quill",
+        "Quartz",
+        "Bridge",
+        "Compass",
+        "Vault",
+        "Sky",
+        "Flare",
+        "Trace",
+        "Folio",
+        "Frame",
+        "Cloud",
+        "Prism",
+        "Flow",
+        "Spark",
+        "Shift",
+        "Wave",
+      ]
+      const tasks = [
+        "index",
+        "export",
+        "import",
+        "search",
+        "preview",
+        "settings",
+        "worker",
+        "history",
+        "layout",
+        "routes",
+        "archive",
+        "build",
+        "catalog",
+        "context",
+        "usage",
+        "startup",
+        "review",
+        "tasks",
+        "sync",
+        "bridge",
+        "tests",
+      ]
+      const machines = ["Arch", "Mac", "Mini", "CI", "Laptop"]
+      const machineColors = ["#90bcff", "#c1a8ff", "#77dbbb", "#ffc08b", "#9faebe"]
+      const entityColors = ["#8bdcca", "#abbaff", "#efac86", "#b5de90", "#e9a1d6", "#c8a9ff", "#f1cd77", "#88cdef"]
+      for (let i = 0; i < 32; i++)
+        accounts.push(["Team", "Build", "Studio", "Review"][i % 4] + " " + pad(1 + Math.floor(i / 4)))
+      for (let i = 0; i < 351; i++) {
+        const project = names[i % names.length]
+        const provider = i % 2 ? "Claude" : "Codex"
+        const account = accounts[5 + (i % 32)]
+        const machine = machines[Math.floor(i / 2) % 4]
+        const session = project.toLowerCase() + "-" + tasks[i % tasks.length]
+        const model = i % 2 ? (i % 4 === 1 ? "claude-sonnet-5-4" : "claude-opus-5-5") : "gpt-6.3-astra"
+        sessions.push([session, project, machine, account, provider, model, 1])
+        for (let t = start; t < now; t += D) {
+          const at = t + Math.floor(rand() * 1440) * 60000
+          if (at >= now || (at >= gap && at < gap + H)) continue
+          const n = 1 + Math.round(3150 * rand() ** 3)
+          const count = [
+            Math.ceil(0.23 * n),
+            Math.ceil(0.16 * n),
+            Math.ceil(0.58 * n),
+            i % 2 ? Math.ceil(0.07 * n) : null,
+          ]
+          facts.push({
+            at,
+            session,
+            account,
+            provider,
+            project,
+            machine,
+            model,
+            count,
+            reasoning: i % 2 ? null : Math.round(0.09 * n),
+          })
+        }
+      }
+      const catalog = {
+        account: accounts,
+        session: sessions.map((s) => s[0]),
+        project: [...new Set(sessions.map((s) => s[1]))],
+        machine: machines,
+        provider: ["Codex", "Claude"],
+        model: [...new Set(sessions.map(s=>s[5]))],
+      }
+      const sessionByName = new Map(sessions.map((s) => [s[0], s]))
+      const providerFor = (k) => sessions.find((s) => s[3] === k)?.[4]
+      const accountColor = (k) => colors[accounts.indexOf(k)] || entityColors[accounts.indexOf(k) % entityColors.length]
+      const pageSize = 10
+      const pickerSize = 6
+      let ru = true
+      const tr = (en, local) => (ru ? local : en)
+      const locale = () => (ru ? "ru-RU" : "en-GB")
+      const fmt = (n) => (n == null ? "—" : n.toLocaleString(locale()))
+      const pct = (n, total) =>
+        total ? (n / total).toLocaleString(locale(), { style: "percent", maximumFractionDigits: 1 }) : "—"
+      const short = (n) =>
+        n >= 1000
+          ? (n / (n >= 1e6 ? 1e6 : 1e3)).toLocaleString(locale(), { maximumFractionDigits: 1 }) + (n >= 1e6 ? "M" : "k")
+          : fmt(n)
+      const dateLabel = (date) =>
+        new Date(stamp(date)).toLocaleDateString(locale(), { day: "numeric", month: "short", timeZone: "UTC" })
+      const name = (x) => (x === "?" ? tr("Unassigned", "Без привязки") : x)
+      const labels = () => ({
+        account: tr("Accounts", "Аккаунты"),
+        session: tr("Sessions", "Сессии"),
+        provider: tr("Providers", "Провайдеры"),
+        model: tr("Models", "Модели"),
+        project: tr("Projects", "Проекты"),
+        machine: tr("Computers", "Компьютеры"),
+        component: tr("Categories", "Категории"),
+      })
+      const parts = () => [
+        tr("Input", "Ввод"),
+        tr("Output", "Вывод"),
+        tr("Cache read", "Чтение кэша"),
+        tr("Cache write", "Запись кэша"),
+      ]
+      const all = () => tr("All accounts", "Все аккаунты")
+
+      const initial = () => ({
+        filters: {},
+        components: [],
+        focus: null,
+        group: "account",
+        color: "component",
+        order: "total",
+        desc: true,
+        query: "",
+        page: 0,
+      })
+      let state = { ...initial(), from: "2026-12-13", to: "2026-12-14", period: 24, offset: 3 }
+      let current,
+        anchor,
+        draft,
+        rangeDraft,
+        storageOpen = false
+      const startTime = (t) => day(t + state.offset * H)
+      const today = () => startTime(now)
+      const dates = (n, offset = state.offset) => [
+        day(now + offset * H - (n === 24 || n === 0 ? 1 : n - 1) * D),
+        day(now + offset * H - (n === 0 ? D : 0)),
+      ]
+      const zone = () => (state.offset ? "UTC+3" : "UTC")
+      const periods = () => [
+        [24, tr("24 hours", "24 часа")],
+        [1, tr("Today", "Сегодня")],
+        [0, tr("Yesterday", "Вчера")],
+        [7, tr("7 days", "7 дней")],
+        [30, tr("30 days", "30 дней")],
+      ]
+      const rangeLabel = () => dateLabel(state.from) + (state.from === state.to ? "" : " – " + dateLabel(state.to))
+      const clock = (t) => pad(Math.floor(t / H + state.offset) % 24) + ":" + pad(Math.floor(t / 60000) % 60)
+      const hourName = (t) => clock(t) + "–" + clock(t + H)
+      const safe = (s) =>
+        String(s).replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+      const historyStack = []
+      const backup = () => {
+        historyStack.push(structuredClone(state))
+        if (historyStack.length > 40) historyStack.shift()
+      }
+      const icons = {
+        down: "M6 9l6 6 6-6",
+        back: "M19 12H5m7-7-7 7 7 7",
+        cal: "M4 5h16v16H4zM4 10h16M8 3v4M16 3v4",
+        filters: "M4 6h7m4 0h5M4 18h3m4 0h9M4 12h11m4 0h1M11 4v4M7 16v4M15 10v4",
+        info: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 16v-5m0-3v.1",
+        close: "M6 6l12 12M6 18 18 6",
+        clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2",
+      }
+      const icon = (k) =>
+        '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="' +
+        icons[k] +
+        '"/></svg>'
+      const logo =
+        '<svg class="logo" viewBox="0 0 100 100" fill="currentColor" aria-hidden="true">' +
+        [0, 120, 240]
+          .map(
+            (a) =>
+              '<path transform="rotate(' +
+              a +
+              ' 50 50) translate(56 30) scale(.88) translate(-56 -30)" d="M39 9 C54 3 70 13 77 29 C72 25 69 24 72 32 C81 44 77 58 65 65 C70 51 65 36 52 28 C40 21 30 25 22 34 C25 21 38 15 51 19 C57 21 56 16 51 13 C47 11 43 10 39 9 Z"/>',
+          )
+          .join("") +
+        "</svg>"
+      const btn = (action, body, cls = "", attrs = "") =>
+        `<button type="button" class="${cls}" data-action="${action}" ${attrs}>${body}</button>`
+      const toggle = (action, body, on) => btn(action, body, on ? "on" : "", `aria-pressed="${on}"`)
+      const swatch = (c) => `<i class="swatch" style="--c:${c}"></i>`
+      const segment = (buttons) => '<div class="segment">' + buttons.join("") + "</div>"
+      const distinct = (rows, k) => [...new Set(rows.map((r) => r[k]))]
+      const sum = (arr) => arr.reduce((v, n) => v + (n ?? 0), 0)
+      const plus = (a, b) => (a == null && b == null ? null : (a ?? 0) + (b ?? 0))
+      const enabled = (i) => !state.components.length || state.components.includes(i)
+      function totals(rows) {
+        const values = [null, null, null, null]
+        let reasoning = null,
+          knownOutput = 0
+        for (const f of rows) {
+          f.count.forEach((v, i) => {
+            values[i] = plus(values[i], v)
+          })
+          reasoning = plus(reasoning, f.reasoning)
+          if (f.reasoning != null) knownOutput += f.count[OUTPUT]
+        }
+        const visible = values.map((v, i) => (enabled(i) ? v : null))
+        return { values, visible, total: sum(visible), full: sum(values), reasoning, knownOutput }
+      }
+
+      // Provider marks from client/src/ui/lib/agent-logos.ts, for identification only.
+      const art = {
+        Claude: [
+          [
+            "M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.970 2.970 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.030.456.898.243.832.091.255h.158V9.010l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.020.225.79.522.474.638-.079.485-1.215.62-1.640-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.810 2.509 2.330.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.620h-.128v.17l.444.649 2.345 3.521.122 1.080-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.530.286-1.900.17-.632-.012-.042-.14.018-1.434 1.967-2.180 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.440-1.882.93-1.086-.006-.158h-.055L4.132 18.560l-1.130.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z",
+            "#D97757",
+          ],
+        ],
+        Codex: [
+          [
+            "M19.503 0H4.496A4.496 4.496 0 000 4.496v15.007A4.496 4.496 0 004.496 24h15.007A4.496 4.496 0 0024 19.503V4.496A4.496 4.496 0 0019.503 0z",
+            "#000000",
+          ],
+          [
+            "M9.988 9.594v-1.627c0 -0.137 0.052 -0.24 0.171 -0.308l3.271 -1.884c0.446 -0.257 0.976 -0.377 1.524 -0.377c2.055 0 3.357 1.593 3.357 3.288c0 0.12 0 0.257 -0.017 0.394l-3.391 -1.986a0.574 0.574 0 0 0 -0.616 0l-4.298 2.501zm7.638 6.336V12.043c0 -0.24 -0.103 -0.41 -0.309 -0.531l-4.298 -2.501l1.404 -0.805a0.312 0.312 0 0 1 0.343 0l3.271 1.884c0.942 0.547 1.576 1.712 1.576 2.843c0 1.302 -0.77 2.501 -1.987 2.997zM8.977 12.506l-1.404 -0.822c-0.12 -0.068 -0.172 -0.171 -0.172 -0.308V7.607c0 -1.832 1.404 -3.22 3.306 -3.22c0.72 0 1.387 0.24 1.953 0.668L9.286 7.008c-0.205 0.12 -0.308 0.291 -0.308 0.531v4.967zM12 14.252l-2.012 -1.13v-2.398L12 9.594l2.012 1.13v2.398L12 14.252zm1.293 5.206c-0.72 0 -1.387 -0.239 -1.953 -0.667l3.374 -1.953c0.205 -0.12 0.308 -0.291 0.308 -0.531v-4.967l1.421 0.822c0.12 0.068 0.171 0.171 0.171 0.308v3.768c0 1.832 -1.421 3.22 -3.322 3.22zm-4.059 -3.818l-3.272 -1.884c-0.942 -0.548 -1.575 -1.712 -1.575 -2.843A3.227 3.227 0 0 1 6.391 7.915v3.905c0 0.24 0.103 0.411 0.308 0.531l4.282 2.483l-1.404 0.805a0.311 0.311 0 0 1 -0.343 0zm-0.189 2.808c-1.935 0 -3.357 -1.455 -3.357 -3.254c0 -0.137 0.017 -0.274 0.034 -0.41l3.374 1.951c0.206 0.12 0.411 0.12 0.616 0l4.298 -2.483v1.627c0 0.137 -0.05 0.24 -0.171 0.308l-3.271 1.884c-0.446 0.257 -0.976 0.377 -1.524 0.377zm4.247 2.038a4.282 4.282 0 0 0 4.195 -3.424C19.407 16.564 20.64 14.765 20.64 12.933c0 -1.199 -0.513 -2.363 -1.439 -3.203c0.086 -0.36 0.137 -0.719 0.137 -1.079c0 -2.449 -1.986 -4.282 -4.281 -4.282c-0.462 0 -0.907 0.068 -1.354 0.223A4.293 4.293 0 0 0 10.708 3.36a4.282 4.282 0 0 0 -4.195 3.425C4.593 7.282 3.36 9.08 3.36 10.913c0 1.2 0.513 2.364 1.439 3.203c-0.086 0.36 -0.137 0.72 -0.137 1.079c0 2.449 1.986 4.281 4.281 4.281c0.462 0 0.907 -0.068 1.354 -0.222a4.291 4.291 0 0 0 2.997 1.233z",
+            "#ffffff",
+          ],
+        ],
+      }
+
+      Object.assign(icons, {
+        folder: "M3 5h7l2 3h9v12H3z",
+        next: "m9 6 6 6-6 6",
+        prev: "m15 6-6 6 6 6",
+        reset: "M4 10a8 8 0 1 1 2 8 M4 4v6h6",
+        storage: "M3 6c0-5 18-5 18 0s-18 5-18 0v12c0 5 18 5 18 0V6M3 12c0 5 18 5 18 0",
+        trash: "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
+        settings: "M3 7h3m5 0h10M3 17h10m5 0h3M6 5h5v4H6zM13 15h5v4h-5z",
+      })
+      const ib = (op, k, title, cls = "plain", disabled = false) =>
+        btn(op, icon(k), cls, `title="${title}" aria-label="${title}" ${disabled ? "disabled" : ""}`)
+      const agent = (p) =>
+        `<svg class="agent-logo" viewBox="0 0 24 24" role="img" aria-label="${p}">${art[p].map(([d, c]) => `<path d="${d}" fill="${c}"/>`).join("")}</svg>`
+      function identity(k, v) {
+        if (k === "component") return `<span class="identity">${swatch(palette[v])}${parts()[v]}</span>`
+        const text = `<span class="ell">${name(v)}</span>`
+        if (k === "machine" || k === "project") {
+          const c =
+            k === "machine"
+              ? machineColors[machines.indexOf(v)]
+              : entityColors[catalog.project.indexOf(v) % entityColors.length]
+          return `<span class="tag" style="--c:${c}">${k === "project" ? icon("folder") : ""}${text}</span>`
+        }
+        const glyph =
+          k === "account"
+            ? `<span class="avatar" style="--c:${accountColor(v)}">${v[0]}</span>`
+            : agent(
+                k === "session" ? sessionByName.get(v)[4] : k === "model" ? (v === "gpt-6.3-astra" ? "Codex" : "Claude") : v,
+              )
+        return `<span class="identity" title="${name(v)}">${glyph}${text}</span>`
+      }
+      function entityRow(k, v, members) {
+        const info = []
+        if (k === "session") {
+          const [, project, machine, account] = sessionByName.get(v)
+          info.push(identity("machine", machine), identity("project", project))
+          if (members) info.push(...distinct(members, "account").map((a) => identity("account", a)))
+          else info.push(identity("account", account))
+        } else if (k === "account") {
+          const p = providerFor(v)
+          if (p) info.push(identity("provider", p))
+          const hosts = members
+            ? distinct(members, "machine")
+            : [...new Set(sessions.filter((s) => s[3] === v).map((s) => s[2]))]
+          info.push(...hosts.map((m) => identity("machine", m)))
+        } else if (k === "machine" && v === "Laptop") info.push(tr("Offline", "Нет связи"))
+        else if (members) info.push(tr("Sessions", "Сессии") + " " + distinct(members, "session").length)
+        return `<div>${identity(k, v)}${info.length ? `<div class="item-meta">${info.join("")}</div>` : ""}</div>`
+      }
+      function grouped(rows, k) {
+        const groups = new Map()
+        for (const row of rows) {
+          if (!groups.has(row[k])) groups.set(row[k], [])
+          groups.get(row[k]).push(row)
+        }
+        return [...groups]
+          .map(([key, members]) => ({ key, members, ...totals(members) }))
+          .filter((g) => g.visible.some((n) => n != null))
+          .sort((a, b) => b.total - a.total || a.key.localeCompare(b.key))
+      }
+      function snapshot() {
+        const { offset, from, to, period, filters, focus, color } = state
+        const rolling = period === 24
+        const begin = rolling ? now - D : stamp(from) - offset * H,
+          end = rolling ? now : stamp(to) + D - offset * H
+        const step = rolling || from === to ? H : D
+        const sets = Object.entries(filters).map(([k, v]) => [k, new Set(v)])
+        const base = facts.filter((f) => f.at >= begin && f.at < end && sets.every(([k, set]) => set.has(f[k])))
+        const rows = focus == null ? base : base.filter((f) => f.at >= focus && f.at < focus + H)
+        const values = totals(rows)
+        const ranked = color === "component" ? [] : grouped(base, color)
+        const series =
+          color === "component"
+            ? parts().map((title, i) => ({ title, c: palette[i] }))
+            : ranked.slice(0, 4).map(({ key }, i) => ({ key, title: name(key), c: palette[i] }))
+        if (ranked.length > 4) series.push({ title: tr("Others", "Остальные"), c: palette[4] })
+        function project(records) {
+          if (color === "component") return totals(records).visible
+          const sums = series.map(() => null)
+          for (const f of records) {
+            const idx = series.findIndex((s) => s.key === f[color])
+            const pos = idx < 0 ? 4 : idx
+            for (let i = 0; i < 4; i++) if (enabled(i) && f.count[i] != null) sums[pos] = (sums[pos] ?? 0) + f.count[i]
+          }
+          return sums
+        }
+        const chunks = Array.from({ length: (end - begin) / step }, () => [])
+        for (const f of base) chunks[Math.floor((f.at - begin) / step)].push(f)
+        const bins = chunks.map((members, i) => {
+          const at = begin + i * step
+          const v = project(members)
+          return {
+            at,
+            v,
+            total: sum(v),
+            missing:
+              (at < gap + H && gap < at + step) ||
+              (detailBoundary != null && (!filters.machine || filters.machine.includes("Arch")) && at < detailBoundary),
+            live: at <= now && at + step > now,
+            label: step === H ? (rolling ? clock(at) : clock(at).slice(0, 2)) : startTime(at).slice(-2),
+            title: step === H ? hourName(at) : dateLabel(startTime(at)),
+          }
+        })
+        const picked = focus == null ? bins : bins.filter((b) => b.at === focus)
+        const peak = picked.reduce((best, b) => (!best || b.total > best.total ? b : best), null)
+        return {
+          rows,
+          base,
+          bins,
+          picked,
+          values,
+          series,
+          legend: project(rows),
+          peak,
+          step,
+          begin,
+          end,
+          groups: grouped(rows, state.group),
+        }
+      }
+
+      function toolbar(s) {
+        const { filters, components, focus } = state
+        const { account, ...other } = filters
+        const chips = Object.entries(other).map(([k, v]) =>
+          btn("remove:" + k, identity(k, v[0]) + (v.length > 1 ? " +" + (v.length - 1) : "") + icon("close"), "chip"),
+        )
+        if (components.length)
+          chips.push(
+            btn(
+              "remove:component",
+              identity("component", components[0]) +
+                (components.length > 1 ? " +" + (components.length - 1) : "") +
+                icon("close"),
+              "chip",
+            ),
+          )
+        if (focus != null) chips.push(btn("remove:focus", s.picked[0].title + icon("close"), "chip"))
+        const picks = segment(periods().map(([n, label]) => toggle("period:" + n, label, state.period === n)))
+        const accountTitle = account
+          ? identity("account", account[0]) + (account.length > 1 ? " +" + (account.length - 1) : "")
+          : all()
+        const count = Object.keys(other).length + Number(components.length > 0)
+        return `<div class="heading"><div class="inline"><h1>${tr("Token usage", "Расход токенов")}</h1>
+   ${ib("back", "back", tr("Back", "Назад"), historyStack.length ? "plain" : "plain ghost-button")}</div>
+   <div class="toolbar">${picks}${btn("dates", icon("cal") + rangeLabel() + " " + zone() + icon("down"), "dates", 'aria-haspopup="dialog" aria-expanded="false"')}</div></div>
+   <div class="filters">${btn("accounts", accountTitle + icon("down"), "on", 'aria-haspopup="dialog" aria-expanded="false"')}
+   ${btn("filters", icon("filters") + tr("Filters", "Фильтры") + (count ? ` <span class="badge-count">${count}</span>` : ""), count ? "on" : "", "aria-haspopup='dialog' aria-expanded='false'")}
+   <div class="strip">${chips.join("")}</div>
+   ${ib("reset", "reset", tr("Reset filters", "Сбросить фильтры"), account || chips.length ? "plain" : "plain ghost-button")}
+   ${btn("coverage", icon("info") + "<span>" + tr("Partial data", "Неполные данные") + "</span>", "warn", 'aria-label="' + tr("Coverage", "Полнота данных") + '"')}</div>`
+      }
+      function kpis(s) {
+        const { total, full, values } = s.values
+        const focus = state.focus != null
+        const assigned = total - totals(s.rows.filter((f) => f.account === "?")).total
+        const inputs = sum([values[INPUT], values[CACHE_READ], values[CACHE_WRITE]])
+        const top = grouped(s.rows, "session")[0]
+        const metric = (label, value, extra) =>
+          `<div class="metric"><div class="label">${label}</div><div class="value">${value}</div><div class="sub">${extra}</div></div>`
+        return (
+          '<div class="kpis">' +
+          metric(
+            tr("Recorded tokens", "Учтено токенов"),
+            total ? fmt(total) : "—",
+            state.components.length
+              ? tr("Of ", "Из ") + (full ? fmt(full) : "—")
+              : btn("coverage", tr("Assigned ", "С аккаунтом ") + pct(assigned, total), "link"),
+          ) +
+          metric(
+            tr("Cache reads / input", "Чтение кэша / ввод"),
+            pct(values[CACHE_READ], inputs),
+            tr("Total input ", "Весь ввод ") + (inputs ? fmt(inputs) : "—"),
+          ) +
+          metric(
+            tr("Top session", "Ведущая сессия"),
+            pct(top?.total || 0, total),
+            top ? btn("top", top.key + " →", "link") : "—",
+          ) +
+          metric(
+            focus
+              ? tr("Selected hour", "Выбранный час")
+              : s.step === H
+                ? tr("Peak hour", "Пиковый час")
+                : tr("Peak day", "Пиковый день"),
+            focus || total ? s.peak.title : "—",
+            focus
+              ? btn("remove:focus", tr("Clear hour", "Снять выбор часа"), "link")
+              : total
+                ? btn("bin:" + s.bins.indexOf(s.peak), fmt(s.peak.total) + tr(" tokens →", " токенов →"), "link")
+                : "—",
+          ) +
+          "</div>"
+        )
+      }
+      function donut(s) {
+        const category = state.color === "component"
+        const values = category ? s.values.values : s.legend
+        const full = sum(values)
+        const selected = s.values.total
+        let angle = 0
+        const arcs = s.series.map(({ c }, i) => {
+          const end = angle + (full ? (360 * (values[i] ?? 0)) / full : 0)
+          const color = category && !enabled(i) ? c + "40" : c
+          const arc = color + " " + angle + "deg " + end + "deg"
+          angle = end
+          return arc
+        })
+        const titles = tr("Token breakdown", "Состав расхода")
+        const rows = s.series.map(({ title, key, c }, i) => {
+          const active = category && state.components.includes(i)
+          const action = category ? "category:" + i : key ? "series:" + key : "group:" + state.color
+          const label = key ? identity(state.color, key) : `<span class="ell">${title}</span>`
+          const n = values[i]
+          return btn(
+            action,
+            `<span class="inline">${swatch(c)}${label}</span><b>${fmt(n)}</b><span class="sub">${n == null ? "—" : pct(n, full)}</span>`,
+            active ? "picked" : category && !enabled(i) ? "dim" : "",
+            category ? `aria-pressed="${active}"` : "",
+          )
+        })
+        if (category) {
+          const reason = s.values.reasoning
+          const title =
+            tr("Output with reasoning detail ", "Вывод с разбивкой ") + pct(s.values.knownOutput, values[OUTPUT])
+          rows.splice(
+            OUTPUT + 1,
+            0,
+            `<div class="reason" title="${title}"><span class="ell">↳ ${tr("Reasoning", "Рассуждения")}</span><span>${fmt(reason)}</span><span>${reason == null ? "—" : pct(reason, full)}</span></div>`,
+          )
+        }
+        const center = category && state.components.length ? pct(selected, full) : tr("Tokens", "Токены")
+        return `<aside class="legend"><div class="line"><h3>${category ? titles : labels()[state.color]}</h3>
+   <div class="inline">${category && state.components.length ? ib("remove:component", "reset", tr("All categories", "Все категории")) : ""}${ib("coverage", "info", tr("Details", "Подробности"))}</div></div>
+   <div class="ring"><div class="donut" style="background:${full ? "conic-gradient(" + arcs.join(",") + ")" : "#39434d"}"><div class="center"><b>${selected ? short(selected) : "—"}</b><small>${center}</small></div></div></div>
+   <div class="legend-list">${rows.join("")}</div></aside>`
+      }
+      function chart(s) {
+        const { bins, series, step } = s
+        const max = Math.max(...bins.map((b) => b.total), 1),
+          scale = 10 ** Math.floor(Math.log10(max))
+        const ceil = Math.ceil(max / (scale / 2)) * (scale / 2)
+        const ticks = [0, 25, 50, 75, 100]
+        const y = ticks.map((n) => `<span class="tick" style="bottom:${n}%">${short((n * ceil) / 100)}</span>`).join("")
+        const grid = ticks.map((n) => `<div class="grid ${n ? "" : "base"}" style="bottom:${n}%"></div>`).join("")
+        const bars = bins
+          .map((b, i) => {
+            const selected = b.at === state.focus
+            const style = [
+              b.missing ? "gap" : "",
+              b.live ? "live" : "",
+              selected ? "selected" : state.focus != null ? "ghost" : "",
+            ].join(" ")
+            const label =
+              b.title +
+              " — " +
+              (b.at > now ? tr("Future", "Будущее") : b.total ? fmt(b.total) : tr("No observations", "Нет наблюдений"))
+            const tick =
+              i % Math.ceil(bins.length / (innerWidth < 680 ? 5 : state.period === 24 ? 8 : 12)) === 0
+                ? `<span class="x">${b.label}</span>`
+                : ""
+            const pieces = b.v
+              .map((v, j) => (v ? `<i style="height:${(100 * v) / b.total}%;background:${series[j].c}"></i>` : ""))
+              .join("")
+            return btn(
+              "bin:" + i,
+              `<div class="stack" style="height:${(100 * b.total) / ceil}%">${pieces}</div>${tick}`,
+              "bar " + style,
+              `data-bin="${i}" aria-label="${label}" aria-pressed="${selected}" ${b.at > now ? "disabled" : ""}`,
+            )
+          })
+          .join("")
+
+        const title = step === H ? tr("By hour", "По часам") : tr("By day", "По дням")
+        const by = segment(
+          ["component", "account", "session"].map((k) => toggle("color:" + k, labels()[k], state.color === k)),
+        )
+        return `<div class="chart"><div class="chart-main"><div class="toolbar"><h2>${title}</h2>${by}</div>
+      <div class="plot"><div class="scale">${y}</div><div class="canvas">${grid}<div class="bars">${bars}</div></div></div>
+      </div>${donut(s)}</div>`
+      }
+
+      function pager(prefix, page, size, n) {
+        const first = page * size
+        return `<div class="pager">${n ? `${first + 1}–${Math.min(first + size, n)} / ${n}` : "0"}
+   ${ib(prefix + ":-1", "prev", tr("Previous", "Назад"), "plain", !first)}
+   ${ib(prefix + ":1", "next", tr("Next", "Вперёд"), "plain", first + size >= n)}</div>`
+      }
+      function matches(k, v, q) {
+        const extra =
+          k === "session" ? sessionByName.get(v).slice(1, 6).join(" ") : k === "account" ? providerFor(v) || "" : ""
+        const hay = (name(v) + " " + extra).toLowerCase()
+        return q
+          .trim()
+          .toLowerCase()
+          .split(/\s+/)
+          .every((word) => hay.includes(word))
+      }
+      function breakdown(s) {
+        const { group, order, desc, query } = state
+        const tabs = segment(dimensions.map((k) => toggle("group:" + k, labels()[k], group === k)))
+        const columns = [
+          ["key", labels()[group]],
+          ["total", tr("Tokens", "Токены")],
+          ["share", tr("Share", "Доля")],
+          ...parts().map((p, i) => [String(i), p]),
+        ]
+        const get = (g) =>
+          order === "key" ? g.key : order === "total" || order === "share" ? g.total : (g.values[order] ?? -1)
+        const sorted = s.groups
+          .filter((g) => matches(group, g.key, query))
+          .sort(
+            (a, b) =>
+              (desc ? -1 : 1) * (order === "key" ? get(a).localeCompare(get(b)) : get(a) - get(b)) ||
+              a.key.localeCompare(b.key),
+          )
+        state.page = Math.max(0, Math.min(state.page, Math.ceil(sorted.length / pageSize) - 1))
+        const heads = columns
+          .map(
+            ([k, label], i) =>
+              `<th scope="col" class="${i > 2 ? "wide " + (enabled(+k) ? "" : "muted") : ""}" aria-sort="${order === k ? (desc ? "descending" : "ascending") : "none"}">${btn("sort:" + k, label + (order === k ? (desc ? " ↓" : " ↑") : ""), "", i > 2 && !enabled(+k) ? "disabled" : "")}</th>`,
+          )
+          .join("")
+        const rows = sorted
+          .slice(state.page * pageSize, (state.page + 1) * pageSize)
+          .map((g) => {
+            return `<tr tabindex="0" data-action="row:${g.key}"><td>${entityRow(group, g.key, g.members)}</td>
+      <td><b>${fmt(g.total)}</b></td><td><div class="share"><div class="track"><div style="width:${(100 * g.total) / s.values.total}%"></div></div><span>${pct(g.total, s.values.total)}</span></div></td>
+      ${g.values.map((v, i) => `<td class="wide ${enabled(i) ? "" : "muted"}">${enabled(i) ? fmt(v) : "–"}</td>`).join("")}</tr>`
+          })
+          .join("")
+        const empty = !s.groups.length
+          ? s.rows.length
+            ? tr("Counter unavailable", "Счётчик недоступен")
+            : tr("No observations", "Нет наблюдений")
+          : tr("No matches", "Нет совпадений")
+        const search = tr("Search rows", "Поиск по строкам")
+        return `<div class="toptable"><h2>${tr("Breakdown", "Разбивка")}</h2>${tabs}</div>
+    <div class="table-tools"><input id="rowQuery" aria-label="${search}" type="search" value="${safe(query)}" placeholder="${search}">${pager("page", state.page, pageSize, sorted.length)}</div>
+    <div class="scroll"><table><thead><tr>${heads}</tr></thead><tbody>${rows}</tbody></table></div>${rows ? "" : `<div class="empty">${empty}</div>`}`
+      }
+      const dialog = $("dialog"),
+        pop = $("pop")
+      const pair = (label, value) => `<div class="row"><span>${label}</span><b>${value}</b></div>`
+      function render() {
+        $("tip").hidden = true
+        document.documentElement.lang = ru ? "ru" : "en"
+        const title = storageOpen ? tr("Storage", "Хранилище") : tr("Token usage", "Расход токенов")
+        $("head").innerHTML =
+          `<div class="group">${logo}<strong class="brand">Zerus</strong><span class="crumb">/</span>${storageOpen ? tr("Settings", "Настройки") : labels().account}<span class="crumb">/</span><strong class="wide">${title}</strong></div>
+  <div class="group"><span class="sample">${tr("Sample data", "Демоданные")}</span>${btn("language", ru ? "EN" : "RU", "plain")}${ib("storage", storageOpen ? "back" : "storage", storageOpen ? tr("Back", "Назад") : tr("Settings / Storage", "Настройки / Хранилище"), storageOpen ? "on" : "")}</div>`
+        if (storageOpen) {
+          $("app").innerHTML = storageView()
+          return
+        }
+        current = snapshot()
+        $("app").innerHTML =
+          toolbar(current) +
+          '<section class="panel">' +
+          kpis(current) +
+          chart(current) +
+          '</section><section id="breakdown" class="panel">' +
+          breakdown(current) +
+          "</section>"
+      }
+      function show(title, html, apply = "", reset = "") {
+        const close = ib("close", "close", tr("Close", "Закрыть"))
+        dialog.innerHTML = `<div class="line"><h2>${title}</h2>${close}</div><section>${html}</section>
+  ${apply ? '<div class="actions">' + (reset || "<span></span>") + btn(apply, tr("Apply", "Применить"), "primary") + "</div>" : ""}`
+        if (!dialog.open) dialog.showModal()
+      }
+
+      function positionPop() {
+        if (pop.hidden || !anchor) return
+        const r = anchor.getBoundingClientRect()
+        const x = r.left > innerWidth / 2 ? r.right - pop.offsetWidth : r.left
+        const h = pop.offsetHeight
+        const y =
+          r.bottom + 6 + h <= innerHeight - 8
+            ? r.bottom + 6
+            : r.top >= h + 14
+              ? r.top - h - 6
+              : Math.max(8, innerHeight - 8 - h)
+        pop.style.left = Math.max(8, Math.min(x, innerWidth - pop.offsetWidth - 8)) + "px"
+        pop.style.top = y + "px"
+      }
+      function openPop(el, title, kind) {
+        anchor = el
+        anchor.setAttribute("aria-expanded", "true")
+        pop.className = "pop " + kind
+        pop.setAttribute("aria-label", title)
+        pop.hidden = false
+      }
+      function closePop() {
+        if (pop.hidden) return
+        pop.hidden = true
+        pop.replaceChildren()
+        anchor?.setAttribute("aria-expanded", "false")
+        anchor?.focus({ preventScroll: true })
+        anchor = null
+      }
+      function datePanel() {
+        const { period, from, to, offset } = rangeDraft
+        const fields = ["from", "to"]
+          .map(
+            (k, i) =>
+              `<label>${i ? tr("Through", "По") : tr("From", "С")}<input type="date" id="${k}" value="${i ? to : from}" min="2026-11-14" max="${today()}" required></label>`,
+          )
+          .join("")
+        pop.innerHTML = `<h3>${tr("Date range", "Период")}</h3>
+    <div class="date-fields"><div>${fields}<label>${tr("Time zone", "Часовой пояс")}<select id="zone"><option value="3" ${offset ? "selected" : ""}>UTC+03:00</option><option value="0" ${!offset ? "selected" : ""}>UTC</option></select></label></div>
+    <nav>${periods()
+      .map(([n, label]) => toggle("preset:" + n, label, period === n))
+      .join("")}</nav></div>
+    <div id="error" class="error" role="alert"></div>
+    <div class="actions">${btn("cancel", tr("Cancel", "Отмена"))}${btn("applyDates", tr("Apply", "Применить"), "primary")}</div>`
+        positionPop()
+      }
+      function pickerValues() {
+        const { key, q, selected, values } = draft
+        const list = key === "component" ? [0, 1, 2, 3] : catalog[key]
+        const picked = values[key] || []
+        return list.filter(
+          (v) =>
+            (key === "component" ? parts()[v].toLowerCase().includes(q.toLowerCase()) : matches(key, v, q)) &&
+            (!selected || picked.includes(v)),
+        )
+      }
+      function pickerList() {
+        const { key, values } = draft
+        const picked = values[key] || []
+        const all = pickerValues()
+        draft.page = Math.min(draft.page, Math.max(0, Math.ceil(all.length / pickerSize) - 1))
+        const start = draft.page * pickerSize
+        const rows = all
+          .slice(start, start + pickerSize)
+          .map(
+            (v) =>
+              `<label><input type="checkbox" name="${key}" value="${v}" ${picked.includes(v) ? "checked" : ""}>${key === "component" ? identity(key, v) : entityRow(key, v)}</label>`,
+          )
+          .join("")
+        $("choices").innerHTML = rows || `<div class="empty">${tr("No matches", "Нет совпадений")}</div>`
+        $("choices").scrollTop = 0
+        $("pickerPages").innerHTML = pager("pickerPage", draft.page, pickerSize, all.length)
+        $("pickerCount").textContent = String(picked.length)
+        for (const k of [...dimensions, "component"]) {
+          const c = $("count-" + k)
+          if (c) c.textContent = values[k]?.length || ""
+        }
+      }
+      function filterPanel() {
+        const { key, q, selected } = draft
+        const nav = [...dimensions, "component"]
+          .map((k) => toggle("filterTab:" + k, labels()[k] + `<span class="badge-count" id="count-${k}"></span>`, key === k))
+          .join("")
+        const search = tr("Search", "Поиск")
+        pop.innerHTML = `<div class="line"><h3>${tr("Filters", "Фильтры")}</h3>${ib("cancel", "close", tr("Close", "Закрыть"))}</div>
+    <div class="picker-body"><nav>${nav}</nav><div style="min-width:0">
+    <div class="picker-nav"><input id="find" type="search" aria-label="${search}" placeholder="${search}" value="${safe(q)}">
+    ${toggle("selected", tr("Selected", "Выбрано") + ' <span class="badge-count" id="pickerCount"></span>', selected)}</div>
+    <div id="choices" class="choices"></div>
+    <div class="line">${btn("clearKey", tr("Clear", "Снять"), "link")}<div id="pickerPages"></div></div></div></div>
+    <div class="actions">${btn("clear", tr("Reset all", "Сбросить всё"), "link")}${btn("apply", tr("Apply", "Применить"), "primary")}</div>`
+        pickerList()
+        positionPop()
+        pop.querySelector("nav .on").scrollIntoView({ block: "nearest", inline: "nearest" })
+      }
+      function coverage() {
+        const s = current
+        const missing = s.picked.some((b) => b.at < gap + H && gap < b.at + s.step)
+        const machinesShown = state.filters.machine || machines
+        show(
+          tr("Coverage", "Полнота данных"),
+          pair(tr("Snapshot", "Снимок"), dateLabel(today()) + " " + clock(now) + " " + zone()) +
+            machinesShown
+              .map((m) =>
+                pair(
+                  identity("machine", m),
+                  m === "Laptop"
+                    ? tr("Offline, excluded", "Нет связи, исключён")
+                    : m === "Arch" && detailBoundary != null && s.begin < detailBoundary
+                      ? detailBoundary === now
+                        ? tr("Purged", "Очищено")
+                        : tr("From ", "С ") + dateLabel(startTime(detailBoundary)) + " " + clock(detailBoundary)
+                      : tr("Included", "Учтён"),
+                ),
+              )
+              .join("") +
+            (missing ? pair(tr("Gap", "Пропуск"), dateLabel(startTime(gap)) + " " + hourName(gap)) : "") +
+            "<hr>" +
+            pair(name("?"), s.values.total ? fmt(totals(s.rows.filter((f) => f.account === "?")).total) : "—") +
+            pair(
+              tr("Output with reasoning detail", "Вывод с разбивкой"),
+              pct(s.values.knownOutput, s.values.values[OUTPUT]),
+            ) +
+            "<p>" +
+            tr(
+              "Input excludes cache reads and writes. Output includes reasoning. A dash means no counter was reported.",
+              "Ввод указан без чтения и записи кэша. Рассуждения входят в вывод. Прочерк означает отсутствие счётчика.",
+            ) +
+            "</p>" +
+            "<p>" +
+            tr(
+              "Only observed Zerus usage is included. Each increment is assigned to its observation time.",
+              "Учтён только расход, замеченный Zerus. Прирост токенов относится ко времени замера.",
+            ) +
+            "</p>",
+        )
+      }
+      function detail(key) {
+        const rows = current.rows.filter((f) => f.session === key),
+          m = totals(rows)
+        const [, project, machine, , provider, model] = sessionByName.get(key)
+        show(
+          identity("session", key),
+          `<div class="group">${identity("machine", machine)}${identity("project", project)}${identity("provider", provider)}${model}</div>` +
+            pair(tr("Recorded tokens", "Учтено токенов"), fmt(m.total)) +
+            pair(tr("Share", "Доля"), pct(m.total, current.values.total)) +
+            "<hr>" +
+            parts()
+              .map((label, i) =>
+                enabled(i)
+                  ? pair(label, fmt(m.values[i])) +
+                    (i === OUTPUT ? pair(tr("↳ Reasoning", "↳ Рассуждения"), fmt(m.reasoning)) : "")
+                  : "",
+              )
+              .join("") +
+            "<hr><h3>" +
+            labels().account +
+            "</h3>" +
+            grouped(rows, "account")
+              .map((g) => pair(identity("account", g.key), fmt(g.total)))
+              .join("") +
+            '<div class="actions">' +
+            btn("session:" + key, tr("Only this session", "Только эта сессия"), "primary") +
+            btn("close", tr("Close", "Закрыть")) +
+            "</div>",
+        )
+      }
+
+      // Disposable example inventory. Changing a rule only changes this page's memory.
+      const MiB = " MiB"
+      const inventory = [
+        {
+          id: "files",
+          title: () => tr("Downloaded copies", "Загруженные копии"),
+          size: 730,
+          keep: 112,
+          limits: [0, 256, 512, 1024, 2048],
+          cap: 0,
+          help: () =>
+            tr(
+              "Edited, active and recently used copies stay protected.",
+              "Изменённые, активные и недавно открытые копии защищены.",
+            ),
+        },
+        {
+          id: "thumb",
+          title: () => tr("Preview cache", "Кэш превью"),
+          size: 176,
+          keep: 3,
+          limits: [64, 128, 256, 512],
+          cap: 256,
+          help: () =>
+            tr(
+              "Only generated thumbnails. Originals stay in place.",
+              "Только созданные миниатюры. Оригиналы останутся на месте.",
+            ),
+        },
+        {
+          id: "logs",
+          title: () => tr("Diagnostic logs", "История диагностики"),
+          size: 44,
+          keep: 2,
+          limits: [16, 32, 64, 128],
+          cap: 64,
+          days: 7,
+          terms: [1, 3, 7, 14, 30],
+          help: () =>
+            tr(
+              "Only closed diagnostic logs. The active log stays open.",
+              "Только закрытые файлы диагностики. Активный журнал останется.",
+            ),
+        },
+        {
+          id: "detail",
+          title: () => tr("Hourly usage and sessions", "Почасовой расход и сессии"),
+          size: 42,
+          keep: 0,
+          limits: [16, 32, 64],
+          cap: 64,
+          days: 30,
+          terms: [1, 3, 7, 14, 30],
+          help: () =>
+            tr(
+              "Detailed analytics only. Daily summaries and conversations stay.",
+              "Только детализация расхода. Дневные сводки и переписка сохранятся.",
+            ),
+        },
+        {
+          id: "daily",
+          title: () => tr("Private analytics", "Приватная аналитика"),
+          size: 18,
+          keep: 0,
+          days: 90,
+          terms: [7, 14, 30, 60, 90],
+          help: () =>
+            tr(
+              "Purging includes hourly detail. Conversations and delivery receipts stay.",
+              "Полная очистка затрагивает и почасовой расход. Переписка и квитанции доставки сохранятся.",
+            ),
+        },
+      ]
+      let planned
+      const item = (id) => inventory.find((v) => v.id === id)
+      const duration = (n) => n + tr(" days", " дн.")
+      const limitLabel = (n) => (n ? n + MiB : tr("Never clear", "Не очищать"))
+      const rule = (r) =>
+        [r.days ? duration(r.days) : "", r.limits ? limitLabel(r.cap) : ""].filter(Boolean).join(" / ")
+      function storageView() {
+        const all = sum(inventory.map((r) => r.size))
+        const rows = inventory.map((r, i) => {
+          const limit = r.cap ? Math.min(100, (r.size * 100) / r.cap) : 0
+          return `<div class="storage-row"><div class="inline">${swatch(palette[i])}<b>${r.title()}</b></div>
+      <div>${r.size + MiB}${r.cap ? `<div class="track"><div style="background:${palette[i]};width:${limit}%"></div></div>` : ""}</div>
+      <span class="policy sub">${rule(r)}</span>${ib("policy:" + r.id, "settings", tr("Limits", "Лимиты") + " / " + r.title(), "")}
+      ${ib("purge:" + r.id, "trash", tr("Clear", "Очистить") + " / " + r.title(), "", r.size <= r.keep && !(r.id === "daily" && item("detail").size))}</div>`
+        })
+        return `<div class="heading"><h1>${tr("Storage", "Хранилище")}</h1>
+  ${identity("machine", "Arch")}</div>
+  <section class="panel"><div class="storage-hero"><h2>${tr("Local data", "Локальные данные")}</h2><div class="value">${fmt(all) + MiB}</div>
+  <div class="meter">${inventory.map((r, i) => `<span style="background:${palette[i]};width:${(r.size * 100) / all}%" title="${r.title()}"></span>`).join("")}</div></div>
+  ${rows.join("")}</section>
+  <section class="panel storage-hero"><h3>${tr("Protected", "Под защитой")}</h3>
+  <div class="sub">${tr("Conversations, archives, attachments, drafts, worktrees and delivery receipts", "Переписка, архивы, вложения, черновики, рабочие папки и квитанции доставки")}</div></section>`
+      }
+      function policy(id) {
+        const r = item(id)
+        const opts = (k, label, options, fn) =>
+          `<label>${label}<select id="${k}">${options.map((n) => `<option value="${n}" ${n === r[k] ? "selected" : ""}>${fn(n)}</option>`).join("")}</select></label>`
+        show(
+          r.title(),
+          `<div class="fields">${
+            r.terms
+              ? opts(
+                  "days",
+                  tr("Retention", "Хранить"),
+                  r.terms.filter((n) => r.id !== "detail" || n <= item("daily").days),
+                  duration,
+                )
+              : ""
+          }
+   ${r.limits ? opts("cap", tr("Size limit", "Лимит объёма"), r.limits, limitLabel) : ""}</div><p>${r.help()}</p>`,
+          "save:" + id,
+        )
+      }
+      function plan(id, clear) {
+        const r = item(id)
+        const update = { ...r }
+        if (!clear) {
+          if (r.terms) update.days = +$("days").value
+          if (r.limits) update.cap = +$("cap").value
+        }
+        function change(old, next, remove) {
+          const fraction = old.days ? Math.min(1, next.days / old.days) : 1
+          next.size = remove
+            ? old.keep
+            : Math.max(old.keep, Math.min(next.cap || Infinity, Math.ceil(old.size * fraction)))
+          return { old, next }
+        }
+        planned = [change(r, update, clear)]
+        if (id === "daily") {
+          const detail = item("detail")
+          if (clear || detail.days > update.days)
+            planned.push(change(detail, { ...detail, days: Math.min(detail.days, update.days) }, clear))
+        }
+        const reclaimed = sum(planned.map(({ old, next }) => old.size - next.size))
+        if (!clear && !reclaimed && !(r.days > update.days || (update.cap && (!r.cap || update.cap < r.cap))))
+          return commitPlan()
+        show(
+          clear ? tr("Clear local data?", "Очистить локальные данные?") : tr("Change limits?", "Изменить лимиты?"),
+          identity("machine", "Arch") +
+            planned
+              .map(({ old, next }) => pair(old.title(), clear ? old.size - next.size + MiB : rule(next)))
+              .join("") +
+            "<hr>" +
+            pair(tr("Estimated reduction", "Высвободится ориентировочно"), reclaimed + MiB) +
+            `<p>${r.help()}</p><div class="actions">${btn("close", tr("Cancel", "Отмена"))}${btn("confirm", clear ? tr("Clear", "Очистить") : tr("Apply", "Применить"), "danger")}</div>`,
+        )
+      }
+      function commitPlan() {
+        for (const { old, next } of planned) {
+          if (old.id === "detail" && next.size < old.size) {
+            const active = facts.filter((f) => f.machine === "Arch").sort((a, b) => a.at - b.at)
+            const cut = active[Math.ceil(active.length * (1 - next.size / old.size))]?.at ?? now
+            const keepFrom = Math.max(cut, now - next.days * D)
+            for (let i = facts.length - 1; i >= 0; i--)
+              if (facts[i].machine === "Arch" && facts[i].at < keepFrom) facts.splice(i, 1)
+            detailBoundary = keepFrom
+            historyStack.length = 0
+          }
+          Object.assign(old, next)
+        }
+        planned = null
+        dialog.close()
+        render()
+      }
+      let detailBoundary = null
+      function tooltip(bar) {
+        const s = current,
+          b = s.bins[+bar.dataset.bin]
+        const tip = $("tip")
+        tip.innerHTML =
+          pair(
+            (state.period === 24 ? dateLabel(startTime(b.at)) + " / " : "") + b.title,
+            b.total ? fmt(b.total) : "—",
+          ) +
+          s.series
+            .map((item, i) =>
+              state.color === "component" && !enabled(i)
+                ? ""
+                : pair('<span class="key">' + swatch(item.c) + item.title + "</span>", fmt(b.v[i])),
+            )
+            .join("") +
+          (b.missing || b.live
+            ? '<div class="sub">' +
+              (b.missing
+                ? tr("Gap in observations", "Пропуск в наблюдениях")
+                : tr("Partial interval", "Неполный интервал")) +
+              "</div>"
+            : "")
+        tip.hidden = false
+        const rect = bar.getBoundingClientRect()
+        tip.style.left = Math.max(6, Math.min(innerWidth - tip.offsetWidth - 6, rect.right + 6)) + "px"
+        tip.style.top = Math.max(6, Math.min(innerHeight - tip.offsetHeight - 6, rect.top - 8)) + "px"
+      }
+
+      function selectDimension(k, v) {
+        state.filters[k] = [v]
+        state.group = "session"
+        state.order = "total"
+        state.desc = true
+        state.query = ""
+      }
+      function act(action, el) {
+        const [op, v] = action.split(":")
+        if (op === "close") {
+          dialog.close()
+          planned = null
+          return
+        }
+        if (op === "cancel") return closePop()
+        if (op === "storage") {
+          storageOpen = !storageOpen
+          render()
+          return
+        }
+        if (op === "policy") return policy(v)
+        if (op === "save" || op === "purge") return plan(v, op === "purge")
+        if (op === "confirm") return commitPlan()
+        if (op === "dates") {
+          rangeDraft = { period: state.period, from: state.from, to: state.to, offset: state.offset }
+          openPop(el, tr("Date range", "Период"), "calendar")
+          datePanel()
+          return
+        }
+        if (op === "preset") {
+          rangeDraft.period = +v
+          ;[rangeDraft.from, rangeDraft.to] = dates(+v, rangeDraft.offset)
+          datePanel()
+          pop.querySelector("nav .on").focus({ preventScroll: true })
+          return
+        }
+        if (op === "filters" || op === "accounts") {
+          draft = {
+            key: op === "accounts" ? "account" : "machine",
+            q: "",
+            page: 0,
+            selected: false,
+            values: structuredClone({ ...state.filters, component: state.components }),
+          }
+          openPop(el, tr("Filters", "Фильтры"), "picker")
+          filterPanel()
+          return
+        }
+        if (op === "filterTab" || op === "selected" || op === "clear" || op === "clearKey") {
+          if (op === "filterTab") draft.key = v
+          if (op === "clear") draft.values = {}
+          if (op === "clearKey") delete draft.values[draft.key]
+          draft.page = 0
+          draft.selected = op === "selected" ? !draft.selected : false
+          if (op !== "selected") draft.q = ""
+          filterPanel()
+          if (op === "filterTab") pop.querySelector("nav .on").focus({ preventScroll: true })
+          return
+        }
+        if (op === "pickerPage") {
+          draft.page += +v
+          pickerList()
+          return
+        }
+        if (op === "coverage") return coverage()
+        if (op === "top") return detail(grouped(current.rows, "session")[0].key)
+        if (op === "row" && state.group === "session") return detail(v)
+        if (op === "language") {
+          ru = !ru
+          render()
+          return
+        }
+        if (op === "back") {
+          state = historyStack.pop()
+          render()
+          return
+        }
+        if (op === "applyDates") {
+          const f = $("from"),
+            t = $("to")
+          if (!f.reportValidity() || !t.reportValidity()) return
+          if (f.value > t.value || stamp(t.value) - stamp(f.value) >= 30 * D) {
+            $("error").textContent = tr("Choose 1 to 30 days in order.", "Укажите от 1 до 30 дней по порядку.")
+            positionPop()
+            return
+          }
+          rangeDraft.from = f.value
+          rangeDraft.to = t.value
+        }
+        backup()
+        if (!["page", "color"].includes(op)) state.page = 0
+        switch (op) {
+          case "period":
+            ;[state.from, state.to] = dates(+v)
+            state.period = +v
+            state.focus = null
+            break
+          case "applyDates":
+            Object.assign(state, rangeDraft)
+            state.focus = null
+            break
+          case "apply": {
+            state.filters = {}
+            for (const k of dimensions)
+              if (draft.values[k]?.length && draft.values[k].length !== catalog[k].length)
+                state.filters[k] = draft.values[k]
+            state.components = draft.values.component?.length === 4 ? [] : draft.values.component || []
+            break
+          }
+          case "reset":
+            Object.assign(state, initial())
+            break
+          case "remove":
+            if (v === "focus") state.focus = null
+            else if (v === "component") state.components = []
+            else delete state.filters[v]
+            break
+          case "color":
+            state.color = v
+            break
+          case "group":
+            state.group = v
+            state.query = ""
+            state.order = "total"
+            state.desc = true
+            break
+          case "category": {
+            const a = state.components
+            if (a.includes(+v)) a.splice(a.indexOf(+v), 1)
+            else a.push(+v)
+            if (a.length === 4) state.components = []
+            break
+          }
+          case "series":
+            selectDimension(state.color, v)
+            break
+          case "row":
+            selectDimension(state.group, v)
+            break
+          case "session":
+            selectDimension("session", v)
+            break
+          case "bin": {
+            const at = current.bins[+v].at
+            if (current.step === D) {
+              state.from = state.to = startTime(at)
+              state.period = null
+            } else state.focus = state.focus === at ? null : at
+            break
+          }
+          case "sort":
+            state.desc = state.order === v ? !state.desc : v !== "key"
+            state.order = v
+            break
+          case "page":
+            state.page += +v
+            break
+        }
+        if (!isNaN(+state.order) && !enabled(+state.order)) {
+          state.order = "total"
+          state.desc = true
+        }
+        state.components.sort((a, b) => a - b)
+        const focusTrigger = Boolean(anchor) || el?.matches(":focus-visible")
+        const restore = anchor?.dataset.action || action
+        closePop()
+        if (dialog.open) dialog.close()
+        render()
+        if (focusTrigger) document.querySelector(`[data-action="${restore}"]`)?.focus({ preventScroll: true })
+      }
+      document.addEventListener("click", (e) => {
+        if (!pop.hidden && !pop.contains(e.target)) {
+          e.preventDefault()
+          closePop()
+          return
+        }
+        const el = e.target.closest("[data-action]")
+        if (el && !el.disabled) act(el.dataset.action, el)
+      })
+      document.addEventListener("input", (e) => {
+        const el = e.target
+        if (el.id === "find") {
+          draft.q = el.value
+          draft.page = 0
+          pickerList()
+        }
+        if (el.id === "rowQuery") {
+          state.query = el.value
+          state.page = 0
+          const pos = el.selectionStart
+          $("breakdown").innerHTML = breakdown(current)
+          $("rowQuery").focus({ preventScroll: true })
+          $("rowQuery").setSelectionRange(pos, pos)
+        }
+        if (el.id === "from" || el.id === "to") {
+          rangeDraft.period = null
+          rangeDraft[el.id] = el.value
+          pop.querySelectorAll("nav button").forEach((b) => {
+            b.classList.remove("on")
+            b.setAttribute("aria-pressed", "false")
+          })
+          $("error").textContent = ""
+        }
+      })
+      document.addEventListener("change", (e) => {
+        const el = e.target
+        if (el.id === "zone") {
+          rangeDraft.offset = +el.value
+          return
+        }
+        if (el.type !== "checkbox") return
+        const k = draft.key
+        const v = k === "component" ? +el.value : el.value
+        const list = draft.values[k] || []
+        draft.values[k] = el.checked ? [...list, v] : list.filter((w) => w !== v)
+        if (draft.selected) pickerList()
+        else {
+          $("pickerCount").textContent = String(draft.values[k].length)
+          $("count-" + k).textContent = draft.values[k].length || ""
+        }
+      })
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") $("tip").hidden = true
+        if (!pop.hidden) {
+          if (e.key === "Escape") {
+            e.preventDefault()
+            closePop()
+          }
+          if (e.key === "Tab") {
+            const controls = [...pop.querySelectorAll("input,select,button:not([disabled])")]
+            const i = controls.indexOf(document.activeElement)
+            if (i < 0 || i === (e.shiftKey ? 0 : controls.length - 1)) {
+              e.preventDefault()
+              controls[e.shiftKey ? controls.length - 1 : 0].focus()
+            }
+          }
+          return
+        }
+        if (e.target.matches("tr[data-action]") && ["Enter", " "].includes(e.key)) {
+          e.preventDefault()
+          act(e.target.dataset.action, e.target)
+        }
+      })
+      for (const event of ["mouseover", "focusin"])
+        document.addEventListener(event, (e) => {
+          const bar = e.target.closest("[data-bin]")
+          if (bar && !bar.disabled && pop.hidden) tooltip(bar)
+        })
+      for (const event of ["mouseout", "focusout"])
+        document.addEventListener(event, (e) => {
+          if (e.target.closest("[data-bin]")) $("tip").hidden = true
+        })
+      window.addEventListener("scroll", () => {
+        $("tip").hidden = true
+        positionPop()
+      })
+      window.addEventListener("resize", positionPop)
+      matchMedia("(max-width:680px)").addEventListener("change", () => {
+        if (pop.hidden && !dialog.open) render()
+      })
+      render()
+    </script>
+  </body>
+</html>

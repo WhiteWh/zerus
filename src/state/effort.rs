@@ -460,38 +460,18 @@ fn history(record: &Value) -> Settings {
     let Some(path) = path else {
         return Settings::default();
     };
-    let Ok(mut file) = File::open(&path) else {
-        return Settings::default();
-    };
-    let Ok(meta) = file.metadata() else {
-        return Settings::default();
-    };
-    if !meta.is_file() {
-        return Settings::default();
-    }
-    // ls/inspect may include archived bindings to the same conversation. Reuse
-    // the bounded metadata scan within this invocation; file changes invalidate it.
-    type Cached = (u64, Option<SystemTime>, Settings);
-    static CACHE: OnceLock<Mutex<BTreeMap<String, Cached>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     let key = format!(
         "{agent}\0{}\0{}",
         string(record, "conversation_id"),
         path.display()
     );
-    let modified = meta.modified().ok();
-    if let Ok(cached) = cache.lock() {
-        if let Some((size, stamp, value)) = cached.get(&key) {
-            if *size == meta.len() && *stamp == modified {
-                return value.clone();
-            }
-        }
-    }
-    // Claude's /model receipts name a model as its picker does.
-    let models = if agent == "claude" { catalog(record) } else { Vec::new() };
     // Stopped and archived sessions keep their transcripts: reuse the scan across
     // listings instead of reading up to 8 MiB of each on every poll.
     let scanned = scan_cache::cached("effort-settings", &path, &key, || {
+        let mut file = File::open(&path).ok()?;
+        let meta = file.metadata().ok().filter(|m| m.is_file())?;
+        // Claude's /model receipts name a model as its picker does.
+        let models = if agent == "claude" { catalog(record) } else { Vec::new() };
         if agent == "codex" {
             let mut header = Vec::new();
             if BufReader::new((&mut file).take(256 * 1024))
@@ -572,18 +552,14 @@ fn history(record: &Value) -> Settings {
         };
         found.map(|value| json!({"model": value.model, "effort": value.effort, "path": value.path, "offset": value.offset}))
     });
-    let output = scanned
+    scanned
         .map(|value| Settings {
             model: string(&value, "model").into(),
             effort: string(&value, "effort").into(),
             path: string(&value, "path").into(),
             offset: value["offset"].as_u64().unwrap_or(0),
         })
-        .unwrap_or_default();
-    if let Ok(mut cached) = cache.lock() {
-        cached.insert(key, (meta.len(), modified, output.clone()));
-    }
-    output
+        .unwrap_or_default()
 }
 
 fn capture(record: &Value) -> Result<String> {
@@ -599,9 +575,26 @@ fn capture(record: &Value) -> Result<String> {
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
+fn agy_footer(screen: &str) -> Option<String> {
+    for line in screen.lines().rev().take(3) {
+        let trimmed = line.trim();
+        let parts: Vec<&str> = trimmed.split(" · ").collect();
+        if parts.len() >= 3 {
+            let candidate = parts.last()?.trim().to_ascii_lowercase();
+            if valid(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn footer(agent: &str, model: &str, screen: &str) -> Option<String> {
     if agent == "claude" {
         return claude_footer(screen);
+    }
+    if agent == "agy" {
+        return agy_footer(screen);
     }
     for line in screen.lines().rev().take(3) {
         let line = line.trim().to_ascii_lowercase();
@@ -825,6 +818,13 @@ fn options(record: &Value, model: &str) -> Vec<String> {
             .find(|option| option.id == model)
             .map(|option| option.efforts)
             .unwrap_or_default(),
+        "agy" => {
+            let models = agy_catalog();
+            agy_catalog_model_id(&models, model)
+                .and_then(|id| models.iter().find(|option| option.id == id))
+                .map(|option| option.efforts.clone())
+                .unwrap_or_default()
+        }
         _ => vec![],
     }
 }
@@ -844,10 +844,105 @@ fn safe_model(value: &str) -> bool {
         && !value.starts_with('-')
 }
 
+fn agy_catalog_from_path(path: &Path) -> Vec<ModelOption> {
+    let data = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or(Value::Null);
+    let Some(models) = data["catalog"]["models"].as_array() else {
+        return Vec::new();
+    };
+    models
+        .iter()
+        .take(64)
+        .filter_map(|entry| {
+            let id = string(entry, "id");
+            if !safe_model(id) {
+                return None;
+            }
+            let label = string(entry, "label");
+            let efforts: Vec<String> = entry["effort_options"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|v| valid(v))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_effort = string(entry, "default_effort").to_owned();
+            Some(ModelOption {
+                id: id.to_owned(),
+                label: if label.is_empty() { id.to_owned() } else { label.to_owned() },
+                efforts,
+                default_effort,
+            })
+        })
+        .collect()
+}
+
+fn agy_catalog() -> Vec<ModelOption> {
+    let Ok(config) = crate::config::Config::load() else {
+        return Vec::new();
+    };
+    agy_catalog_from_path(&config.dir.join("account-status").join("agy-models.json"))
+}
+
+fn agy_catalog_model_id<'a>(models: &'a [ModelOption], raw: &str) -> Option<&'a str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(found) = models.iter().find(|m| m.id == raw) {
+        return Some(found.id.as_str());
+    }
+    for suffix in ["-low", "-medium", "-high", "-xhigh", "-max"] {
+        if let Some(base) = raw.strip_suffix(suffix) {
+            if let Some(found) = models.iter().find(|m| m.id == base) {
+                return Some(found.id.as_str());
+            }
+        }
+    }
+    let stripped_label = raw
+        .rsplit_once(" (")
+        .and_then(|(head, tail)| {
+            let inside = tail.strip_suffix(')')?;
+            ["low", "medium", "high", "xhigh", "max"]
+                .iter()
+                .any(|effort| inside.eq_ignore_ascii_case(effort))
+                .then_some(head.trim())
+        });
+    models
+        .iter()
+        .find(|m| {
+            m.label.eq_ignore_ascii_case(raw)
+                || stripped_label.is_some_and(|head| m.label.eq_ignore_ascii_case(head))
+        })
+        .map(|m| m.id.as_str())
+}
+
 fn catalog(record: &Value) -> Vec<ModelOption> {
+    // Managed sessions pin the server model. Listing sessions must never
+    // contact a server or advertise the signed-in account's cloud models.
+    if let Some(binding) = record.get("model_server") {
+        return binding["api_model"].as_str().or_else(|| binding["model"].as_str())
+            .filter(|model| safe_model(model))
+            .map(|model| ModelOption {
+                id: model.to_owned(),
+                label: model.to_owned(),
+                efforts: Vec::new(),
+                default_effort: String::new(),
+            })
+            .into_iter()
+            .collect();
+    }
     if string(record, "agent") == "claude" {
         let models = claude_catalog(record);
         return if models.is_empty() { gateway_catalog(record) } else { models };
+    }
+    if string(record, "agent") == "agy" {
+        return agy_catalog();
     }
     let mut result = Vec::new();
     if string(record, "agent") == "codex" {
@@ -973,7 +1068,7 @@ fn settings_reason(record: &Value, models: &[ModelOption]) -> &'static str {
     if record.get("archive_id").is_some() || string(record, "state") == "archived" {
         return "Restore the archived session before changing its settings";
     }
-    if !["codex", "kimi", "claude"].contains(&string(record, "agent")) {
+    if !["codex", "kimi", "claude", "agy"].contains(&string(record, "agent")) {
         return "Model settings are available in Terminal for this provider.";
     }
     if models.is_empty() {
@@ -1109,19 +1204,36 @@ pub(super) fn native_model(record: &Value) -> String { settings(record,true).mod
 
 pub(super) fn summary(record: &Value, live_pane: bool) -> Value {
     let value = settings(record, live_pane);
-    let mut choices = options(record, &value.model);
+    let models = catalog(record);
+    let agy_settings_model = if string(record, "agent") == "agy" {
+        agy_catalog_model_id(&models, &value.model).map(str::to_owned)
+    } else {
+        None
+    };
+    let mut choices = if let Some(ref model_id) = agy_settings_model {
+        models
+            .iter()
+            .find(|option| &option.id == model_id)
+            .map(|option| option.efforts.clone())
+            .unwrap_or_default()
+    } else {
+        options(record, &value.model)
+    };
     // Codex deliberately requires its explicit advanced picker for Ultra.
     if string(record, "agent") == "codex" {
         choices.retain(|value| value != "ultra");
     }
-    let reason = effort_reason(
-        record,
-        !value.effort.is_empty() && !choices.is_empty(),
-        live_pane && process_alive(record),
-    );
-    let models = catalog(record);
+    let reason = if string(record, "agent") == "agy" {
+        "Change Antigravity model and effort in Terminal or on resume"
+    } else {
+        effort_reason(
+            record,
+            !value.effort.is_empty() && !choices.is_empty(),
+            live_pane && process_alive(record),
+        )
+    };
     let settings_reason = settings_reason(record, &models);
-    let when = if !live_pane || !process_alive(record) {
+    let when = if string(record, "agent") == "agy" || !live_pane || !process_alive(record) {
         "resume"
     } else if ready(record) {
         "now"
@@ -1130,14 +1242,18 @@ pub(super) fn summary(record: &Value, live_pane: bool) -> Value {
     };
     let pending = &record["pending_settings"];
     let notice = if string(record, "agent") == "claude" { CLAUDE_NOTICE } else { "" };
-    json!({"model":value.model,"effort":value.effort,"effort_options":choices,
+    let mut out = json!({"model":value.model,"effort":value.effort,"effort_options":choices,
         "model_options":models.iter().map(|m| json!({"id":m.id,"label":m.label,"effort_options":m.efforts})).collect::<Vec<_>>(),
         "settings_change_supported":settings_reason.is_empty(),"settings_change_reason":settings_reason,
         "settings_change_notice":notice,"settings_scope":"session","settings_apply_when":when,
         "pending_model":string(pending,"model"),"pending_effort":string(pending,"effort"),
         "pending_settings_id":string(pending,"request_id"),
         "effort_change_supported":reason.is_empty(),"effort_change_reason":reason,
-        "effort_scope":"session"})
+        "effort_scope":"session"});
+    if let Some(model_id) = agy_settings_model {
+        out["settings_model"] = json!(model_id);
+    }
+    out
 }
 
 /// A live session's summary while a chooser that only the terminal shows
@@ -1159,7 +1275,10 @@ pub(super) fn wait_for_chooser(output: &mut Value, reason: &str) {
 /// chooser that only the terminal shows leaves the saved record Ready, but
 /// applying refuses it and no key may reach it, so the change is scheduled.
 fn applies_now(record: &Value, running: bool) -> bool {
-    running && ready(record) && journal::terminal_chooser(record).is_none()
+    string(record, "agent") != "agy"
+        && running
+        && ready(record)
+        && journal::terminal_chooser(record).is_none()
 }
 
 #[derive(Deserialize)]
@@ -2490,8 +2609,9 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if bytes.len() > 4096 {
         return Err("effort payload exceeds 4 KiB".into());
     }
+    let bytes = crate::state::without_bom(&bytes);
     let request: Request =
-        serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(|e| format!("invalid effort payload: {e}"))?;
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid effort payload: {e}"))?;
     let id = uuid::Uuid::parse_str(&request.request_id)
         .map_err(|_| "request_id must be a UUID")?
         .to_string();
@@ -2502,9 +2622,9 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         return Err("a confirmed session identity and supported effort are required".into());
     }
     let name = &args[0];
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = format!("{:x}", Sha256::digest(bytes));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(result) = picker_scope::front(name, &bytes) { return result; }
+    if let Some(result) = picker_scope::front(name, bytes) { return result; }
     let receipt_path = absolute_root()?
         .join("effort_receipts")
         .join(format!("{id}.json"));
@@ -2628,7 +2748,7 @@ fn requested_model(record: &Value, request: &SettingsRequest) -> Result<(ModelOp
         return Err(reason.into());
     }
     let current = settings(record, true);
-    let id = request.model.as_deref().unwrap_or_else(|| {
+    let raw_id = request.model.as_deref().unwrap_or_else(|| {
         let pending = string(&record["pending_settings"], "model");
         if pending.is_empty() {
             &current.model
@@ -2636,6 +2756,11 @@ fn requested_model(record: &Value, request: &SettingsRequest) -> Result<(ModelOp
             pending
         }
     });
+    let id = if string(record, "agent") == "agy" {
+        agy_catalog_model_id(&models, raw_id).unwrap_or(raw_id)
+    } else {
+        raw_id
+    };
     let model = models
         .iter()
         .find(|m| m.id == id)
@@ -2785,8 +2910,9 @@ pub(super) fn dispatch_settings(args: &[String]) -> Result<i32> {
     if bytes.len() > 4096 {
         return Err("settings payload exceeds 4 KiB".into());
     }
+    let bytes = crate::state::without_bom(&bytes);
     let request: SettingsRequest =
-        serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(|e| format!("invalid settings payload: {e}"))?;
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid settings payload: {e}"))?;
     let id = uuid::Uuid::parse_str(&request.request_id)
         .map_err(|_| "request_id must be a UUID")?
         .to_string();
@@ -2803,9 +2929,9 @@ pub(super) fn dispatch_settings(args: &[String]) -> Result<i32> {
         );
     }
     let name = &args[0];
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = format!("{:x}", Sha256::digest(bytes));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(result) = picker_scope::front_settings(name, &bytes) { return result; }
+    if let Some(result) = picker_scope::front_settings(name, bytes) { return result; }
     let receipt_path = absolute_root()?
         .join("settings_receipts")
         .join(format!("{id}.json"));
@@ -2871,6 +2997,11 @@ pub(super) fn dispatch_settings(args: &[String]) -> Result<i32> {
     {
         return Err("pending settings changed; refresh before applying".into());
     }
+    if string(&record, "agent") == "agy" && agy_catalog().is_empty() {
+        if let Ok(config) = crate::config::Config::load() {
+            let _ = crate::accounts::agy_catalog::models(&config);
+        }
+    }
     let (model, effort) = requested_model(&record, &request)?;
     if request.expected_pending_id.is_some()
         && (string(&record["pending_settings"], "model") != model.id
@@ -2894,8 +3025,9 @@ pub(super) fn dispatch_settings(args: &[String]) -> Result<i32> {
             apply_pending_settings(name, record, false)?;
             receipt["status"] = json!("applied");
         } else {
+            let is_agy = string(&record, "agent") == "agy";
             receipt["pending_settings_id"] = json!(pending_id);
-            receipt["apply_when"] = json!(if running { "ready" } else { "resume" });
+            receipt["apply_when"] = json!(if is_agy || !running { "resume" } else { "ready" });
         }
         atomic(&receipt_path, &receipt.to_string())?;
         println!("{receipt}");
@@ -2919,9 +3051,14 @@ pub(super) fn dispatch_settings(args: &[String]) -> Result<i32> {
         // active settings.
         let pending = json!({"request_id":id,"model":model.id,"effort":effort,"run_id":request.expected_run_id,"conversation_id":request.expected_conversation_id,"receipt_name":name,"receipt_run_id":request.expected_run_id});
         let resume = json!({"model":model.id,"effort":effort});
+        let is_agy = string(&record, "agent") == "agy";
         schedule_settings(&mut record, pending, resume, || {
             receipt["pending_settings_id"] = json!(id);
-            receipt["apply_when"] = json!(if running { "ready" } else { "resume" });
+            receipt["apply_when"] = json!(if is_agy || !running {
+                "resume"
+            } else {
+                "ready"
+            });
             atomic(&receipt_path, &receipt.to_string())
         })?;
     }
@@ -2958,7 +3095,7 @@ fn schedule_settings(
 // inspect. It deliberately does nothing while the agent is still working.
 /// Whether [`apply_pending`] would type pending settings into the terminal.
 pub(super) fn pending_applies(record: &Value) -> bool {
-    record["pending_settings"].is_object() && ready(record)
+    string(record, "agent") != "agy" && record["pending_settings"].is_object() && ready(record)
 }
 
 pub(super) fn apply_pending(name: &str, record: Value) -> Result<Value> {
@@ -3090,7 +3227,7 @@ fn apply_pending_settings(name: &str, record: Value, new_send: bool) -> Result<V
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if new_send
-        && matches!(string(&record, "agent"), "codex" | "kimi")
+        && matches!(string(&record, "agent"), "claude" | "codex" | "kimi")
         && receipt["status"] == "in_progress"
         && receipt["scope"] == "session"
         && receipt["request_id"] == id
@@ -3188,7 +3325,7 @@ pub(super) fn resume_argv(record: &Value, mut args: Vec<String>) -> Vec<String> 
                 i += if args[i].contains('=') { 1 } else { 2 };
                 continue;
             }
-            if string(record, "agent") == "claude" && key == "--effort" {
+            if matches!(string(record, "agent"), "claude" | "agy") && key == "--effort" {
                 i += if args[i].contains('=') { 1 } else { 2 };
                 continue;
             }
@@ -3209,6 +3346,19 @@ pub(super) fn resume_argv(record: &Value, mut args: Vec<String>) -> Vec<String> 
             i += 1;
         }
         args = clean;
+        if string(record, "agent") == "agy" {
+            let effort = settings["effort"].as_str().filter(|v| valid(v)).unwrap_or("");
+            let catalog = crate::config::Config::load()
+                .ok()
+                .and_then(|c| crate::accounts::agy_catalog::cached_models_json(&c));
+            let resolved =
+                crate::accounts::agy_catalog::resolve_cli_model(model, effort, catalog.as_ref());
+            args.extend(["--model".into(), resolved]);
+            if !effort.is_empty() {
+                args.extend(["--effort".into(), effort.into()]);
+            }
+            return args;
+        }
         args.extend(["--model".into(), model.into()]);
         if string(record, "agent") == "codex" {
             if let Some(effort) = settings["effort"].as_str().filter(|v| valid(v)) {
@@ -4648,5 +4798,121 @@ mod tests {
         assert_eq!(resume_argv(&record, args.clone()), args);
         let record = json!({"agent":"claude","conversation_id":"conversation","resume_settings":{"model":"claude-haiku-5-5","effort":"high"}});
         assert_eq!(resume_argv(&record, args), ["claude", "--resume", "conversation", "--name", "x", "--model", "claude-haiku-5-5", "--effort", "high"]);
+    }
+
+    #[test]
+    fn agy_catalog_resolves_models_and_save_for_resume_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let status_dir = config_dir.join("account-status");
+        fs::create_dir_all(&status_dir).unwrap();
+        let models_json = json!({
+            "cached_at": 1_796_588_000u64,
+            "catalog": {
+                "models": [
+                    {
+                        "id": "gemini-4-neon",
+                        "label": "Gemini 4 Neon",
+                        "effort_options": ["low", "medium", "high", "xhigh"],
+                        "default_effort": "high",
+                        "raw_ids": {
+                            "low": "gemini-4-neon-low",
+                            "medium": "gemini-4-neon-medium",
+                            "high": "gemini-4-neon-high",
+                            "xhigh": "gemini-4-neon-xhigh"
+                        }
+                    },
+                    {
+                        "id": "gemini-pro-orchestrator-neon",
+                        "label": "Orchestrator (Neon)",
+                        "effort_options": [],
+                        "default_effort": "",
+                        "raw_ids": {}
+                    }
+                ],
+                "truncated": false
+            }
+        });
+        let cache_file = status_dir.join("agy-models.json");
+        fs::write(&cache_file, models_json.to_string()).unwrap();
+
+        let models = agy_catalog_from_path(&cache_file);
+        assert_eq!(agy_catalog_model_id(&models, "gemini-4-neon"), Some("gemini-4-neon"));
+        assert_eq!(agy_catalog_model_id(&models, "gemini-4-neon-high"), Some("gemini-4-neon"));
+        assert_eq!(agy_catalog_model_id(&models, "Gemini 4 Neon (High)"), Some("gemini-4-neon"));
+        assert_eq!(
+            agy_catalog_model_id(&models, "Orchestrator (Neon)"),
+            Some("gemini-pro-orchestrator-neon")
+        );
+
+        let record = json!({
+            "agent": "agy",
+            "run_id": "run-agy",
+            "conversation_id": "cid-agy",
+            "model": "Gemini 4 Neon (High)",
+            "effort": "high",
+            "pending_settings": {
+                "request_id": "11111111-2222-4333-8444-555555555555",
+                "model": "gemini-4-neon",
+                "effort": "xhigh"
+            },
+            "resume_settings": {
+                "model": "gemini-4-neon",
+                "effort": "xhigh"
+            }
+        });
+        assert!(!pending_applies(&record));
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "state::effort::tests::agy_summary_and_resume_argv_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("HGS_CONFIG_DIR", &config_dir)
+            .env("HGS_STATE_DIR", dir.path().join("state"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn agy_summary_and_resume_argv_probe() {
+        let record = json!({
+            "agent": "agy",
+            "run_id": "run-agy",
+            "conversation_id": "cid-agy",
+            "model": "Gemini 4 Neon (High)",
+            "effort": "high",
+            "resume_settings": {
+                "model": "gemini-4-neon",
+                "effort": "xhigh"
+            }
+        });
+        let info = summary(&record, false);
+        assert_eq!(info["settings_change_supported"], true);
+        assert_eq!(info["settings_change_reason"], "");
+        assert_eq!(info["settings_apply_when"], "resume");
+        assert_eq!(info["settings_model"], "gemini-4-neon");
+        assert_eq!(info["effort_options"], json!(["low", "medium", "high", "xhigh"]));
+        assert_eq!(info["model_options"].as_array().unwrap().len(), 2);
+
+        let args: Vec<String> = ["agy", "--resume", "cid-agy", "--model", "gemini-4-neon-high", "--effort", "high"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            resume_argv(&record, args),
+            ["agy", "--resume", "cid-agy", "--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]
+        );
     }
 }

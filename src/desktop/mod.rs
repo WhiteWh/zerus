@@ -231,8 +231,8 @@ pub fn dispatch(config: &Config, target: &str, args: &[String], dry: bool) -> cl
             .collect::<Vec<_>>()
             .as_slice()
         {
-            ["serve"] => serve(config, location, false),
-            ["serve", "--background"] => serve(config, location, true),
+            ["serve"] => serve(config, location, false, false),
+            ["serve", "--background"] => serve(config, location, true, false),
             ["serve", "--config-dir", dir, "--state-dir", state]
             | ["serve", "--config-dir", dir, "--state-dir", state, "--background"] => {
                 if std::path::Path::new(dir) != config.dir
@@ -244,6 +244,7 @@ pub fn dispatch(config: &Config, target: &str, args: &[String], dry: bool) -> cl
                     config,
                     location,
                     args.last().is_some_and(|arg| arg == "--background"),
+                    true,
                 )
             }
             ["registration", "--json"] => {
@@ -653,7 +654,12 @@ impl Drop for Permit {
     }
 }
 
-fn serve(config: &Config, location: Location, background_mode: bool) -> Result<()> {
+fn serve(
+    config: &Config,
+    location: Location,
+    background_mode: bool,
+    registered: bool,
+) -> Result<()> {
     state_directory::prepare(config, &location).context(StartupRefused)?;
     // A logon-task start on Windows before 24H2 gets a console window of its own.
     #[cfg(windows)]
@@ -679,7 +685,18 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
         location
             .prepare()
             .context("prepare private desktop folders")?;
-        let lock = Arc::new(location.lock().context("acquire desktop owner lock")?);
+        // A single busy observation must not pause automatic restarts after
+        // an upgrade. Keep a real second owner and permanent refusals bounded.
+        let budget = if registered && cfg!(unix) {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+        let lock = Arc::new(
+            location
+                .lock_for_start(budget)
+                .context("acquire desktop owner lock")?,
+        );
         let epoch = uuid::Uuid::new_v4().to_string();
         let store = Store::open_owned(&location, &epoch, &lock).context("open desktop store")?;
         // A status deadline must not start while startup still owns the actor
@@ -1446,11 +1463,11 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
                         } else if hello.request.as_ref().is_some_and(|v| {
                             matches!(
                                 v["op"].as_str(),
-                                Some("fleet_reconnect" | "fleet_retry_delays_reload")
+                                Some("fleet_reconnect" | "fleet_retry_delays_reload" | "fleet_dashboard")
                             )
                         }) {
-                            // Connection observation only: the existing
-                            // supervisors' waits and saved timings, never
+                            // Observation only: the existing supervisors'
+                            // waits, saved timings and sampling rate, never
                             // activation, ownership or a restart.
                             match &mut background {
                                 Some(runtime) => {

@@ -227,17 +227,17 @@ with open(os.environ['CALL_LOG'], 'a') as log:
             uname.chmod(0o755)
             for system in ('Linux','Darwin'):
                 results={}
-                for phase in ('all','debug','remaining','unknown'):
+                for phase in ('all','debug','remaining','units','all separate','debug separate','unknown','units separate'):
                     log=root/(system+'-'+phase+'.log')
                     canonical = root/(system+'-'+phase+'-tmp')
                     canonical.mkdir(mode=0o700)
                     env=dict(os.environ, PATH=str(binaries)+':/usr/bin:/bin', CALL_LOG=str(log),
                              CLI_PHASE_TEST_SYSTEM=system, HGS_SHOULD_NOT_EXIST='contaminated',
                              CLI_PHASE_CANONICAL_TMP=str(canonical.resolve(strict=True)))
-                    result=subprocess.run([selected_bash,str(script),*([phase] if phase!='all' else [])],
+                    result=subprocess.run([selected_bash,str(script),*(phase.split() if phase!='all' else [])],
                                           env=env,capture_output=True,text=True)
                     with self.subTest(system=system,phase=phase):
-                        self.assertEqual(result.returncode, 2 if phase=='unknown' else 0,result.stderr)
+                        self.assertEqual(result.returncode, 2 if phase in ('unknown','units separate') else 0,result.stderr)
                     results[phase]=log.read_text().splitlines() if log.exists() else []
                 prelude=['python3:canonical-fixture-tmp'] if system=='Darwin' else []
                 debug=prelude+['python3:-']
@@ -271,6 +271,12 @@ with open(os.environ['CALL_LOG'], 'a') as log:
                         'python3:scripts/ci/check-no-person-fixture.py --absent target/debug/hgs target/release/hgs'
                         ' --cargo-messages artifacts/test-results/unit-tests-build.jsonl'])
                     self.assertEqual(results['unknown'],[])
+                    self.assertEqual(results['units separate'],[])
+                    for phase in ('all', 'debug'):
+                        original = results[phase]
+                        self.assertEqual(results[phase+' separate'], [x for x in original if x!='cargo:test --locked'])
+                    preparation = ['cargo:build --locked','cargo:build --locked --example fake_agent'] if system=='Linux' else []
+                    self.assertEqual(results['units'], prelude+['python3:-']+preparation+['cargo:test --locked'])
 
 
 class WorkflowContracts(unittest.TestCase):
@@ -306,7 +312,7 @@ class WorkflowContracts(unittest.TestCase):
         self.assertNotIn('actions/cache',native)
         self.assertNotIn('rustup',native)
         self.assertEqual(field(job(self.checks,'cli-macos'),'name'),'CLI (macos-15)')
-        self.assertIn('run: bash scripts/ci/cli.sh\n',job(self.checks,'cli'))
+        self.assertIn("run: bash scripts/ci/cli.sh all ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}",job(self.checks,'cli'))
 
     def cache_keys(self, name):
         body=security.job(self.checks,name)
@@ -428,17 +434,17 @@ class WorkflowContracts(unittest.TestCase):
         body=security.job(self.checks,'gate');code=compile(security.inline_python(body),'suite-results','exec')
         mac=('cli-macos-debug','cli-macos-core','cli-macos-native','cli-macos','connector-macos','clippy-macos')
         windows=('windows-tests','windows-encrypted-runtime','windows-desktop','windows-host','client-native-windows')
-        always=('source','quick','client-core','client-frontend','relay','connector','android')
+        always=('source','fast','quick','client-core','client-frontend','relay','connector','android')
         for linux,macos,win in itertools.product((False,True),repeat=3):
             results={name:{'result':'success'} for name in always}
             results.update({name:{'result':'success' if macos else 'skipped'} for name in mac})
-            results.update({name:{'result':'skipped'} for name in ('arch-package','ios')})
+            results.update({name:{'result':'skipped'} for name in ('arch-package','ios','cli-parallel')})
             results.update({name:{'result':'success' if win else 'skipped'} for name in windows})
             results['cli']={'result':'success' if linux else 'skipped'}
             results['client-native-linux']={'result':'success' if linux else 'skipped'}
             results['client-native-macos-core']={'result':'success' if macos else 'skipped'}
             results['client-native-macos-tauri']={'result':'success' if macos else 'skipped'}
-            env=dict(RESULTS=json.dumps(results),RUN_LINUX=json.dumps(linux),RUN_MACOS=json.dumps(macos),RUN_ARCH='false',RUN_WINDOWS=json.dumps(win),RUN_IOS='false')
+            env=dict(security.FULL_COMPONENTS,RESULTS=json.dumps(results),RUN_LINUX=json.dumps(linux),RUN_MACOS=json.dumps(macos),RUN_ARCH='false',RUN_WINDOWS=json.dumps(win),RUN_IOS='false')
             with patch.dict(os.environ,env):exec(code,{})
             for result in ('failure','cancelled','skipped'):
                 changed=copy.deepcopy(results);changed['client-core']={'result':result}

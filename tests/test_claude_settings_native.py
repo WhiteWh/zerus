@@ -159,15 +159,10 @@ class NativeClaudeSettings(unittest.TestCase):
                            launch_dir=str(work), pane=self.pane, pid=pid, process_start=start,
                            activity='idle', phase='idle', active_tools={}, subagents={}, last_event_at=time.time())
         self.write_record()
-        # Record only the adapter's input, after native startup.
-        logger = self.bin / 'tmux-log.py'
-        logger.write_text('import json,pathlib,subprocess,sys\n' +
-                          'args=sys.argv[1:]\n' +
-                          "if args and args[0]=='send-keys':\n" +
-                          ' with pathlib.Path(' + repr(str(self.root / 'sent-keys')) +
-                          ").open('a') as log:log.write(json.dumps(args)+'\\n')\n" +
-                          'sys.exit(subprocess.call(' + repr([fixtures.TMUX, '-S', str(self.socket), '-f', '/dev/null']) + '+args))\n')
-        self.script('tmux', '#!/bin/sh\nexec python3 ' + shlex.quote(str(logger)) + ' "$@"\n')
+        # Observe every key after startup. Passive picker reads go straight
+        # to the private socket without charging Python startup to the picker.
+        import native_effort_id
+        self.attempts = native_effort_id.key_log(self)
 
     def run_hgs(self, *args, payload=None):
         changing = args and args[0] in ('settings', 'effort')
@@ -193,8 +188,7 @@ class NativeClaudeSettings(unittest.TestCase):
         return json.loads(result.stdout)
 
     def keys(self):
-        path = self.root / 'sent-keys'
-        return [json.loads(line)[3:] for line in path.read_text().splitlines()] if path.exists() else []
+        return [json.loads(line)[3:] for line in self.attempts().splitlines()]
 
     def receipts(self):
         rows = native.records(self.transcript)
@@ -221,6 +215,35 @@ class NativeClaudeSettings(unittest.TestCase):
         self.assertEqual(self.inspect()['effort'], 'low')
         self.assertEqual(self.settings_file.read_bytes(), before)
 
+    def test_send_after_an_unconfirmed_settings_change_never_reopens_the_picker(self):
+        self.record.update(activity='busy', phase='working')
+        self.write_record()
+        choice = dict(request_id=str(uuid.uuid4()), expected_run_id=self.run_id,
+                      expected_conversation_id=self.conversation_id, model='claude-sonnet-5-5', effort='high')
+        scheduled = self.run_hgs('settings', self.name, '--json', payload=choice)
+        self.assertEqual(scheduled.returncode, 0, scheduled.stderr)
+        self.assertEqual(json.loads(scheduled.stdout)['apply_when'], 'ready')
+        # Reproduce an interrupted application followed by a newer native event.
+        # The real Claude composer and its transcript witness the next Send.
+        receipt = self.state / 'settings_receipts' / (choice['request_id'] + '.json')
+        receipt.write_text(json.dumps(json.loads(receipt.read_text()) | {'status': 'in_progress'}))
+        spent = receipt.read_bytes()
+        self.record = json.loads(self.record_path.read_text())
+        now = time.time()
+        self.record.update(activity='idle', phase='idle', settings_unconfirmed_at=now - 1, last_event_at=now)
+        self.write_record()
+        text = 'Continue after the model choice.'
+        message = dict(request_id=str(uuid.uuid4()), expected_run_id=self.run_id,
+                       expected_conversation_id=self.conversation_id, text=text)
+        sent = self.run_hgs('send', self.name, '--json', payload=message)
+        self.assertEqual(sent.returncode, 0, sent.stderr + self.screen())
+        self.assertEqual(receipt.read_bytes(), spent)
+        self.assertFalse(self.inspect()['pending_settings_id'])
+        self.assertNotIn(['-l', '/model'], self.keys())
+        submitted = [row['message']['content'] for row in native.records(self.transcript)
+                     if row.get('type') == 'user' and row.get('message', {}).get('content') == text]
+        self.assertEqual(submitted, [text])
+
     def test_id_settings_unprimed_model_and_effort_preserve_shared_defaults(self):
         import native_effort_id as identity
         import native_settings_id as settings_contract
@@ -228,9 +251,8 @@ class NativeClaudeSettings(unittest.TestCase):
         self.assertFalse(self.transcript.exists(), 'the first model receipt must not be primed')
         record, path, legacy = identity.moved_record(self, self.name, self.record)
         self.record, self.record_path = record, path
-        attempts = identity.key_log(self, existing=self.root / 'sent-keys')
         record = settings_contract.change_and_replay(self, self.name, record, path,
-                                                    'claude-sonnet-5-5', 'high', attempts)
+                                                    'claude-sonnet-5-5', 'high', self.attempts)
         self.assertTrue(self.transcript.exists(), '/model did not create its genuine transcript')
         self.assertEqual(self.receipts(), ['<local-command-stdout>Set model to `Sonnet 5.5` for this session only with `high` effort</local-command-stdout>'])
         self.assertEqual(self.keys()[0], ['-l', '/model'])
@@ -243,13 +265,12 @@ class NativeClaudeSettings(unittest.TestCase):
         before = self.settings_file.read_bytes()
         record, path, legacy = contract.moved_record(self, self.name, self.record)
         self.record, self.record_path = record, path
-        attempts = contract.key_log(self, existing=self.root / 'sent-keys')
         observed = contract.inspect(self, self.name, record['session_id'])
         self.assertTrue(observed['effort_change_supported'], observed['effort_change_reason'])
         choices = ('low', 'high') if observed['effort'] == 'high' else ('high', 'low')
         for wanted in choices:
             self.assertIn(wanted, observed['effort_options'])
-            record = contract.change_and_replay(self, self.name, record, path, wanted, attempts)
+            record = contract.change_and_replay(self, self.name, record, path, wanted, self.attempts)
             self.assertEqual(self.settings_file.read_bytes(), before)
             self.assertIn(('● high' if wanted == 'high' else '○ low') + ' · /effort', self.screen())
             self.assertEqual(contract.inspect(self, self.name, record['session_id'])['effort'], wanted)
@@ -339,18 +360,21 @@ class NativeClaudeSettings(unittest.TestCase):
         self.assertNotIn('Select model', self.screen())
 
     def test_resumed_served_collapsed_picker_timeout_is_cancelled(self):
-        logger = self.bin / 'tmux-log.py'
+        logger = self.root / 'native-effort-tmux.py'
         ignored = self.root / 'ignored-section-expansion'
         capture = [fixtures.TMUX, '-S', str(self.socket), '-f', '/dev/null',
                    'capture-pane', '-p', '-t', self.pane]
         injection = (
             "if args[:1]==['send-keys'] and args[-1:] == ['Enter']:\n"
+            ' import subprocess\n'
             ' screen=subprocess.check_output(' + repr(capture) + ',text=True)\n'
             " if 'Select model' in screen and 'enter to expand' in screen.lower():\n"
             '  pathlib.Path(' + repr(str(ignored)) + ").write_text('ignored once')\n"
             '  sys.exit(0)\n')
-        logger.write_text(logger.read_text().replace('sys.exit(subprocess.call(',
-                                                    injection + 'sys.exit(subprocess.call('))
+        forward = 'os.execv(original, [original]+args)'
+        observer = logger.read_text()
+        self.assertEqual(observer.count(forward), 1)
+        logger.write_text(observer.replace(forward, injection + forward))
         result = self.run_hgs('settings', self.name, '--json', payload=dict(
             request_id=str(uuid.uuid4()), expected_run_id=self.run_id,
             expected_conversation_id=self.conversation_id, model='claude-fable-5-2', effort='xhigh'))

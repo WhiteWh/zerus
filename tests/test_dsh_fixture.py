@@ -105,7 +105,11 @@ class LatestFixture(unittest.TestCase):
             path = 'node_modules/' + package
             self.lock['packages'][path] = dict(version=fixed, resolved='https://example.invalid/x.tgz', integrity=self.seal)
         F.validate_security_pins(json.dumps(self.lock).encode())
-        for package, vulnerable in [('@modelcontextprotocol/client', '2.2.0'), ('fflate', '0.8.2')]:
+        for package, vulnerable in [
+            ('@modelcontextprotocol/client', '2.2.0'), ('@modelcontextprotocol/server', '2.2.0'),
+            ('fflate', '0.8.2'), ('tar', '7.5.22'),
+            ('undici', '8.11.2'), ('zod', '4.4.3'),
+        ]:
             lock = copy.deepcopy(self.lock)
             lock['packages']['node_modules/' + package]['version'] = vulnerable
             with self.subTest(package=package), self.assertRaisesRegex(ValueError, 'security'):

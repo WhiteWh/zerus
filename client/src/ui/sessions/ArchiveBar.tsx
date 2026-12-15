@@ -1,10 +1,10 @@
-import { For, Show, createEffect, createSignal, on, onCleanup } from "solid-js";
+import { Show, createEffect, on, createSignal, onCleanup } from "solid-js";
 import { tr } from "../../i18n";
-import { Portal } from "solid-js/web";
+import { RangePanel } from "../components/RangePanel";
 import { Icon } from "../lib/icons";
 import { archive, buttonText } from "../../store/archive";
 import {
-  MAX_DAY, MIN_DAY, PERIODS, applyDraft, draftHint, draftReversed, draftValid, editDraft, panelPlace, pickerLabel, rangeCaption, stageDraft, tabTarget, type Draft, type Period,
+  MAX_DAY, MIN_DAY, PERIODS, applyDraft, draftHint, draftReversed, draftValid, editDraft, pickerLabel, rangeCaption, stageDraft, type Draft, type Period,
 } from "./archive-dates";
 
 // The Archive bar above the list under the Archive filter (Qt's
@@ -66,10 +66,7 @@ export function ArchiveBar() {
  */
 function DatePicker() {
   let button: HTMLButtonElement | undefined;
-  let panel: HTMLDivElement | undefined;
   const [draft, setDraft] = createSignal<Draft>({ period: 0, from: "", until: "" });
-  const [place, setPlace] = createSignal({ left: 0, top: 0, width: 480 });
-
   const stage = (period: Period) => setDraft(stageDraft(period, archive.range(), new Date()));
   const edit = (edited: "from" | "until", value: string) => setDraft((d) => editDraft(d, edited, value, new Date()));
   const close = () => { setOpen(false); button?.focus(); };
@@ -79,39 +76,7 @@ function DatePicker() {
     close();
     archive.setRange(out.range);
   };
-  const viewport = () => ({ width: innerWidth, height: innerHeight });
-  const show = () => {
-    stage(archive.range().period);
-    setPlace(panelPlace(button!.getBoundingClientRect(), 0, viewport()));
-    setOpen(true);
-  };
-
-  createEffect(() => {
-    if (!open() || !panel || !button) return;
-    // Below the button when it fits, else above it; inside the window.
-    setPlace(panelPlace(button.getBoundingClientRect(), panel.offsetHeight, viewport()));
-    panel.querySelector<HTMLInputElement>("input")?.focus();
-    // The press only closes the panel and focus returns to the picker, as Qt's popup consumes it.
-    const outside = (e: MouseEvent) => {
-      if (panel?.contains(e.target as Node) || button?.contains(e.target as Node)) return;
-      e.preventDefault();
-      close();
-    };
-    // The popup keeps the keyboard: Escape closes it wherever the focus is,
-    // before the list's own Escape (peek, selection); Tab and Shift+Tab wrap
-    // inside it.
-    const keys = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
-      if (e.key !== "Tab" || !panel) return;
-      const controls = [...panel.querySelectorAll<HTMLElement>("input:not([disabled]), button:not([disabled])")];
-      const next = tabTarget(controls.length, controls.indexOf(document.activeElement as HTMLElement), e.shiftKey);
-      e.preventDefault();
-      if (next !== undefined) controls[next].focus();
-    };
-    const t = setTimeout(() => addEventListener("mousedown", outside));
-    addEventListener("keydown", keys, true);
-    onCleanup(() => { clearTimeout(t); removeEventListener("mousedown", outside); removeEventListener("keydown", keys, true); });
-  });
+  const show = () => { stage(archive.range().period); setOpen(true); };
   // Leaving the Archive filter unmounts the panel with the bar.
   onCleanup(() => setOpen(false));
 
@@ -125,36 +90,11 @@ function DatePicker() {
       </button>
       {/* In the page's body: a transformed list panel (the strip's peek) would otherwise place a fixed panel. */}
       <Show when={open()}>
-        <Portal>
-        <div class="archive-pop" ref={panel} role="dialog" aria-label={tr("Archived date")} data-shortcut-context="none"
-          style={{ left: `${place().left}px`, top: `${place().top}px`, width: `${place().width}px` }}
-          onPointerDown={(e) => e.stopPropagation()}>
-          <div class="archive-pop-title">{tr("Archived date")}</div>
-          <div class="archive-pop-body">
-            <div class="archive-pop-custom">
-              <label class="archive-pop-label" for="archive-from">{tr("From")}</label>
-              <input id="archive-from" class="field" type="date" min={MIN_DAY} max={MAX_DAY} aria-label={tr("Archived from, inclusive")}
-                value={draft().from} onInput={(e) => edit("from", e.currentTarget.value)} />
-              <label class="archive-pop-label" for="archive-until">{tr("Through")}</label>
-              <input id="archive-until" class="field" type="date" min={MIN_DAY} max={MAX_DAY} aria-label={tr("Archived through, inclusive")}
-                value={draft().until} onInput={(e) => edit("until", e.currentTarget.value)} />
-              <div class="hint archive-pop-hint" classList={{ invalid: draftReversed(draft()) }}>{draftHint(draft())}</div>
-              <div class="archive-pop-actions">
-                <button type="button" class="btn primary" disabled={!draftValid(draft())} onClick={apply}>{tr("Apply range")}</button>
-                <button type="button" class="btn" onClick={close}>{tr("Cancel")}</button>
-              </div>
-            </div>
-            <div class="archive-pop-quick">
-              <div class="archive-pop-label">{tr("Quick ranges")}</div>
-              <For each={PERIODS}>
-                {(caption, i) => (
-                  <button type="button" class="archive-preset" aria-pressed={draft().period === i()} onClick={() => stage(i() as Period)}>{tr(caption)}</button>
-                )}
-              </For>
-            </div>
-          </div>
-        </div>
-        </Portal>
+        <RangePanel anchor={button!} id="archive" title={tr("Archived date")} min={MIN_DAY} max={MAX_DAY}
+          fromLabel={tr("Archived from, inclusive")} untilLabel={tr("Archived through, inclusive")}
+          from={draft().from} until={draft().until} edit={edit} presets={PERIODS.map(p=>tr(p))}
+          active={draft().period} stage={i=>stage(i as Period)} valid={draftValid(draft())}
+          invalid={draftReversed(draft())} hint={draftHint(draft())} apply={apply} close={close} />
       </Show>
     </>
   );

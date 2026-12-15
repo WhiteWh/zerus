@@ -26,10 +26,24 @@ export function earlierInputDraftStatus(text: string, pending: boolean | undefin
   return tr(DRAFT_KEPT);
 }
 
+const UNVERIFIED_PROMPT = trNoop("terminal has a draft, dialog, or unrecognized prompt; open Terminal and return to an empty agent prompt");
+const REDRAWING = trNoop("the terminal kept redrawing while its prompt was read; nothing was submitted");
+
+/** Settings and composer status can surface the same plain CLI error. Match
+ * the whole diagnostic so an uncertain receipt keeps its original warning. */
+export function terminalPromptError(text: string): string | undefined {
+  const reason = text.trim().replace(/^hgs: /, "");
+  if (reason === UNVERIFIED_PROMPT) {
+    return tr("Zerus could not verify an empty prompt. Check Terminal for a draft or dialog. If the prompt is already empty, update hgs on the session computer.");
+  }
+  if (reason === REDRAWING) return tr(REDRAWING);
+}
+
 const NATIVE_REFUSALS = [
   trNoop("Codex is waiting for your sandbox setup choice. Choose an option in Activity or Terminal before sending a message."),
   NO_COLOR_SEND,
-  trNoop("terminal has a draft, dialog, or unrecognized prompt; open Terminal and return to an empty agent prompt"),
+  UNVERIFIED_PROMPT,
+  REDRAWING,
   trNoop("agent busy: terminal queue prompt is unrecognized or contains a draft; wait for the agent or open Terminal; nothing was submitted"),
   trNoop("Claude is waiting for tool or safety approval. Review the request in Activity or Terminal before sending a message."),
   trNoop("Claude is waiting for a conversation resume choice. Choose an option in Activity or Terminal before sending a message."),
@@ -51,5 +65,5 @@ export function sendErrorText(text: string): string {
     const known = NATIVE_REFUSALS.find((source) => reason === source);
     return tr(REFUSED_SEND, known ? tr(known) : reason);
   }
-  return text.replace(NO_COLOR_SEND, tr(NO_COLOR_SEND));
+  return terminalPromptError(text) ?? text.replace(NO_COLOR_SEND, tr(NO_COLOR_SEND));
 }

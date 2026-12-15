@@ -310,6 +310,7 @@ fn only_a_drained_submitted_receipt_or_the_no_spawn_boundary_settles() {
         request_id: plan.request_id.clone(),
         status: SUBMITTED.into(),
         input_sha256: plan.input_sha256.clone(),
+        claude_native_input: None,
     });
     let recorded = receipt(&verified, Phase::Recorded, true, "", submitted.clone());
     assert!(recorded.valid() && recorded.matches(&intent));
@@ -359,16 +360,19 @@ fn only_a_drained_submitted_receipt_or_the_no_spawn_boundary_settles() {
             request_id: plan.request_id.clone(),
             status: "in_progress".into(),
             input_sha256: plan.input_sha256.clone(),
+            claude_native_input: None,
         },
         Outcome {
             request_id: "00000000-0000-4000-8000-000000000001".into(),
             status: SUBMITTED.into(),
             input_sha256: plan.input_sha256.clone(),
+            claude_native_input: None,
         },
         Outcome {
             request_id: plan.request_id.clone(),
             status: SUBMITTED.into(),
             input_sha256: "d".repeat(64),
+            claude_native_input: None,
         },
     ] {
         let other = receipt(&verified, Phase::Recorded, true, "", Some(outcome));
@@ -521,6 +525,76 @@ fn cli_receipt(plan: &Plan, status: &str) -> Value {
         "digest": plan.input_sha256, "status": status, "submitted_at": 1.5,
         "submitted_text": "see [File #1]", "text": "see [File #1]", "attachments": [],
         "transport": "terminal"})
+}
+
+#[test]
+fn only_the_exact_direct_claude_text_receipt_carries_activity_identity() {
+    let plan = intent().verify().unwrap().plan;
+    let mut record = cli_receipt(&plan, SUBMITTED);
+    let input = json!({"uuid":"00000000-0000-4000-8000-000000000022",
+        "prompt_id":"00000000-0000-4000-8000-000000000023"});
+    record["native"] = json!("transcript");
+    record["native_input"] = input.clone();
+    record["delivery_binding"] = json!({"provider":"claude","schema":1});
+    let parse =
+        |value: &Value| Outcome::from_receipt(&plan, &serde_json::to_vec(value).unwrap()).unwrap();
+    let outcome = parse(&record);
+    let wire = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(wire["claude_native_input"], input);
+    assert_eq!(wire.as_object().unwrap().len(), 4);
+    assert_eq!(serde_json::from_value::<Outcome>(wire).unwrap(), outcome);
+    let other = Plan {
+        session: "codex/example".into(),
+        ..plan.clone()
+    };
+    assert!(!outcome.matches(&other));
+    let mut other_record = record.clone();
+    other_record["name"] = json!(other.session);
+    assert!(
+        Outcome::from_receipt(&other, &serde_json::to_vec(&other_record).unwrap())
+            .unwrap()
+            .claude_native_input
+            .is_none()
+    );
+
+    // Lack of display proof must not change submission or authorize a retry.
+    let plain = parse(&cli_receipt(&plan, SUBMITTED));
+    let old = serde_json::to_value(&plain).unwrap();
+    assert_eq!(
+        old,
+        json!({"request_id":plan.request_id, "status":SUBMITTED,
+        "input_sha256":plan.input_sha256})
+    );
+    assert_eq!(serde_json::from_value::<Outcome>(old).unwrap(), plain);
+    for (field, value) in [
+        ("native", json!("composer")),
+        ("native_input", json!({"uuid":input["uuid"]})),
+        (
+            "native_input",
+            json!({"uuid":"bad","prompt_id":input["prompt_id"]}),
+        ),
+        (
+            "native_input",
+            json!({"uuid":input["uuid"],"prompt_id":"00000000-0000-0000-0000-000000000000"}),
+        ),
+        ("delivery_binding", json!({"provider":"codex"})),
+        ("attachments", json!([{"name":"example.txt"}])),
+        ("first_message", json!(true)),
+        ("claude_outbox", json!(true)),
+        ("agent_id", json!("child")),
+        ("origin", json!("keep_warm")),
+    ] {
+        let mut changed = record.clone();
+        changed[field] = value;
+        assert_eq!(parse(&changed), plain, "{field}");
+    }
+    let duplicate = record
+        .to_string()
+        .replace("\"uuid\":", "\"uuid\":\"other\",\"uuid\":");
+    assert_eq!(
+        Outcome::from_receipt(&plan, duplicate.as_bytes()).unwrap(),
+        plain
+    );
 }
 
 #[test]

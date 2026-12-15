@@ -209,14 +209,14 @@ fn the_transition_walks_each_archived_node_once() {
         let steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counter = steps.clone();
         let started = std::time::Instant::now();
-        let raw = rusqlite::Connection::open(h.temp.path().join("teams/teams-v1.sqlite3")).unwrap();
+        let mut raw = rusqlite::Connection::open(h.temp.path().join("teams/teams-v1.sqlite3")).unwrap();
         raw.progress_handler(
             1000,
             Some(move || {
                 counter.fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
                 false
             }),
-        );
+        ).unwrap();
         super::super::schema::extend(&raw).unwrap();
         let elapsed = started.elapsed();
         let steps = steps.load(std::sync::atomic::Ordering::Relaxed);

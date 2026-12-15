@@ -417,13 +417,7 @@ fn private_fixture() {
         let end = until();
         loop {
             match listener.accept() {
-                Ok((mut peer, _)) => {
-                    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                    let mut ready = [0; 5];
-                    peer.read_exact(&mut ready).unwrap();
-                    assert_eq!(&ready, b"ready");
-                    break peer;
-                }
+                Ok((peer, _)) => break fixture::helper::ready_peer(peer),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => panic!("private descendant: {error}"),
             }

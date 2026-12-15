@@ -69,7 +69,7 @@ fn native_report_reads_the_holders_bounded_text_without_changing_the_document() 
         .report(&task)
         .unwrap()
         .unwrap();
-    assert_eq!(text, "界".repeat(4000));
+    assert_eq!(text.text, "界".repeat(4000));
     let tasks = ProjectStore::open(&h.temp.path().join("replica"), &task.project).unwrap();
     assert_eq!(tasks.load(&task.uuid).unwrap().revision(), before);
 }

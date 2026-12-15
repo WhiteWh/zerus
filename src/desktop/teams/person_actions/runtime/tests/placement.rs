@@ -73,6 +73,40 @@ fn route(node: u32, role: &str, pipeline: &str) -> TeamAction {
 }
 
 #[test]
+fn native_placement_keeps_an_explicit_lead_only_for_an_eligible_route() {
+    let (mut h, mut runtime, _, _owner) = sample();
+    h.bind("lead");
+    h.settings(|s| s.delegations.autonomy = Some(zerus_team_plan::model::Autonomy::NEW_TEAM));
+    let node = h.add(&person(), 1);
+    let mut assignment = route(node, "developer", "reviewed");
+    if let TeamAction::Route {
+        keep_task_fields,
+        assignee,
+        ..
+    } = &mut assignment
+    {
+        *keep_task_fields = false;
+        *assignee = Some("lead".into());
+    }
+    let reviewed = review(&mut runtime, &plan(&h, assignment));
+    let result = execute(&mut runtime, reviewed.intent);
+    assert_eq!(result["ok"], true, "{result}");
+    let placement = plan(&h, route(node, "developer", "reviewed"));
+    let shown = labelled(&mut runtime, &placement);
+    assert!(shown.contains("Keep the assignment to"), "{shown}");
+    let reviewed = review(&mut runtime, &placement);
+    let result = execute(&mut runtime, reviewed.intent);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(h.node(node).assignee.as_deref(), Some("lead"));
+    h.settings(|s| s.delegations.autonomy.as_mut().unwrap().lead_self_accept = false);
+    let shown = labelled(
+        &mut runtime,
+        &plan(&h, route(node, "developer", "reviewed")),
+    );
+    assert!(shown.contains("Clear the assignment to"), "{shown}");
+}
+
+#[test]
 fn native_placement_route_keeps_dependencies_and_writes_and_only_clears_a_changed_role() {
     let mut h = Harness::empty();
     let mut create = create();

@@ -37,6 +37,7 @@ vi.mock("./list-viewport", async (original) => {
 });
 
 import { ShowInListButton } from "./ShowInList";
+import { OverviewSessions } from "../screens/OverviewSessions";
 import { MenuLayer } from "../components/Overlays";
 import { ParentDialogs } from "./ParentDialogs";
 import { parentEntries } from "./session-extra-entries";
@@ -53,7 +54,7 @@ import { setTeamCollapsed, teamCollapsed } from "../../store/teamCollapse";
 import { settingsReady, setSetting } from "../../store/settings";
 import { emptyBatch } from "../../types";
 import { forgetListReveal, listRevealPulse } from "../../store/listReveal";
-import { bindSearchRow, counts, machineFilter, projectFilter, accountFilter, folderFilter, search, selected, selectedKey,
+import { bindSearchRow, counts, machineFilter, projectFilter, accountFilter, folderFilter, page, search, selected, selectedKey,
   setPage, setSelectedKey, setSearch, setStateFilter, setMachineFilter, setProjectFilter, setAccountFilter, setFolderFilter,
   setStripMode, stripMode, setPeek, setSubagentOpen, subagentOpen, stateFilter, setCompactRows, setMenu } from "../../store/ui";
 
@@ -234,6 +235,33 @@ describe("former-parent containers in Sessions", () => {
 });
 
 describe("Show in session list", () => {
+  it.each(["preview", "View all"])("centers and highlights a session opened from the Overview %s after the list mounts", async (source) => {
+    const rows = Array.from({ length: 12 }, (_, i) => row(70 + i, { status: "working" }));
+    put(rows, "peer", undefined, true);
+    const target = key(81, "peer");
+    setPage("dashboard"); setStripMode(true); setProjectFilter(["beta"]);
+    setSelectedKey(source === "preview" ? key(70, "peer") : target);
+    if (source === "View all") setSubagentOpen("previous-child");
+    const overview = document.createElement("div"); document.body.append(overview);
+    const working = rows.map((_, i) => catalog.rows[key(70 + i, "peer")]).reverse();
+    dispose = render(() => createComponent(OverviewSessions, {
+      groups: [[], working, []], now: 0, scroller: () => overview, expanded: true, extra: 0, scope() {},
+    }), overview);
+    if (source === "View all") overview.querySelector<HTMLButtonElement>(".ov-more")!.click();
+    const list = source === "preview" ? ".ov-live" : ".ov-all-sessions";
+    overview.querySelector<HTMLButtonElement>(`${list} .ov-cell`)!.click();
+    expect(page()).toBe("sessions");
+    expect(selectedKey()).toBe(target);
+    dispose(); dispose = undefined; overview.remove();
+    mount(); await flush();
+    expect(fixture.scroll).toHaveBeenCalledExactlyOnceWith(12, { align: "center" });
+    expect(subagentOpen()).toBeUndefined();
+    expect(stripMode()).toBe(false);
+    expect(shownRow(target)?.getAttribute("aria-selected")).toBe("true");
+    expect(shownRow(target)?.className).toMatch(/locate-pulse/);
+    expect(fixture.inspect).not.toHaveBeenCalled();
+  });
+
   it("clears hiding search/status/scopes with a visible hint, opens the panel and preserves selection", async () => {
     put([row(1)], "", undefined, true); setSelectedKey(key(1)); setStateFilter("attention"); setSearch("not this session");
     setMachineFilter(["elsewhere"]); setProjectFilter(["beta"]); setAccountFilter(["another account"]);

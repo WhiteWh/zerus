@@ -1,12 +1,26 @@
 <!doctype html><html lang="en"><meta charset="utf-8"><title>Private Terminate offer fixture</title>
 <body><div id="host"></div><pre id="result">PENDING</pre>
 <script type="module">
-const calls = []; let error = "";
+import "/src/ui/styles/base.css";
+import "/src/ui/styles/sessions.css";
+import "/src/ui/styles/detail.css";
+import "/src/ui/styles/tasks.css";
+import {applySkin, skins} from "/src/skin/runtime";
+applySkin(skins[0]);
+const calls = [];
+let answer;
 window.__TAURI_INTERNALS__ = {
   transformCallback: () => 1,
   invoke: async (command, args) => {
     calls.push({command, args});
-    if (command === "termination_cleanup_offer") throw error;
+    if (command === "termination_cleanup_offer") return new Promise((resolve, reject) => {
+      answer = (value) => typeof value === "string" ? reject(value) : resolve(value);
+    });
+    if (command === "termination_cleanup_cancel") return;
+    if (command === "termination_cleanup_files") {
+      require(args.id==="preview" && args.query.offset===0,"Unbound file page");
+      return {offset:0,stamp:"fixture",total:1,limit:100,items:[{path:"artifacts",kind:"ignored",folder:true,files:1047,bytes:10240}]};
+    }
     if (command === "worktree_cleanup_open") return {id:"original-review", revision:1, computer:"", machine:"example", repository:"/srv/example/work", focus:"/srv/example/work", rows:[], busy:false, summary:"Review required", unknown:false};
     if (command === "worktree_cleanup_close" || command === "plugin:event|unlisten") return;
     if (command === "plugin:event|listen") return 1;
@@ -17,28 +31,95 @@ const require = (ok, message) => {if (!ok) throw Error(message)};
 const until = async (read, message) => {const end=Date.now()+3000;while(!read()){require(Date.now()<end,message);await new Promise(r=>setTimeout(r,10));}};
 try {
   const {render, createComponent} = await import("solid-js/web");
-  const {TerminateDialog} = await import("/src/ui/sessions/ActionDialogs.tsx");
+  const {ActionDialogs, actionEntries} = await import("/src/ui/sessions/ActionDialogs.tsx");
   const {terminateCopy} = await import("/src/ui/sessions/actions-ui.ts");
   const {toSession} = await import("/src/store/catalog.ts");
   const {closeWorktreeReview, worktreeReviewDialog, worktreeReview} = await import("/src/store/worktreeCleanup.ts");
-  const row = toSession("", "run:original", {name:"codex/example/original",cmd:"codex",agent:"codex",state:"running",tracked:true,run_id:"original-run",conversation_id:"original-conversation",cwd:"/srv/example/work",machine:"example",activity:"idle",process_state:"running",resumable:true});
+  const row = toSession("", "run:original", {name:"codex/example/original",cmd:"codex",agent:"codex",state:"running",tracked:true,run_id:"original-run",conversation_id:"original-conversation",git_root:"/srv/example/work",cwd:"/srv/example/work/src",machine:"example",activity:"idle",process_state:"running",resumable:true});
+  const host = document.querySelector("#host");
+  render(() => createComponent(ActionDialogs, {}), host);
+  const dialog = host.querySelector("dialog");
+  const rects = () => JSON.stringify([dialog, ...dialog.querySelectorAll(".dlg-head, .terminate-folder label, .terminate-folder input, .dlg-foot button")].map(el => el.getBoundingClientRect()));
+  const open = async (result) => {
+    calls.length = 0;
+    answer = undefined;
+    actionEntries(row).end.action();
+    await until(() => answer && dialog.querySelector(".terminate-pending"), "Folder check missing");
+    const geometry = rects();
+    const cancel = dialog.querySelector("[data-initial]");
+    require(dialog.open && document.activeElement === cancel, "Cancel is not focused");
+    const box = dialog.querySelector(".terminate-folder input[value=remove]");
+    require(box && !box.checked && !box.disabled, "Missing initial choice");
+    box.click();
+    const waiting = dialog.querySelector(".solid-danger");
+    require(waiting.disabled && waiting.textContent === "Stop and remove folder", "Removal available before verification");
+    await new Promise(resolve => setTimeout(resolve, 200));
+    require(rects() === geometry && box.checked && waiting.disabled, "Choice changed during discovery");
+    answer(result);
+    await until(() => !dialog.querySelector(".terminate-pending"), "Folder check did not settle");
+    require(document.activeElement === cancel, "Folder check stole focus");
+    require(dialog.querySelector(".terminate-folder input[value=remove]") === box, "Folder check replaced the control");
+    require(!waiting.isConnected || waiting.disabled, "A pending press could survive verification");
+    const stable = () => require(rects() === geometry, "Dialog or buttons moved: " + geometry + " -> " + rects());
+    stable();
+    return stable;
+  };
+  const close = button => {
+    button.click();
+    require(!dialog.open, "Confirmation still open");
+  };
+  for (const result of [null, {id:"checked", checked:false, programs:[{pid:42, label:"Editor"}]}]) {
+    const stable = await open(result);
+    const box = dialog.querySelector("input[value=remove]");
+    if (result) {
+      require(box?.checked && dialog.querySelector(".solid-danger").textContent === "Stop and remove folder", "Missing checked offer");
+      dialog.querySelector(".termination-programs button").click();
+      await until(() => document.querySelector(".ri-programs")?.textContent.includes("Editor (PID 42)"), "Program inspection missing");
+      document.querySelector(".removal-inspector .primary").click();
+      stable();
+      dialog.querySelector("input[value=keep]").click();
+      require(dialog.querySelector(".solid-danger").textContent === "Stop and archive", "Wrong unchecked action");
+      stable();
+    } else require(box.checked && dialog.querySelector(".solid-danger").disabled && !dialog.querySelector(".cleanup-offer-notice"), "Unexpected offer or warning");
+    close(dialog.querySelector("[data-initial]"));
+    require(calls.length === (result ? 2 : 1) && (!result || calls[1].command === "termination_cleanup_cancel"), "Wrong cancellation");
+  }
+  {
+    const stable = await open({id:null,root:"/srv/example/work",checked:false,
+      manual:{changes:0,untracked:0,ignored_count:1047,ignored_size:"39 MiB",inspection:"preview"}});
+    require(dialog.querySelector(".solid-danger").textContent==="Stop and review removal…", "Missing post-archive confirmation");
+    const view = dialog.querySelector(".removal-files button");
+    view.click();
+    await until(() => document.querySelector(".ri-folder"), "Folder inspection missing");
+    document.querySelector(".removal-inspector .primary").click();
+    require(document.activeElement === view, "Review lost the button that opened it");
+    stable();
+    close(dialog.querySelector("[data-initial]"));
+    require(calls.length===2 && calls[1].command==="termination_cleanup_files", "Unexpected effect during manual preview");
+  }
   for (const [platform, code] of [["Linux","termination_native_relay_unavailable"],["macOS","termination_native_image_unavailable"]]) {
-    error=code;calls.length=0;let closed=0;
-    const host=document.querySelector("#host");
-    let dispose=()=>{};
-    dispose=render(()=>createComponent(TerminateDialog,{row,close:()=>{closed++;dispose();}}),host);
-    await until(()=>host.querySelector('[role="status"]'), platform+" explanation absent");
-    const notice=host.querySelector('[role="status"]');
+    const stable = await open(code);
+    const notice = host.querySelector(".cleanup-offer-notice");
     require(notice.getBoundingClientRect().height>0, platform+" explanation hidden");
-    require(notice.textContent.includes("Automatic folder removal after Terminate is unavailable for this agent in background mode. Review the folder manually."),platform+" wrong explanation");
-    require(!host.querySelector('input[type="checkbox"]'),platform+" offered removal without a permit");
+    if (platform === "macOS") require(notice.textContent.includes("unavailable for this agent in background mode"), "Missing Service explanation");
+    else {
+      require(notice.textContent.includes("keep the folder"), "Missing archive explanation");
+      notice.querySelector("summary").click();
+      require(notice.querySelector(".dlg-error").textContent === code, "Missing verification detail");
+      stable();
+    }
+    const box = dialog.querySelector(".terminate-folder input[value=remove]");
+    require(box.checked && dialog.querySelector(".solid-danger").disabled,platform+" offered removal without a permit");
+    dialog.querySelector("input[value=keep]").click();
+    stable();
     require([...host.querySelectorAll("button")].some(b=>b.textContent===terminateCopy(row).confirm && !b.disabled),platform+" ordinary Terminate unavailable");
     require(calls.length===1 && calls[0].command==="termination_cleanup_offer",platform+" automatic fallback dispatch: "+JSON.stringify(calls));
     const review=[...host.querySelectorAll("button")].find(b=>b.textContent==="Review working folder…");
-    require(review,platform+" manual review absent"); review.click();
+    require(review,platform+" manual review absent");
+    close(review);
     await until(()=>calls.some(c=>c.command==="worktree_cleanup_open"),platform+" manual review did not open");
     await until(()=>worktreeReview()?.id==="original-review",platform+" review reply absent");
-    require(closed===1 && !!worktreeReviewDialog(),platform+" wrong review lifecycle");
+    require(!dialog.open && !!worktreeReviewDialog(),platform+" wrong review lifecycle");
     require(calls.every(c=>["termination_cleanup_offer","worktree_cleanup_open"].includes(c.command)),platform+" manual review dispatched Terminate or cleanup");
     const original=calls.find(c=>c.command==="worktree_cleanup_open").args;
     require(original.path==="/srv/example/work" && original.focus==="/srv/example/work",platform+" changed review target");

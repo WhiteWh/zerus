@@ -89,15 +89,15 @@ fn discovery_stages_only_paths_and_requires_full_unchanged_coverage() {
 
 #[test]
 fn fixture_discovery_resumes_after_a_schema_commit_spends_the_first_slice() {
-    let fixture = Fixture::new(1);
+    let mut fixture = Fixture::new(1);
     let first_commit = std::sync::Arc::new(AtomicBool::new(true));
     let on_commit = first_commit.clone();
-    fixture.store.index.connection().commit_hook(Some(move || {
+    fixture.store.index.connection_mut().commit_hook(Some(move || {
         if on_commit.swap(false, Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(1100));
         }
         false
-    }));
+    })).unwrap();
     let progress = fixture.discover(100);
     assert!(!first_commit.load(Ordering::Relaxed));
     assert!(progress.complete);
@@ -186,13 +186,13 @@ fn failed_schema_migration_rolls_back_and_can_be_retried() {
 
 #[test]
 fn cancellation_during_schema_commit_keeps_setup_for_the_next_pass() {
-    let fixture = Fixture::new(1);
+    let mut fixture = Fixture::new(1);
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let on_commit = cancel.clone();
-    fixture.store.index.connection().commit_hook(Some(move || {
+    fixture.store.index.connection_mut().commit_hook(Some(move || {
         on_commit.store(true, Ordering::Relaxed);
         false
-    }));
+    })).unwrap();
     let stopped = fixture
         .store
         .discover(&fixture.state, &Fixture::budget(100), &cancel)
@@ -203,8 +203,8 @@ fn cancellation_during_schema_commit_keeps_setup_for_the_next_pass() {
     fixture
         .store
         .index
-        .connection()
-        .commit_hook(None::<fn() -> bool>);
+        .connection_mut()
+        .commit_hook(None::<fn() -> bool>).unwrap();
     cancel.store(false, Ordering::Relaxed);
     let retry = fixture.discover_with_cancel(100, &cancel);
     assert!(retry.complete);

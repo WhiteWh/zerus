@@ -15,6 +15,14 @@ pub(super) fn identity(record: &Value) -> bool {
         && record["account_id"] == ACCOUNT
 }
 
+pub(crate) fn exists(name: &str) -> bool {
+    named(name) && storage::read_selected_metadata(name).is_ok_and(|record| identity(&record))
+}
+
+pub(crate) fn archive_exists(name: &str, archive_id: &str) -> bool {
+    named(name) && archive::read_archive(name, archive_id).is_ok_and(|record| identity(&record))
+}
+
 /// Binding proof shared with the worktree census. This gives no action authority.
 pub(super) fn valid_binding(record: &Value) -> bool {
     record["version"] == 1
@@ -121,5 +129,30 @@ pub(super) fn dispatch(command: &str, name: &str, args: &[String]) -> Result<i32
         }
         "exists" if args.is_empty() => Ok(i32::from(binding(name).is_err())),
         _ => Err(RETIRED.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_distinguishes_legacy_acp_from_pty_records() {
+        let legacy = json!({
+            "version": 1,
+            "name": "agy/example/main",
+            "agent": "agy",
+            "backend": "agy",
+            "account_id": ACCOUNT,
+        });
+        assert!(identity(&legacy));
+
+        let pty = json!({
+            "version": 1,
+            "name": "agy/example/main",
+            "agent": "agy",
+            "account_id": ACCOUNT,
+        });
+        assert!(!identity(&pty));
     }
 }

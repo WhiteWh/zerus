@@ -13,7 +13,7 @@ beforeAll(async () => {
       name: "termination-program-render", enforce: "pre",
       resolveId(id, importer) {
         if ([entry, translations].includes(id)) return id;
-        if (importer?.endsWith("/TerminationPrograms.tsx") && id === "../../i18n") return translations;
+        if (id === "../../i18n") return translations;
       },
       load(id) {
         if (id === translations) return `export const tr = (s, ...args) => s.replace(/%(\\d+)/g, (_, n) => String(args[n - 1]));`;
@@ -28,15 +28,12 @@ beforeAll(async () => {
 });
 afterAll(async () => { await server?.close(); });
 
-it("starts collapsed with an accurate count and retains all 64 rows for expansion", () => {
+it("keeps all 64 programs out of the confirmation body until inspection", () => {
   const programs = Array.from({ length: 64 }, (_, i) => ({ pid: 100 + i, label: `program-${i}` }));
   const html = render(programs);
-  expect(html.match(/<li\b/g)).toHaveLength(64);
-  for (const program of programs) expect(html).toContain(`${program.label} (PID ${program.pid})`);
-  expect(html).toContain("64 other programs will be asked to stop. Save their work before continuing.");
-  expect(html).toMatch(/<details[^>]*><summary>/);
-  expect(html).not.toMatch(/<details[^>]*\bopen\b/);
-  expect(html).not.toContain("<button");
+  expect(html).not.toContain("<li");
+  expect(html).toContain("64 other programs will be asked to stop if you remove this folder. Save their work first.");
+  expect(html).toContain("View programs…");
 });
 it("escapes native labels and distinguishes the separate Force confirmation", () => {
   const html = render([{ pid: 123, label: "<script>editor</script>" }], true);
@@ -50,7 +47,7 @@ it("escapes native labels and distinguishes the separate Force confirmation", ()
 
 it("uses a singular warning and keeps the complete Force list expanded", () => {
   const single = render([{ pid: 10, label: "editor" }]);
-  expect(single).toContain("1 other program will be asked to stop. Save its work before continuing.");
+  expect(single).toContain("1 other program will be asked to stop if you remove this folder. Save its work first.");
   const all = Array.from({ length: 64 }, (_, i) => ({pid: 100 + i, label: `program-${i}`}));
   const force = render(all, true);
   expect(force.match(/<li\b/g)).toHaveLength(64);

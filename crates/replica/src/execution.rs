@@ -813,12 +813,15 @@ pub fn next_generation(execution: Option<&Execution>) -> Result<u64> {
 }
 
 /// What a report claims.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReportKind {
     /// Work continues.
     Progress,
     /// A result for review.
     Ready,
+    /// The attempt ended without a deliverable. It still enters Review.
+    Blocked,
 }
 
 /// Why a report cannot move its task.
@@ -897,7 +900,7 @@ pub fn decide_report(
     }
     let Actor::Agent(own) = actor else {
         return ReportDecision {
-            moves: kind == ReportKind::Ready,
+            moves: kind != ReportKind::Progress,
             stale: None,
         };
     };
@@ -916,7 +919,7 @@ pub fn decide_report(
         None
     };
     ReportDecision {
-        moves: stale.is_none() && kind == ReportKind::Ready,
+        moves: stale.is_none() && kind != ReportKind::Progress,
         stale,
     }
 }
@@ -991,6 +994,8 @@ mod tests {
             stale: None,
             considered: None,
             reported_attempt: None,
+            report_outcome: None,
+            report_applied: None,
             reviews: None,
             of: None,
             person_request: None,

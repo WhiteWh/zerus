@@ -24,8 +24,20 @@ fn spec<'a>(ctx: &'a Context<'_>, n: &Node) -> Result<&'a Pipeline> {
         .find(|p| p.id == n.pipeline)
         .ok_or_else(|| Problem::new(code::UNKNOWN_PIPELINE, "The node's pipeline is missing."))
 }
-pub(super) fn reported(ctx: &mut Context<'_>, n: &Node, body: &str) -> Result<()> {
+pub(super) fn reported(
+    ctx: &mut Context<'_>,
+    n: &Node,
+    body: &str,
+    hold: Option<ReportNote>,
+) -> Result<()> {
     ctx.close_inbox(n.id)?;
+    if let Some(note) = hold {
+        // Keep the normal Return and Reassign paths. No automatic stage,
+        // personal acceptance card or hand-off to lead acceptance.
+        ctx.db.execute("INSERT INTO pipeline_runs(team,node,generation,state) VALUES(?1,?2,?3,'blocked') ON CONFLICT(team,node) DO UPDATE SET generation=excluded.generation,state='blocked',stage=NULL",params![ctx.team.id,n.id,ctx.generation(n.id)?]).map_err(storage)?;
+        ctx.event = Some("report_held");
+        return report_item(ctx, n, "", Some(note));
+    }
     // A stage report is only a lead inbox item. Only Verdict advances
     // a pipeline; the observer cannot attest to a reviewer's decision.
     if n.kind == NodeKind::Stage {
@@ -106,7 +118,11 @@ fn step(
     match staffed(ctx, n, next)? {
         kernel::Step::Stage { index, kind, role } => want_stage(ctx, n, index, kind, &role),
         kernel::Step::ToLead { reason } => {
-            let extra = if findings == report_text(ctx, n)? {
+            let report = report_text(ctx, n)?;
+            if linked::open(ctx, n, &report)? {
+                return Ok(());
+            }
+            let extra = if findings == report {
                 reason
             } else {
                 format!("{reason}\n{findings}")
@@ -184,6 +200,7 @@ pub(in crate::teams::ops) fn finish_verdict(
         return Err(invalid("The stage is not the current pipeline round."));
     }
     require_holder(ctx, &n)?;
+    linked::stages::before_verdict(ctx, &target, &n, pass)?;
     let kind = spec(ctx, &target)?
         .stages
         .get(n.stage_index as usize)

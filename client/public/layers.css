@@ -1,0 +1,2 @@
+/* Keep this external. Tauri adds a nonce to inline style tags, blocking the runtime skin. */
+@layer reset, base, components, variants, utilities;

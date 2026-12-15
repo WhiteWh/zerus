@@ -5,8 +5,17 @@ import type { NativeReadiness, ParentLinkOut, Reply } from "../../types";
 
 export type AgentKind = "claude" | "codex" | "kimi" | "qwen" | "hermes" | "deepseek" | "opencode" | "ollama" | "agy" | "sh";
 
+
+/** Whether a session row or its inspected details belong to a legacy retired Antigravity ACP record. */
+export const isRetiredAgy = (
+  s: { backend?: string } | undefined,
+  details?: { backend?: unknown } | null,
+): boolean => s?.backend === "agy" || details?.backend === "agy";
+
 /** Legacy rows without a process observation retain their existing meaning. */
 export const processMayBeLive = (state: string): boolean => state !== "exited" && state !== "unverified";
+
+export const taskSessionIdentity = (s: Session) => s.launchId ? `launch_id:${s.launchId}` : s.runId ? `run_id:${s.runId}` : "";
 
 /** Presentation status, in the existing precedence order (design/webui). */
 export type Status =
@@ -132,6 +141,8 @@ export interface Session {
   // row in the store would double the cost of reconciling a large catalog.
   /** The agent as the core reports it (`deepseek` for `dsh`); `agent` draws unknown agents as Claude. */
   cmd: string;
+  /** Native backend identifier (`"agy"` for legacy retired ACP records; undefined for PTY sessions). */
+  backend?: string;
   accountProvider?: string;
   accountId?: string;
   accountHome?: string;
@@ -257,6 +268,7 @@ export interface LocalItem {
 export type OutboxItem = import("../../types").WaitingMessage & {
   handle: number;
   binding?: import("../../types").QueueBinding;
+  discard?: import("../../types").QueueBinding;
   blockedBy?: { requestId: string; preview: string; confirmation?: boolean; failed?: boolean };
 };
 
@@ -327,11 +339,14 @@ export interface ActivityItem {
   receiptHint?: string;
   /** A transport-only receipt with text also present in nearby native history. */
   compactTerminalReceipt?: boolean;
-  /** Independent native input beside a matching task queue admission. */
-  compactCodexInput?: boolean;
+  /** Independent native input beside a matching submission. */
+  compactNativeInput?: "codex" | "kimi";
+  kimiInputAt?: string;
   receiptUnconfirmed?: boolean;
   /** Operational group that contains an attention event (approval, failure). */
   warn?: boolean;
+  /** The pictures a tool group worked with, previewed under it. */
+  media?: string[];
   /** A header other than "You" or "Agent" (recorded context, answers). */
   label?: string;
   /** A local message row (this app's send) and its buttons. */
@@ -345,8 +360,6 @@ export interface ActivityItem {
   replies?: Reply[];
   /** History a fork began from, shown read-only and muted. */
   inherited?: boolean;
-  /** Task 248: the pictures a tool group worked with (Qt toolMedia), previewed under it. */
-  media?: string[];
   /** Task 244: a prompt Zerus pasted for the team (a notice or a member's message), never the owner's. */
   teamNotice?: boolean;
   /** Task 244: a folded notice or the lead's folded reply to one, and what it holds. */

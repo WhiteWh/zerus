@@ -121,11 +121,11 @@ impl SessionFiles {
         let downloads = Downloads::new(
             cache.clone(),
             spawn.clone(),
-            Arc::new(move |host, path, output| {
+            Arc::new(move |host, path, output, limit| {
                 if !allowed {
                     return Err(crate::actions::REPLAY_NEEDS_HGS.into());
                 }
-                file_download::download(&download_hgs, &[], host, path, output)
+                file_download::download_with_limit(&download_hgs, &[], host, path, output, limit)
             }),
         );
         let (trim, timer) = mpsc::sync_channel(1);

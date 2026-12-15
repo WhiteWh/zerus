@@ -1,7 +1,7 @@
 import { batch, createEffect, createMemo, createRoot, createSignal, on, untrack } from "solid-js";
 import * as bridge from "../bridge";
 import { bindArchivedRows as bindActionRows } from "./actions";
-import { catalog, toSession, type ComputerState } from "./catalog";
+import { catalog, firstComputerRows, orderChange, toSession, type ComputerState } from "./catalog";
 import type { RowMarks } from "./marks";
 import { bindArchivedRows as bindSelectedRows, compactRows, machineFilter, page, projectFilter, accountFilterSet, folderFilter, search, stateFilter } from "./ui";
 import { acceptsAccount, acceptsFolder } from "../ui/sessions/scope-filters";
@@ -475,13 +475,9 @@ export function createArchive(deps: ArchiveDeps) {
   };
 }
 
-/** The live rows, in display order, for the machine names. */
-function* catalogRows(): Iterable<Session> {
-  for (const id of catalog.order) {
-    const row = catalog.rows[id];
-    if (row) yield row;
-  }
-}
+const firstRows = firstComputerRows(catalog, orderChange);
+export const fleet = createMemo(() => fleetComputers(catalog.computers, firstRows().values(), machineCards),
+  [], { equals: sameHosts });
 
 /**
  * The app's archive: pages while the Archive filter shows the Sessions list,
@@ -499,7 +495,7 @@ export const { archive, archiveRows, archiveCount, archiveTip, archiveRevealScop
     firstRequest: Date.now(),
     active: () => stateFilter() === "archived" && page() === "sessions",
     query: search,
-    computers: () => pagingComputers(catalog.computers, catalogRows(), machineFilter(), machineCards),
+    computers: () => pagingComputers(catalog.computers, firstRows().values(), machineFilter(), machineCards),
   });
   const archiveRevealScope = () => JSON.stringify([search(), machineFilter(), projectFilter(), accountFilter(), folderFilter(), archive.range()]);
   const located = createMemo(() => {

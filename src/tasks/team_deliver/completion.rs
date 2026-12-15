@@ -217,6 +217,7 @@ fn write(config: &Config, action: &str, args: &[String], body: &Input) -> Result
         return Ok("cleared");
     }
     marker(&doc, &body.team, &here)?;
+    let mut approval = None;
     if action != "team-clear" {
         let current = doc.view().map_err(fail)?;
         if current.cancelled_at.is_some() {
@@ -238,6 +239,19 @@ fn write(config: &Config, action: &str, args: &[String], body: &Input) -> Result
         if !matches!(current.stage, Stage::Active | Stage::Review) {
             return Err(rule("Task is no longer active or in review."));
         }
+        let generation = teams
+            .generation(&body.team, body.node)
+            .map_err(problem)?
+            .ok_or_else(|| rule(dispatch::CHANGED))?;
+        approval = crate::teams::ops::review::Evidence::read(&doc, &team)
+            .and_then(|e| e.ready(db, &team, &node, generation))
+            .map_err(|error| {
+                if error.code == zerus_team_plan::problem::code::STORAGE_FAILED {
+                    problem(error)
+                } else {
+                    rule(error.message)
+                }
+            })?;
     }
     if admitted
         .project()
@@ -266,6 +280,15 @@ fn write(config: &Config, action: &str, args: &[String], body: &Input) -> Result
         };
         crate::teams::tasks::clear_named(&mut doc, &format!("{} ({cause})", team.name), &who)
             .map_err(problem)?;
+    } else if let Some(approval) = approval {
+        doc.finish_team_reviewed(
+            &who,
+            now(),
+            &approval.link,
+            &approval.attempt,
+            &approval.verdict,
+        )
+        .map_err(replica)?;
     } else {
         doc.finish_team_accepted(&who, now()).map_err(replica)?;
     }

@@ -557,8 +557,12 @@ fn a_report_written_before_the_removal_is_recorded_through_the_real_pass() {
         fn report(
             &mut self,
             _: &TaskRef,
-        ) -> crate::desktop::teams::actor::ports::Result<Option<String>> {
-            Ok(Some("Implemented and checked".into()))
+        ) -> crate::desktop::teams::actor::ports::Result<Option<crate::teams::tasks::ReportPreview>>
+        {
+            Ok(Some(crate::teams::tasks::ReportPreview {
+                text: "Implemented and checked".into(),
+                needs_commit: true,
+            }))
         }
         fn reported(
             &mut self,

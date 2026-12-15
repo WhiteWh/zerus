@@ -104,7 +104,7 @@ fn input(limit: u64) -> Result<Vec<u8>> {
     if bytes.len() as u64 > limit {
         return Err("DeepSeek outbox request exceeds its bound".into());
     }
-    Ok(bytes)
+    Ok(crate::state::stdin_json_bytes(bytes))
 }
 
 fn receipt_path(state: &Path, id: &str) -> PathBuf {

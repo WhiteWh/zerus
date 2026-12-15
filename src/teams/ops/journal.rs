@@ -71,6 +71,11 @@ pub(super) fn append(ctx: &Context<'_>, request: &Request) -> Result<u64> {
         .map(str::to_owned)
         .map_or_else(|| kind(ctx.op), Ok)?;
     let mut body = match ctx.op {
+        Operation::ReviewVerdict { .. } | Operation::DecideCard { .. }
+            if matches!(kind.as_str(), "task_review_passed" | "task_review_returned") =>
+        {
+            linked::audit(ctx)?
+        }
         Operation::RecordLand { .. } => {
             let receipt = ctx
                 .reply
@@ -95,6 +100,39 @@ pub(super) fn append(ctx: &Context<'_>, request: &Request) -> Result<u64> {
                 )
                 .map_err(storage)?;
             format!("Base advanced from {} to {commit} via {reference}. Earlier hand-outs keep their assigned base.",ctx.team.base_commit)
+        }
+        Operation::ChangeSettings { settings }
+            if settings.delegations.autonomy != ctx.team.settings.delegations.autonomy =>
+        {
+            let policy = settings.delegations.autonomy.ok_or_else(stale)?;
+            format!(
+                "Lead self-acceptance set to {}. Timed recommendations set to {}. Implementation choices use {}.",
+                policy.lead_self_accept,
+                policy.answer_recommended,
+                policy.choice_minutes
+                    .filter(|_| policy.answer_recommended && settings.delegations.answer_members)
+                    .map_or_else(|| "manual answers".to_owned(), |m| format!("a {m} minute delay"))
+            )
+        }
+        Operation::AskOwner { .. } => choices::audit(ctx, ctx.reply.item.ok_or_else(stale)?)?,
+        Operation::AnswerChoice { card, .. } => choices::audit(ctx, *card)?,
+        Operation::DecideCard { card, .. } if kind == "choice_answered" => {
+            choices::audit(ctx, *card)?
+        }
+        Operation::AskRoutine { recommended, .. } => recommended.question(),
+        Operation::AnswerRoutine { item, .. } if kind == "routine_deferred" => {
+            format!("Question {item} needs a manual answer because its original context could not be verified.")
+        }
+        Operation::AnswerRoutine { item, .. } if kind == "routine_answered" => {
+            let reply: String = ctx
+                .db
+                .query_row(
+                    "SELECT reply FROM inbox WHERE team=?1 AND seq=?2",
+                    params![ctx.team.id, item],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            format!("After ten minutes the team service used the explicit recommendation for question {item}. {reply}")
         }
         Operation::CloseCard { reason, .. } => reason.clone(),
         Operation::NoteConfirmation { text, .. } => text.clone(),
@@ -122,9 +160,16 @@ pub(super) fn append(ctx: &Context<'_>, request: &Request) -> Result<u64> {
         ));
     }
     let mut refs = references(request)?;
+    if matches!(kind.as_str(), "task_review_passed" | "task_review_returned") {
+        let task = format!("node:{}", ctx.reply.node.ok_or_else(stale)?);
+        if !refs.contains(&task) {
+            refs.push(task);
+        }
+    }
     if let Some(item) = ctx.reply.item {
         let table = match ctx.op {
-            Operation::AskLead { .. } => Some("inbox"),
+            Operation::AskOwner { .. } => Some("card"),
+            Operation::AskLead { .. } | Operation::AskRoutine { .. } => Some("inbox"),
             Operation::OpenCard { kind, .. } if kind == store::person_contact::NOTE => Some("card"),
             Operation::ReplyToPerson { .. } | Operation::AcknowledgeLeadNote { .. } => Some("card"),
             _ => None,

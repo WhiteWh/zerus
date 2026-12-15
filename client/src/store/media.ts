@@ -5,33 +5,34 @@ import { inTauri, onSessionMedia, sessionMedia, sessionMediaExternal } from "../
 import { mediaKind, mediaName, mediaNote, type MediaAnswer, type MediaKind } from "../ui/sessions/media";
 import { tr } from "../i18n";
 
-// Task 248: the media an agent names (Qt SessionsWindow::loadMedia and its
-// MediaViewer). Each tile asks the native side once per session and reference;
+// The media an agent names and the media viewer. Each tile asks the native side once per session and reference;
 // the answer grants a token the `zerus-file` scheme serves. Bounded: the oldest
 // tiles' states go first, as a long session names many files.
 
 /** Where a reference resolves: the session's computer, its folder (or the open subagent's) and its machine's name. */
-export interface MediaScope { sessionKey: string; computer: string; cwd: string; machine: string }
+export interface MediaScope { sessionKey: string; catalogKey?: string; previewMiB?: number; computer: string; cwd: string; machine: string }
 
 export interface MediaTileState extends Partial<MediaAnswer> { state: MediaAnswer["state"] }
 
-/** The viewer's file (Qt MediaViewer: "<name> — Zerus"). */
+/** The viewer's file, titled "<name> — Zerus". */
 export interface MediaViewerFile { url: string; token: string; kind: MediaKind; name: string; remote: boolean; machine: string }
 
-const LIMIT = 512;
+const LIMIT = 128;
+const MAX_AUTOMATIC = 4;
+const waiting = new Map<string, { scope: MediaScope; href: string; viewers: number }>();
 const [tiles, setTiles] = createStore<Record<string, MediaTileState>>({});
 const order: string[] = [];
-const pending = new Map<number, { key: string; open: boolean; scope: MediaScope }>();
+const pending = new Map<number, { key: string; open: boolean; scope: MediaScope; timeout: ReturnType<typeof setTimeout> }>();
 let next = 1;
 const [viewer, setViewer] = createSignal<MediaViewerFile>();
 export { viewer as mediaViewer };
 export const closeMediaViewer = () => setViewer(undefined);
 
-/** What tells the owner a media file could not be opened (Qt showNotice); the Activity wires its toast. */
+/** What tells the owner a media file could not be opened; the Activity wires its toast. */
 let notice: (text: string) => void = () => {};
 export function onMediaNotice(show: (text: string) => void) { notice = show; }
 
-const keyOf = (scope: MediaScope, href: string) => `${scope.sessionKey}\n${scope.cwd}\n${href}`;
+const keyOf = (scope: MediaScope, href: string) => `${scope.sessionKey}\n${scope.previewMiB ?? ""}\n${scope.cwd}\n${href}`;
 /** The URL the webview reads a granted file from. */
 export const mediaUrl = (token: string) => inTauri() ? convertFileSrc(`media/${token}`, "zerus-file") : "";
 
@@ -42,15 +43,17 @@ function remember(key: string, state: MediaTileState) {
     order.push(key);
     if (order.length > LIMIT) { const old = order.shift()!; setTiles(produce((all) => { delete all[old]; })); }
   }
-  setTiles(key, state);
+  setTiles(produce((all) => { all[key] = state; }));
 }
 
 function apply(answer: MediaAnswer) {
   const asked = pending.get(answer.request);
   if (!asked || answer.state === "loading") return;
+  clearTimeout(asked.timeout);
   pending.delete(answer.request);
   remember(asked.key, answer);
   if (asked.open) show(answer, asked.scope);
+  drain();
 }
 
 function show(answer: MediaAnswer, scope: MediaScope) {
@@ -59,52 +62,79 @@ function show(answer: MediaAnswer, scope: MediaScope) {
   } else if (answer.state === "error") notice(mediaNote(answer, scope.machine));
 }
 
-let listening = false;
+let listening: ReturnType<typeof onSessionMedia> | undefined;
 function listen() {
-  if (listening) return;
-  listening = true;
-  void onSessionMedia(apply);
+  return listening ??= onSessionMedia(apply).catch((error) => { listening = undefined; throw error; });
 }
 
 async function ask(scope: MediaScope, href: string, open: boolean) {
-  listen();
   const request = next++;
   const key = keyOf(scope, href);
-  pending.set(request, { key, open, scope });
+  const timeout = setTimeout(() => {
+    pending.delete(request);
+    remember(key, { state: scope.computer ? "click" : "error", kind: mediaKind(href) });
+    drain();
+  }, 145_000);
+  pending.set(request, { key, open, scope, timeout });
   if (open && scope.computer) notice(tr("Loading %1 from %2…", mediaName(href), scope.machine));
   try {
-    const answer = await sessionMedia(request, scope.computer, href, scope.cwd, open);
+    await listen();
+    const keyOnMachine = scope.catalogKey ?? scope.sessionKey.slice(scope.computer.length + 1);
+    const answer = await sessionMedia(request, scope.computer, href, keyOnMachine, open);
     // The event may have answered first; a late "loading" never hides its answer.
     if (answer.state === "loading") { if (pending.has(request)) remember(key, { ...answer }); return; }
-    if (!pending.has(request)) return;
-    pending.delete(request);
-    remember(key, answer);
-    if (open) show(answer, scope);
+    apply(answer);
   } catch (error) {
-    pending.delete(request);
+    if (!pending.delete(request)) return;
+    clearTimeout(timeout);
     remember(key, { state: "error", code: "failed", detail: String(error), kind: mediaKind(href) });
     if (open) notice(String(error));
+    drain();
   }
 }
 
-/** A tile's first look: asked once per session and reference. */
-export function previewMedia(scope: MediaScope, href: string) {
-  if (tiles[keyOf(scope, href)]) return;
-  remember(keyOf(scope, href), { state: "loading", kind: mediaKind(href) });
-  void ask(scope, href, false);
+// Keep only visible tiles in the queue. A scroll past hundreds of references
+// must not turn into hundreds of transfers long after the rows leave the screen.
+function drain() {
+  while (waiting.size && pending.size < MAX_AUTOMATIC) {
+    const [key, { scope, href }] = waiting.entries().next().value!;
+    waiting.delete(key);
+    void ask(scope, href, false);
+  }
 }
 
-/** A click: the viewer, reading the file first when the preview did not (a peer's video, a large file). */
+export function previewMedia(scope: MediaScope, href: string) {
+  const key = keyOf(scope, href);
+  const queued = waiting.get(key);
+  if (queued) queued.viewers++;
+  else {
+    if (tiles[key] || waiting.size >= LIMIT) return;
+    remember(key, { state: "loading", kind: mediaKind(href) });
+    waiting.set(key, { scope, href, viewers: 1 });
+    drain();
+  }
+  return () => {
+    const current = waiting.get(key);
+    if (!current || --current.viewers) return;
+    waiting.delete(key);
+    const at = order.indexOf(key);
+    if (at >= 0) order.splice(at, 1);
+    setTiles(produce((all) => { delete all[key]; }));
+  };
+}
+
 export function openMedia(scope: MediaScope, href: string) {
   const known = tiles[keyOf(scope, href)];
   if (known?.state === "ready" && known.token && known.kind) {
     show(known as MediaAnswer, scope);
     return;
   }
+  if (known?.state === "loading") return;
+  remember(keyOf(scope, href), { state: "loading", kind: mediaKind(href) });
   void ask(scope, href, true);
 }
 
-/** Qt's "Open in default app", for the viewer's file. */
+/** "Open in default app", for the viewer's file. */
 export function openMediaExternally(file: MediaViewerFile) {
-  void sessionMediaExternal(file.token, file.remote).catch((error) => notice(String(error)));
+  void sessionMediaExternal(file.token).catch((error) => notice(String(error)));
 }

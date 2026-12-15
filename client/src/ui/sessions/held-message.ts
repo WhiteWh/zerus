@@ -3,7 +3,7 @@ import type { Session } from "./types";
 
 /**
  * The message the selected session's composer holds while the desktop
- * service compacts before sending it (zerus-pabah). It follows the open
+ * service compacts or resumes before sending it. It follows the open
  * composer's own view, as the composer and its queue do, with no draft-key
  * comparison: a key or route difference must never hide it (zerus-i0ak2).
  * Only a main composer of a live session shows it, never a child's.

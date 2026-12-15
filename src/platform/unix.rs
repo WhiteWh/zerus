@@ -183,6 +183,29 @@ pub fn verify_private(path: &Path, kind: Private) -> io::Result<bool> {
 pub fn verify_private_file(file: &fs::File) -> io::Result<bool> {
     Ok(private_metadata(&file.metadata()?, Private::File))
 }
+/// False only for a retired private publication. Never accept its contents.
+pub(crate) fn published_file_linked(file: &fs::File) -> io::Result<bool> {
+    let m = file.metadata()?;
+    private_regular_linked(m.is_file(), m.uid(), m.mode() & 0o077 == 0, m.nlink())
+}
+
+fn private_regular_linked(
+    regular: bool,
+    uid: u32,
+    closed: bool,
+    links: impl Into<u64>,
+) -> io::Result<bool> {
+    let links = links.into();
+    // SAFETY: geteuid only returns this process's effective user ID.
+    if !regular || uid != unsafe { libc::geteuid() } || !closed || links > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The existing file must be private and regular",
+        ));
+    }
+    Ok(links == 1)
+}
+
 /// Owner-only existing directory, checked through its pinned handle.
 pub fn verify_private_directory(file: &fs::File) -> io::Result<bool> {
     Ok(private_metadata(&file.metadata()?, Private::Directory))
@@ -573,39 +596,53 @@ impl FileIdentity {
     /// would release this process's POSIX record locks on the same file.
     pub fn private_file_at(directory: &fs::File, name: &std::ffi::CStr) -> io::Result<(Self, u64)> {
         use std::os::fd::AsRawFd;
-        let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-        // SAFETY: the directory and name stay alive for this call; stat is valid.
-        if unsafe {
-            libc::fstatat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                &mut stat,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == -1
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if stat.st_mode & libc::S_IFMT != libc::S_IFREG
-            || stat.st_nlink != 1
-            // SAFETY: geteuid only returns this process's effective user ID.
-            || stat.st_uid != unsafe { libc::geteuid() }
-            || stat.st_mode & 0o077 != 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "The existing file must be private and regular",
-            ));
-        }
+        let stat = Self::linked_stat(|| {
+            let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+            // SAFETY: the directory and name stay alive for this call; stat is valid.
+            if unsafe {
+                libc::fstatat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut stat,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(stat)
+        })?;
         let (modified, modified_nanos) = (stat.st_mtime, stat.st_mtime_nsec);
+        // dev_t and ino_t have platform-specific widths and signedness.
+        #[allow(clippy::unnecessary_cast)]
+        let (device, inode) = (stat.st_dev as u64, stat.st_ino as u64);
         Ok((
             Self {
-                device: stat.st_dev as u64,
-                inode: stat.st_ino as u64,
+                device,
+                inode,
                 modified,
                 modified_nanos,
             },
             stat.st_size as u64,
+        ))
+    }
+    // Even fstatat can sample a retired inode during rename or WAL
+    // removal. Look up the same name once more, never use that inode.
+    fn linked_stat(mut lookup: impl FnMut() -> io::Result<libc::stat>) -> io::Result<libc::stat> {
+        for _ in 0..2 {
+            let stat = lookup()?;
+            if private_regular_linked(
+                stat.st_mode & libc::S_IFMT == libc::S_IFREG,
+                stat.st_uid,
+                stat.st_mode & 0o077 == 0,
+                stat.st_nlink,
+            )? {
+                return Ok(stat);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Private file changed during lookup",
         ))
     }
     fn from_metadata(metadata: &fs::Metadata) -> Self {
@@ -2854,6 +2891,36 @@ mod tests {
             Err(RunError::Stopped)
         ));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn private_lookup_rechecks_only_a_detached_private_regular_inode() {
+        let sample = |links| {
+            // SAFETY: this test populates only the scalar fields checked by linked_stat.
+            let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+            stat.st_mode = libc::S_IFREG | 0o600;
+            stat.st_uid = unsafe { libc::geteuid() };
+            stat.st_nlink = links;
+            stat
+        };
+        let mut sequence = [sample(0), sample(1)].into_iter();
+        let found = FileIdentity::linked_stat(|| Ok(sequence.next().unwrap())).unwrap();
+        assert_eq!(found.st_nlink, 1);
+        let mut sequence = [sample(0), sample(0)].into_iter();
+        let err = FileIdentity::linked_stat(|| Ok(sequence.next().unwrap()))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let mut wrong_user = sample(0);
+        wrong_user.st_uid ^= 1;
+        let mut readable = sample(0);
+        readable.st_mode |= 0o004;
+        let mut link = sample(0);
+        link.st_mode = libc::S_IFLNK;
+        for unsafe_stat in [sample(2), wrong_user, readable, link] {
+            let mut only = Some(unsafe_stat);
+            assert!(FileIdentity::linked_stat(|| Ok(only.take().unwrap())).is_err());
+        }
     }
 
     #[test]

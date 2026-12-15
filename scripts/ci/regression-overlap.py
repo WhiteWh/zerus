@@ -18,7 +18,7 @@ ACTIVE = {'requested', 'queued', 'pending', 'waiting', 'in_progress'}
 RESULTS = {'success', 'failure'}
 # Quick can be red before it reaches the root and crate suites. Every
 # required test section must have a result before the whole lane is reusable.
-QUICK_STEPS = (
+FAST_STEPS = (
     'Source and privacy contracts',
     'No dot separators in the web UI',
     'Desktop client measurement page',
@@ -32,6 +32,9 @@ QUICK_STEPS = (
     'Workflow trust boundary checks',
     'Scan the tree and all history for secrets',
     'Validate GitHub Actions',
+    'PR coverage and source documentation contracts',
+)
+QUICK_STEPS = (
     'Root Rust tests',
     'Client readiness fixture matches root service status',
     'Replica crates (format, lints, tests, golden vectors, the mobile binding surface)',
@@ -48,7 +51,8 @@ QUICK_STEPS = (
 # without changing the scheduling policy.
 MAIN_JOBS = {
     r'Resolve commit': ('Record exact test commit and selected coverage',),
-    r'Quick checks \(source and Rust [^)]+\)': QUICK_STEPS,
+    r'Fast checks': FAST_STEPS,
+    r'Quick checks \(Rust [^)]+\)': QUICK_STEPS,
     r'Desktop frontend tests and build': ('Run npm test',),
     r'Desktop client core checks \(format, lints, tests\)': ('Desktop client core crate (format, lints, tests)',),
     r'Rust relay \(v1, PostgreSQL and connector contracts\)': ('Rust format, lint and PostgreSQL storage contracts',),
@@ -139,6 +143,15 @@ def suite_result(jobs, prefix, *, stable=False):
     if conclusions['Resolve commit'] != 'success':
         return None
     if stable:
+        # A cancelled or never-started release runner leaves coverage incomplete.
+        for name, marker in (
+                ('CLI Rust tests (ubuntu-24.04)', 'Run CLI Rust tests'),
+                ('CLI Rust tests (macos-15)', 'Run CLI Rust tests'),
+                ('CLI native contracts (ubuntu-24.04)', 'Keyless latest Codex, Claude Code and OpenCode compatibility')):
+            matches = [j for j in suite if j['name'] == prefix + name]
+            if len(matches) != 1 or not finished_job(matches[0], (marker,)):
+                return None
+            conclusions[name] = matches[0]['conclusion']
         # Stable's verify/Arch package delegates check() to the source recipe.
         recipes = [j for j in jobs if j['name'].startswith('Stable source recipe / ')]
         if not (len(recipes) == 1 and finished_job(recipes[0], ('Build and check the exact source recipe',))
