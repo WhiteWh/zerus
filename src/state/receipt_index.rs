@@ -692,7 +692,7 @@ impl Catalog {
         // A new, upgraded or schema-changed cache has no current token. Take
         // the exact witness once here; if that is busy or fails, readers stay
         // unknown and request the worker, which re-witnesses on every run.
-        if create && !catalog.witness_present() {
+        if create && !catalog.witness_present()? {
             // A changed/missing schema token cannot certify cached projection
             // fields merely by recounting them. Retain a durable original-walk
             // requirement, including when another foreground writer opens first.
@@ -706,12 +706,16 @@ impl Catalog {
                     &catalog.db,
                     rusqlite::TransactionBehavior::Immediate,
                 ))?;
-                for source in Source::ALL {
-                    catalog.error(source, "@source", "index_schema_unverified")?;
+                // Another opener may have finished repair while this one
+                // waited for the writer. Never invalidate its fresh result.
+                if !catalog.witness_present()? {
+                    for source in Source::ALL {
+                        catalog.error(source, "@source", "index_schema_unverified")?;
+                    }
+                    sql(catalog
+                        .db
+                        .execute("UPDATE receipt_sources SET complete=0", []))?;
                 }
-                sql(catalog
-                    .db
-                    .execute("UPDATE receipt_sources SET complete=0", []))?;
                 sql(transaction.commit())?;
             }
             let _ = catalog.witness();
@@ -1236,24 +1240,23 @@ impl Catalog {
         read().unwrap_or(false)
     }
     /// Whether every source has a token taken under the current schema.
-    fn witness_present(&self) -> bool {
-        let schema: rusqlite::Result<i64> = self
-            .db
-            .query_row("PRAGMA schema_version", [], |row| row.get(0));
-        let Ok(schema) = schema else {
-            return false;
-        };
-        Source::ALL.into_iter().all(|source| {
-            self.db
-                .query_row(
-                    "SELECT value FROM receipt_meta WHERE key=?",
-                    [format!("{WITNESS_PREFIX}{}", source.key())],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok()
-                .and_then(|value| serde_json::from_str::<WitnessEntry>(&value).ok())
+    // A busy/failed read does not prove a schema change. Propagate the
+    // failure instead of invalidating every unrelated source.
+    fn witness_present(&self) -> Result<bool> {
+        let schema: i64 = sql(self.db.query_row("PRAGMA schema_version", [], |row| row.get(0)))?;
+        for source in Source::ALL {
+            let value = sql(self.db.query_row(
+                "SELECT value FROM receipt_meta WHERE key=?",
+                [format!("{WITNESS_PREFIX}{}", source.key())],
+                |row| row.get::<_, String>(0),
+            ).optional())?;
+            if !value.and_then(|v| serde_json::from_str::<WitnessEntry>(&v).ok())
                 .is_some_and(|entry| entry.schema == schema)
-        })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     /// Publish one source's row-set witness inside the caller's transaction:
     /// `counted` is an exact count of its rows taken under guards that rule

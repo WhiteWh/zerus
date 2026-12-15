@@ -14554,12 +14554,17 @@ submitted answers from this session's question receipts within one shared
 one-second budget, saving its progress so the next inspection resumes. Its
 recent messages never wait for that work, and it never scans a long transcript
 or every question receipt unbounded: recovery reads one bounded page of the
-session's receipts at a time through the receipt locator. While the index or
+session's receipts at a time through the receipt locator. If the complete
+transcript contains no question cards, a bounded inspection has no answers to
+recover. It does not wait for unrelated receipt history. Any card, including
+a closed one, still requires recovery. The receipt worker checks for newly
+invalidated question coverage during long walks of other sources and alternates
+bounded repair steps with that work. While the transcript index or required
 recovery is incomplete, or held by another process, `pending_questions_complete`
 is `false`, `pending_questions` lists no optional Codex question and
 `pending_questions_error` says the questions are still being indexed. That is
 unknown, never an empty list, and nothing becomes answerable from it. A
-completed earlier check grants nothing: each inspection and each answer checks
+completed earlier check grants nothing: each inspection with cards and each answer checks
 the locator's current coverage again from its head. A receipt indexed since is
 recovered, and a gap the locator records (a receipt it cannot attribute) makes
 `pending_questions_error` say earlier answers cannot all be checked. An answer

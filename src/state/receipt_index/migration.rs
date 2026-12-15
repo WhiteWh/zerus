@@ -851,6 +851,71 @@ pub(super) fn worker(state: &Path) -> Result<i32> {
     }
     result
 }
+// Question receipts can become invalid after the single worker has already
+// started a long terminal walk. A second start then loses the worker lease.
+// Alternate bounded slices on an independent connection so the main walk's
+// temporary census and persisted checkpoint survive. Both use the same
+// publication lock, and neither can certify the other's evidence.
+struct QuestionRepair {
+    next: Instant,
+    walk: Option<Migration>,
+    yield_to_main: bool,
+}
+
+impl QuestionRepair {
+    fn new() -> Self {
+        Self { next: Instant::now(), walk: None, yield_to_main: false }
+    }
+
+    fn start(main: &Migration) -> Result<Option<Migration>> {
+        let state = &main.catalog.state;
+        let (complete, previous): (bool, String) = sql(main.catalog.db.query_row(
+            "SELECT complete, stamp FROM receipt_sources WHERE source='question'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ))?;
+        if complete && stamp(&state.join(Source::Question.directory()))? == previous
+            && main.catalog.source_witness_current(Source::Question.key())
+        {
+            return Ok(None);
+        }
+        Migration::with_sources(state, vec![Source::Question], true).map(Some)
+    }
+
+    // Called only under the worker's publication lock. A failed secondary
+    // walk must not stall the other sources or clear a gap.
+    fn take_slice(&mut self, main: &Migration) -> bool {
+        if std::mem::take(&mut self.yield_to_main) {
+            return false;
+        }
+        if self.walk.is_none() {
+            if Instant::now() < self.next
+                || !main.walk.as_ref().is_some_and(|walk| walk.source != Source::Question)
+            {
+                return false;
+            }
+            self.next = Instant::now() + Duration::from_secs(5);
+            match Self::start(main) {
+                Ok(Some(walk)) => self.walk = Some(walk),
+                Ok(None) => return false,
+                Err(_) => {
+                    self.next = Instant::now() + Duration::from_secs(60);
+                    return false;
+                }
+            }
+        }
+        if let Some(walk) = &mut self.walk {
+            match walk.step() {
+                Ok(false) => self.yield_to_main = true,
+                result => {
+                    self.walk = None;
+                    self.next = Instant::now() + Duration::from_secs(if result.is_ok() { 5 } else { 60 });
+                }
+            }
+        }
+        true
+    }
+}
+
 fn run_worker(state: &Path) -> Result<i32> {
     let Some(_guard) = try_guard(&state.join("receipt-index-worker.lock"))? else {
         return Ok(0);
@@ -872,14 +937,15 @@ fn run_worker(state: &Path) -> Result<i32> {
             Err(error) => return Err(error),
         }
     };
+    let mut questions = QuestionRepair::new();
     loop {
         // Foreground authority checks announce themselves before opening SQLite.
         // Every participating writer takes file custody before SQLite. The
         // answer takes shared custody before any of its SQLite transactions.
         let done = {
             let publication = priority(state, true)?;
-            if publication.is_some() {
-                migration.step()?
+            if publication.is_some() && !questions.take_slice(&migration) {
+                migration.step()? && questions.walk.is_none()
             } else {
                 false
             }
