@@ -1,7 +1,7 @@
 import { captureEnd, type EndReference } from "./endActionBusy";
 import { batch as together, createSignal } from "solid-js";
 import { catalog as appCatalog, computerFresh, computerOffline, type CatalogState } from "./catalog";
-import { dismiss as appDismiss, notify as appNotify, pendingNotifications as appPendingNotifications, perform as appPerform, performComputer as appPerformComputer, setMute as appSetMute, updating as appUpdating, type Notice } from "./actions";
+import { archiveError, dismiss as appDismiss, notify as appNotify, pendingNotifications as appPendingNotifications, perform as appPerform, performComputer as appPerformComputer, setMute as appSetMute, updating as appUpdating, type Notice } from "./actions";
 import { markNeedsAttention as appMarkNeedsAttention, markRead as appMarkRead } from "./marks";
 import { compactRows, needsAttention, setCompactRows } from "./ui";
 import { archiveNameOccupied, liveNameIndex, nameKey, notificationsState, snapshotOf, type ActionRow } from "../ui/sessions/actions-ui";
@@ -232,7 +232,7 @@ export function createBatch(deps: BatchDeps) {
               if (out.cleanup?.status === "kept") review++;
               if (out.cleanup?.status === "unconfirmed") unconfirmed++;
             } else if (a === "archive" && !options.preconfirmed) {
-              fail(`${row.machine} / ${row.name}\n${tr(out.detail)}`, out.outcome === "uncertain");
+              fail(`${row.machine} / ${row.name}\n${archiveError(out.detail)}`, out.outcome === "uncertain");
             } else fail(`${selectionCall(row, a).operation}: ${out.detail}`, out.outcome === "uncertain");
           } catch (error) {
             fail(`${selectionCall(original, a).operation}: ${errorText(error)}`);

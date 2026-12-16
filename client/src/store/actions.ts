@@ -13,6 +13,11 @@ import type { Session } from "../ui/sessions/types";
 import type { MuteOutcome } from "../ui/sessions/selection";
 import { tr, trNoop } from "../i18n";
 
+const ARCHIVE_INDEX_BUSY = trNoop("The archive index is still updating. This session and its folder were left unchanged. Try Archive again shortly.");
+export function archiveError(detail: string): string {
+  return detail === ARCHIVE_INDEX_BUSY ? tr(ARCHIVE_INDEX_BUSY) : detail;
+}
+
 // Guarded session actions. Every action is one call to the Rust side; a call
 // is never repeated. A rejected call is an unknown outcome and is shown as a
 // failure. Read marks are local first (store/marks.ts) and the Rust worker
@@ -102,7 +107,7 @@ export function createActions(
       const verb = action.kind === "archive" ? "Archive" : ["terminate", "kill", "terminate_shell"].includes(action.kind) ? "Terminate" : "Forget";
       notify("info", `${verb} cancelled: the session changed.`); return;
     }
-    if (out.outcome === "failed") { notify("error", action.kind === "archive" ? tr(out.detail) : out.detail, true); return; }
+    if (out.outcome === "failed") { notify("error", action.kind === "archive" ? archiveError(out.detail) : out.detail, true); return; }
     if (out.outcome === "uncertain" && (action.kind === "archive" || action.kind === "restore" || action.kind === "stop_saved" || action.kind === "rename")) {
       notify("warn", tr(out.detail), true);
       return;
