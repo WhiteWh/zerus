@@ -4948,34 +4948,37 @@ On APFS, Zerus binds the worktree receipt store to its volume UUID and its
 persistent filesystem object. The old device-and-inode anchor is preserved.
 Zerus enrolls an existing store only while that old anchor still matches.
 
-If an older receipt store can no longer be verified, a new creation can stop
-before it starts. Check any destination and branch from an earlier attempt
-separately. To open a separate store for future requests, run
+If an older receipt store can no longer be verified, creation can stop
+before Git starts. Check the original directory, destination and branch on
+the computer that owns them. When only the old device number changed,
+**Open a separate store** on the failed creation card works both on that Mac
+and from a desktop connected to it. The native confirmation identifies the
+computer. Cancel writes nothing. Zerus checks the original refusal and the
+computer identity again before opening a separate store for future requests.
+A replaced directory or an unverifiable APFS identity still blocks recovery.
+
+The equivalent local command on the Mac is
 
 ```sh
 hgs worktrees recover-receipts --start-fresh --json
 ```
 
-from a terminal on that Mac. This does not adopt, move or rewrite the original
-receipt store. Earlier results stay unconfirmed. On the local Mac's refused
-creation card, the same command is shown with **Copy**. **Open a separate store**
-uses a native Tauri confirmation, then runs that unchanged command as the
-desktop's own child on the creation's computer. There is no peer, phone, task or
-generic CLI-request route to this action, and its agent and SSH guards still
-apply. Cancel writes no recovery or history record. A confirmed failure keeps
-the refusal and its diagnostic; success records **Store ready** in the creation
-journal and enables **Recreate…**, never **Continue setup** for the refused
-request. A new **Start session** gets a new request ID from the Mac. For a
-standalone CLI creation, obtain that ID
-with `hgs worktrees issue-request --json`, then pass it to `worktrees create`
-with `--request-id UUID --receipt --json`. Keep older IDs for their original
-result only. If the separate store or its identity files become unavailable,
-Zerus keeps both receipt lanes closed until the original files are available.
+For remote or agent operation, explicitly select the original Mac's UUID.
+Use the identity recorded for the creation. A changed SSH alias must not
+redirect this action to another computer.
 
-A refused peer creation identifies the computer that owns the worktree records
-and shows the earlier destination and branch. Check those details on that
-computer before creating again. For an older Mac store with a changed device
-number, run the recovery command from a local terminal on that Mac.
+```sh
+hgs @host --expect-machine ID worktrees recover-receipts --start-fresh --json
+```
+
+This one-time action leaves the original store intact. Earlier results stay
+unconfirmed. **Store ready** enables **Recreate…** to review new choices.
+Recovery never repeats the original request or starts a session. A new
+**Start session** gets a fresh request ID from the Mac. For standalone CLI
+creation, obtain it with `hgs [@host] worktrees issue-request --json`, then
+pass it to `worktrees create` with `--request-id UUID --receipt --json`.
+If the separate store or its identity files become unavailable, Zerus keeps
+both stores closed until the original files are available.
 
 **Check result** observes the original clone/worktree request, reads the original
 service launch receipt, or refreshes session evidence. An unknown outcome never

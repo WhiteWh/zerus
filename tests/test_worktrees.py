@@ -273,7 +273,7 @@ class Worktrees(Repository,unittest.TestCase):
         self.assertNotIn(str(self.root/'receipt-checkout'), self.git('-C', str(self.repo), 'worktree', 'list', '--porcelain'))
 
     @unittest.skipUnless(sys.platform=='darwin','APFS receipt recovery runs only on macOS')
-    def test_fresh_recovery_keeps_original_files_and_refuses_agent_or_ssh_children(self):
+    def test_fresh_recovery_keeps_original_files_and_pins_remote_or_agent_calls(self):
         command=[str(HGS),'worktrees','recover-receipts','--start-fresh','--json']
         def fixture(name):
             state=self.root/f'recovery-{name}';old=state/'worktree-requests'
@@ -302,6 +302,34 @@ class Worktrees(Repository,unittest.TestCase):
                 self.assertFalse((state/'worktree-requests.fresh-only').exists())
                 self.assertFalse((state/'worktree-requests-fresh').exists())
                 unchanged(old,anchor,receipt,before)
+        state,old,anchor,receipt,env,before=fixture('guarded')
+        env.update(SSH_CONNECTION='127.0.0.1 50000 127.0.0.1 22', HGS_SESSION='fixture/agent',
+                   HGS_RUN_ID=str(uuid.uuid4()))
+        def run(*words):
+            return subprocess.run([str(HGS), *words],env=env,text=True,capture_output=True,timeout=30)
+        machine=json.loads(run('dirs','--creation',str(self.repo)).stdout)['computer_id']
+        guard=['--expect-machine',machine]
+        for words in [['--expect-machine',str(uuid.uuid4()),*command[1:]], [*guard,*command[1:-2],'--json'],
+                      [*guard,*command[1:],'--dry-run']]:
+            denied=run(*words)
+            self.assertNotEqual(denied.returncode,0,denied.stdout)
+            self.assertFalse((state/'worktree-requests.fresh-only').exists())
+            self.assertFalse((state/'worktree-requests-fresh').exists())
+        result=run(*guard,*command[1:])
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(json.loads(result.stdout),{'schema':1,'status':'fresh_ready','past_outcome':'unknown'})
+        catalog=run(*guard,'worktrees','--creation','--path',str(self.repo),'--refresh','--json')
+        self.assertTrue(json.loads(catalog.stdout)['creation_fresh_receipt_lane'])
+        denied=run(*guard,*self.receipt_create(str(uuid.uuid4()))[1:])
+        self.assertEqual(json.loads(denied.stdout)['refusal'],'receipt_store_identity')
+        self.assertFalse((self.root/'receipt-checkout').exists())
+        issued=run(*guard,'worktrees','issue-request','--json')
+        request=json.loads(issued.stdout)['request_id']
+        created=run(*guard,*self.receipt_create(request)[1:])
+        self.assertEqual(created.returncode,0,created.stderr)
+        self.assertEqual(json.loads(created.stdout)['status'],'created',created.stdout)
+        self.assertTrue((self.root/'receipt-checkout'/'.git').exists())
+        unchanged(old,anchor,receipt,before)
         state,old,anchor,receipt,env,before=fixture('success')
         result=subprocess.run(command,env=env,text=True,capture_output=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)

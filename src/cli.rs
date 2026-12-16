@@ -234,6 +234,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] worktrees create ... --request-id UUID --receipt --json   durable creation, no replay
        hgs [@host] worktrees status|cancel --request-id UUID --json   original creation receipt
        hgs worktrees recover-receipts --start-fresh --json   start a separate Mac receipt store for future requests
+       hgs @host --expect-machine ID worktrees recover-receipts --start-fresh --json   recover on the verified Mac
        hgs [@host] worktrees issue-request --json   issue an ID in the separate receipt store
        Worktree creation ABI: worktree-requests-v1
        hgs [@host] worktrees review --path PATH [--worktree WORKTREE] [--json]   cleanup verdicts and fingerprints
@@ -1535,7 +1536,7 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             if command == "dirs" && has(args, "--create") && dry {
                 return Err(Error::new(1, "folder creation does not support --dry-run"));
             }
-            if command == "worktrees" && args.first().is_some_and(|s| s == "create" || s == "cancel" || s == "remove" || s == "sweep" || s == "policy" && args.get(1).is_some_and(|s|s=="set")) && dry {
+            if command == "worktrees" && args.first().is_some_and(|s| matches!(s.as_str(), "create" | "cancel" | "remove" | "sweep" | "recover-receipts" | "issue-request") || s == "policy" && args.get(1).is_some_and(|s|s=="set")) && dry {
                 return Err(Error::new(1, "worktree creation, removal and policy changes do not support --dry-run"));
             }
             if (matches!(command.as_str(), "processes" | "send" | "send-now" | "session-action" | "terminal" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "recovery" | "read" | "favorite" | "notifications" | "keep-warm" | "question-routing" | "voice" | "schedules" | "parent") || (command=="attachment" && has(args,"--stage"))) && dry {
@@ -2452,7 +2453,7 @@ fn local_preview_writer() -> Error {
 /// computer, before anything is forwarded (zerus-ppd26.9).
 fn person_only_forwarding(command: &str, args: &[String]) -> Result<()> {
     if command == "worktrees" && args.first().is_some_and(|action| action == "recover-receipts") {
-        return Err(Error::new(1, "Open a terminal on this Mac to start a separate worktree receipt store"));
+        return Err(Error::new(1, "Use hgs @host --expect-machine ID worktrees recover-receipts --start-fresh --json to select the original Mac"));
     }
     let Some(verb) =
         routed_command(command, args).filter(|verb| PERSON_ONLY_FORWARDED.contains(verb))
