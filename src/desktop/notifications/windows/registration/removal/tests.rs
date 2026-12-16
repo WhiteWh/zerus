@@ -3,6 +3,13 @@ use crate::desktop::{revoke::test_support, store::Store};
 use std::{collections::BTreeMap, time::SystemTime};
 use zerus_desktop_migration::HANDOFF_FILE;
 
+fn private_tempdir() -> tempfile::TempDir {
+    // Match hgs startup when Windows OpenSSH gave us an elevated token.
+    #[cfg(windows)]
+    zerus_windows_private::own_new_files().unwrap();
+    tempfile::tempdir().unwrap()
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     location: Location,
@@ -11,7 +18,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = temp.path().canonicalize().unwrap().join("state/desktop");
         let location = Location {
             root,
@@ -112,7 +119,7 @@ fn admitted(location: &Location, id: &str) -> Offline {
 
 #[test]
 fn no_state_needs_no_proof_but_state_appearing_before_the_effect_refuses() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_tempdir();
     let location = Location {
         root: temp.path().canonicalize().unwrap().join("state/desktop"),
         configuration: "a".repeat(64),
@@ -128,7 +135,7 @@ fn no_state_needs_no_proof_but_state_appearing_before_the_effect_refuses() {
 
 #[test]
 fn a_sidecar_or_marker_without_its_database_refuses() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = private_tempdir();
     let location = Location {
         root: temp.path().canonicalize().unwrap().join("state/desktop"),
         configuration: "a".repeat(64),
