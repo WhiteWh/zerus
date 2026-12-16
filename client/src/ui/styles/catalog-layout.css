@@ -31,6 +31,10 @@
   .catalog-header > button { flex: none; }
   .catalog-header h1 { margin: 0; font-size: var(--fs-xl); font-weight: 650; letter-spacing: -.015em; }
   .catalog-sidebar .primary { padding-inline: 8px; }
+  @container list-pane (max-width: 435px) {
+    .catalog-header .catalog-add { width: var(--control-h); padding: 0; }
+    .catalog-add > span { display: none; }
+  }
   .catalog-search { display: flex; flex: none; align-items: center; position: relative; }
   .catalog-search > svg { position: absolute; left: 10px; color: var(--z-color-muted); pointer-events: none; }
   .catalog-search input.field { padding-inline: 34px; width: 100%; }

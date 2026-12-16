@@ -50,7 +50,7 @@ it("shows the core's confirmation and sends nothing until its action is pressed"
   expect(host.textContent).toContain("Stop team?");
   expect(host.textContent).toContain(stop.confirmation.text);
   expect(f.confirm).not.toHaveBeenCalled();
-  const action = [...host.querySelectorAll("button")].find((button) => button.textContent === "Stop team") as HTMLButtonElement;
+  const action = [...host.querySelectorAll("button")].find((button) => button.textContent === "Stop permanently") as HTMLButtonElement;
   action.click();
   expect(f.confirm).toHaveBeenCalledTimes(1);
 });

@@ -1,3 +1,4 @@
+import { viewSlot } from "../view-memory";
 import { AnalyticsScreen, type TokenProps } from "./AnalyticsScreen";
 import { Pager } from "./Pager";
 import { ChartForecast, AccountLimits } from "./Outlook";
@@ -52,6 +53,7 @@ import {
   valid,
   type Interval,
   type Period,
+  revisit,
   type Range,
 } from "./time";
 import { loader } from "./data";
@@ -204,10 +206,29 @@ function Metric(p: { label: string; value: string; children: JSX.Element }) {
 export default function Analytics(props:{profile?:UsageProfile}) {
   return <AnalyticsScreen profile={props.profile} tokens={TokenUsage} />;
 }
+interface TokenView {
+  scope: string;
+  period: Range;
+  query: Query;
+  labels: Map<string, Label>;
+  scroll: number;
+  future: boolean;
+}
+
+const useTokenView = viewSlot<{ report?: TokenView }>(() => ({}));
+
 function TokenUsage(props:TokenProps) {
   let initial = props.profile;
-  const [r, setRange] = createSignal(range("24h", Date.now()));
-  const [q, setQ] = createSignal(empty(defaultInterval(r())));
+  // Capture the route before Solid disposes a keyed report on a scope change.
+  const direct = props.profileVisit;
+  const scope = props.scope;
+  const saved = useTokenView();
+  const report = !direct && saved.report?.scope === scope ? saved.report : undefined;
+  const [r, setRange] = createSignal(report ? revisit(report.period, Date.now()) : range("24h", Date.now()));
+  const moved = report && (r().period === "24h" || report.period.from !== r().from || report.period.until !== r().until);
+  const [q, setQ] = createSignal(report
+    ? { ...report.query, focus: moved ? -1 : report.query.focus }
+    : empty(defaultInterval(r())));
   const [response, setResponse] = createSignal<Result>();
   const [meta, setMeta] = createSignal<Coverage>();
   const [busy, setBusy] = createSignal(true),
@@ -221,7 +242,7 @@ function TokenUsage(props:TokenProps) {
   const remote=()=>props.hosts.length>1 || !!props.hosts[0];
   const [hover, setHover] = createSignal(-1);
   const [now, setNow] = createSignal(Date.now());
-  const [showFuture, setShowFuture] = createSignal(true);
+  const [showFuture, setShowFuture] = createSignal(report?.future ?? true);
   const [refreshing, setRefreshing] = createSignal(false);
   const [limitError, setLimitError] = createSignal(false);
   const [predictedDay, setPredictedDay] = createSignal(-1);
@@ -253,7 +274,7 @@ function TokenUsage(props:TokenProps) {
   }
   let anchor!: HTMLButtonElement;
   const history: { r: Range; q: Query; scroll: number }[] = [];
-  let restore: number | undefined;
+  let restore = report?.scroll;
   const [canBack, setBack] = createSignal(false);
   const [source, setSource] = createSignal<ReturnType<typeof loader>>();
   const time = () => appliedQuery()?.time ?? [];
@@ -300,8 +321,7 @@ function TokenUsage(props:TokenProps) {
     narrow({ interval, focus: -1 });
   }
   function refresh() {
-    const old = r();
-    setRange(old.period === "custom" ? { ...old, now: Date.now() } : range(old.period, Date.now(), old.utc));
+    setRange(revisit(r(), Date.now()));
   }
   function back() {
     const prev = history.pop();
@@ -347,7 +367,23 @@ function TokenUsage(props:TokenProps) {
     else delete next[q().facet];
     setDraft(next);
   }
-  const names = new Map<string, Label>();
+  const names = new Map<string, Label>(report?.labels);
+  onCleanup(() => {
+    if (direct) return;
+    // Keep only the applied controls and one chip label per dimension. Worker
+    // slots, picker drafts, result rows and history belong to the old visit.
+    const { interval, filters, group, color, focus, page, search, sort, desc } = q();
+    const labels = new Map<string, Label>();
+    for (const k of applied()) {
+      const key = categoryKey(k, filters[k]![0]);
+      const label = names.get(key);
+      if (label) labels.set(key, { ...label, slot: undefined });
+    }
+    saved.report = {
+      scope, period: r(), labels, scroll: restore ?? props.page().scrollTop, future: showFuture(),
+      query: { ...empty(interval), filters, group, color, focus, page, search, sort, desc },
+    };
+  });
   const count = () => Object.values(q().filters).reduce((n, v) => n + v.length, 0);
   const applied = () => groups.filter((k) => !!q().filters[k]?.length);
   function remove(k: Group) {

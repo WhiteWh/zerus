@@ -2,12 +2,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createComponent } from "solid-js";
 import { render } from "solid-js/web";
+import { ViewMemory } from "../view-memory";
 import * as accounts from "../../store/accounts";
 import * as dashboard from "../../store/dashboard";
 import { NOW, machineMeta, projected, rowOut, usageOf } from "../../store/testing";
 import { applyBatch } from "../../store/catalog";
 import { restoreSettings, setSetting } from "../../store/settings";
 import { emptyAccounts, emptyBatch, type Account, type ProjectedWindow, type ViewRow } from "../../types";
+import { resumeIndex, type FeedPosition } from "./overview-return";
 import { OverviewScreen } from "./Overview";
 
 vi.mock("../../store/latest", async (original) => ({
@@ -104,14 +106,16 @@ describe("dashboard DeepSeek API-key balance", () => {
   });
 });
 
-function mount(rows: ReturnType<typeof rowOut>[], overview: Account[] = [], hosts = [""]) {
+function mount(rows: ReturnType<typeof rowOut>[], overview: Account[] = [], hosts = [""], memory = new Map<symbol, unknown>()) {
   const host = document.createElement("div");
   document.body.append(host);
   vi.spyOn(accounts, "accountsPage").mockReturnValue({ ...emptyAccounts(), snapshot: true, overview });
   applyBatch({ ...emptyBatch(), computers: hosts.map(computer => ({ computer, status: "live", attempt: 0 })),
     machines: hosts.map(computer => ({ computer, machine: machineMeta(computer || "workstation") })),
     replaces: hosts.map(computer => ({ computer, rows: rows.filter(s => s.computer === computer) })) });
-  dispose = render(() => createComponent(OverviewScreen, {}), host);
+  dispose = render(() => createComponent(ViewMemory.Provider, {
+    value: memory, get children() { return createComponent(OverviewScreen, {}); },
+  }), host);
   return host;
 }
 
@@ -241,4 +245,35 @@ it("shares sorting across both limit views and resets the page on an order chang
   expect(host.querySelectorAll(".ov-directory .ov-acard")).toHaveLength(1);
   expect(host.querySelector(".ov-directory .ov-acard b")?.textContent).toBe("Work 17");
   expect(host.querySelector(".ov-directory .ov-sort [aria-pressed=true]")?.textContent).toContain("Name");
+});
+
+it("remembers machine visibility and the page containing the first account in a sorted view", () => {
+  const memory = new Map<symbol, unknown>();
+  const rows: Account[] = Array.from({ length: 28 }, (_, i) => ({
+    key: "account-" + i, label: "Work " + i, provider: "codex", installed: true, machines: [], members: [],
+    permission: { source: "" }, identity_lines: [], identity_note: null, usage: usageOf({}),
+  }));
+  let host = mount([], rows, [""], memory);
+  const click = (selector: string) => host.querySelector<HTMLButtonElement>(selector)!.click();
+  click(".ov-top [aria-expanded]");
+  click(".ov-preview .ov-sort button:nth-child(2)");
+  click('.ov-pages [aria-label="Next"]');
+  const first = host.querySelector<HTMLElement>(".ov-acard")!.dataset.key;
+  dispose!();
+  host.remove();
+  host = mount([], rows.slice(1), [""], memory);
+  expect(host.querySelector(".ov-top [aria-expanded]")?.getAttribute("aria-expanded")).toBe("false");
+  expect(host.querySelector(".ov-sort [aria-pressed=true]")?.textContent).toContain("Name");
+  expect([...host.querySelectorAll<HTMLElement>(".ov-acard")].map(el => el.dataset.key)).toContain(first);
+  click(".ov-preview .ov-sort button:nth-child(2)");
+  expect(host.querySelector(".ov-pages button")?.hasAttribute("disabled")).toBe(true);
+});
+
+it("resumes a moved session by key, then its successor, then the nearest remaining row", () => {
+  const cursor: FeedPosition = { group: 0, expanded: false, id: "a", next: "b", delta: 5, index: 24 };
+  const lookup = (...keys: string[]) => resumeIndex(keys.map(key => ({ key })), cursor);
+  expect(lookup("b", "c", "a")).toBe(2);
+  expect(lookup("c", "b", "d")).toBe(1);
+  expect(lookup("c")).toBe(0);
+  expect(lookup()).toBe(-1);
 });

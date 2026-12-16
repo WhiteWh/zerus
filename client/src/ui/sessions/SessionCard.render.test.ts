@@ -41,6 +41,7 @@ beforeAll(async () => {
         if (id === translations) return `export const locale = {language: "en"};
           const russian = ${JSON.stringify(russian)};
           export const trNoop = s => s;
+          export const trc = (ctx, s) => locale.language === "ru" ? russian[ctx + "\\u0004" + s] ?? s : s;
           export const tr = (s, ...args) => (locale.language === "ru" ? russian[s] ?? s : s).replace(/%(\\d+)/g, (_, n) => String(args[n - 1]));`;
         if (id === entry) return `import {createComponent} from 'solid-js';
           import {renderToString} from 'solid-js/web';
@@ -123,6 +124,17 @@ describe("full and compact session question presentation", () => {
       expect(html).toContain("sbadge k-neutral");
       expect(html).toContain("Ready");
       expect(html).not.toContain("Needs input");
+    }
+  });
+
+  it("puts the distinction first in short status labels and keeps the longer tooltip", () => {
+    for (const compact of [false, true]) {
+      const question = row({ status: "attention", caption: "Needs input", phase: "input", attention: "question" });
+      const approval = row({ status: "attention", caption: "Needs approval", phase: "approval", attention: "approval" });
+      expect(render(compact, approval)).toContain('title="Needs approval"');
+      expect(text(render(compact, approval))).toContain("Approval");
+      expect(text(render(compact, question, true, undefined, "ru"))).toContain("Нужен ввод");
+      expect(text(render(compact, approval, true, undefined, "ru"))).toContain("Разрешение");
     }
   });
 

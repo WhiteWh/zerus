@@ -28,7 +28,6 @@
   .am-none { grid-column: 1 / -1; text-align: center; padding: 24px 8px; }
   .am-dialog .am-hide, .am-dialog .am-style { display: flex; margin: 12px 0 2px; line-height: 1.4; }
   .am-error { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 8px; }
-  .acct-confirm-name { overflow-wrap: anywhere; }
   dialog.acct-setup { width: min(702px, calc(100vw - 28px)); }
   dialog.acct-setup.key { width: 460px; }
   .acct-setup form, dialog[aria-labelledby^="account"] > form { display: flex; flex-direction: column; min-height: 0; }

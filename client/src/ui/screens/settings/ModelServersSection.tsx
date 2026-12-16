@@ -102,11 +102,11 @@ export function ModelServersSection(): JSX.Element {
     <div class="set-section ms-settings">
       <Show when={deleting()}>
         <dialog ref={deleteDialog} class="dlg ms-dlg" aria-labelledby="ms-delete-title" onCancel={(e) => { e.preventDefault(); setDeleting(""); deleteDialog?.close(); }}>
-          <div class="dlg-head"><h2 id="ms-delete-title">{tr("Delete %1?", deleting())}</h2></div>
+          <div class="dlg-head"><Icon name="triangle-alert" size={18} class="warn" /><h2 id="ms-delete-title">{tr("Delete %1?", deleting())}</h2></div>
           <div class="dlg-body"><p>{tr("Delete %1 from this computer's model servers? Its key is removed with it. Nothing on the server changes and no model stops.", deleting())}</p></div>
           <div class="dlg-foot"><span class="spacer" />
-            <button type="button" class="btn" data-initial onClick={() => { setDeleting(""); deleteDialog?.close(); }}>{tr("Cancel")}</button>
-            <button type="button" class="btn danger" onClick={() => void confirmRemove()}>{tr("Delete server")}</button>
+            <button type="button" class="btn solid-danger" onClick={() => void confirmRemove()}>{tr("Delete server")}</button>
+            <button type="button" class="btn primary" data-initial autofocus onClick={() => { setDeleting(""); deleteDialog?.close(); }}>{tr("Cancel")}</button>
           </div>
         </dialog>
       </Show>
@@ -161,10 +161,10 @@ export function ModelServersSection(): JSX.Element {
           </div>
           <Show when={status()}>{(r) => <p class={`ms-result ${r().tone}`} role="status">{r().text}</p>}</Show>
           <Show when={raw().length}><pre class="ms-raw mono">{raw().join("\n")}</pre></Show>
-          <div class="ms-field"><label for="msf-up">{tr("Up NAME")}</label>
+          <div class="ms-field"><label for="msf-up">{tr("Start NAME")}</label>
             <div class="ms-control"><TextInput id="msf-up" class="field mono" placeholder={tr("not set")} value={form().up} readOnly /></div>
           </div>
-          <div class="ms-field"><label for="msf-down">{tr("Down NAME")}</label>
+          <div class="ms-field"><label for="msf-down">{tr("Stop NAME")}</label>
             <div class="ms-control"><TextInput id="msf-down" class="field mono" placeholder={tr("not set")} value={form().down} readOnly /></div>
           </div>
           <div class="ms-field"><label for="msf-logs">{tr("Logs NAME")}</label>

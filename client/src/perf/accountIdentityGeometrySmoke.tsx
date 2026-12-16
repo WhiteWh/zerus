@@ -108,7 +108,7 @@ function geometry() {
   const actionArea = title.querySelector<HTMLElement>(".acct-title-actions")!;
   const heading = titleMain.querySelector<HTMLElement>("h2")!;
   const hidden = title.querySelector<HTMLElement>(".am-hidden");
-  const provider = titleMain.querySelector<HTMLElement>(".agent-badge")!;
+  const provider = titleMain.querySelector<HTMLElement>(".agent-tile")!;
   const identity = detail.querySelector<HTMLElement>(".acct-identity")!;
   const main = document.querySelector<HTMLElement>(".acct-main-scroll")!;
   const metadata = [...detail.querySelectorAll<HTMLElement>("[data-meta]")].map((element) => ({
@@ -145,7 +145,7 @@ function geometry() {
     detail: box(detail), title: box(title), titleMain: box(titleMain), actionArea: box(actionArea), identity: box(identity),
     accountLabel: { text: heading.textContent, title: heading.title, aria: heading.getAttribute("aria-label"), ...box(heading), clientWidth: heading.clientWidth, scrollWidth: heading.scrollWidth },
     hidden: hidden ? { shown: hidden.classList.contains("shown"), visibility: getComputedStyle(hidden).visibility, ariaHidden: hidden.getAttribute("aria-hidden"), text: hidden.textContent, title: hidden.title, aria: hidden.getAttribute("aria-label"), ...box(hidden) } : null,
-    provider: { text: provider.textContent, title: provider.title, ...box(provider) }, mark: box(titleMain.querySelector(".acct-mark")!),
+    provider: { text: titleMain.querySelector(".sr-only")?.textContent, title: provider.title, ...box(provider) }, mark: box(titleMain.querySelector(".acct-mark")!),
     titleDisplay: getComputedStyle(title).display, titleColumns: getComputedStyle(title).gridTemplateColumns,
     machines: box(detail.querySelector(".acct-card")!), usage: box(detail.querySelector(".acct-usage")!),
     actions, metadata, mainClientWidth: main.clientWidth, mainScrollWidth: main.scrollWidth,

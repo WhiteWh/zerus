@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
-import { tr } from "../../i18n";
+import { tr, trc } from "../../i18n";
 import { trText } from "../../text";
 import { Icon } from "../lib/icons";
 import * as bridge from "../../bridge";
@@ -20,8 +20,8 @@ import { TextInput } from "../lib/TextField";
 
 // Every server of this computer with its API
 // address (copied in one click), SSH host, free memory and models: their
-// state, New session…, Logs, Up and Down… when the server has control
-// commands. A server may be shared, so every Down and Down all asks first and
+// state, New session…, Logs, Start and Stop… when the server has control
+// commands. A server may be shared, so every Stop and Stop all asks first and
 // says so (Cancel focused). Nothing retries on its own.
 
 function editServers(server: string) {
@@ -29,20 +29,20 @@ function editServers(server: string) {
   openSettings("modelservers");
 }
 
-function Modal(props: { id: string; title: string; wide?: boolean; onClose(): void; children: JSX.Element; foot: JSX.Element }) {
+function Modal(props: { id: string; title: string; wide?: boolean; warning?: boolean; onClose(): void; children: JSX.Element; foot: JSX.Element }) {
   let dialog!: HTMLDialogElement;
   const origin = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
   onMount(() => { dialog.showModal(); queueMicrotask(() => dialog.querySelector<HTMLElement>("[data-initial]")?.focus()); });
   onCleanup(() => { if (dialog.open) dialog.close(); if (origin?.isConnected) origin.focus(); });
   return <dialog ref={dialog} class="dlg ms-dlg" classList={{ wide: props.wide }} aria-labelledby={`${props.id}-title`} onCancel={(e) => { e.preventDefault(); props.onClose(); }}>
-    <div class="dlg-head"><h2 id={`${props.id}-title`}>{props.title}</h2><span class="grow" />
+    <div class="dlg-head"><Show when={props.warning}><Icon name="triangle-alert" size={18} class="warn" /></Show><h2 id={`${props.id}-title`}>{props.title}</h2><span class="grow" />
       <button type="button" class="icon-btn" aria-label={tr("Close")} onClick={props.onClose}><Icon name="x" size={16} /></button></div>
     <div class="dlg-body">{props.children}</div>
     <div class="dlg-foot"><span class="spacer" />{props.foot}</div>
   </dialog>;
 }
 
-/** Down / Down all: which of your sessions use each model, then Cancel (focused) or Down. */
+/** Show which sessions use each model before allowing Stop. */
 function DownDialog(props: { server: ModelServer; models: string[]; onClose(): void }) {
   const entry = () => store.entry(props.server.name);
   const state = (model: string) => entry().status?.models.find((m) => m.name === model)?.state ?? "";
@@ -52,12 +52,11 @@ function DownDialog(props: { server: ModelServer; models: string[]; onClose(): v
   void store.sessions(props.server.name).then(setBy, (error) => setWhy(words(error)));
   const one = props.models.length === 1;
   const confirm = () => { props.onClose(); void store.down(props.server.name, props.models); };
-  return <Modal id="ms-down" title={one ? tr("Down %1", props.models[0]) : tr("Down all on %1", props.server.name)} onClose={props.onClose}
+  return <Modal id="ms-down" warning title={one ? tr("Stop %1 on %2?", props.models[0], props.server.name) : tr("Stop %1 models on %2?", props.models.length, props.server.name)} onClose={props.onClose}
     foot={<>
-      <button type="button" class="btn" data-initial onClick={props.onClose}>{tr("Cancel")}</button>
-      <button type="button" class="btn danger" disabled={!by()} onClick={confirm}><Icon name="power" size={13} />{one ? tr("Down") : tr("Down %1 models", props.models.length)}</button>
+      <button type="button" class="btn solid-danger" disabled={!by()} onClick={confirm}><Icon name="power" size={13} />{one ? tr("Stop model") : tr("Stop all (%1)", props.models.length)}</button>
+      <button type="button" class="btn primary" data-initial autofocus onClick={props.onClose}>{tr("Cancel")}</button>
     </>}>
-    <h3 class="ms-down-title">{one ? tr("Down %1 on %2?", props.models[0], props.server.name) : tr("Down all on %1?", props.server.name)}</h3>
     <p class="ms-shared">{tr("%1 may be shared. Other people's sessions on %2 stop getting answers too, and Zerus cannot see them.", props.server.name, one ? tr("this model") : tr("these models"))}</p>
     <For each={props.models}>{(model) => (
       <div class="ms-down-row">
@@ -67,8 +66,8 @@ function DownDialog(props: { server: ModelServer; models: string[]; onClose(): v
       </div>
     )}</For>
     <p class="hint">{props.server.ssh
-      ? tr("Runs your down command over SSH to %1 once for each model. Nothing starts again on its own: Up them here when you need them.", props.server.ssh)
-      : tr("Runs your down command on this computer once for each model. Nothing starts again on its own: Up them here when you need them.")}</p>
+      ? tr("Runs your down command over SSH to %1 once for each model. Use Start to bring a model back online.", props.server.ssh)
+      : tr("Runs your down command on this computer once for each model. Use Start to bring a model back online.")}</p>
   </Modal>;
 }
 
@@ -185,12 +184,11 @@ function VariantDialog(props: { server: ModelServer; model: string; variant: str
   const [why, setWhy] = createSignal<string>();
   void store.sessions(props.server.name).then(setBy, (error) => setWhy(words(error)));
   const confirm = () => { props.onClose(); void store.variant(props.server.name, props.model, props.variant, true); };
-  return <Modal id="ms-variant" title={tr("Restart %1 as %2", props.model, props.variant)} onClose={props.onClose}
+  return <Modal id="ms-variant" warning title={tr("Restart %1 on %2 as %3?", props.model, props.server.name, props.variant)} onClose={props.onClose}
     foot={<>
-      <button type="button" class="btn" data-initial onClick={props.onClose}>{tr("Cancel")}</button>
-      <button type="button" class="btn danger" disabled={!by()} onClick={confirm}><Icon name="rotate-ccw" size={13} />{tr("Restart")}</button>
+      <button type="button" class="btn solid-danger" disabled={!by()} onClick={confirm}><Icon name="rotate-ccw" size={13} />{tr("Restart")}</button>
+      <button type="button" class="btn primary" data-initial autofocus onClick={props.onClose}>{tr("Cancel")}</button>
     </>}>
-    <h3 class="ms-down-title">{tr("Restart %1 on %2 as %3?", props.model, props.server.name, props.variant)}</h3>
     <p class="ms-shared">{tr("%1 is running: a new variant restarts it, which can take many minutes. Its sessions get no answers until it is ready, and %2 may be shared.", props.model, props.server.name)}</p>
     <p class="muted">{why() ? tr("Your sessions were not read: %1", why()!) : by() ? usedBy(by()![props.model] ?? []) : tr("Reading your sessions…")}</p>
   </Modal>;
@@ -245,7 +243,7 @@ function ServerCard(props: { server: ModelServer; entry: StatusEntry; ask(dialog
       <span class="grow" />
       <Show when={failed()} fallback={<>
         <Show when={s().logs.length}><button type="button" class="btn small ghost" onClick={() => props.ask({ kind: "logs", server: s().name, model: "" })}><Icon name="file-text" size={13} />{tr("Logs")}</button></Show>
-        <Show when={stoppable().length}><button type="button" class="btn small danger" onClick={() => props.ask({ kind: "down", server: s().name, models: stoppable() })}><Icon name="power" size={13} />{tr("Down all…")}</button></Show>
+        <Show when={stoppable().length}><button type="button" class="btn small danger" onClick={() => props.ask({ kind: "down", server: s().name, models: stoppable() })}><Icon name="power" size={13} />{tr("Stop all (%1)…", stoppable().length)}</button></Show>
         <Show when={s().read_only}><button type="button" class="btn small ghost" onClick={() => store.refreshStatus(s().name)}><Icon name="refresh-cw" size={13} />{tr("Refresh")}</button></Show>
       </>}>
         <button type="button" class="btn small" onClick={() => store.refreshStatus(s().name)}><Icon name="refresh-cw" size={13} />{tr("Try again")}</button>
@@ -279,8 +277,8 @@ function ServerCard(props: { server: ModelServer; entry: StatusEntry; ask(dialog
           <span class="grow" />
           <Show when={s().session_preview && m.usable}><button type="button" class="btn small" onClick={() => props.ask({ kind: "session", server: s().name, model: m.name })}><Icon name="plus" size={13} />{tr("New session…")}</button></Show>
           <Show when={canLogs() && m.catalog?.managed !== false}><button type="button" class="btn small ghost" onClick={() => props.ask({ kind: "logs", server: s().name, model: m.name })}><Icon name="file-text" size={13} />{tr("Logs")}</button></Show>
-          <Show when={m.can_down}><button type="button" class="btn small danger" onClick={() => props.ask({ kind: "down", server: s().name, models: [m.name] })}><Icon name="power" size={13} />{tr("Down…")}</button></Show>
-          <Show when={m.can_up}><button type="button" class="btn small" disabled={store.upRunning(s().name, m.name)} onClick={() => store.up(s().name, m.name)}><Icon name="power" size={13} />{store.upRunning(s().name, m.name) ? tr("Up running") : tr("Up")}</button></Show>
+          <Show when={m.can_down}><button type="button" class="btn small danger" onClick={() => props.ask({ kind: "down", server: s().name, models: [m.name] })}><Icon name="power" size={13} />{tr("Stop…")}</button></Show>
+          <Show when={m.can_up}><button type="button" class="btn small" disabled={store.upRunning(s().name, m.name)} onClick={() => store.up(s().name, m.name)}><Icon name="power" size={13} />{store.upRunning(s().name, m.name) ? tr("Starting…") : trc("model action", "Start")}</button></Show>
         </div>
       )}</For>
       <Show when={st()?.raw.length}><pre class="ms-raw mono">{st()!.raw.join("\n")}</pre></Show>

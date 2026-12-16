@@ -225,7 +225,7 @@
   dialog.dlg:modal { overscroll-behavior: contain; }
   dialog.dlg::backdrop { background: var(--z-color-backdrop); overflow: hidden; overscroll-behavior: contain; animation: fadeIn var(--z-motion-base) both; }
   .dlg-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; }
-  .dlg-head h2 { font-size: var(--fs-lg); font-weight: 600; }
+  .dlg-head h2 { min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-lg); font-weight: 600; }
   .dlg-body { padding: 4px 16px 12px; overflow: auto; min-height: 0; }
   /* Actions never leave the dialog: a row that does not fit wraps its last
      buttons (Cancel stays last) onto right-aligned rows below. A spacer or

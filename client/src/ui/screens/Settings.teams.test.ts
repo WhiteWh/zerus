@@ -31,7 +31,7 @@ vi.mock("./settings/sections", async () => {
   const { createSignal } = await import("solid-js");
   const { TeamsSection } = await import("./settings/Teams");
   const [section, setSection] = createSignal("appearance");
-  return { section, setSection, available: () => [
+  return { section, setSection, settingsDestination: 0, available: () => [
     { id: "appearance", label: "Appearance", icon: "palette", group: "Interface", topics: [], component: () => null },
     { id: "teams", label: "Agent Teams", icon: "users", group: "Agents and models", topics: [], component: TeamsSection },
   ] };

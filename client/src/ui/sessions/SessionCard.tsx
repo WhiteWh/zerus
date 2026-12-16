@@ -6,7 +6,7 @@ import type { TeamSummary } from "../../store/teams";
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
 import { steadyTitle } from "../lib/steady-title";
 import { FavoriteMark } from "./FavoriteMark";
-import { tr, trNoop } from "../../i18n";
+import { tr, trc, trNoop } from "../../i18n";
 import { AGENT_LABEL, Icon } from "../lib/icons";
 import { terminal } from "../../store/terminal";
 import { catalog, computerConnected, computerFresh, computerOffline, sessionRowId } from "../../store/catalog";
@@ -135,11 +135,27 @@ const BADGE_GLYPH: Partial<Record<BadgeKind, string>> = {
   "muted-unread": `<rect x="2" y="3" width="8" height="6" rx="1" stroke-width="1"/><path d="M2 3L6 6L10 3" stroke-width="1"/>`,
 };
 
-export function StatusBadge(props: { kind: BadgeKind; caption: string; iconOnly?: boolean; phase?: string }) {
+export function attentionCaption(s: Session) {
+  if (s.status !== "attention") return;
+  if (s.attention === "approval") return tr("Approval");
+  if (s.attention === "question") return trc("compact status", "Needs input");
+}
+
+function SessionStatus(props: { session: Session; kind: BadgeKind }) {
+  const full = () => statusCaption(props.session);
+  const short = () => {
+    const caption = props.session.caption;
+    if (caption !== "Needs approval" && caption !== "Needs input") return;
+    if (full() === captionText(caption)) return attentionCaption(props.session);
+  };
+  return <StatusBadge kind={props.kind} caption={short() ?? full()} title={short() ? full() : undefined} phase={props.session.caption} />;
+}
+
+export function StatusBadge(props: { kind: BadgeKind; title?: string; caption: string; iconOnly?: boolean; phase?: string }) {
   let badge!: HTMLSpanElement;
   statusMotion(() => badge, () => `${props.kind}/${props.phase ?? props.caption}`, !props.iconOnly);
   return (
-    <span ref={badge} class={`sbadge k-${props.kind}`} classList={{ "icon-only": props.iconOnly }}>
+    <span ref={badge} title={props.title} class={`sbadge k-${props.kind}`} classList={{ "icon-only": props.iconOnly }}>
       <Show when={props.kind !== "neutral"}>
         <Show when={BADGE_GLYPH[props.kind]} fallback={<i class="sb-mark" aria-hidden="true" />}>
           {(g) => <svg class="sb-glyph" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" innerHTML={g()} />}
@@ -545,7 +561,7 @@ export function SessionCard(props: {
         <FavoriteMark session={s()} />
         <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
         <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
-        <StatusBadge kind={kind()} caption={statusCaption(s())} phase={s().caption} />
+        <SessionStatus kind={kind()} session={s()} />
         <Show when={visibleUnreadReply(s(), computerConnected(s().computer)) && (s().status === "working" || s().status === "attention" || s().draft)}>
           <span class="sc-extra"><StatusBadge kind={quietAttention(s()) ? "muted-unread" : "unread"} caption="" iconOnly /></span>
         </Show>
@@ -760,7 +776,7 @@ export function CompactCard(props: { session: Session; agentTeamRole?: string; a
       <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
       <Show when={props.agentTeamName}>{(name) => <span class="sc-team-role">{tr("Team: %1", name())}</span>}</Show>
         <Show when={props.agentTeamRole}>{(role) => <span class="sc-team-role">{role()}</span>}</Show>
-      <StatusBadge kind={badgeKind(s())} caption={statusCaption(s())} phase={s().caption} />
+      <SessionStatus kind={badgeKind(s())} session={s()} />
       <OptionalQuestionsChip session={s()} />
       <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} compact live={s().parent?.state === "live"} onOpen={props.onOpenParent} />}</Show>
       <RequestRefusal session={s()} onOpenActivity={props.onOpenActivity} />

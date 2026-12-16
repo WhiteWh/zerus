@@ -2341,7 +2341,7 @@ describe.each(["in-window", "out-of-window", "returning"] as const)("settled Cla
         const expected = unchanged ? [view.article.id] : [view.article.id, `item-r${view.request}`];
         expect([...host.querySelectorAll(".act-msg.k-user")].map(row => row.id), label).toEqual(expected);
         if (conflict) {
-          expect(conflict.querySelector(".act-receipt")?.textContent).toBe("Sent");
+          expect(conflict.querySelector(".act-receipt")?.textContent).toBe("Sent to terminal");
           expect(conflict.querySelector(".act-receipt")?.getAttribute("title")).toBe("Submitted to terminal");
           expect(conflict.querySelector(".att-card")?.textContent).toContain(receipt.attachments[0].name);
         }

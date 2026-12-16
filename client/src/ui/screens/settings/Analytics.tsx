@@ -1,3 +1,4 @@
+import { viewSlot } from "../../view-memory";
 import { batch, For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -42,17 +43,22 @@ interface Rows {
 const AGE_MS = 60_000;
 const key = (r: Bucket) => `${r.date}|${r.route}|${r.provider}|${r.producer}`;
 
+const useDailyView = viewSlot(() => ({ period: undefined as ReturnType<typeof defaultRange> | undefined, provider: "" }));
+
 export function AnalyticsSection(props: {
   tab?: "tokens" | "activity" | "reliability" | "voice";
   selection?: string;
+  profileVisit?: boolean;
 }) {
   const storage = !props.tab;
   const selection = () => props.selection ?? "";
-  const range = defaultRange(Date.now());
+  const saved = storage || props.profileVisit ? { period: undefined, provider: "" } : useDailyView();
+  const range = (!storage && saved.period) || defaultRange(Date.now());
   const [view, setView] = createSignal<View | undefined>();
   const [from, setFrom] = createSignal(range.from);
   const [through, setThrough] = createSignal(range.through);
-  const [provider, setProvider] = createSignal("");
+  const [provider, setProvider] = createSignal(storage ? "" : saved.provider);
+  onCleanup(() => { if (!storage) saved.provider = provider(); });
   const [rows, setRows] = createSignal<Rows | undefined>();
   const [selected, setSelected] = createSignal<string | undefined>();
   const [enabled, setEnabled] = createSignal(false);
@@ -293,6 +299,7 @@ export function AnalyticsSection(props: {
               through={through()}
               apply={(a, b) => {
                 batch(() => {
+                  saved.period = { from: a, through: b };
                   setFrom(a);
                   setThrough(b);
                   reset();

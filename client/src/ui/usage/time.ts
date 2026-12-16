@@ -19,6 +19,11 @@ export function range(period: Period, now: number, utc = false): Range {
     period === "24h" ? day(now - 24 * HOUR, utc) : addDays(last, period === "week" ? -6 : period === "month" ? -29 : 0);
   return { period, now, from, until: last, utc };
 }
+/** A preset follows the clock. A hand-picked range keeps its calendar dates. */
+export function revisit(previous: Range, now: number): Range {
+  return previous.period === "custom" ? { ...previous, now } : range(previous.period, now, previous.utc);
+}
+
 export const midnight = (s: string, utc: boolean) => Date.parse(s + "T00:00:00" + (utc ? "Z" : ""));
 export function valid(r: Range) {
   const calendar = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= "1970-01-02" && addDays(d, 0) === d;

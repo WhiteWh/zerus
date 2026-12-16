@@ -42,7 +42,7 @@ export function TeamConfirmation(props: { name: string; title: string; text: str
       aria-labelledby="team-confirm-title" aria-describedby="team-confirm-text"
       onCancel={(event) => { event.preventDefault(); props.onCancel(); }}>
       <div class="dlg-head"><Show when={props.inspecting} fallback={<Icon name="triangle-alert" size={18} class="warn" />}><Icon name="users" size={18} /></Show><h2 id="team-confirm-title">{props.title}</h2></div>
-      <div class="dlg-body"><p id="team-confirm-text" class="team-confirm-text">{props.text}</p>{props.children}</div>
+      <div class="dlg-body"><p id="team-confirm-text" class="team-confirm-text" style={{ "white-space": "pre-line", "overflow-wrap": "anywhere" }}>{props.text}</p>{props.children}</div>
       <div class="dlg-foot">
         <span class="spacer" />
         <Show when={!props.inspecting}>
