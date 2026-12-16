@@ -647,7 +647,7 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
         for (const listener of replacedListeners) listener(from, to);
       }
       for (const next of upserted) inheritReplaced(next);
-      git.apply(b.git ?? []);
+      git.apply(b.git ?? [], !!(b.computers.length || b.replaces.length || gone.size), upserted);
       if (b.computers.length || b.replaces.length || b.removes.length || b.upserts.length) changed();
     });
   }

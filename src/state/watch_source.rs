@@ -10,6 +10,7 @@ use std::time::Duration;
 
 pub(crate) use super::provider_messages::{Tail as TranscriptTail, TailRead};
 pub(crate) use super::scan_cache::enter_listing_worker;
+pub(crate) use super::git_status::watch_remote_interval;
 
 /// Internal first-page terminal rows awaiting ownership resolution by Watch.
 pub(crate) const UNCLAIMED_TERMINAL: &str = "_watch_unclaimed_terminal";
@@ -153,7 +154,7 @@ pub(crate) fn lock_until(path: &Path, deadline: std::time::Instant) -> Result<Op
 /// remote cache and Git options, without a child `hgs`.
 pub(crate) fn git_status(path: &Path) -> Result<Value> {
     session_operations()?;
-    Ok(git_status::inspect(path))
+    Ok(git_status::inspect(path, true))
 }
 
 /// The rows a tracked session's Activity shows: its journal name, the

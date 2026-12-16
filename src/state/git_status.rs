@@ -57,10 +57,18 @@ struct Remote {
     cached: Option<Value>,
 }
 
+// Start renewing verified evidence before the desktop's 60 s deadline.
+// Leave time for the three-second check and queueing. Failures still use
+// the full cache interval, as do one-shot CLI reads.
+const REMOTE_TTL: f64 = 60.0;
+pub(crate) fn watch_remote_interval(state: &Value) -> f64 {
+    if state == "verified" { REMOTE_TTL - 5.0 } else { REMOTE_TTL }
+}
+
 // Resolve all local evidence before the expensive file inventory. On a
 // cache hit the inventory is the final checkout check. On a network miss
 // compare two inventories, one on each side of the remote request.
-fn local_remote(path: &Path, branch: &str, common: &str, data: &mut Value, local_deadline: Instant) -> Option<Remote> {
+fn local_remote(path: &Path, branch: &str, common: &str, data: &mut Value, local_deadline: Instant, watching: bool) -> Option<Remote> {
     // A failed or timed-out lookup is no evidence that no upstream is
     // configured: keep remote_state unknown.
     let upstream = text(path, &["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)", branch], local_deadline)?;
@@ -88,7 +96,10 @@ fn local_remote(path: &Path, branch: &str, common: &str, data: &mut Value, local
     let cache = root().join("git-status-cache").join(format!("{:x}.json", Sha256::digest(identity.as_bytes())));
     let cached = fs::metadata(&cache).ok().filter(|m| m.len() < 4096)
         .and_then(|_| fs::read(&cache).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .filter(|value| (0.0..60.0).contains(&(now() - value["at"].as_f64().unwrap_or(0.0))));
+        .filter(|value| {
+            let ttl = if watching { watch_remote_interval(&value["state"]) } else { REMOTE_TTL };
+            (0.0..ttl).contains(&(now() - value["at"].as_f64().unwrap_or(0.0)))
+        });
     Some(Remote { cache, tracking, cached })
 }
 
@@ -110,7 +121,7 @@ fn remote_check(cwd: &Path, remote: &str, reference: &str, tracking: &str, cache
     result
 }
 
-pub(super) fn inspect(path: &Path) -> Value {
+pub(super) fn inspect(path: &Path, watching: bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(3);
     let local_deadline = Instant::now() + Duration::from_millis(700);
     let mut data = json!({"state":"unavailable","path":path,"sampled_at":now(),"remote_state":"unknown"});
@@ -123,7 +134,7 @@ pub(super) fn inspect(path: &Path) -> Value {
     let branch = text(&path, &["symbolic-ref", "--quiet", "HEAD"], local_deadline);
     let lookup = match (branch.as_deref(), common.as_deref()) {
         (Some(branch), Some(common)) if branch.starts_with("refs/heads/") =>
-            local_remote(&path, branch, common, &mut data, local_deadline),
+            local_remote(&path, branch, common, &mut data, local_deadline, watching),
         _ => None,
     };
     // A stalled tracking query must not consume the local inventory budget.
@@ -184,7 +195,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if !Path::new(path).is_absolute() || path.chars().any(char::is_control) {
         return Err("Git status requires an absolute folder path".into());
     }
-    println!("{}", inspect(Path::new(path)));
+    println!("{}", inspect(Path::new(path), false));
     Ok(0)
 }
 
