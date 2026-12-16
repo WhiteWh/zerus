@@ -143,13 +143,16 @@ def timing(job):
 
 
 def estimate(api, flow, run):
+    if run['status'] not in ACTIVE or flow == 'ci-regression' or run['run_attempt'] != 1:
+        return None
     samples = [elapsed(r['created_at'], r['updated_at']) for r in api.runs(flow, 'success', 8)
                if r['event'] == run['event'] and r['run_attempt'] == 1 and r['id'] != run['id']]
-    if not samples or run['status'] not in ACTIVE or flow == 'ci-regression':
+    if not samples:
         return None
     age = (datetime.now(timezone.utc) - timestamp(run['created_at'])).total_seconds()
-    return dict(successful_runs=len(samples), median_seconds=round(statistics.median(samples)),
-                remaining_seconds=max(0, round(statistics.median(samples) - age)))
+    median = round(statistics.median(samples))
+    return dict(successful_runs=len(samples), median_seconds=median, overrun=age >= median,
+                remaining_seconds=round(median - age) if age < median else None)
 
 
 def scan(api, job):

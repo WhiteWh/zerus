@@ -132,6 +132,43 @@ parser. Do not fix the checked source to obtain the control result.
 Native macOS and Windows adapters follow the Arch command. Their jobs stay
 not run here; Linux fixture success is not native Mac or Windows qualification.
 
+## Focused release checks
+
+Set `PRIVATE_ROOT` to a persistent private directory outside the checkout.
+Use a reviewed commit on the current computer. Each invocation gets a clean
+checkout, independent results and a selection record. The local wrapper uses
+the same platform prerequisites and isolation as the adapters below.
+
+```sh
+python3 -B scripts/ci/release.py local --root "$PRIVATE_ROOT" --jobs quick,client-core
+python3 -B scripts/ci/release.py recheck --run "$RUN_ID" --root "$PRIVATE_ROOT" --watch 900
+python3 -B scripts/ci/release.py recheck --root "$PRIVATE_ROOT" --repeat 2 \
+  --case python:test_ci_health.Report.test_missing_cache_data_is_not_counted_as_a_miss
+```
+
+Use `--plan` to inspect the command, `--sha` to pin a full commit, or
+`--watch SECONDS` to run once on the next local commit on your trusted
+branch. The watcher stops on a merge, branch switch, rewrite or multiple
+new commits. It never fetches code. Combine several `--run` and `--case`
+arguments to consolidate failures. For Rust use `cli:`, `core:`, `tauri:`,
+`arch-cli:` or `arch-tauri:` and the full libtest name. Python takes a
+discovered unittest method. Related checks include the Rust module, Python
+class and changed Python test modules with their import and literal users
+on both sides of the fix. `--exact-only` narrows this to named failures.
+Even repetitions run Rust serially and reverse the Python order. Any failed
+repetition fails the selection. Missing, ignored and skipped required cases
+cannot pass. Dedicated native or worktree harnesses remain separate.
+
+Exit 2 means a plan or incomplete coverage. Review outstanding jobs even
+when the selected cases passed. Use the original job for ambiguous output
+and other platforms. Full jobs keep exclusions in their own reports.
+Windows requires `--until` and `--node-directory` inside the assigned guest.
+Linux uses a configured heavy wrapper or a per-user local slot. Use the
+default private cache exclusively with the runner. After a successful
+focused run, the same source, runner and target can reuse Cargo timestamps.
+An interrupted run or a different checkout invalidates this optimization.
+See [Stable diagnostics and recovery](ci-and-aur.md#stable-diagnostics-and-recovery).
+
 ## Native Mac preflight
 
 Run `scripts/ci/local-macos.py` on the Mac, selecting a full commit hash and a
@@ -260,8 +297,10 @@ installed Arch bundle check resets XDG roots along with HOME, so its fake manage
 and the tested setup command inspect the same private drop-ins. No owner or
 container-builder profile is used as fixture state.
 
-iOS remains **not run locally, GitHub only**: its global Xcode selection and
-device-service environment are not isolated by this preflight. Selection-helper
-calls, including mixed bodies, are refused rather than substituted or executed.
+The full iOS job stays on GitHub because global Xcode selection and device
+services lack local isolation. An explicit `--jobs ios-kit` runs the host
+Swift package tests and their pinned replica build when the exact job steps,
+installed toolchain and SDK support them. Simulator, signing and upload
+remain excluded. The runner refuses mixed commands that select global Xcode.
 The other Mac jobs use the supplied SDK through a private DEVELOPER_DIR, without
 changing global tool selection or accepting a licence.

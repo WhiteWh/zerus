@@ -146,6 +146,71 @@ class Focus(unittest.TestCase):
                                        'test_clock', 'exact', 'test_clock.Clock.' + name],
                                       cwd=root, capture_output=True, timeout=15)
                 self.assertEqual(proc.returncode == 0, name == 'test_once', proc.stderr)
+            with (root/'tests/test_clock.py').open('a') as source:
+                source.write("    def test_sibling(self): pass\n"
+                             "class Other(unittest.TestCase):\n    def test_other(self): assert False\n")
+            for args, ids in [([], [CASE, 'test_clock.Clock.test_sibling']),
+                              (['--reverse'], ['test_clock.Clock.test_sibling', CASE])]:
+                result = subprocess.check_output([sys.executable, '-B', str(CI/'release_focus.py'),
+                                                  'unittest', 'test_clock', 'class', CASE, *args],
+                                                 cwd=root, timeout=15, stderr=subprocess.PIPE)
+                self.assertEqual(json.loads(result), ids)
+
+    def test_follow_accepts_one_commit_and_refuses_branch_changes_and_merges(self):
+        fix = 'c' * 40
+        branch = 'refs/heads/fix'
+        for observed, parents in [(branch, [SOURCE]), ('refs/heads/other', [SOURCE]),
+                                  (branch, [SOURCE, 'd' * 40]), (branch, ['d' * 40])]:
+            with patch.object(release, 'git', side_effect=[
+                    branch, SOURCE, observed, fix, ' '.join([fix, *parents])]):
+                if observed == branch and parents == [SOURCE]:
+                    self.assertEqual(release.next_commit(60), fix)
+                else:
+                    with self.assertRaises(ValueError):
+                        release.next_commit(60)
+
+    def test_only_consecutive_successes_in_the_same_private_target_reuse_mtimes(self):
+        with patch.object(sys, 'path', [str(CI), *sys.path]):
+            linux = state.helper(CI / 'local-linux.py')
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as lock:
+            root = Path(tmp)
+            checkout, target = root/'source', root/'target'
+            target.mkdir()
+            (checkout/'.git').mkdir(parents=True)
+            head = checkout/'.git/HEAD'
+            head.write_text(SOURCE)
+            external = root/'external'
+            external.touch()
+            if os.name == 'posix':
+                (checkout/'link').symlink_to(external)
+            untouched = external.stat().st_mtime_ns
+            src = checkout/'src'
+            src.touch()
+            report = dict(commit=SOURCE, runner_sha256='runner', diagnostic_only=True)
+            start = lambda: linux.prepare_focus_source(checkout, lock, target, report)
+            receipt = start()
+            self.assertFalse(report['same_source_mtimes'])
+            lock.write(json.dumps(receipt).encode())
+            for path in (src, head):
+                os.utime(path, (12345, 12345))
+            self.assertEqual(start(), receipt)
+            self.assertTrue(report['same_source_mtimes'])
+            self.assertEqual(external.stat().st_mtime_ns, untouched)
+            for path in (src, head):
+                self.assertAlmostEqual(path.stat().st_mtime_ns, receipt['timestamp'], delta=1000)
+            start()  # No success written after the previous invocation.
+            self.assertFalse(report['same_source_mtimes'])
+            for key in ('commit', 'runner_sha256'):
+                lock.write(json.dumps(receipt).encode())
+                with patch.dict(report, {key: 'b' * 40}):
+                    start()
+                    self.assertFalse(report['same_source_mtimes'])
+            lock.write(json.dumps(receipt).encode())
+            target = root
+            start()
+            self.assertFalse(report['same_source_mtimes'])
+            report['diagnostic_only'] = False
+            self.assertIsNone(start())
 
     def test_job_selection_retains_outstanding_other_platform_and_unknowns(self):
         data = dict(state='failure', source=SOURCE, run=1, omitted=0, failures=[
@@ -165,9 +230,23 @@ class Focus(unittest.TestCase):
         body = report['jobs'][0]['steps'][0]['body']
         self.assertEqual(body, 'python -B scripts/ci/release_focus.py ' + base64.b64encode(payload.encode()).decode())
         self.assertTrue(report['diagnostic_only'])
+        with self.assertRaises(ValueError):
+            linux.focus_plan({}, '')
 
 
 class Evidence(unittest.TestCase):
+    def test_preflight_observes_newly_started_verification_before_printing_a_pin(self):
+        api, checks, overlap = (unittest.mock.Mock() for _ in range(3))
+        checks.source.return_value = overlap.latest_main.return_value = SOURCE
+        checks.main.return_value = 0
+        api.get.side_effect = release.urllib.error.HTTPError('', 404, '', {}, None)
+        busy = dict(source=SOURCE, next='wait', run=7)
+        with patch.object(release, 'helper', side_effect=[checks, overlap]), \
+                patch.object(release, 'versions', return_value=('1.0.0', '0.5.0', 4)), \
+                patch.object(release, 'existing', side_effect=[None, busy]):
+            self.assertEqual(release.prepare(api), busy)
+            checks.main.assert_called_once_with(announce=False)
+
     def test_different_run_attempt_and_untrusted_sources_rejected(self):
         for changes in (dict(head_branch='pr'), dict(event='pull_request'), dict(head_repository={}),
                         dict(head_sha='main'), dict(run_attempt=0), dict(path='.github/workflows/ci.yml')):
@@ -237,3 +316,101 @@ class Evidence(unittest.TestCase):
             feed['artifacts'][0]['sha256'] = '2'*64
             with self.assertRaises(ValueError):
                 release.delivery(api, 'android', SOURCE, '0.5.0', 4)
+class Scheduling(unittest.TestCase):
+    def test_short_mac_checks_wait_for_fast_but_do_not_inherit_its_failure(self):
+        import yaml
+        jobs = yaml.load((ROOT/'.github/workflows/checks.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
+        for key in ('cli-parallel', 'cli-macos-debug', 'cli-macos-core'):
+            self.assertEqual(jobs[key]['env']['CARGO_PROFILE_TEST_DEBUG'], '0')
+        for key in ('connector-macos', 'ios', 'clippy-macos'):
+            self.assertEqual(jobs[key]['needs'], ['source', 'fast'])
+            self.assertIn('!cancelled()', jobs[key]['if'])
+            self.assertIn("needs.source.result == 'success'", jobs[key]['if'])
+            self.assertNotIn('needs.fast.result', jobs[key]['if'])
+        for key in ('cli-parallel', 'cli-macos-debug'):
+            self.assertEqual(jobs[key]['needs'], 'source')
+            self.assertLess(list(jobs).index(key), list(jobs).index('fast'))
+
+    def test_arch_prebuild_never_runs_another_suite_early_or_masks_failure(self):
+        if os.name == 'nt':
+            self.skipTest('Arch makepkg only')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cargo = root / 'cargo'
+            cargo.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import os,sys,time
+args=sys.argv[1:]
+assert args[:3]==['test','--frozen','--release']
+suite='cli' if '--manifest-path' not in args else ('tauri' if '--features' in args else 'connector')
+if suite=='tauri':
+    assert os.environ['HGS_TEST_BIN'].endswith('/release/hgs')
+mode='compile' if '--no-run' in args else 'test'
+name=mode+'-'+suite
+if mode=='compile': time.sleep(.05)
+with open('calls','a') as f: print(name,file=f)
+if mode=='test':
+    print('running 3 tests',flush=True)
+    if os.environ['OVERLAP']=='1' and suite!='connector':
+        deadline=time.monotonic()+3
+        while len(Path('calls').read_text().splitlines())%2 and time.monotonic()<deadline:
+            time.sleep(.01)
+        assert len(Path('calls').read_text().splitlines())%2==0
+if mode=='compile':
+    time.sleep(.05)
+    assert 'test-'+suite not in Path('calls').read_text()
+if os.environ['FAULT']==name: sys.exit(1)
+""")
+            cargo.chmod(0o700)
+            for overlap, fault in [(True, ''), (False, ''), (True, 'test-cli'),
+                                   (True, 'compile-tauri'), (True, 'test-connector')]:
+                with self.subTest(overlap=overlap, fault=fault):
+                    (root/'calls').write_text('')
+                    enabled = str(int(overlap))
+                    env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'],
+                               CARGO_TARGET_DIR=tmp, ZERUS_PREBUILD_ARCH_TESTS=enabled,
+                               OVERLAP=enabled, FAULT=fault)
+                    proc = subprocess.run([sys.executable, '-B', str(CI/'arch_source_checks.py')],
+                                          env=env, cwd=tmp, capture_output=True, timeout=15)
+                    self.assertEqual(proc.returncode == 0, not fault, proc.stdout)
+                    expected = ['test-cli', 'compile-tauri', 'test-tauri', 'compile-connector', 'test-connector']
+                    if not overlap:
+                        expected = expected[::2]
+                    if fault in ('test-cli', 'compile-tauri'):
+                        expected = expected[:2]
+                    self.assertEqual((root/'calls').read_text().splitlines(), expected)
+
+    def test_duplicated_claude_fixture_cases_stay_on_the_original_suite(self):
+        with patch.object(sys, 'path', [str(ROOT/'tests'), *sys.path]):
+            import test_busy_input_native as busy
+            import test_clear_context_native as clear
+            import test_clear_input_native as inputs
+            import test_compact_context_native as compact
+        loader = unittest.TestLoader()
+        self.assertEqual(loader.loadTestsFromModule(compact).countTestCases(), 1)
+        self.assertIn('test_native_clear_confirms_new_conversation_without_restarting_process',
+                      loader.getTestCaseNames(clear.NativeClearContext))
+        self.assertEqual(loader.getTestCaseNames(inputs.NativeClearInputClaude),
+                         ['test_clear_input_discards_a_residue_and_claude_keeps_running'])
+        self.assertIn('test_busy_tool_queue_80x24', loader.getTestCaseNames(busy.NativeBusyClaude))
+        self.assertGreater(len(loader.getTestCaseNames(inputs.NativeClearInputCodex)), 1)
+
+    def test_host_ios_preflight_uses_only_unmodified_build_and_swift_tests(self):
+        import yaml
+        mac = state.helper(CI / 'local-macos.py')
+        with patch.object(sys, 'path', [str(CI), *sys.path]):
+            mac.CI = state.helper(CI / 'local-linux.py')
+        declaration = yaml.load((ROOT/'.github/workflows/checks.yml').read_text(), Loader=yaml.BaseLoader)['jobs']['ios']
+        report = mac.ios_kit(declaration)
+        self.assertEqual([s['name'] for s in report['steps']], ['Project task replica library', 'ZerusKit tests'])
+        next(s for s in declaration['steps'] if s.get('name') == 'ZerusKit tests')['run'] += ' && xcode-select -p'
+        self.assertFalse(mac.ios_kit(declaration)['steps'])
+
+    def test_ordinary_python_worker_emits_exact_case_timing(self):
+        driver = state.helper(CI / 'python-tests.py')
+        name = 'test_ci_health.Report.test_missing_cache_data_is_not_counted_as_a_miss'
+        _, log, failed, _ = driver.run((name, [name]))
+        self.assertFalse(failed, log[-500:])
+        result = cases.observations('CLI (ubuntu-24.04)', log.splitlines())
+        self.assertEqual(len(result['seconds'][name]), 1)
+        self.assertEqual(result['outcomes']['python', name], {'ok': 1})

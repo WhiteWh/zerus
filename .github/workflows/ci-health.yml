@@ -18,7 +18,7 @@ jobs:
   report:
     if: github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event.repository.private == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,3 +27,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci/health.py >> "$GITHUB_STEP_SUMMARY"
+      - name: Identify the latest fully verified source and recurring failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/release.py readiness --markdown >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check inexpensive Stable prerequisites on this exact main revision
+        if: ${{ !cancelled() }}
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          python3 -B scripts/ci/release-preflight.py

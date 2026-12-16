@@ -1,20 +1,20 @@
 """Real Claude compaction with a localhost-only model and native completion hooks."""
 import json, subprocess, time, unittest, uuid
 import test_input
-from test_clear_context_native import NativeClearContext
+import test_clear_context_native as clear
 from test_claude_questions_native import CLAUDE, records
 
 @unittest.skipUnless(CLAUDE, 'Set HGS_CLAUDE_TEST_BIN for native compaction')
 class NativeCompactContext(unittest.TestCase):
-    setUp=NativeClearContext.setUp
-    script=NativeClearContext.script
-    write_record=NativeClearContext.write_record
-    wait_for=NativeClearContext.wait_for
-    screen=NativeClearContext.screen
-    hook=NativeClearContext.hook
-    inspect=NativeClearContext.inspect
-    key=NativeClearContext.key
-    tmux=NativeClearContext.tmux
+    setUp=clear.NativeClearContext.setUp
+    script=clear.NativeClearContext.script
+    write_record=clear.NativeClearContext.write_record
+    wait_for=clear.NativeClearContext.wait_for
+    screen=clear.NativeClearContext.screen
+    hook=clear.NativeClearContext.hook
+    inspect=clear.NativeClearContext.inspect
+    key=clear.NativeClearContext.key
+    tmux=clear.NativeClearContext.tmux
     hook_events=['SessionStart','PreCompact','PostCompact','StopFailure']
     def test_native_compaction_reports_success(self):
         self.key('Escape');self.key('Escape');time.sleep(.5)

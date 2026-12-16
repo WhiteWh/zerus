@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 from release_cases import PYTHON, RUST, observations
@@ -45,10 +46,12 @@ def selection(data):
 def output(command):
     print('Running', *command, flush=True)
     # The outer runner owns the deadline and the entire process group.
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if len(result.stdout) > 32 << 20:
-        raise ValueError('Focused test output exceeded the inspection budget')
-    text = result.stdout.decode('utf-8', 'replace')
+    with tempfile.TemporaryFile() as log:
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+        if log.tell() > 32 << 20:
+            raise ValueError('Focused test output exceeded the inspection budget')
+        log.seek(0)
+        text = log.read(32 << 20).decode('utf-8', 'replace')
     if result.returncode:
         print(text[-12000:], flush=True)
         raise ValueError('Test command failed')
@@ -79,7 +82,7 @@ def rust(kind, names, related):
     return names
 
 
-def python(names, modules):
+def python(names, modules, related, reverse):
     for name in names + modules:
         module = name.split('.')[0]
         path = Path('tests', module + '.py')
@@ -87,13 +90,27 @@ def python(names, modules):
             raise ValueError('Missing test module or native suite needs its own harness')
     # Never invoke a dotted callable taken directly from a log. The child
     # discovers test cases from the repository module and checks exact IDs.
-    for module in sorted({n.split('.')[0] for n in names} | set(modules)):
+    failures = []
+    checked = []
+    for module in sorted({n.split('.')[0] for n in names} | set(modules), reverse=reverse):
         selected = [n for n in names if n.startswith(module + '.')]
         worktree = module.startswith('test_worktree')
         if worktree:
             raise ValueError('Process inventory tests require the dedicated worktree job')
-        output([sys.executable, '-B', 'scripts/ci/release_focus.py', 'unittest', module,
-                'all' if module in modules else 'exact', *selected])
+        mode = 'all' if module in modules else 'class' if related else 'exact'
+        try:
+            text = output([sys.executable, '-B', 'scripts/ci/release_focus.py', 'unittest', module,
+                           mode, *selected, *(['--reverse'] if reverse else [])])
+            passed = json.loads(text.splitlines()[-1])
+            if not isinstance(passed, list) or not set(selected) <= set(passed):
+                raise ValueError('Missing Python test results')
+            checked.extend(passed)
+        except (ValueError, IndexError, OSError) as error:
+            print(error, file=sys.stderr)
+            failures.append(module)
+    if failures:
+        raise ValueError('Python checks failed in ' + ', '.join(failures))
+    return checked
 
 
 def run_unittest(module, mode, names):
@@ -112,16 +129,23 @@ def run_unittest(module, mode, names):
             else:
                 yield test
 
-    selected = [t for t in cases(tests) if mode == 'all' or t.id() in names]
+    reverse = '--reverse' in names
+    names = [name for name in names if name != '--reverse']
+    classes = {n.rpartition('.')[0] for n in names}
+    selected = [t for t in cases(tests) if mode == 'all' or t.id() in names
+                or (mode == 'class' and t.id().rpartition('.')[0] in classes)]
+    if reverse:
+        selected.reverse()
     ids = Counter(t.id() for t in selected)
-    if not ids or any(ids[n] != 1 for n in names):
+    if not ids or max(ids.values()) != 1 or any(ids[n] != 1 for n in names):
         raise ValueError('Missing or ambiguous unittest ID')
     result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(selected))
     skipped = {case.id() for case, _ in result.skipped}
+    skipped.update(case.id() for case, _ in result.expectedFailures)
     if (not result.wasSuccessful() or result.testsRun != len(selected)
-            or skipped.intersection(names) or result.expectedFailures
-            or len(skipped) >= len(selected)):
+            or skipped.intersection(names) or len(skipped) >= len(selected)):
         raise ValueError('Required unittest results were skipped, missing or failed')
+    print(json.dumps([test.id() for test in selected if test.id() not in skipped]))
 
 
 def execute(data):
@@ -138,7 +162,13 @@ def execute(data):
         cli = Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'debug' / (
             'hgs.exe' if os.name == 'nt' else 'hgs')
         os.environ['HGS_TEST_BIN'] = str(cli.resolve(strict=True))
+    threads = os.environ.get('RUST_TEST_THREADS')
     for attempt in range(1, data['repeat'] + 1):
+        serial = attempt % 2 == 0
+        if serial or threads:
+            os.environ['RUST_TEST_THREADS'] = '1' if serial else threads
+        else:
+            os.environ.pop('RUST_TEST_THREADS', None)
         for kind in [*TARGETS, 'python']:
             names = groups.get(kind, [])
             modules = groups.get('module', []) if kind == 'python' else []
@@ -148,7 +178,7 @@ def execute(data):
             passed = False
             try:
                 if kind == 'python':
-                    python(names, modules)
+                    names = python(names, modules, data['related'], serial)
                 else:
                     if kind.endswith('tauri'):
                         profile = 'release' if kind == 'arch-tauri' else 'debug'
@@ -160,7 +190,8 @@ def execute(data):
                 print(error, file=sys.stderr)
                 failed.append((kind, attempt))
             print('ZERUS_FOCUS=' + json.dumps(dict(kind=kind, names=names, modules=modules,
-                  attempt=attempt, passed=passed, seconds=round(time.monotonic() - started, 3))), flush=True)
+                  attempt=attempt, serial_rust_reverse_python=serial, passed=passed,
+                  seconds=round(time.monotonic() - started, 3))), flush=True)
     return 1 if failed else 0
 
 

@@ -2189,6 +2189,60 @@ reproduction and does not compile, dispatch or publish anything.
 python3 scripts/ci/release-preflight.py
 ```
 
+### Stable diagnostics and recovery
+
+Use `scripts/ci/release.py` from a trusted checkout. It reads upstream Actions
+and public catalogs with read access, runs local checks, and prints proposed
+commands for owner-requested actions. It cannot dispatch, sign, publish, cancel
+or change a run. Keep independent jobs running while collecting failures.
+
+```sh
+python3 -B scripts/ci/release.py readiness
+python3 -B scripts/ci/release.py status --run "$RUN_ID"
+python3 -B scripts/ci/release.py history --workflow release --count 6
+python3 -B scripts/ci/release.py recheck --root "$PRIVATE_ROOT" --run "$RUN_ID" --plan
+python3 -B scripts/ci/release.py recheck --root "$PRIVATE_ROOT" --run "$RUN_ID" --repeat 2
+python3 -B scripts/ci/release.py prepare
+python3 -B scripts/ci/release.py resume --run "$RUN_ID"
+```
+
+Release diagnostics writes a summary and a 14-day JSON artifact on completion
+of each trusted Stable and Nightly attempt. Each record identifies the source,
+attempt, primary failed jobs, failed steps and recognized test names. It keeps
+unmatched failures visible. Only allowlisted test identifiers can enter the
+[local runner](local-ci.md#focused-release-checks). Compare the per-job queue
+and execution times separately. An active first attempt can show a rough
+remaining time from the median of up to eight similar successful runs. Once
+past the median, the time remaining is unknown.
+
+CI health runs twice daily. It checks inexpensive release prerequisites and
+compares live main with the last full success in the sample. Main regression
+uses the commit pinned by its selector. Stable additionally needs the source
+recipe and seal. A recent green run for an older revision leaves the current
+one unqualified. The history sample considers up to 16 logs, failures first,
+including the immediately preceding attempt of a rerun. It reports recurring
+failures, timings where available and opposite results for the same case,
+job and commit. Investigate such conflicts with a controlled interleaving.
+A green retry cannot clear the earlier evidence.
+
+Run `prepare` on clean main after reviewing all outstanding platforms. It checks
+the public version, exact source and current verification before and after the
+local checks. Recheck the upstream state before using any printed command.
+After an interruption, `resume` reads the original Stable run, its retained
+candidate and recent publisher history. It compares public tags, source,
+release IDs and the sizes and hashes of assets listed by the desktop and
+Android feeds. A catalog match covers those files only. Check distributor
+receipts for other channels. Reuse the original candidate when retrying the
+publisher. Resolve missing evidence or conflicting identities before proceeding.
+
+Stable starts the macOS debug producer and parallel Rust jobs early. Shorter
+Mac checks wait for the quick shared job to finish, including when it fails.
+The Stable Arch source recipe may compile the next frozen test target with two
+workers once libtest starts. Suites still run in order, and both compilation
+and execution must succeed. Local AUR installations default to serial builds.
+
+### Frontend and dispatch checks
+
 When desktop frontend inputs have changed since the last passing build,
 also measure the production entry chunk. A transitive import can pull a
 whole screen into startup even when its own route is lazy. Use Node 24 in

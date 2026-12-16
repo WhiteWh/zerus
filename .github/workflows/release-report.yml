@@ -1,0 +1,46 @@
+name: Release diagnostics
+run-name: Diagnostics for ${{ github.event.workflow_run.id }} attempt ${{ github.event.workflow_run.run_attempt }}
+
+on:
+  workflow_run:
+    workflows: [Release candidate, Nightly]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+
+jobs:
+  diagnose:
+    if: >-
+      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false &&
+      github.event.workflow_run.head_repository.full_name == 'ufna/zerus' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      ((github.event.workflow_run.path == '.github/workflows/release.yml' &&
+        github.event.workflow_run.event == 'workflow_dispatch') ||
+       (github.event.workflow_run.path == '.github/workflows/nightly.yml' &&
+        (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Only the trusted default branch supplies code. Logs are parsed as data.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record primary failures and queue times for this attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          python3 -B scripts/ci/release.py status --run "$RUN" --attempt "$ATTEMPT" \
+            --summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/diagnostics.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-diagnostics-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          path: ${{ runner.temp }}/diagnostics.json
+          if-no-files-found: error
+          retention-days: 14
