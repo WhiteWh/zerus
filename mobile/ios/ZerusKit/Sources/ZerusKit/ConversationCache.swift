@@ -102,11 +102,13 @@ public final class ConversationFiles: Sendable {
     }
 
     /// Payload bytes already in memory; no filesystem or decryption work.
-    public func memoryPayload(_ target: Target) -> Data? {
+    public func memoryPayload(_ target: Target) -> Data? { memoryEntry(target)?.payload }
+
+    fileprivate func memoryEntry(_ target: Target) -> Entry? {
         memory.withLock { state in
             guard !state.blocked(target.connectionId), let entry = state.entries[target.key], entry.target.sameDurableIdentity(as: target), validAge(entry.storedAt) else { return nil }
             state.touch(target.key)
-            return entry.payload
+            return entry
         }
     }
 
@@ -182,12 +184,15 @@ public final class ConversationFiles: Sendable {
     }
 
     /// The verified payload for this exact target, from memory or the sealed file.
-    public func read(_ target: Target) -> Data? {
+    public func read(_ target: Target) -> Data? { readEntry(target)?.payload }
+
+    fileprivate func readEntry(_ target: Target) -> Entry? {
+        if let warm = memoryEntry(target) { return warm }
         disk.lock()
         defer { disk.unlock() }
         let captured = generation(target.connectionId)
         if memory.withLock({ $0.blocked(target.connectionId) }) { return nil }
-        if let payload = memoryPayload(target) { return payload }
+        if let warm = memoryEntry(target) { return warm }
         guard (try? ensureRoot()) != nil else { return nil }
         prune()
         let url = root.appendingPathComponent(Self.name(target))
@@ -196,7 +201,7 @@ public final class ConversationFiles: Sendable {
             return nil
         }
         guard entry.target.sameDurableIdentity(as: target) else { return nil }
-        return remember(entry, captured) ? entry.payload : nil
+        return remember(entry, captured) ? entry : nil
     }
 
     /// Seals and atomically stores a payload whose identity matches the exact target.
@@ -353,6 +358,7 @@ public enum ConversationDisplayCache {
         public let raw: JSONObject
         public let events: [Event]
         public let truncated: Bool
+        public fileprivate(set) var observedAt: Int64?
     }
 
     /// Native metadata without its event streams, plus whole newest display rows within budget.
@@ -385,12 +391,23 @@ public final class ConversationCache: Sendable {
     }
 
     public func memory(_ target: Target) -> ConversationDisplayCache.Decoded? {
-        files.memoryPayload(target).flatMap(ConversationDisplayCache.decode)
+        guard let entry = files.memoryEntry(target), var decoded = ConversationDisplayCache.decode(entry.payload) else { return nil }
+        decoded.observedAt = entry.observedAt
+        return decoded
+    }
+
+    /// Validate a previously decoded display frame without decoding the conversation on the UI thread.
+    public func memoryObservedAt(_ target: Target) -> Int64? {
+        files.memoryEntry(target)?.observedAt
     }
 
     public func read(_ target: Target) async -> ConversationDisplayCache.Decoded? {
         let files = self.files
-        return await Task.detached(priority: .userInitiated) { files.read(target).flatMap(ConversationDisplayCache.decode) }.value
+        return await Task.detached(priority: .userInitiated) { () -> ConversationDisplayCache.Decoded? in
+            guard let entry = files.readEntry(target), var decoded = ConversationDisplayCache.decode(entry.payload) else { return nil }
+            decoded.observedAt = entry.observedAt
+            return decoded
+        }.value
     }
 
     public func migrate(_ proof: SessionIdentityRebind) async {

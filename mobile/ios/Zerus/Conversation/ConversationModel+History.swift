@@ -24,12 +24,10 @@ extension ConversationModel {
     /// One shared history read per exact request; at most four at a time. Full pages are retained for offline reading.
     func historyOnce(_ target: Target, _ direction: String, _ cursor: String, limit: Int = 100) async throws -> HistoryPage {
         let key = JSON.array([.string(target.key), .string(target.session), .string(direction), .string(cursor), .int(Int64(limit))]).compact
-        if let flight = historyFlights[key] { return try await flight.task.value }
-        while historyFlights.count >= 4 {
-            if let first = historyFlights.values.first { _ = try? await first.task.value }
-            try Task.checkCancellation()
-            historyFlights = historyFlights.filter { !$0.value.task.isCancelled }
+        while historyFlights.count >= 4 && historyFlights[key] == nil {
+            try await historyAvailability.wait()
         }
+        if let flight = historyFlights[key] { return try await flight.task.value }
         guard let connection = app.connections.first(where: { $0.id == target.connectionId }) else {
             throw ZerusError(.unavailable, "Workspace disconnected.")
         }
@@ -51,7 +49,13 @@ extension ConversationModel {
             return page
         }
         historyFlights[key] = (target, flight)
-        defer { if historyFlights[key]?.task == flight { historyFlights[key] = nil } }
+        historyAvailability.changed()
+        defer {
+            if historyFlights[key]?.task == flight {
+                historyFlights[key] = nil
+                historyAvailability.changed()
+            }
+        }
         return try await flight.value
     }
 
@@ -70,9 +74,9 @@ extension ConversationModel {
         guard selected?.target == target else { return }
         if !readPositionReady { pendingHistoryPosition = target.key }
         pendingHistoryPublication = target.key
-        guard let head = frames[target.key] ?? activeFrame.flatMap({ $0.target == target ? $0 : nil }) else { return }
+        guard let head = activeFrame.flatMap({ $0.target == target ? $0 : nil }) ?? frames[target.key] else { return }
         installFrame(head.with(events: window.events, truncated: head.truncated || window.hasBefore || window.hasAfter, window: window,
-                               indexComplete: complete, indexing: indexing, unreadBoundary: boundary), verified: activityVerified)
+                               indexComplete: complete, indexing: indexing, unreadBoundary: boundary), verified: activeFrameVerified && activeFrame === head)
     }
 
     @discardableResult

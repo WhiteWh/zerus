@@ -49,6 +49,10 @@ final class AppModel {
     private(set) var demo = false
     private(set) var busy = false
     private(set) var catalogBusy = false
+    private(set) var catalogObservedAt: [String: Int64] = [:]
+    private(set) var catalogFailures: [String: String] = [:]
+    var favoritesOnly = false { didSet { if favoritesOnly != oldValue { scheduleList() } } }
+    @ObservationIgnored private var listTask: Task<Void, Never>?
     /// Thin progress for catalog reads: explicit refreshes show it at once, background reads after five seconds.
     private(set) var catalogProgress = false
     var error = ""
@@ -209,13 +213,17 @@ final class AppModel {
         // A preview opened while storage loads keeps its own catalog.
         guard !demo else { return }
         let indexed = messageState.conversationIndex.filter { connected.contains($0.target.connectionId) }
-        catalogSessions = indexed.map { $0.session() }
+        let saved = messageState.savedWorkspace?.restored(for: connected)
+        projects = saved?.projects ?? []
+        catalogObservedAt = saved?.observedAt ?? [:]
+        catalogSessions = SessionFavorites.merge(indexed.map { $0.session() }, retained: [], actions: messageState.sessionActions)
         var seen = Set<MachineKey>()
         machines = indexed.compactMap { row in
             guard seen.insert(row.target.machineKey).inserted else { return nil }
             return MachineNames.apply(Machine(connectionId: row.target.connectionId, id: row.target.computerId, name: row.computerName,
                                               online: false, lastKnown: true), messageState.machineAliases)
         }
+        machines += (saved?.machines ?? []).filter { seen.insert($0.key).inserted }.map { MachineNames.apply($0, messageState.machineAliases) }
         publishSessions()
     }
 
@@ -397,6 +405,7 @@ final class AppModel {
             editMessages { state in
                 var copy = state
                 copy.conversationIndex = state.conversationIndex.filter { $0.target.connectionId != connection.id }
+                copy.savedWorkspace = state.savedWorkspace?.restored(for: Set(next.map(\.id)))
                 copy.legacyIdentityConflicts?.removeWorkspace(connection.id)
                 return copy
             }
@@ -406,6 +415,8 @@ final class AppModel {
             if sessionProjectScope?.key.connectionId == connection.id { clearSessionScope() }
             machines.removeAll { $0.connectionId == connection.id }
             selectedMachines = selectedMachines.filter { $0.connectionId != connection.id }
+            catalogObservedAt[connection.id] = nil
+            catalogFailures[connection.id] = nil
             relayOperations[connection.id] = nil
             relayFeatures[connection.id] = nil
             machineOperations = machineOperations.filter { $0.key.connectionId != connection.id }
@@ -428,17 +439,37 @@ final class AppModel {
 
     // MARK: Catalog
 
-    @ObservationIgnored private var notificationPreferenceRevision = 0
+    @ObservationIgnored private var preferenceRevision = 0
     func confirmNotificationPreference(_ action: SessionAction) async {
-        notificationPreferenceRevision += 1
+        preferenceRevision += 1
         while true {
-            let rows = catalogSessions, revision = catalogRevision, version = notificationPreferenceRevision
+            let rows = catalogSessions, revision = catalogRevision, version = preferenceRevision
             let actions = messageState.sessionActions + [action]
             let merged = await Task.detached { SessionNotificationPreferences.mergeRows(rows,retained:rows,actions:actions) }.value
-            guard revision == catalogRevision,version == notificationPreferenceRevision else { continue }
+            guard revision == catalogRevision,version == preferenceRevision else { continue }
             catalogSessions = merged
             publishSessions()
             conversation.confirmNotificationPreference(action)
+            return
+        }
+    }
+
+    func togglePreviewFavorite(_ target: Target) {
+        guard demo, let index = catalogSessions.firstIndex(where: { $0.target == target }),
+              let star = SessionFavorites.read(catalogSessions[index]) else { return }
+        catalogSessions[index].raw["favorite"] = .bool(!star.on)
+        publishSessions()
+    }
+
+    func confirmedFavorite(_ action: SessionAction) async {
+        preferenceRevision += 1
+        while true {
+            let rows = catalogSessions, revision = catalogRevision
+            let actions = messageState.sessionActions + [action]
+            let merged = await Task.detached { SessionFavorites.merge(rows, retained: [], actions: actions) }.value
+            guard revision == catalogRevision else { continue }
+            catalogSessions = merged
+            publishSessions()
             return
         }
     }
@@ -467,6 +498,14 @@ final class AppModel {
 
     private func showCatalogProgress() { catalogProgress = true }
 
+    private struct CatalogRead: Sendable {
+        let connection: Connection
+        var catalog: SessionCatalog?
+        var capabilities: JSONObject?
+        var observedAt: Int64?
+        var failure = ""
+    }
+
     private func loadCatalog(_ original: [Connection], explicit: Bool, generation: Int) async {
         defer {
             if generation == catalogGeneration {
@@ -486,43 +525,49 @@ final class AppModel {
         var features: [MachineKey: Set<String>] = [:]
         var digests: [ProjectKey: [String: String]] = [:]
         var reached = Set<String>()
-        for connection in original {
-            if explicit || relayOperations[connection.id] == nil {
-                // Session discovery remains available if optional capability discovery fails.
-                if let capabilities = try? await client.capabilities(connection) {
-                    relayOperations[connection.id] = Set(capabilities.strings("operations"))
-                    relayFeatures[connection.id] = Set(capabilities.strings("features"))
-                }
-            }
+        let client = self.client, known = relayOperations
+        let previous = catalogSessions, actions = messageState.sessionActions
+        let previousMachines = machines, previousProjects = projects, previousAccounts = accountCatalogs
+        let results = await WorkspaceReads.ordered(original) { connection -> CatalogRead in
+            async let capability: JSONObject? = (explicit || known[connection.id] == nil)
+                ? try? await client.capabilities(connection) : nil
+            let started = Clock.milliseconds()
             do {
                 let computers = try await client.computers(connection)
-                if connection.protocolVersion == 2 { pendingEncryptedPairings.remove(connection.id) }
-                let retained = catalogSessions, actions = messageState.sessionActions
-                let previousMachines = machines, previousProjects = projects, previousAccounts = accountCatalogs
-                let catalog = await Task.detached {
-                    WorkspaceCatalogCache.preserve(connection, response: computers,
-                        fresh: SessionCatalogParser.parse(connection, computers.objects("computers"),retained:retained,actions:actions),
-                        sessions: retained, machines: previousMachines, projects: previousProjects, accounts: previousAccounts)
-                }.value
-                guard generation == catalogGeneration, connections == original else { return }
-                nextMachines += catalog.machines
-                nextAccounts += catalog.accounts
-                operations.merge(catalog.operations) { $1 }
-                features.merge(catalog.features) { $1 }
-                nextSessions += catalog.projects.sessions
-                nextProjects += catalog.projects.projects
-                digests.merge(catalog.projects.taskDigests) { $1 }
-                warnings += catalog.projects.unavailableComputers
-                reached.insert(connection.id)
-            } catch is CancellationError {
-                return
+                let retained = previous.filter { $0.target.connectionId == connection.id }
+                let fresh = SessionCatalogParser.parse(connection, computers.objects("computers"), retained: retained, actions: actions)
+                let result = WorkspaceCatalogCache.preserve(connection, response: computers, fresh: fresh, sessions: retained,
+                    machines: previousMachines, projects: previousProjects, accounts: previousAccounts)
+                return CatalogRead(connection: connection, catalog: result, capabilities: await capability, observedAt: started)
             } catch {
-                if generation == catalogGeneration {
-                    self.error = "\(connection.displayName): \(ReadFailure.message(error, "sessions"))"
-                }
+                return CatalogRead(connection: connection, failure: ReadFailure.message(error, "sessions"))
             }
         }
-        guard generation == catalogGeneration, connections == original else { return }
+        guard !Task.isCancelled, generation == catalogGeneration, connections == original, !demo else { return }
+        var failures: [String: String] = [:]
+        var observed = catalogObservedAt
+        for result in results {
+            let connection = result.connection
+            guard let catalog = result.catalog else {
+                failures[connection.id] = result.failure
+                continue
+            }
+            if let capabilities = result.capabilities {
+                relayOperations[connection.id] = Set(capabilities.strings("operations"))
+                relayFeatures[connection.id] = Set(capabilities.strings("features"))
+            }
+            if connection.protocolVersion == 2 { pendingEncryptedPairings.remove(connection.id) }
+            nextMachines += catalog.machines
+            nextAccounts += catalog.accounts
+            operations.merge(catalog.operations) { $1 }
+            features.merge(catalog.features) { $1 }
+            nextSessions += catalog.projects.sessions
+            nextProjects += catalog.projects.projects
+            digests.merge(catalog.projects.taskDigests) { $1 }
+            warnings += catalog.projects.unavailableComputers
+            reached.insert(connection.id)
+            observed[connection.id] = result.observedAt
+        }
         let unavailable = Set(original.map(\.id)).subtracting(reached)
         if !unavailable.isEmpty {
             nextSessions += catalogSessions.filter { unavailable.contains($0.target.connectionId) }.map { row in
@@ -536,17 +581,26 @@ final class AppModel {
                 copy.lastKnown = true
                 return copy
             }
-            nextProjects += projects.filter { unavailable.contains($0.key.connectionId) }
+            nextProjects += projects.filter { unavailable.contains($0.key.connectionId) }.map { item in
+                var copy = item
+                copy.stale = true
+                return copy
+            }
             digests.merge(taskDigests.filter { unavailable.contains($0.key.connectionId) }) { $1 }
         }
         let accounts = nextAccounts, successful = reached, connected = Set(original.map(\.id))
         while true {
-            let incoming = nextSessions,retained = catalogSessions,actions = messageState.sessionActions,revision = catalogRevision,version = notificationPreferenceRevision
-            let merged = await Task.detached { SessionNotificationPreferences.mergeRows(incoming,retained:retained,actions:actions) }.value
-            guard generation == catalogGeneration,connections == original else { return }
-            if revision != catalogRevision || version != notificationPreferenceRevision { continue }
+            let incoming = nextSessions,retained = catalogSessions,actions = messageState.sessionActions,revision = catalogRevision,version = preferenceRevision
+            let merged = await Task.detached {
+                let rows = SessionNotificationPreferences.mergeRows(incoming, retained: retained, actions: actions)
+                return SessionFavorites.merge(rows, retained: retained, actions: actions)
+            }.value
+            guard generation == catalogGeneration, connections == original, !demo else { return }
+            if revision != catalogRevision || version != preferenceRevision { continue }
             nextSessions = merged;break
         }
+        catalogFailures = failures
+        catalogObservedAt = observed
         accountsStore?.edit { old in AccountSnapshots.merge(old, accounts, successful: successful, connected: connected) }
         catalogSessions = nextSessions
         let aliases = messageState.machineAliases
@@ -567,12 +621,15 @@ final class AppModel {
         conversation.rebindCatalogIdentity(identity, rows: nextSessions)
         conversation.refreshReadAttention()
         conversation.adoptSharedReads()
-        let rows = nextSessions, hosts = nextMachines
-        let index = await Task.detached { ConversationIndex.capture(rows, hosts) }.value
-        if connections == original, generation == catalogGeneration {
+        let rows = nextSessions, hosts = nextMachines, summaries = nextProjects, times = catalogObservedAt
+        let (index, saved) = await Task.detached {
+            (ConversationIndex.capture(rows, hosts), SavedWorkspace(machines: hosts, projects: summaries, observedAt: times))
+        }.value
+        if connections == original, generation == catalogGeneration, !demo {
             editMessages { state in
                 var copy = state
                 copy.conversationIndex = index
+                copy.savedWorkspace = saved
                 return copy
             }
         }
@@ -678,6 +735,14 @@ final class AppModel {
         return groups
     }
 
+    var showingProjectSessions: Bool { sessionProjectScope != nil && unscoped != nil }
+
+    func filterProject(_ project: ProjectSummary?) {
+        sessionProjectScope = project
+        unscoped = nil
+        scheduleList()
+    }
+
     func viewProjectSessions(_ project: ProjectSummary) {
         if sessionProjectScope == nil { unscoped = (sessionFilter, sessionQuery) }
         sessionProjectScope = project
@@ -703,15 +768,18 @@ final class AppModel {
         let generation = listGeneration
         let sessions = self.sessions, machines = self.machines, projects = self.projects
         let selected = selectedMachines, query = sessionQuery, project = sessionProjectScope?.key, filter = sessionFilter
-        let drafts = messageState.drafts, range = archive?.range ?? ArchiveRange(), teams = teamCollapse
+        let drafts = messageState.drafts, range = archive?.range ?? ArchiveRange(), teams = teamCollapse, starred = favoritesOnly
         let later = Set((conversation?.readState.records ?? []).filter(\.reviewLater).map { ConversationReadPolicies.key($0.target) })
-        Task { [weak self] in
+        listTask?.cancel()
+        listTask = Task { [weak self] in
+            if !query.isEmpty { try? await Task.sleep(for: .milliseconds(90)) }
+            guard !Task.isCancelled else { return }
             let prepared = await Task.detached(priority: .userInitiated) {
                 SessionListPresentation.prepare(sessions: sessions, machines: machines, projects: projects, selectedMachines: selected,
                                                 query: query, project: project, filter: filter, drafts: drafts, archiveRange: range,
                                                 readAllCandidate: { row, online in
                                                     ReadAllPolicies.listCandidate(row, online: online, reviewLater: later.contains(ConversationReadPolicies.key(row.target)))
-                                                }, teams: teams)
+                                                }, teams: teams, favoritesOnly: starred)
             }.value
             guard let self, self.listGeneration == generation else { return }
             self.listPresentation = prepared
@@ -805,6 +873,8 @@ final class AppModel {
     func stopPreview() {
         conversation.back()
         demo = false
+        favoritesOnly = false
+        clearSessionScope()
         machines = []
         projects = []
         catalogSessions = []

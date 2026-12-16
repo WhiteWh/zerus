@@ -10,6 +10,7 @@ struct Composer: View {
     let onReview: (Draft) -> Void
     let onReviewOutgoing: (OutgoingMessage) -> Void
 
+    @Environment(\.verticalSizeClass) private var verticalSize
     @State private var text = ""
     @State private var generation = ""
     @State private var coldDraft: Draft?
@@ -28,7 +29,7 @@ struct Composer: View {
         let canSend = reason.isEmpty && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.attachments.isEmpty)
         let previous = model.normalizedOutgoing.last { $0.belongs(to: target) && $0.blocksSending }
         VStack(alignment: .leading, spacing: 6) {
-            ContextFooter(session: session, captureDraft: capture)
+            if verticalSize != .compact { ContextFooter(session: session, captureDraft: capture) }
             if draft.status != "editing" {
                 HStack {
                     Text(DeliveryLabel.text(draft.status) + ". The original draft is saved.").font(.caption).foregroundStyle(Theme.amber)
@@ -55,6 +56,7 @@ struct Composer: View {
                 .foregroundStyle(Theme.muted)
             }
             HStack(alignment: .bottom, spacing: 8) {
+                if verticalSize == .compact { ContextFooter(session: session, captureDraft: capture, compact: true) }
                 attachMenu(draft)
                 if app.voice.recording && (app.voice.touchRecording || app.voice.videoRecorder == nil) {
                     RecordingRow()
@@ -164,7 +166,7 @@ struct Composer: View {
     private func messageField(_ draft: Draft) -> some View {
         // The field keeps its placeholder; a blocked send explains itself when tapped.
         TextField("Message", text: $text, axis: .vertical)
-            .lineLimit(1...6)
+            .lineLimit(1...(verticalSize == .compact ? 3 : 6))
             .focused($focused)
             .disabled(draft.status != "editing" || app.demo)
             .padding(.leading, 12)
@@ -296,6 +298,7 @@ struct ContextFooter: View {
     let session: Session
     /// Saves the editor text before a context action, so the captured draft is current.
     var captureDraft: () -> Draft = { Draft(target: Target(computerId: "", session: "", run: "", conversation: ""), text: "") }
+    var compact = false
     @State private var details = false
 
     var body: some View {
@@ -307,18 +310,24 @@ struct ContextFooter: View {
         TimelineView(.periodic(from: .now, by: ContextPresentation.countdownMinute(model.activity, now: Date().timeIntervalSince1970) == nil ? 60 : 1)) { timeline in
             let view = ContextPresentation.from(model.activity, recorded: recorded, now: timeline.date.timeIntervalSince1970)
             Button { details = true } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 10) {
-                        Text(view.summary).foregroundStyle(Color(argb: ContextPresentation.color(view.tone)))
-                        Spacer(minLength: 4)
-                        Text(view.cacheSummary).foregroundStyle(Color(argb: ContextPresentation.cacheColor(view.cacheTone)))
-                        Image(systemName: "info.circle").foregroundStyle(Theme.muted)
+                if compact {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(status.isEmpty ? Color(argb: ContextPresentation.color(view.tone)) : Theme.amber)
+                        .frame(width: 40, height: 44)
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 10) {
+                            Text(view.summary).foregroundStyle(Color(argb: ContextPresentation.color(view.tone)))
+                            Spacer(minLength: 4)
+                            Text(view.cacheSummary).foregroundStyle(Color(argb: ContextPresentation.cacheColor(view.cacheTone)))
+                            Image(systemName: "info.circle").foregroundStyle(Theme.muted)
+                        }
+                        let second = [view.recorded ? "Last known" : "", status.isEmpty ? view.compactionSummary : status].filter { !$0.isEmpty }.joined(separator: " / ")
+                        if !second.isEmpty { Text(second).foregroundStyle(Theme.muted) }
                     }
-                    let second = [view.recorded ? "Last known" : "", status.isEmpty ? view.compactionSummary : status].filter { !$0.isEmpty }.joined(separator: " / ")
-                    if !second.isEmpty { Text(second).foregroundStyle(Theme.muted) }
+                    .font(.caption2)
+                    .lineLimit(1)
                 }
-                .font(.caption2)
-                .lineLimit(1)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Context and cache details: \(view.summary), \(view.cacheSummary)")
