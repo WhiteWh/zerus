@@ -152,6 +152,21 @@ describe("Terminate of a parent with live child sessions", () => {
 });
 
 describe("Move to archive of a parent with live child sessions", () => {
+  it("offers Keep on a single stopped checkout and on its opted-in children", async () => {
+    const children = [child("child", { state: "paused", git_worktree: true })];
+    calls.children = { ending: children, staying: [] };
+    const row = selectionSnapshot(session("main", { state: "stopped", git_worktree: true, git_root: "/repo/tree" }));
+    mount(ArchiveDialog, row); await flush();
+    expect(document.body.textContent).toContain("/repo/tree");
+    expect(button("Archive and clean up").classList.contains("primary")).toBe(true);
+    box()!.click();
+    document.querySelector<HTMLInputElement>('.archive-folders input[value="keep"]')!.click();
+    expect(calls.perform).not.toHaveBeenCalled();
+    button("Archive and keep folders").click(); await flush();
+    expect(calls.perform).toHaveBeenCalledExactlyOnceWith(row, { kind: "archive" }, { folder: { choice: "keep" } });
+    expect(calls.endAfter).toHaveBeenCalledExactlyOnceWith("archive", row, done, children, true);
+  });
+
   it("asks first, off by default, and archives the chosen children after the parent", async () => {
     const workers = [child("worker-a", { state: "stopped" })];
     calls.children = { ending: workers, staying: [child("busy")] };
@@ -219,7 +234,7 @@ describe("Move to archive of a parent with live child sessions", () => {
     expect(calls.endAfter).not.toHaveBeenCalled();
   });
 
-  it("the menu entry asks only for a parent with live children; any other archives at once, as before", async () => {
+  it("the menu entry asks about children even when the parent has no worktree", async () => {
     const host = document.createElement("div"); document.body.append(host);
     dispose = render(() => createComponent(ActionDialogs, {}), host);
     const lead = session("lead", { state: "stopped" });

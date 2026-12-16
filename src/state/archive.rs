@@ -1,6 +1,8 @@
 //! Immutable completion records, indexed independently of reusable tmux names.
 use super::*;
 use std::fs;
+use std::time::{Duration, Instant};
+use zerus_client_core::end_action::FolderChoice;
 
 pub(super) fn path(id: &str) -> Result<PathBuf> {
     uuid::Uuid::parse_str(id).map_err(|_| "invalid archive ID")?;
@@ -178,12 +180,17 @@ pub(super) fn retirement_fenced(record:&Value,current:&Value) -> bool {
 /// The caller holds the state writer lock. Write the durable copy before
 /// releasing its old name; a crash between the two operations cannot lose it.
 pub(super) fn save(record: &Value) -> Result<String> {
-    save_reserved(record, None, |_| Ok(()))
+    save_prepared(record, prepare_save(record, None)?, |_| Ok(()))
 }
 
-fn save_reserved(
-    record: &Value, reserved: Option<&str>, published: impl FnOnce(&str) -> Result<()>,
-) -> Result<String> {
+// A negative membership proof retains the SQLite writer until the native
+// publication. Neither variant authorizes dropping the state writer lock.
+enum Publication {
+    Existing(String),
+    New(archive_catalog::Catalog, String),
+}
+
+fn prepare_save(record: &Value, reserved: Option<&str>) -> Result<Publication> {
     if supervisor::owned_pending(record) {
         return Err("Original descendant owner requires cohort finalization; binding kept".into());
     }
@@ -201,7 +208,51 @@ fn save_reserved(
             "Restored Clear archive cleanup is unfinished; retain the binding for review".into(),
         );
     }
-    let id = publish(record, reserved)?;
+    if let Some(id) = reserved {
+        let name = string(record, "name");
+        match fs::symlink_metadata(path(id)?) {
+            Ok(_) => {
+                session_action::Scope::for_record(record).check_base(&read_archive(name, id)?)?;
+                return Ok(Publication::Existing(id.to_owned()));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let db = archive_catalog::writer_catalog()?;
+    match archive_catalog::find_for_publication(&db, record)? {
+        Some(id) => Ok(Publication::Existing(id)),
+        None => Ok(Publication::New(
+            db, reserved.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned),
+        )),
+    }
+}
+
+fn save_prepared(
+    record: &Value, publication: Publication, published: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
+    let id = match publication {
+        Publication::Existing(id) => id,
+        Publication::New(db, id) => {
+            let mut archived = record.clone();
+            archived["archive_id"] = json!(id);
+            archived["archived_at"] = json!(now());
+            archived["state"] = json!("archived");
+            archived.as_object_mut().unwrap().remove("pausing");
+            // An archive holds no label, lives in no layout and has no terminal:
+            // a restore writes wherever its label then allows (P3a: the label's
+            // own path), and its launch names a terminal anew (P3b).
+            archived.as_object_mut().unwrap().remove("layout");
+            archived.as_object_mut().unwrap().remove("terminal_name");
+            let path = path(&id)?;
+            atomic_record(&path, &mut archived)?;
+            // Request bounded metadata catch-up after publication. The exact
+            // native archive ID remains readable while coverage is incomplete;
+            // unavailable indexed membership never means the archive is absent.
+            archive_catalog::published(db, &path);
+            id
+        }
+    };
     published(&id)?;
     // The archived session's own record goes, never its label's holder: a
     // session in the ID layout removes `sessions/<id>.json` (P3a).
@@ -218,44 +269,6 @@ fn save_reserved(
     Ok(id)
 }
 
-fn publish(record: &Value, reserved: Option<&str>) -> Result<String> {
-    if let Some(id) = reserved {
-        let name = string(record, "name");
-        match fs::symlink_metadata(path(id)?) {
-            Ok(_) => {
-                session_action::Scope::for_record(record).check_base(&read_archive(name, id)?)?;
-                return Ok(id.to_owned());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    let db = archive_catalog::writer_catalog()?;
-    let existing = archive_catalog::find_for_publication(&db, record)?;
-    let id = if let Some(existing) = existing {
-        existing
-    } else {
-        let id = reserved.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
-        let mut archived = record.clone();
-        archived["archive_id"] = json!(id);
-        archived["archived_at"] = json!(now());
-        archived["state"] = json!("archived");
-        archived.as_object_mut().unwrap().remove("pausing");
-        // An archive holds no label, lives in no layout and has no terminal:
-        // a restore writes wherever its label then allows (P3a: the label's
-        // own path), and its launch names a terminal anew (P3b).
-        archived.as_object_mut().unwrap().remove("layout");
-        archived.as_object_mut().unwrap().remove("terminal_name");
-        let path = path(&id)?;
-        atomic_record(&path, &mut archived)?;
-        // Request bounded metadata catch-up after publication. The exact
-        // native archive ID remains readable while coverage is incomplete;
-        // unavailable indexed membership never means the archive is absent.
-        archive_catalog::published(db, &path);
-        id
-    };
-    Ok(id)
-}
 pub(super) fn equivalent(record: &Value, archived: &[Value]) -> bool {
     archived.iter().any(|entry| {
         entry["name"] == record["name"]
@@ -461,7 +474,7 @@ pub(super) fn reconcile_active_records_locked(
     Ok(result)
 }
 
-pub(super) fn manual(name: &str, dry: bool) -> Result<i32> { manual_scoped(name,dry,None) }
+pub(super) fn manual(name: &str, dry: bool) -> Result<i32> { manual_scoped(name,dry,None,None) }
 
 /// The ordinary archive of a stopped session, returning its archive ID
 /// (`hgs switch` names it in the new session's first message).
@@ -472,49 +485,72 @@ pub(super) fn manual_id(
     name: &str, scope: &session_action::Scope, admit: impl FnOnce(&Value) -> Result<()>,
     reserved: &str, published: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
-    archive_stopped(name, false, Some(scope), false, admit, Some(reserved), published)?
+    archive_stopped(name, false, Some(scope), None, admit, Some(reserved), published)?
         .ok_or_else(|| format!("{name}: the archive was not written"))
 }
 
-pub(super) fn manual_scoped(name: &str, dry: bool, scope: Option<&session_action::Scope>) -> Result<i32> {
-    if let Some(id) = archive_stopped(name, dry, scope, true, |_| Ok(()), None, |_| Ok(()))? {
+pub(super) fn manual_scoped(
+    name: &str, dry: bool, scope: Option<&session_action::Scope>, choice: Option<FolderChoice>,
+) -> Result<i32> {
+    if let Some(id) = archive_stopped(name, dry, scope, choice, |_| Ok(()), None, |_| Ok(()))? {
         if scope.is_none() {println!("hgs: archived {name} ({id})");}
     }
     Ok(0)
 }
 
 fn archive_stopped(
-    name: &str, dry: bool, scope: Option<&session_action::Scope>, cleanup: bool,
+    name: &str, dry: bool, scope: Option<&session_action::Scope>, choice: Option<FolderChoice>,
     admit: impl FnOnce(&Value) -> Result<()>,
     reserved: Option<&str>, published: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Option<String>> {
-    let _guard = lock(None)?;
-    let mut record = read(name)?;
-    // The session's own terminal (P3b), not another under its label.
-    if terminal_live(&live()?, &record)? {
-        return Err(format!(
-            "{name}: only stopped or paused sessions can be archived"
-        ));
-    }
-    if let Some(scope)=scope {scope.check(&record)?;}
-    if process_alive(&record) {
-        return Err(format!("{name}: tracked agent process is still running"));
-    }
-    if string(&record, "conversation_id").is_empty() {
-        return Err(format!("{name}: conversation ID is not confirmed"));
-    }
-    if dry {
-        println!("hgs: would archive {name}");
-        return Ok(None);
-    }
+    // Cleanup of the previous checkout can rewrite an archive's Restore
+    // metadata. Wait only for the background index, before any admission,
+    // protection, publication or binding change. Never rerun a write.
+    let until = Instant::now() + Duration::from_secs(7);
+    let mut backoff = Duration::from_millis(50);
+    let (guard, mut record, publication) = loop {
+        let guard = lock(None)?;
+        let record = read(name)?;
+        // The session's own terminal (P3b), not another under its label.
+        if terminal_live(&live()?, &record)? {
+            return Err(format!(
+                "{name}: only stopped or paused sessions can be archived"
+            ));
+        }
+        if let Some(scope)=scope {scope.check(&record)?;}
+        if process_alive(&record) {
+            return Err(format!("{name}: tracked agent process is still running"));
+        }
+        if string(&record, "conversation_id").is_empty() {
+            return Err(format!("{name}: conversation ID is not confirmed"));
+        }
+        if dry {
+            println!("hgs: would archive {name}");
+            return Ok(None);
+        }
+        match prepare_save(&record, reserved) {
+            Ok(publication) => break (guard, record, publication),
+            Err(error) if scope.is_some() && reserved.is_none() && error == archive_catalog::INCOMPLETE => {
+                drop(guard);
+                if Instant::now() + backoff >= until {
+                    return Err("The archive index is still updating. This session and its folder were left unchanged. Try Archive again shortly.".into());
+                }
+                archive_catalog::request_for_writer();
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(500));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     admit(&record)?;
     record["completion_source"] = json!("manual_archive");
     record["completion_reason"] = json!("user_archived");
-    if let Some(scope)=scope {scope.changing();}
-    let id = save_reserved(&record, reserved, published)?;
-    drop(_guard);
-    if cleanup {
-        super::worktree_lifecycle::after_archive(&record, &id);
+    worktree_lifecycle::prepare_choice(&record, choice)?;
+    if let Some(scope) = scope { scope.changing(); }
+    let id = save_prepared(&record, publication, published)?;
+    drop(guard);
+    if reserved.is_none() && choice != Some(FolderChoice::Keep) {
+        worktree_lifecycle::after_archive(&record, &id);
     }
     if let Some(scope)=scope {scope.result(name,string(&record,"run_id"),string(&record,"conversation_id"),Some(&id));}
     Ok(Some(id))

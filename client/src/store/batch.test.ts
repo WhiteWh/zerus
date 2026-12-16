@@ -28,7 +28,7 @@ import { createBatch, type BatchDeps, type ArchiveCalls } from "./batch";
 import { needsAttention } from "./ui";
 import { snapshotOf } from "../ui/sessions/actions-ui";
 import { selectionSnapshot } from "../ui/sessions/selection";
-import type { BatchConfirmation, MuteOutcome, SelectionRow } from "../ui/sessions/selection";
+import type { BatchAnswer, BatchConfirmation, MuteOutcome, SelectionRow } from "../ui/sessions/selection";
 import type { Session } from "../ui/sessions/types";
 import { emptyBatch, type Batch, type Outcome, type RowOut, type ViewRow } from "../types";
 
@@ -59,7 +59,7 @@ function setup(rows: RowOut[], options: { online?: (computer: string) => boolean
   const listedRows = scans ? new Proxy(catalog.catalog.rows, { ownKeys: (t) => { scans.n++; return Reflect.ownKeys(t); } }) : catalog.catalog.rows;
   const actions = createActions(catalog.catalog, online);
   const [compact, setCompact] = createStore<Record<string, boolean>>({});
-  const confirm = vi.fn(async (_copy: BatchConfirmation) => options.confirm ?? true);
+  const confirm = vi.fn(async (_copy: BatchConfirmation): Promise<BatchAnswer> => options.confirm ?? true);
   const markRead = vi.fn((_row: unknown) => true);
   const markNeedsAttention = vi.fn((_row: unknown) => true);
   // Mute and Unmute (zerus-qhtxf): every listed row can change unless the test says otherwise; each write answers when the test says.
@@ -70,7 +70,7 @@ function setup(rows: RowOut[], options: { online?: (computer: string) => boolean
     catalog: { rows: listedRows },
     online,
     updating: actions.updating,
-    perform: (row, action, delay) => actions.perform(row, action, { quiet: true, delay }),
+    perform: (row, action, delay, folder) => actions.perform(row, action, { quiet: true, delay, folder: folder && { choice: folder } }),
     delay: options.delay,
     notify: actions.notify,
     dismiss: actions.dismiss,
@@ -200,7 +200,7 @@ describe("the queue", () => {
       expect(mocked.runAction.mock.calls.map((c) => c[1])).toEqual([{ kind: "archive" }, { kind: "archive" }]);
       expect(a.texts()).toEqual([
         "Working folder kept for review.",
-        "Move to archive: 2 of 2 completed.",
+        "Archived 2 of 2 sessions.\nRemoved one working folder.\nKept one folder for review.",
       ]);
       mocked.runAction.mockReset();
       mocked.runAction.mockResolvedValue(done());
@@ -621,6 +621,30 @@ describe("applies", () => {
 
 
 describe("one grace period per selection", () => {
+  it("keeps all working folders only after confirmation and preserves each undo reference", async () => {
+    const delay = vi.fn<NonNullable<BatchDeps["delay"]>>(async (rows, _, execute) => {
+      await execute(rows.map((_, index) => ({ id: "archive-window", index })), "archive-key");
+    });
+    const a = setup([rowOut("a", { state: "paused", git_worktree: true, git_root: "/repo/one" }),
+      rowOut("b", { state: "stopped", git_worktree: false, git_metadata_state: "unavailable", cwd: "/repo/two" }), rowOut("live")], { delay });
+    const selected = a.listed("a", "b", "live");
+    a.confirm.mockResolvedValueOnce(false);
+    await a.run("archive", selected);
+    expect(a.confirm.mock.calls[0][0]).toMatchObject({ archive: { folders: true },
+      details: ["box / claude/p/a\n/repo/one", "box / claude/p/b\n/repo/two"] });
+    expect(a.confirm.mock.calls[0][0].text).toContain("2 of 3");
+    expect(delay).not.toHaveBeenCalled();
+    expect(mocked.runAction).not.toHaveBeenCalled();
+    a.confirm.mockResolvedValueOnce("keep");
+    mocked.runAction.mockResolvedValue(done());
+    await a.run("archive", selected);
+    expect(delay).toHaveBeenCalledOnce();
+    expect(a.texts().at(-1)).toBe("Archived 2 of 2 sessions.\nWorking folders kept.");
+    expect(mocked.runAction.mock.calls.map(([t, action, d, folder]) => [t.run_id, action.kind, d, folder])).toEqual([
+      ["run-a", "archive", { id: "archive-window", index: 0 }, "keep"],
+      ["run-b", "archive", { id: "archive-window", index: 1 }, "keep"],
+    ]);
+  });
   it("does not write before release and refuses only a changed member afterwards", async () => {
     await createRoot(async (dispose) => {
       let release!: () => Promise<void>;
@@ -637,7 +661,7 @@ describe("one grace period per selection", () => {
       expect(mocked.runAction.mock.calls.map((c) => [c[0].name, c[2]])).toEqual([
         ["claude/p/a", { id: "batch-window", index: 0 }], ["claude/p/c", { id: "batch-window", index: 2 }],
       ]);
-      expect(a.texts().at(-1)).toContain("2 of 3 completed. 1 failed or changed;"); dispose();
+      expect(a.texts().at(-1)).toBe("Archived 2 of 3 sessions.\nbox / claude/p/b: session changed or is unavailable"); dispose();
     });
   });
   it("Clear archive bypasses Undo", async () => {

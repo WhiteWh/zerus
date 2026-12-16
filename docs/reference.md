@@ -5627,6 +5627,30 @@ recreate an automatically removed checkout on explicit **Restore**; a changed
 branch or occupied destination is refused. Browsing and dry runs never recreate
 a folder. Plain Pause never cleans up.
 
+### Archiving working folders
+
+When you select stopped or paused sessions, **Archive and clean up** opens
+a confirmation. **More actions** contains Forget and Terminate. The dialog
+shows how many selected sessions can be archived and lists their computers
+and working folders under **Show details**. Archiving one session with a
+potential worktree offers the same folder choices.
+
+- **Clean up working folders** applies each computer's normal after-session
+  rule. Zerus keeps branches, conversations and folders that need review.
+  Archiving never stops programs to make a folder eligible.
+- **Keep working folders** protects each verified launch checkout against
+  automatic removal, including later sweeps. The guarded Archive request
+  carries this choice. If the host cannot honor it, that request fails.
+
+The selection has one Undo window. Each session is checked again before
+its own action. Preparing Restore for a removed worktree can change the
+archive index between sessions. A scoped archive briefly waits for background
+indexing outside the state lock and repeats the identity and process checks
+before any write. If the index remains unavailable, the session stays in
+place. Completed or unconfirmed writes are never replayed.
+
+### Terminating sessions
+
 Desktop **Terminate** shows **Keep working folder** and **Remove working
 folder** as soon as the dialog opens for a potential worktree. The initial
 choice comes from this desktop's saved preference. You can change it during

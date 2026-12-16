@@ -249,9 +249,9 @@ describe("Rename of a loaded archived row", () => {
 });
 
 describe("Move to archive", () => {
-  it("reloads the archive after a success only (Qt writeDone 1917)", async () => {
+  it("reloads the archive after a success only for a plain folder (Qt writeDone 1917)", async () => {
     await loadArchive(archived(4));
-    const kept = catalog.rows["\nrun:keep"]!;
+    const kept = { ...catalog.rows["\nrun:keep"]!, gitWorktree: false };
     mocked.runAction.mockResolvedValueOnce({ outcome: "failed", detail: "no" }).mockResolvedValueOnce(done());
     const before = mocked.archivePage.mock.calls.length;
     actionEntries(kept, undefined, { context: true }).archive!.action!();

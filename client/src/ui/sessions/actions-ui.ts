@@ -1,5 +1,5 @@
 import type { Details } from "../../types";
-import type { BatchConfirmation } from "./selection";
+import type { BatchAnswer, BatchConfirmation } from "./selection";
 import { isRetiredAgy, processMayBeLive, type Session } from "./types";
 import { tr, trNoop } from "../../i18n";
 
@@ -16,7 +16,7 @@ export type ActionRow = Pick<Session,
   | "restorePending" | "startupRetryAvailable" | "nativeReadiness"
   | "launchId" | "runId" | "conversationId" | "replyId" | "attentionSignature" | "created" | "fingerprint" | "sessionId"
   | "cwdPath" | "terminalSupported" | "terminalReported" | "terminalAttachSupported" | "terminalAttachReported"
-  | "muted" | "sharedNotifications" | "notificationRevision" | "notificationConflict" | "gitWorktree"> & Partial<Pick<Session, "gitRoot">>;
+  | "muted" | "sharedNotifications" | "notificationRevision" | "notificationConflict" | "gitWorktree" | "gitMetadataState"> & Partial<Pick<Session, "gitRoot">>;
 
 /** A plain copy of the action fields, as they were when a menu or dialog opened. */
 export function snapshotOf(s: ActionRow): ActionRow {
@@ -32,7 +32,7 @@ export function snapshotOf(s: ActionRow): ActionRow {
     terminalAttachSupported: s.terminalAttachSupported, terminalAttachReported: s.terminalAttachReported,
     muted: s.muted, sharedNotifications: s.sharedNotifications, notificationRevision: s.notificationRevision,
     notificationConflict: s.notificationConflict,
-    gitWorktree: s.gitWorktree, gitRoot: s.gitRoot,
+    gitWorktree: s.gitWorktree, gitRoot: s.gitRoot, gitMetadataState: s.gitMetadataState,
   };
 }
 
@@ -497,8 +497,7 @@ export type DialogOpen =
   | { kind: "fork"; row: ActionRow; details: Details }
   | { kind: "rename" | "terminate" | "stop_saved" | "fresh" | "archive" | "switch"; row: ActionRow }
   | { kind: "forget"; row: ActionRow; bound: ForgetScope }
-  /** A selection's Forget or Terminate: `answer` gets true for the confirm button, false otherwise. */
-  | { kind: "batch"; copy: BatchConfirmation; answer: (confirmed: boolean) => void }
+  | { kind: "batch"; copy: BatchConfirmation; answer: (confirmed: BatchAnswer) => void }
   /** Resume and open terminal (store/sessionTerminal.ts): `answer` gets true for the confirm button, false otherwise. */
   | { kind: "resume_terminal"; row: ActionRow; answer: (confirmed: boolean) => void };
 export type DialogState = DialogOpen | undefined;

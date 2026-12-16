@@ -32,7 +32,8 @@ import { running } from "../../store/batch";
 import { grouping, headerOf, moveProject, setProjectCollapsed, setProjectToShow, sortProject } from "../../store/organization";
 import { TOOL_WIDTH, clearArchiveMenuEntry, machineMenu, moveRefusal, runSelection, selectedRows, selectionContextMenu, selectionCount } from "./selection-live";
 import { visibleSelected } from "./selection-ui";
-import { anyUnmuted, barTools, splitTools, toolMenuEntries } from "./selection-ui";
+import { anyUnmuted, barTools, selectionBarTools, toolMenuEntries } from "./selection-ui";
+import { archiveFolder } from "./selection";
 import { actionEntries, sessionEndEntries, copyEntries, freshActionEntry, muteEntry, switchEntry } from "./ActionDialogs";
 import { markAllEntry, markAllTip, markEntry, markProjectEntry, runMarkAll } from "./mark-entries";
 import { moveEntry, openCreateProjectDialog, openDeleteProjectDialog, openRenameProjectDialog } from "./OrganizationDialogs";
@@ -440,7 +441,9 @@ function SelectionBar(props: { list: RowSource }) {
   };
   const rows = createMemo(() => visibleSelected(props.list.rows(), multi, props.list.indexOf));
   const tools = createMemo(() => barTools(selectionCount(rows()), rows().length, running(), anyUnmuted(rows()), moveRefusal()));
-  const split = createMemo(() => splitTools(tools(), Math.max(1, Math.floor(width() / TOOL_WIDTH))));
+  const split = createMemo(() => selectionBarTools(tools(), Math.max(1, Math.floor(width() / TOOL_WIDTH))));
+  const archiveLabel = () => rows().some(s => (s.state === "paused" || s.state === "stopped") && archiveFolder(s))
+    ? tr("Archive and clean up") : tr("Move to archive");
   // Each tool keeps its button while the catalog refreshes (zerus-92hkz): the
   // list is keyed by action and the button reads its current tool, so a
   // refresh that changes nothing the bar shows replaces no button and
@@ -455,7 +458,7 @@ function SelectionBar(props: { list: RowSource }) {
           <For each={shownActions()}>
             {(action) => {
               const t = () => toolOf().get(action)!;
-              return <button class="icon-btn" classList={{ danger: t().danger }} title={t().hint} aria-label={t().hint} disabled={!t().enabled} data-text={t().text} onClick={() => runSelection(rows(), action)}><Icon name={t().icon} size={18} /></button>;
+              return <button class="icon-btn" title={t().hint} aria-label={t().hint} disabled={!t().enabled} data-text={t().text} onClick={() => runSelection(rows(), action)}><Icon name={t().icon} size={18} /></button>;
             }}
           </For>
           <Show when={split().more.length}>
@@ -463,6 +466,12 @@ function SelectionBar(props: { list: RowSource }) {
               onClick={(e) => openMenu(e, toolMenuEntries(split().more, (a) => runSelection(rows(), a)))}><Icon name="more" size={18} /></button>
           </Show>
         </div>
+        <Show when={split().archive}>{(archive) =>
+          <button type="button" class="btn primary sel-archive" title={archive().hint} disabled={!archive().enabled}
+            data-text={archive().text} onClick={() => runSelection(rows(), "archive")}>
+            <Icon name="archive" size={16} /><span>{archiveLabel()}</span><b>{archive().count}</b>
+          </button>
+        }</Show>
       </div>
     </Show>
   );

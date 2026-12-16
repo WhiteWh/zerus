@@ -267,13 +267,15 @@ fn validate(request: &Request, name: &str) -> Result<()> {
             return Err("Invalid session identity".into());
         }
     }
+    let keep_on_archive = request.action == "archive"
+        && request.folder_choice == Some(zerus_client_core::end_action::FolderChoice::Keep);
     if request.folder_choice.is_some()
-        && (request.action != "terminate"
+        && ((!keep_on_archive && request.action != "terminate")
             || request.expected_conversation_id.is_empty()
             || !guarded())
     {
         return Err(
-            "A folder choice requires a guarded termination of an identified conversation".into(),
+            "This folder choice requires a guarded session action on an identified conversation".into(),
         );
     }
     if request.action == "terminate_shell" {
@@ -408,7 +410,7 @@ fn perform(request: &Request, name: &str, scope: &Scope) -> Result<()> {
             )?;
         }
         "archive" => {
-            archive::manual_scoped(name, false, Some(scope))?;
+            archive::manual_scoped(name, false, Some(scope), request.folder_choice)?;
         }
         "rename" => {
             let mut args = vec![name.into(), request.new_name.clone().unwrap()];
@@ -634,7 +636,7 @@ mod tests {
         .unwrap()
     }
     #[test]
-    fn only_a_guarded_termination_accepts_a_folder_choice_and_binds_it_to_the_receipt() {
+    fn guarded_archive_accepts_only_keep_and_binds_it_to_the_receipt() {
         use zerus_client_core::end_action::FolderChoice;
         let mut r = request();
         r.action = "terminate".into();
@@ -648,6 +650,14 @@ mod tests {
         r.folder_choice = Some(FolderChoice::Review);
         assert_ne!(keep, request_hash(&r, "session"));
         r.action = "archive".into();
+        assert!(validate(&r, "session").is_err());
+        r.folder_choice = Some(FolderChoice::Keep);
+        validate(&r, "session").unwrap();
+        let archive_keep = request_hash(&r, "session");
+        r.folder_choice = None;
+        assert_ne!(archive_keep, request_hash(&r, "session"));
+        r.folder_choice = Some(FolderChoice::Keep);
+        r.expected_conversation_id.clear();
         assert!(validate(&r, "session").is_err());
     }
 
