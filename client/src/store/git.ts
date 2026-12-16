@@ -13,11 +13,11 @@ export function createGitProjection(port: {
   online(computer: string): boolean;
   patch(id: string, git: Session["git"]): void;
 }, clock = () => Date.now()) {
-  let wanted: string[] = [];
-  let wantedSet = new Set<string>();
+  let wanted = new Set<string>();
+  const rowsByFolder = new Map<string, string[]>();
   const facts = new Map<string, Facts>();
   const project = (s: Session): Session["git"] => {
-    if (!wantedSet.has(s.key) || !port.online(s.computer)) return undefined;
+    if (!wanted.has(s.key) || !port.online(s.computer)) return undefined;
     const fact = facts.get(folderKey(s));
     if (!fact || fact.value.state === "not_repo") return undefined;
     const v = fact.value, number = (key: string) => typeof v[key] === "number" && Number.isSafeInteger(v[key]) && (v[key] as number) >= 0 ? v[key] as number : undefined;
@@ -38,34 +38,66 @@ export function createGitProjection(port: {
       detached: v.detached === true, unborn: v.unborn === true,
     };
   };
-  const refresh = () => {
-    const paths = new Set(wanted.map((id) => port.row(id)).filter((s): s is Session => !!s && port.online(s.computer)).map(folderKey));
-    for (const key of facts.keys()) if (!paths.has(key)) facts.delete(key);
-    for (const id of wanted) { const s = port.row(id); if (s) port.patch(id, project(s)); }
+  const rebind = () => {
+    rowsByFolder.clear();
+    for (const id of wanted) {
+      const row = port.row(id);
+      if (!row || !port.online(row.computer) || !gitPath(row)) continue;
+      const key = folderKey(row);
+      const ids = rowsByFolder.get(key);
+      if (ids) ids.push(id);
+      else rowsByFolder.set(key, [id]);
+    }
+    for (const key of facts.keys()) if (!rowsByFolder.has(key)) facts.delete(key);
+  };
+  const paint = (ids: Iterable<string>) => {
+    for (const id of ids) {
+      const row = port.row(id);
+      if (row) port.patch(id, project(row));
+    }
   };
   return {
     project,
     interests(ids: readonly string[]) {
-      const next = [...new Set(ids)].filter((id) => !!port.row(id)).slice(0, GIT_ROWS);
-      for (const id of wanted) if (!next.includes(id) && port.row(id)) port.patch(id, undefined);
-      wanted = next; wantedSet = new Set(next);
-      refresh();
-      return next.map((id) => port.row(id)!).map((s) => ({ computer: s.computer, key: s.catalogKey }));
+      const next = new Set<string>();
+      const interests = [];
+      for (const id of ids) {
+        if (next.has(id)) continue;
+        const row = port.row(id);
+        if (!row) continue;
+        next.add(id);
+        interests.push({ computer: row.computer, key: row.catalogKey });
+        if (next.size === GIT_ROWS) break;
+      }
+      for (const id of wanted) if (!next.has(id) && port.row(id)) port.patch(id, undefined);
+      wanted = next;
+      rebind();
+      paint(wanted);
+      return interests;
     },
-    apply(updates: readonly GitOut[]) {
-      const paths = new Set(wanted.map((id) => port.row(id)).filter((s): s is Session => !!s && port.online(s.computer)).map(folderKey));
+    apply(updates: readonly GitOut[], membershipChanged: boolean, upserts: readonly Session[]) {
+      if (!wanted.size) return;
+      // Rebuild only the viewport index when a watched row could have
+      // moved. Ordinary Git frames visit just the rows sharing that checkout.
+      if (membershipChanged || upserts.some(s => wanted.has(s.key))) rebind();
+      if (!updates.length && !membershipChanged) return;
+      const changed = new Set<string>();
+      let all = membershipChanged;
       for (const update of updates.slice(0, 129)) {
         if (update.key === "" && update.kind === "unavailable" && update.payload?.code === "git_batch_overflow") {
-          facts.clear(); continue;
+          facts.clear(); all = true; continue;
         }
         const key = JSON.stringify([update.computer, update.key]);
-        if (!paths.has(key)) continue;
+        if (!rowsByFolder.has(key)) continue;
+        changed.add(key);
         const value = update.kind === "state" ? update.payload?.value : undefined;
         const prior = facts.get(key);
         const noObservation = update.kind === "unavailable" && update.payload?.code === "git_catalog_pending";
-        const incomplete = (value?.state === "unavailable" || value?.state === "timeout")
+        const incomplete = (value?.state === "unavailable" || value?.state === "timeout" || value?.state === "changed_during_check")
           && (!value.root || value.root === prior?.value.root)
-          && (!value.branch || value.branch === prior?.value.branch);
+          && (!value.branch || value.branch === prior?.value.branch)
+          && (!value.upstream || value.upstream === prior?.value.upstream)
+          && (!value.detached || prior?.value.detached === true);
         if (prior?.value.state === "ok" && (noObservation || incomplete)) {
           // A missing sample does not overwrite the last observed count.
           facts.set(key, { ...prior, lastKnown: true });
@@ -75,9 +107,9 @@ export function createGitProjection(port: {
           facts.delete(key);
         }
       }
-      refresh();
+      if (all) paint(wanted);
+      else for (const key of changed) paint(rowsByFolder.get(key)!);
     },
-    refresh,
     retained: () => facts.size,
   };
 }

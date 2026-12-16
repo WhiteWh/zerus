@@ -3,10 +3,11 @@
 //! threads run the code `git-status` runs, so the stream's loop never waits for
 //! Git. A folder is checked again when a stat of its Git metadata changes,
 //! after a file-changing tool finished in a session under it, when its remote
-//! check expires, and at least every 30 s; at most once a second. `state` goes
+//! check needs renewal, and at least every 30 s; at most once a second. `state` goes
 //! out only when the object changed apart from its sampling times.
 use super::catalog::{self, Digest32};
 use super::stamps;
+use crate::state::watch_source::watch_remote_interval;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -27,10 +28,6 @@ pub(super) const GAP: Duration = Duration::from_secs(1);
 const COST_FACTOR: u32 = 3;
 /// The longest gap a slow check earns; the safety interval is no longer.
 const MAX_GAP: Duration = SAFETY;
-/// `git-status` reuses a remote check for this many seconds, and the desktop
-/// shows a remote as verified as long. A folder is checked again when its
-/// remote check expires, so a verified remote stays verified.
-const REMOTE_TTL: f64 = 60.0;
 /// Fields that change on every check. A new remote check changes
 /// `remote_checked_at`, which is sent.
 const VOLATILE: [&[&str]; 2] = [&["sampled_at"], &["remote_age_seconds"]];
@@ -155,7 +152,13 @@ pub(super) mod shared {
         }
         let mut value = entry["value"].clone();
         if let Some(age) = value.get("remote_age_seconds").and_then(Value::as_f64) {
-            value["remote_age_seconds"] = serde_json::json!(age + (now - at).max(0.0));
+            let age = age + (now - at).max(0.0);
+            // A recent local status can carry an older remote observation.
+            // Replaying it here would starve the renewal until SAFETY.
+            if age >= watch_remote_interval(&value["remote_state"]) {
+                return None;
+            }
+            value["remote_age_seconds"] = serde_json::json!(age);
         }
         Some((at, value))
     }
@@ -529,7 +532,8 @@ impl Git {
         folder.stamp = Some(done.stamp);
         folder.scope = scope(&done.path, &value);
         if let Some(age) = value.get("remote_age_seconds").and_then(Value::as_f64).filter(|age| age.is_finite() && *age >= 0.0) {
-            let left = Duration::from_secs_f64((REMOTE_TTL - age).clamp(0.0, REMOTE_TTL) + 0.25);
+            let interval = watch_remote_interval(&value["remote_state"]);
+            let left = Duration::from_secs_f64((interval - age).max(0.0) + 0.25);
             next = next.min(now + left);
         }
         if value.get("state").and_then(Value::as_str) == Some("changed_during_check") {
@@ -742,14 +746,14 @@ mod tests {
         verified["remote_age_seconds"] = json!(50.0);
         finish(&mut git, job, verified.clone(), now);
         assert_eq!(sent(&mut git).len(), 1);
-        assert!(git.pulse(now + 9 * SECOND, |_| 7).is_empty());
-        let job = git.pulse(now + 11 * SECOND, |_| 7).pop().expect("the remote check expires after 10 s");
+        assert!(git.pulse(now + 5 * SECOND, |_| 7).is_empty());
+        let job = git.pulse(now + 6 * SECOND, |_| 7).pop().expect("renew before the 10 s of evidence expire");
         // A new remote check is a change; its age is not.
-        verified["remote_checked_at"] = json!(161.0);
+        verified["remote_checked_at"] = json!(157.0);
         verified["remote_age_seconds"] = json!(0.0);
-        finish(&mut git, job, verified, now + 11 * SECOND);
+        finish(&mut git, job, verified, now + 7 * SECOND);
         let renewed = sent(&mut git);
-        assert_eq!((renewed.len(), renewed[0].1["remote_checked_at"].as_f64()), (1, Some(161.0)));
+        assert_eq!((renewed.len(), renewed[0].1["remote_checked_at"].as_f64()), (1, Some(157.0)));
         // A check that outlives its subscription is dropped, and a cancelled
         // job never runs Git.
         let job = git.pulse(now + 71 * SECOND, |_| 7).pop().unwrap();
@@ -822,6 +826,21 @@ mod tests {
         std::fs::create_dir_all(common.join("refs/heads/feature")).unwrap();
         std::fs::write(common.join("refs/heads/feature/x"), "0".repeat(40)).unwrap();
         assert_ne!(stamps::files(&files), before);
+    }
+
+    #[test]
+    fn shared_inventory_cannot_delay_a_remote_renewal_or_accelerate_failed_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = folder("sample");
+        for (remote, renewal) in [("verified", 55.0), ("unavailable", 60.0), ("changed", 60.0)] {
+            let mut value = status(&path, "main", 0);
+            value["remote_state"] = json!(remote);
+            value["remote_age_seconds"] = json!(50.0);
+            shared::write(dir.path(), &path, &[], 7, 100.0, &value);
+            let read = |age| shared::read(dir.path(), &path, &[], 7, 99.0, 100.0 + age - 50.0);
+            assert!(read(renewal - 0.1).is_some());
+            assert!(read(renewal).is_none());
+        }
     }
 
     #[test]

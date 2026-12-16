@@ -50,7 +50,7 @@ async function run() {
   const mixed = import.meta.env.VITE_BENCH_MIXED === "1";
   const paged = Number(import.meta.env.VITE_BENCH_PAGES);
   if (paged) {
-    if (![2_000, 50_000, 100_000].includes(paged)) throw new Error("Unsupported catalog size");
+    if (![2_000, 10_000, 50_000, 100_000].includes(paged)) throw new Error("Unsupported catalog size");
     const { initial, rows, row } = projectListFixture(paged, projects, mixed);
     const pageSize = Number(import.meta.env.VITE_BENCH_PAGE_SIZE ?? 1000);
     if (!Number.isInteger(pageSize) || pageSize < 10 || pageSize > paged) throw new Error("Unsupported page size");
@@ -99,6 +99,30 @@ async function run() {
     const shownMs = performance.now() - started;
     check(panel, paged);
     setSelectedKey("\nrun:0");
+    if (import.meta.env.VITE_BENCH_GIT === "1") {
+      const key = "/fixture/checkout", first = row(0);
+      apply({ upserts: [{ ...first, row: { ...first.row, branch: "main", git_root: key, git_metadata_state: "ok" } }] });
+      await settle();
+      const card = panel.querySelector<HTMLElement>('.vrow[data-type="card"]');
+      if (card?.dataset.key !== "\nrun:0") throw new Error("Missing Git benchmark row");
+      let arrow: Element | null = null;
+      for (let i = 0; i <= 1000; i++) {
+        const files = 1 + i % 99;
+        const update: Partial<Batch> = { git: [{ computer: "", key, kind: "state", payload: { rev: i + 1,
+          value: { root: key, state: "ok", branch: "main", upstream: "origin/main", remote_state: "verified",
+            remote_age_seconds: 1, changed_files: files, ahead: 0, behind: 15 } } }] };
+        const start = performance.now();
+        apply(update);
+        if (i) record("gitApply", start);
+        await frame();
+        if (i) record("gitFirstFrame", start);
+        const incoming = card.querySelector(".gmark.t-incoming");
+        if (!card.isConnected || !incoming || (arrow && incoming !== arrow)
+            || card.querySelector(".gmark.t-attention")?.textContent !== String(files)
+            || card.querySelector(".gmark.t-muted")) throw new Error(`Git badge changed identity or lost freshness at ${i}`);
+        arrow = incoming;
+      }
+    }
     measure("move", () => apply({ groups: [{ ...initial.groups[0], group: "p499" }] }));
     setProjectFilter(["p499"]);
     await settle();

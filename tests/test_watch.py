@@ -817,6 +817,24 @@ class WatchStream(unittest.TestCase):
             stream.next(lambda f: f['t'] == 'state' and f['topic'] == 'git',
                         timeout=max(0.1, deadline - time.monotonic()))
 
+    def test_git_watch_renews_a_verified_remote_before_the_display_deadline(self):
+        repo = self.repository()
+        remote = self.root / 'upstream.git'
+        self.git('init', '-q', '--bare', str(remote))
+        self.git('-C', str(repo), 'remote', 'add', 'origin', str(remote))
+        self.git('-C', str(repo), 'push', '-qu', 'origin', 'main')
+        self.assertEqual(self.git_status(repo)['remote_state'], 'verified')
+        stream, *_ = self.start()
+        cache, = (self.state / 'git-status-cache').glob('*.json')
+        old = json.loads(cache.read_text())
+        old['at'] = int(time.time()) - 56
+        cache.write_text(json.dumps(old))
+        self.assertEqual(self.git_status(repo)['remote_checked_at'], old['at'])
+        stream.send(op='subscribe', topic='git', path=str(repo))
+        observed = stream.next(self.git_state(repo), timeout=10)['value']
+        self.assertEqual(observed['remote_state'], 'verified')
+        self.assertGreater(observed['remote_checked_at'], old['at'])
+
     def test_git_follows_commits_checkouts_and_session_edits_until_unsubscribed(self):
         repo = self.repository()
         stream, hello, *_ = self.start()

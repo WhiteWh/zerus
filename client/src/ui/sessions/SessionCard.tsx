@@ -3,7 +3,7 @@ import { statusMotion } from "./row-motion";
 import { advisorBinding, type AdvisorBinding } from "../../bridge";
 import { TeamStrip } from "./TeamStrip";
 import type { TeamSummary } from "../../store/teams";
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
+import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
 import { steadyTitle } from "../lib/steady-title";
 import { FavoriteMark } from "./FavoriteMark";
 import { tr, trc, trNoop } from "../../i18n";
@@ -422,18 +422,21 @@ export function gitTooltip(s: Session, at = Date.now()): string {
 }
 
 export function GitMarks(props: { session: Session }) {
-  const marks = createMemo(() => props.session.git ? gitMarks(props.session.git, now() * 1000) : [], [], {
+  // The shared second tick drives expiry but can predate a newly arrived
+  // observation. Use the actual render time for both the icon and the title.
+  const at = () => Math.max(now() * 1000, Date.now());
+  const marks = createMemo(() => props.session.git ? gitMarks(props.session.git, at()) : [], [], {
     equals: (a, b) => a.length === b.length && a.every((m, i) => m.icon === b[i].icon && m.count === b[i].count && m.tone === b[i].tone),
   });
-  const tip = steadyTitle(() => (props.session.git ? gitTooltip(props.session, now() * 1000) : ""));
+  const tip = steadyTitle(() => (props.session.git ? gitTooltip(props.session, at()) : ""));
   return (
     <span class="gmarks" title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave}>
-      <For each={marks()}>{(m) => (
-        <span class={`gmark t-${m.tone}`} classList={{ counted: !!m.count }}>
-          <Icon name={m.icon} size={16} />
-          <Show when={m.count}><span>{m.count}</span></Show>
+      <Index each={marks()}>{(mark) => (
+        <span class={`gmark t-${mark().tone}${mark().count ? " counted" : ""}`}>
+          <Icon name={mark().icon} size={16} />
+          <Show when={mark().count}><span>{mark().count}</span></Show>
         </span>
-      )}</For>
+      )}</Index>
     </span>
   );
 }

@@ -2075,9 +2075,14 @@ Hover over the badges for the checkout, branch, upstream, counts and remote chec
 time. These describe the current checkout shared by sessions in the same folder,
 not ownership of an individual feature or an archived conversation.
 
-Git reads run separately from agent/fleet polling, with at most two concurrent
-requests. Local evidence refreshes about every 15 seconds and expires after 30;
-read-only remote verification is cached for at most 60 seconds. A changed tracking
+Git reads run separately from agent polling. The desktop follows up to 48
+selected and visible rows, sharing one result per computer and checkout.
+Watch uses two Git workers per stream. Local edits and Git metadata changes
+trigger checks, with a periodic check about every 30 seconds. Badges keep
+their counts during a check and update in place. A timeout or an inconsistent
+sample can leave muted last-known counts for the same checkout and branch.
+Watch starts renewing a verified remote after about 55 seconds. Verification
+still expires after 60 seconds if renewal is late. A changed tracking
 OID or remote endpoint invalidates that verification. Nothing fetches, commits or
 pushes automatically. A muted cloud question mark means verification is unavailable,
 expired, detached or lacks a remote upstream. Outgoing/incoming counts become muted
@@ -11365,13 +11370,15 @@ a stat of `HEAD`, `index`, `packed-refs`, `FETCH_HEAD`, the reftable list, the
 current branch's ref or its upstream's tracking ref changes in the folder's Git
 and common directories; when a session working in the folder (its `cwd`,
 `cwd_canonical` or `git_root`) records a finished `Edit`, `Write`, `MultiEdit`,
-`NotebookEdit`, `apply_patch` or `Bash` call; when its remote check expires; and
+`NotebookEdit`, `apply_patch` or `Bash` call; when its remote check needs renewal; and
 at least every 30 s. Checks of one folder start at least 1 s apart. Streams
 on one computer share checks: each check is kept in the private `watch-git`
 folder of the state directory, and a stream takes a kept check instead of
 running Git when that check started after the change that made the folder
 due (the journal row's time for a session's call; for the 30 s check, at most
-30 s earlier) and the stat of the folder's Git metadata is unchanged. A stream
+30 s earlier) and the stat of the folder's Git metadata is unchanged. A
+cached inventory cannot delay a remote renewal. Verified results are due
+after 55 s, other remote results after 60 s. A stream
 that needs a folder while another stream checks it waits for that check, at
 most 4 s. A stream that took a kept check checks again a second after the
 stream that ran it, so several clients check each folder about as often as
@@ -11632,11 +11639,11 @@ While a computer's stream is live, the desktop stops polling that computer's
 listing and follows the selected session's Activity through the stream; the
 Processes tab keeps its own poll interval. When the stream offers the `git`
 topic, it also follows the checkout folders of that computer's sessions, the
-selected one first, then shown rows, at most 64, instead of starting
-`git-status` for each every 15 s. A followed value counts as checked every 15 s
-while the stream follows it; its remote's age keeps counting, so a remote shows
-verified for at most 60 s after its check. Refused folders, and all folders of
-a computer whose stream is not live, are polled as before. Listings are applied at most every
+selected one first, then shown rows. The desktop budget is 48 rows across
+computers. The protocol allows up to 64 Git folders per stream. An unchanged
+streamed local value stays current while followed. Remote evidence ages
+independently and expires after 60 s. Offline computers lose their badges.
+Listings are applied at most every
 2 s, Activity within 50 ms. A stream that fails or stays silent for 30 s
 restarts after the reconnect schedule (by default 1 s, 2 s, 5 s, then every
 10 s; see Machines and accounts), and the desktop polls meanwhile. `ZERUS_EVENT_STREAM=0` or the setting `dataPlane/eventStream=false`

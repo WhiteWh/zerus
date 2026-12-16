@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Compare a fixed visible Git workload across private Linux Watch catalogs."""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("watch_scale", Path(__file__).with_name("watch-scale.py"))
+scale = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scale)
+
+
+def measure(hgs, root, size, visible):
+    generator = scale.generator(ROOT)
+    generator.generate(root, size, 0)
+    env = {k: v for k, v in generator.environment(root).items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CEILING_DIRECTORIES=str(root),
+               ZERUS_WATCH_PROFILE="1")
+    for name in ("CONFIG", "STATE", "CACHE", "DATA"):
+        env[f"XDG_{name}_HOME"] = str(root / name.lower())
+    git = shutil.which("git")
+    paths = []
+    for i, record in enumerate(sorted((root / "state").glob("*.json"))[:visible]):
+        folder = root / f"checkout-{i}"
+        subprocess.run([git, "init", "-q", "-b", "main", folder], env=env, check=True)
+        row = json.loads(record.read_bytes())
+        row.update(cwd=str(folder), launch_dir=str(folder))
+        record.write_text(json.dumps(row))
+        paths.append(str(folder))
+    # Count actual inventories separately from catalog metadata and test writes.
+    calls = root / "inventories"
+    wrapper = root / ".local/bin/git"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text('#!/bin/sh\ncase " $* " in *" status "*) echo status >> '
+                       + shlex.quote(str(calls)) + ';; esac\nexec ' + shlex.quote(git) + ' "$@"\n')
+    wrapper.chmod(0o700)
+    env["PATH"] = str(wrapper.parent) + os.pathsep + env["PATH"]
+
+    with scale.counted_worker(hgs, env, root, 240):
+        watch = scale.Watch(hgs, env, root, 240, private_log=True)
+        try:
+            baseline = watch.first_catalog()
+            if baseline["unique_keys"] != size or baseline["rows"] != size or baseline["listing_failures"]:
+                raise RuntimeError(f"Incomplete catalog: {baseline}")
+            before = watch.listing_counters("start")["counts"]
+            deadline = time.monotonic() + 60
+
+            def wait_for(expected, count):
+                pending = set(expected)
+                while pending:
+                    frame = watch.next(deadline)
+                    if not frame or frame.get("topic") != "git":
+                        continue
+                    value = frame["value"]
+                    if frame["key"] not in pending or value["state"] != "ok" or value["changed_files"] != count:
+                        raise RuntimeError(f"Unexpected Git observation: {frame}")
+                    pending.remove(frame["key"])
+
+            start = time.monotonic()
+            for path in paths:
+                watch.process.stdin.write(json.dumps(dict(op="subscribe", topic="git", path=path)) + "\n")
+            watch.process.stdin.flush()
+            wait_for(paths, 0)
+            first = time.monotonic() - start
+            initial = len(calls.read_bytes().splitlines())
+            # One Git index change is visible without an agent journal event.
+            target = Path(paths[0])
+            (target / "new").write_text("one file\n")
+            subprocess.run([git, "-C", target, "add", "new"], env=env, check=True)
+            start = time.monotonic()
+            wait_for(paths[:1], 1)
+            elapsed = time.monotonic() - start
+            after = watch.listing_counters("end")["counts"]
+            print(json.dumps(dict(rows=size, visible=visible, catalog_seconds=baseline["seconds"],
+                                  initial_seconds=first, initial_status_calls=initial, one_edit_seconds=elapsed,
+                                  extra_status_calls=len(calls.read_bytes().splitlines()) - initial,
+                                  extra_walks=after["full_walks"] - before["full_walks"],
+                                  extra_packed_rows=after["packed_rows"] - before["packed_rows"])), flush=True)
+            watch.close()
+        finally:
+            watch.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hgs", type=Path, required=True)
+    parser.add_argument("--scratch-parent", type=Path, required=True)
+    parser.add_argument("--rows", type=int, nargs="+", default=[100, 10_000])
+    parser.add_argument("--visible", type=int, default=48)
+    args = parser.parse_args()
+    if not sys.platform.startswith("linux") or not 1 <= args.visible <= 48:
+        parser.error("Linux and 1 to 48 visible checkouts required")
+    os.umask(0o077)
+    for size in args.rows:
+        if not args.visible <= size <= 100_000 or shutil.disk_usage(args.scratch_parent).free < size * 350_000 + (256 << 20):
+            parser.error("Invalid catalog size or insufficient scratch space")
+        with tempfile.TemporaryDirectory(dir=args.scratch_parent) as tmp:
+            measure(args.hgs.resolve(strict=True), Path(tmp).resolve(), size, args.visible)
+
+
+if __name__ == "__main__":
+    main()
