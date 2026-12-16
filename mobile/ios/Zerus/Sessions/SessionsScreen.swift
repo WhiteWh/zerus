@@ -13,6 +13,7 @@ struct SessionsScreen: View {
     let onPair: () -> Void
     let onBackToProject: () -> Void
     @State private var machineFilter = false
+    @State private var projectFilter = false
 
     var body: some View {
         @Bindable var model = model
@@ -26,7 +27,7 @@ struct SessionsScreen: View {
             }
             .toolbar { MainToolbar(settings: $settings) }
             .toolbar {
-                if model.sessionProjectScope != nil {
+                if model.showingProjectSessions {
                     ToolbarItem(placement: .topBarLeading) {
                         Button { onBackToProject() } label: { Image(systemName: "chevron.backward") }
                             .accessibilityLabel("Back to project")
@@ -34,7 +35,8 @@ struct SessionsScreen: View {
                 }
             }
             .navigationTitle(title)
-            .navigationDestination(for: SessionRoute.self) { route in ConversationView(route: route) }
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: SessionRoute.self) { route in ConversationWorkspace(route: route) }
             .zerusScreen()
         }
         .onChange(of: path.count) { _, count in
@@ -62,13 +64,33 @@ struct SessionsScreen: View {
                                    visibleCount: projection.visibleCount)
                         .listRowBackground(Color.clear)
                 }
-                Text("\(model.sessionFilter.caption) (\(projection.visibleCount))" + (model.selectedMachines.isEmpty ? "" : " on selected machines"))
-                    .font(.subheadline).foregroundStyle(Theme.muted)
-                    .listRowBackground(Color.clear)
-                if model.demo {
-                    Text("Preview data. Pair a workspace to interact with real sessions.").font(.footnote).foregroundStyle(Theme.amber)
-                        .listRowBackground(Color.clear)
+                HStack(spacing: 8) {
+                    Button { model.favoritesOnly.toggle() } label: {
+                        Image(systemName: model.favoritesOnly ? "star.fill" : "star")
+                            .foregroundStyle(model.favoritesOnly ? Theme.amber : Theme.muted)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Favorites only")
+                    .accessibilityAddTraits(model.favoritesOnly ? .isSelected : [])
+                    Button { projectFilter = true } label: {
+                        HStack(spacing: 5) {
+                            Text(model.sessionProjectScope?.name ?? "All projects").lineLimit(1)
+                            Text("\(projection.visibleCount)").monospacedDigit()
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(model.sessionProjectScope == nil ? Theme.muted : Theme.mint)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Filter projects")
+                    .accessibilityValue(model.sessionProjectScope?.name ?? "All projects")
+                    Spacer(minLength: 0)
+                    WorkspaceSync()
                 }
+                .listRowInsets(EdgeInsets(top: 0, leading: 7, bottom: 0, trailing: 15))
                 if !model.projectWarnings.isEmpty && model.sessionFilter != .archive {
                     Text("Project catalog unavailable on \(model.projectWarnings.joined(separator: ", ")). Sessions and ordinary folders remain available.")
                         .font(.footnote).foregroundStyle(Theme.amber)
@@ -86,7 +108,7 @@ struct SessionsScreen: View {
                             SessionCard(entry: entry)
                                 .padding(.leading, ChildTree.indent(entry.depth))
                                 .background(alignment: .leading) { if entry.depth > 0 { ChildTree(depth: entry.depth, last: entry.lastChild) } }
-                                .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12))
+                                .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
                                 .listRowBackground(Color.clear)
                                 .listRowSeparator(.hidden)
                         }
@@ -113,6 +135,7 @@ struct SessionsScreen: View {
         .overlay {
             if !model.listReady && !model.sessions.isEmpty { ProgressView("Preparing sessions…").foregroundStyle(Theme.muted) }
         }
+        .sheet(isPresented: $projectFilter) { ProjectFilterSheet() }
         .sheet(isPresented: $machineFilter) { MachineFilterSheet(machineCounts: projection.machineCounts) }
         .onAppear { model.configureArchive() }
         .onDisappear { model.archive.pause() }
@@ -227,13 +250,50 @@ private struct ProjectGroupHeader: View {
                 Image(systemName: collapsed ? "chevron.down" : "chevron.up").font(.caption).foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.vertical, 6)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .textCase(nil)
         .accessibilityLabel("\(group.name), \(group.sessions.count) sessions, \(collapsed ? "collapsed" : "expanded")")
+    }
+}
+
+private struct ProjectFilterSheet: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Button("All projects") { app.filterProject(nil); dismiss() }
+                ForEach(app.projects.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { project in
+                    Button { app.filterProject(project); dismiss() } label: {
+                        HStack {
+                            Image(systemName: "folder").foregroundStyle(Color(projectHex: project.color) ?? Theme.mint)
+                            VStack(alignment: .leading) {
+                                Text(project.name).foregroundStyle(Theme.onSurface)
+                                if app.connections.count > 1 {
+                                    Text(app.connections.first { $0.id == project.key.connectionId }?.displayName ?? "")
+                                        .font(.caption).foregroundStyle(Theme.muted)
+                                }
+                            }
+                            Spacer()
+                            if app.sessionProjectScope?.key == project.key { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+            .font(.subheadline)
+            .zerusScreen()
+            .searchable(text: $query, prompt: "Search projects")
+            .navigationTitle("Filter projects")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 

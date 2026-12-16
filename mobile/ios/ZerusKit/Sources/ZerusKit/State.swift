@@ -181,6 +181,8 @@ public struct OutgoingMessage: Codable, Hashable, Sendable {
     public var submittedAt: Double
     public var submittedText: String
     public var error: String
+    public var hiddenFromDrafts: Bool?
+    public var listedInDrafts: Bool { ["sending", "failed"].contains(status) || status == "uncertain" && hiddenFromDrafts != true }
     public var deliveryDismissed: Bool
     public var sendIntent: SendIntent?
     public var sendReceiptProof: SendReceiptProof?
@@ -210,7 +212,7 @@ public struct OutgoingMessage: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case requestId, target, text, attachments, createdAt, status, submittedAt, submittedText, error, deliveryDismissed, sendIntent, sendReceiptProof, sendCorrelation, coverage, nativeSendIntent, nativeSendProof
+        case requestId, target, text, attachments, createdAt, status, submittedAt, submittedText, error, hiddenFromDrafts, deliveryDismissed, sendIntent, sendReceiptProof, sendCorrelation, coverage, nativeSendIntent, nativeSendProof
     }
 
     public init(from decoder: Decoder) throws {
@@ -224,6 +226,7 @@ public struct OutgoingMessage: Codable, Hashable, Sendable {
         submittedAt = try values.decode(Double.self, forKey: .submittedAt)
         submittedText = try values.decode(String.self, forKey: .submittedText)
         error = try values.decode(String.self, forKey: .error)
+        hiddenFromDrafts = try values.decodeIfPresent(Bool.self, forKey: .hiddenFromDrafts)
         deliveryDismissed = try values.decodeIfPresent(Bool.self, forKey: .deliveryDismissed) ?? false
         sendIntent = try values.decodeIfPresent(SendIntent.self, forKey: .sendIntent)
         sendReceiptProof = try values.decodeIfPresent(SendReceiptProof.self, forKey: .sendReceiptProof)
@@ -311,6 +314,7 @@ public struct SessionAction: Codable, Hashable, Sendable {
     public var applyAttemptId: String
     public var resultPath: String
     public var confirmedNotificationPreference: String?
+    public var confirmedFavoriteRevision: Int64?
 
     public init(requestId: String, target: Target, operation: String, arguments: JSONObject, status: String = "sending",
                 createdAt: Int64 = Clock.milliseconds(), error: String = "", resultTarget: Target? = nil, pendingId: String = "",
@@ -403,6 +407,9 @@ public struct IndexedConversation: Codable, Hashable, Sendable {
     public var computerName: String
     public var state: String
     public var archivedAt: Double
+    public var projectKey: ProjectKey?
+    public var star: SessionFavorites.Star?
+    public var mutedPreference: JSONObject?
 
     public init(target: Target, title: String, agent: String, project: String, preview: String, computerName: String, state: String,
                 archivedAt: Double = 0) {
@@ -417,10 +424,19 @@ public struct IndexedConversation: Codable, Hashable, Sendable {
     }
 
     public func session() -> Session {
-        let raw: JSONObject = ["name": .string(target.session), "run_id": .string(target.run), "conversation_id": .string(target.conversation),
+        var raw: JSONObject = ["name": .string(target.session), "run_id": .string(target.run), "conversation_id": .string(target.conversation),
                                "state": .string(state), "archived_at": .double(archivedAt), "archive_id": .string(target.archiveId),
                                "last_known": true]
-        return Session(target: target, title: title, agent: agent, status: state, project: project, preview: preview, pendingCount: 0, raw: raw)
+        if let id = target.durableSessionID {
+            raw["session_id"] = .string(id)
+            if let star {
+                raw["favorite"] = .bool(star.on)
+                raw["favorite_revision"] = .int(star.revision)
+            }
+        }
+        raw["notification_preferences"] = mutedPreference.map(JSON.object)
+        return Session(target: target, title: title, agent: agent, status: state, project: project, preview: preview,
+                       pendingCount: 0, raw: raw, projectKey: projectKey)
     }
 }
 
@@ -428,13 +444,34 @@ public enum ConversationIndex {
     public static func capture(_ sessions: [Session], _ machines: [Machine]) -> [IndexedConversation] {
         var names: [MachineKey: String] = [:]
         for machine in machines where names[machine.key] == nil { names[machine.key] = machine.nativeName }
-        return sessions.prefix(1000).map { session in
+        // Preserve source order while keeping late favorites in the bounded index.
+        let limit = 1000
+        let rows: [Session]
+        if sessions.count > limit {
+            let stars = sessions.indices.lazy.filter { SessionFavorites.read(sessions[$0])?.on == true }.prefix(limit)
+            var admitted = Set(stars)
+            for index in sessions.indices {
+                if admitted.count == limit { break }
+                admitted.insert(index)
+            }
+            rows = admitted.sorted().map { sessions[$0] }
+        } else {
+            rows = sessions
+        }
+        return rows.map { session in
             let archivedAt = session.raw.double("archived_at", default: 0)
-            return IndexedConversation(target: session.target, title: String(session.title.prefix(512)), agent: String(session.agent.prefix(120)),
+            var record = IndexedConversation(target: session.target, title: String(session.title.prefix(512)), agent: String(session.agent.prefix(120)),
                                        project: String(session.project.prefix(4096)), preview: String(session.preview.prefix(1024)),
                                        computerName: String((names[session.target.machineKey] ?? "").prefix(512)),
                                        state: session.raw.string("state").isEmpty ? "running" : session.raw.string("state"),
                                        archivedAt: archivedAt.isFinite ? archivedAt : 0)
+            record.projectKey = session.projectKey
+            record.star = SessionFavorites.read(session)
+            if SessionNotificationPreferences.parse(session.raw, session.target) != nil,
+               let preference = session.raw.object("notification_preferences"), JSON.object(preference).compact.utf8.count <= 2048 {
+                record.mutedPreference = preference
+            }
+            return record
         }
     }
 }
@@ -449,6 +486,7 @@ public struct MessageState: Codable, Hashable, Sendable {
     public var contextOperations: [ContextOperation] = []
     public var sessionActions: [SessionAction] = []
     public var conversationIndex: [IndexedConversation] = []
+    public var savedWorkspace: SavedWorkspace?
     public var legacyIdentityConflicts: LegacySessionIdentityConflicts?
     var legacyActionAdoptions: [String: LegacyTargetAdoption]?
     var legacyPickerAdoption: LegacyPickerAdoption?

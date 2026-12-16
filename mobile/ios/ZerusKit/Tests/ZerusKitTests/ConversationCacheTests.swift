@@ -45,6 +45,18 @@ final class ConversationCacheTests: XCTestCase {
     private func text(_ data: Data?) -> String? { data.map { String(decoding: $0, as: UTF8.self) } }
     private func files() -> [URL] { ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).map { root.appendingPathComponent($0) } }
 
+    func testReopenedDisplayRetainsTimeOfInspection() async throws {
+        let original = now() - 1500
+        let display = ConversationCache(files: engine())
+        await display.write(target, raw: raw(), events: [], truncated: false, observedAt: original)
+        advance(6000)
+        let reopened = ConversationCache(files: engine())
+        let cold = await reopened.read(target)
+        XCTAssertEqual(cold?.observedAt, original)
+        let warm = await reopened.read(target)
+        XCTAssertEqual(warm?.observedAt, original)
+    }
+
     func testSealedAtomicHistoryRestoresAfterRestart() throws {
         let cache = engine()
         write(cache)
@@ -366,6 +378,8 @@ final class ConversationCacheTests: XCTestCase {
         let cache = ConversationCache(files: engine())
         await cache.write(target, raw: displayRaw(), events: [Event(id: "e", role: "Agent", text: "Hello", time: "")], truncated: false, observedAt: now())
         XCTAssertEqual(["e"], cache.memory(target)?.events.map(\.id))
+        XCTAssertEqual(now(), cache.memoryObservedAt(target))
+        XCTAssertEqual(now(), cache.memory(target)?.observedAt)
         let reopened = ConversationCache(files: engine())
         let restored = await reopened.read(target)
         XCTAssertEqual("Hello", restored?.events.first?.text)

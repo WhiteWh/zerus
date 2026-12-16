@@ -4,6 +4,7 @@ import ZerusKit
 enum ActionText {
     static func label(_ operation: String, _ target: Target? = nil) -> String {
         switch operation {
+        case SessionFavorites.operation: "Favorite"
         case SessionNotificationPreferences.operation: "Shared notification settings"
         case SessionQuestionRouting.operation: "Questions to parent"
         case "pause": "Pause"
@@ -210,6 +211,7 @@ struct SessionHeaderTools: View {
         let folder = model.activity?.string("cwd") ?? ""
         return Menu {
             Button("Search loaded messages", systemImage: "magnifyingglass") { search = true }
+            if let row = app.sessions.first(where: { $0.target == target }) { FavoriteAction(row: row) }
             Button("Refresh", systemImage: "arrow.clockwise") { model.refreshActivity(explicit: true) }
             let preference = SessionNotificationPreferences.parse(model.activity ?? session.raw,target)
             let notificationReason = model.actionReason(target,SessionNotificationPreferences.operation)

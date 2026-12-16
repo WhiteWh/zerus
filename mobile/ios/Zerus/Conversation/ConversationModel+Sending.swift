@@ -459,6 +459,24 @@ extension ConversationModel {
         }
     }
 
+    func removeFromDrafts(_ message: OutgoingMessage) async {
+        let flight = "outgoing:\(message.requestId)"
+        guard message.recoverable, !deliveryFlights.contains(message.requestId),
+              normalizedOutgoing.contains(message), receiptFlights.insert(flight).inserted else { return }
+        defer { receiptFlights.remove(flight) }
+        do {
+            let durable = try await app.durableMessages { try OutgoingRecoveryPolicies.removeFromDrafts($0, message) }
+            guard message.status == "failed", let store = app.attachmentStore else { return }
+            let protected = protectedAttachmentIds(durable)
+            let ids = Set(message.attachments.map(\.id)).subtracting(protected)
+            try await Task.detached(priority: .utility) {
+                for id in ids { _ = try store.remove(id, protected: protected) }
+            }.value
+        } catch {
+            app.error = AppModel.message(error, fallback: "Could not finish removing the saved message. Check Drafts.")
+        }
+    }
+
     /// Only clears this phone's sending block; the original receipt can still settle later.
     func dismissOutgoing(_ message: OutgoingMessage) async {
         guard message.status == "uncertain", !deliveryFlights.contains(message.requestId) else { return }

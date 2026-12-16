@@ -35,7 +35,7 @@ struct RootView: View {
                 DraftsScreen(settings: $settings, onOpen: openConversation)
             } label: { Label("Drafts", systemImage: "square.and.pencil") }
             .badge(model.conversation.drafts.filter { $0.status != "editing" && $0.status != "submitted" && $0.questionId != "__interrupt" }.count +
-                   model.conversation.normalizedOutgoing.filter { ["uncertain", "failed"].contains($0.status) }.count)
+                   model.conversation.normalizedOutgoing.filter { $0.listedInDrafts && $0.recoverable }.count)
             Tab(value: AppTab.accounts) {
                 AccountsScreen(settings: $settings, onMachines: { tab = .machines })
             } label: { Label("Accounts", systemImage: "person.crop.circle") }
@@ -83,8 +83,14 @@ struct RootView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 if Task.isCancelled { break }
-                if model.conversation.selected != nil { model.conversation.refreshActivity() }
-                else if tab != .drafts { model.refresh() }
+                if tab == .sessions && model.conversation.selected != nil {
+                    model.conversation.refreshActivity()
+                    // Keep the landscape list and shared labels current without
+                    // making each conversation poll wait for a catalog read.
+                    if let last = model.catalogObservedAt.values.max(), Clock.milliseconds() - last >= 15_000 {
+                        model.refresh()
+                    }
+                } else if tab != .drafts { model.refresh() }
             }
         }
         .task(id: scenePhase) {
