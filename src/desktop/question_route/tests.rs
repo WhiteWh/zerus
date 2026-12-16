@@ -36,6 +36,7 @@ mod inventory {
         ("claude_usage_limit", NativePrompt),
         ("claude_folder_trust", NativePrompt),
         ("codex_hooks_trust", NativePrompt),
+        ("child_hook_trust", NativePrompt),
         ("codex_update", NativePrompt),
         ("codex_rate_limit", NativePrompt),
         ("codex_goal_resume", NativePrompt),

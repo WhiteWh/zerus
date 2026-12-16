@@ -162,19 +162,28 @@ fn cancellation_stops_the_owned_child_while_stdout_is_blocked() {
 
 #[test]
 fn deadline_stops_a_silent_child_and_an_exited_child_with_inherited_pipes() {
-    for code in [
-        "import time;time.sleep(10)",
-        "import sys,time;sys.stdout.write('{\"sessions\":[]}');sys.stdout.flush();sys.stdout.close();time.sleep(10)",
-        // That descendant is intentionally not killed. It retains both pipes
-        // and the guard until its own short lifetime ends.
-        "import subprocess,sys;subprocess.Popen([sys.executable,'-c','import time;time.sleep(2.5)'])",
+    // Fork the pipe holder directly. Starting Python and importing subprocess
+    // can use the entire 250 ms budget before the descendant even exists.
+    for (script, inherited) in [
+        ("exec /bin/sleep 10", false),
+        (
+            r#"printf '%s' '{"sessions":[]}'; exec 1>&-; exec /bin/sleep 10"#,
+            false,
+        ),
+        // The shell exits while its descendant holds both pipes until natural exit.
+        ("/bin/sleep 2 &", true),
     ] {
         let (readers, dropped) = guard();
-        let inherited = code.contains("subprocess");
+        let admission = Arc::downgrade(&readers);
         let began = Instant::now();
         let result = run_decoded(
-            Path::new("python3"),
-            &python(code, Duration::from_millis(250)),
+            Path::new("/bin/sh"),
+            &Invocation {
+                args: vec!["-c".into(), script.into()],
+                stdin: None,
+                timeout: Duration::from_millis(250),
+                request_id: None,
+            },
             &[],
             &AtomicBool::new(false),
             spawn,
@@ -184,7 +193,7 @@ fn deadline_stops_a_silent_child_and_an_exited_child_with_inherited_pipes() {
         assert_eq!(result.err().unwrap(), DecodeError::TimedOut);
         assert!(began.elapsed() < Duration::from_secs(1));
         if inherited {
-            assert!(!dropped.load(Ordering::Relaxed), "both readers retain admission");
+            assert_eq!(admission.strong_count(), 2, "both readers retain admission");
             let until = Instant::now() + Duration::from_secs(4);
             while !dropped.load(Ordering::Relaxed) && Instant::now() < until {
                 thread::sleep(Duration::from_millis(20));
