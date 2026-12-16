@@ -100,17 +100,31 @@ def run(program, arguments, environment, cwd):
     return output
 
 
+def desktop_version(version, number):
+    if number is None:
+        return version
+    require(number > 0, "A local Dev build needs a positive CI number.")
+    base = (ROOT / "DEV_VERSION").read_text(encoding="utf-8").strip()
+    return f"{base}-dev.{number}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("zip", type=Path)
     parser.add_argument("--commit", help="expected source commit [default: this checkout's HEAD]")
     parser.add_argument("--run", action="store_true", help="Windows only: extract and run --version checks")
+    parser.add_argument("--dev-build-number", type=int,
+                        help="local Dev self-test only: require this exact main CI number")
     parser.add_argument("--selftest", action="store_true",
                         help="with --run: also check the control-only local box and hgs-tray --selftest")
     args = parser.parse_args()
     manifest = inspect(args.zip)
     commit = args.commit or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    if args.dev_build_number is not None:
+        require(args.run and args.selftest and manifest.get("desktop") == "tauri",
+                "Local Dev verification requires a Tauri ZIP and --run --selftest.")
+    expected_gui = desktop_version(version, args.dev_build_number)
     cli_version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     require(manifest["source_commit"] == commit, f"Bundle commit {manifest['source_commit']} is not {commit}.")
     require(manifest["version"] == version and manifest["cli_version"] == cli_version,
@@ -134,7 +148,7 @@ def main():
             bundle = base / "bundle" / TOP
             environment = isolated_environment(base)
             hgs, tray = bundle / "hgs.exe", bundle / "hgs-tray.exe"
-            for program, expected in ((hgs, f"hgs {cli_version}"), (tray, f"Zerus {version}")):
+            for program, expected in ((hgs, f"hgs {cli_version}"), (tray, f"Zerus {expected_gui}")):
                 reported = run(program, ["--version"], environment, base)
                 require(reported == expected, f"{program.name} --version: {reported!r}, expected {expected!r}.")
             if manifest.get("mobile_connector_bundled"):
@@ -152,7 +166,7 @@ def main():
                 phones = json.loads(run(hgs, ["mobile", "phones", "--json"], environment, base))
                 require(phones.get("configured") is False,
                         "Fresh portable phone discovery is not isolated/unconfigured.")
-            print(f"hgs.exe {cli_version} and hgs-tray.exe {version} start from the extracted bundle.")
+            print(f"hgs.exe {cli_version} and hgs-tray.exe {expected_gui} start from the extracted bundle.")
             if args.selftest:
                 box = json.loads(run(hgs, ["ls", "--json", "--local"], environment, base))
                 require(isinstance(box, dict) and box.get("ok") is True and box.get("local_sessions") is False and
@@ -160,6 +174,10 @@ def main():
                 # hgs-tray must find the hgs.exe next to it, not one from PATH.
                 if manifest.get("desktop") == "tauri":
                     report = json.loads(run(tray, ["--build-info"], environment, base))
+                    if args.dev_build_number is not None:
+                        require(report.get("devBuildNumber") == args.dev_build_number
+                                and report.get("versionName") == expected_gui,
+                                "The local Dev build identity differs from the requested CI build.")
                     require(report.get("version") == version and report.get("sourceCommit") == commit
                             and report.get("sourceDirty") is False and report.get("ZerusGUI") == "tauri"
                             and report.get("CFBundleIdentifier") == "com.hgdev.hgs-tray",

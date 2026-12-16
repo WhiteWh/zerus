@@ -1163,6 +1163,7 @@ mod tests {
 
     #[test]
     fn a_journal_read_waits_out_a_writer_and_never_pairs_a_new_anchor_with_an_old_record() {
+        zerus_windows_private::own_new_files().unwrap();
         let root = tempfile::tempdir().unwrap();
         let root = zerus_desktop_migration::canonical(root.path()).unwrap();
         let (config, location) = layout(&root, root.join("config"));

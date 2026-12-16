@@ -93,6 +93,7 @@ mod tests {
 
     #[test]
     fn the_held_pause_only_waits_for_its_exact_private_release_within_its_bound() {
+        zerus_windows_private::own_new_files().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let folder = zerus_desktop_migration::canonical(folder.path()).unwrap();
         let request = uuid::Uuid::new_v4().to_string();
