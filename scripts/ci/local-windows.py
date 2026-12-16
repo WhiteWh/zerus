@@ -315,6 +315,7 @@ def main():
     parser.add_argument('--root', type=Path, required=True);parser.add_argument('--repo', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True);parser.add_argument('--sha', required=True)
     parser.add_argument('--node-directory', required=True);parser.add_argument('--until', required=True)
+    parser.add_argument('--focus', help='diagnostic JSON from release.py')
     parser.add_argument('--jobs')
     args = parser.parse_args()
     if os.name != 'nt':parser.error('requires Windows')
@@ -323,6 +324,7 @@ def main():
     report = dict(version=1, commit=commit, platform='native Windows owner-machine preflight', completed=False,
                   workflow_sha256=CI.digest(workflow_bytes), runner_sha256=CI.file_digest(Path(__file__)),
                   jobs=plan(CI.load_workflow(workflow_bytes), set(args.jobs.split(',')) if args.jobs else None))
+    CI.focus_plan(report, args.focus, windows=True)
     runner = Runner(args, report)
     try:
         runner.prepare()
@@ -336,6 +338,8 @@ def main():
     finally:
         if runner.output.exists():CI.save(runner.output / 'report.json', report)
     print('Report:', runner.output / 'report.json')
+    if args.focus and report['completed'] and report['jobs'][0]['status'] == 'pass':
+        return 0
     return 1 if any(j['status'] == 'fail' for j in report['jobs']) else 2
 
 

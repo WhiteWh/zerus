@@ -48,12 +48,36 @@ TRANSPORT = {
 }
 
 
+def ios_kit(job):
+    """Only the host Swift tests and their exact replica dependency."""
+    item = dict(id='ios-kit', name='ZerusKit on macOS', status='not run', steps=[])
+    required = [
+        ('Project task replica library', 'RUSTUP_TOOLCHAIN=1.100.1 bash mobile/ios/scripts/build-replica.sh',
+         '.', {'CARGO_PROFILE_RELEASE_LTO': 'false', 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '16'}),
+        ('ZerusKit tests', 'swift test', 'mobile/ios/ZerusKit', {}),
+    ]
+    for name, body, directory, env in required:
+        matches = [(i, s) for i, s in enumerate(job['steps']) if s.get('name') == name]
+        if (len(matches) != 1 or matches[0][1].get('run') != body
+                or matches[0][1].get('working-directory', '.') != directory
+                or matches[0][1].get('env', {}) != env or 'if' in matches[0][1]
+                or matches[0][1].get('shell', 'bash') != 'bash'):
+            item.update(steps=[], reason='ZerusKit host test recipe changed')
+            return item
+        item['steps'].append(dict(name=name, index=matches[0][0], status='not run',
+                                  body=body, body_sha256=CI.digest(body.encode()),
+                                  directory=directory, env=env, timeout=1800))
+    return item
+
+
 def plan(workflow, cli, selected=None):
     result = []
     for key, job in workflow['jobs'].items():
         row = dict(id=key, name=job.get('name', key), status='not run', steps=[])
         result.append(row)
         if key == 'ios':
+            if selected and 'ios-kit' in selected:
+                result.append(ios_kit(job))
             row['reason'] = 'iOS global Xcode selection and device services are not isolated locally; GitHub only'
             continue
         if key not in SUPPORTED or (selected is not None and key not in selected):
@@ -629,6 +653,7 @@ def main():
     parser.add_argument('--workers', type=int, choices=range(1, 7), default=6)
     parser.add_argument('--max-load', type=float, default=10)
     parser.add_argument('--min-free-gib', type=int, default=10)
+    parser.add_argument('--focus', help='diagnostic JSON from release.py')
     parser.add_argument('--jobs')
     args = parser.parse_args()
     if sys.platform != 'darwin':
@@ -652,6 +677,7 @@ def main():
         selected = set(args.jobs.split(',')) if args.jobs else None
         report.update(workflow_sha256=CI.digest(workflow_bytes), runner_sha256=CI.file_digest(Path(__file__)),
                       jobs=plan(workflow, (runner.snapshot / 'scripts/ci/cli.sh').read_text(), selected))
+        CI.focus_plan(report, args.focus)
         # Real unrelated fixtures, never the owner's files or processes. Refuse
         # all checks unless reads/signals outside this sandbox are denied.
         canary = Canary('/private/tmp')
@@ -699,6 +725,9 @@ PYPROBE
             for step in job['steps']:
                 if 'body' not in step:
                     continue
+                if job['id'] == 'ios-kit' and step is not job['steps'][0] and job['steps'][0]['status'] != 'pass':
+                    step.update(status='not run', reason='Exact replica build did not pass')
+                    continue
                 try:
                     runner.check(job, step, workspace, home)
                 except (OSError, RuntimeError) as error:
@@ -726,6 +755,8 @@ PYPROBE
                 CI.save(args.output / 'report.json', report)
         runner.finish()
     print('Report:', args.output / 'report.json')
+    if args.focus and report['completed'] and report['jobs'][0]['status'] == 'pass':
+        return 0
     return 1 if any(j['status'] == 'fail' for j in report['jobs']) else 2
 
 

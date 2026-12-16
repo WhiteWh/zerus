@@ -49,11 +49,12 @@ def run(command):
     return None
 
 
-def main():
+def main(announce=True):
     commit = source()
     version = (ROOT / "VERSION").read_text().strip()
     commands = list(checks())
-    print(f"Checking {commit}", flush=True)
+    if announce:
+        print(f"Checking {commit}", flush=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
         failed = []
         for command, error in zip(commands, pool.map(run, commands)):
@@ -65,6 +66,8 @@ def main():
     if failed:
         print("Reproduce each failure locally", *failed, sep="\n", file=sys.stderr)
         return 1
+    if not announce:
+        return 0
     print(f"{len(commands)} local checks passed for {commit}. Full qualification is still required.")
     print("For an owner-requested Stable build on this commit, check for active verification first.")
     print(shlex.join(["gh", "workflow", "run", "release.yml", "--ref", "main",

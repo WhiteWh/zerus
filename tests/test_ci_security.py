@@ -906,7 +906,8 @@ class WorkflowSecurityTests(unittest.TestCase):
         for name in ("fast", "quick", "client-core", "client-frontend", "relay", "connector", "connector-macos", "android", "client-native-linux", "client-native-macos-core",
                      "client-native-macos-tauri", "client-native-windows", "cli", "cli-macos-debug", "arch-package", "windows-desktop", "windows-host"):
             with self.subTest(job=name):
-                self.assertEqual(field(job(checks, name), "needs"), "source")
+                self.assertEqual(field(job(checks, name), "needs"),
+                                 "[source, fast]" if name == "connector-macos" else "source")
                 self.assertIn("ref: ${{ needs.source.outputs.commit }}", job(checks, name))
         for name in ('cli-macos-core', 'cli-macos-native'):
             self.assertEqual(field(job(checks, name), 'needs'), '[source, cli-macos-debug]')
@@ -1050,7 +1051,8 @@ class WorkflowSecurityTests(unittest.TestCase):
         checks = (ROOT / ".github/workflows/checks.yml").read_text()
         smoke = job(checks, "connector-macos")
         self.assertEqual(field(smoke, "runs-on"), "macos-15")
-        self.assertEqual(field(smoke, "if"), "needs.source.outputs.run_macos == 'true'")
+        self.assertEqual(field(smoke, "needs"), "[source, fast]")
+        self.assertEqual(field(smoke, "if"), "!cancelled() && needs.source.result == 'success' && needs.source.outputs.run_macos == 'true'")
         for text in ("secrets", "vars.", "environment:", "permissions", "github.token", "continue-on-error", "cache"):
             with self.subTest(forbidden=text):
                 self.assertNotIn(text, smoke)
@@ -1092,7 +1094,8 @@ class WorkflowSecurityTests(unittest.TestCase):
         checks = (ROOT / ".github/workflows/checks.yml").read_text()
         ios = job(checks, "ios")
         self.assertEqual(field(ios, "runs-on"), "macos-15")
-        self.assertEqual(field(ios, "if"), "needs.source.outputs.run_ios == 'true'")
+        self.assertEqual(field(ios, "needs"), "[source, fast]")
+        self.assertEqual(field(ios, "if"), "!cancelled() && needs.source.result == 'success' && needs.source.outputs.run_ios == 'true'")
         self.assertRegex(field(ios, "timeout-minutes"), r"^\d+$")
         for text in ("secrets", "vars.", "environment:", "permissions", "github.token", "continue-on-error", "cache",
                      "allowProvisioningUpdates", "DEVELOPMENT_TEAM"):

@@ -7,6 +7,7 @@ remain NOT RUN. Independent steps continue after failure, including CLI smoke
 and Python integration, which CI's cli.sh normally short-circuits.
 """
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -309,6 +310,51 @@ def checkout_candidate(repo, commit, workspace, home):
     run("-C", workspace, "checkout", "--detach", commit)
 
 
+def prepare_focus_source(checkout, lock, target, report):
+    """Preserve file mtimes only across consecutive, identical focused checkouts.
+
+    The cache lease stays on the host. Consume the previous receipt before
+    giving a job access to the build tree. Failure, interruption, a full job or
+    an older runner (which truncates the lease) invalidates the next reuse.
+    """
+    now = time.time_ns()
+    lock.seek(0)
+    raw = lock.read(1024)
+    lock.seek(0)
+    lock.truncate()
+    lock.flush()
+    if not report.get("diagnostic_only"):
+        return None
+    mark = target.stat()
+    key = [report["commit"], report["runner_sha256"], str(target), mark.st_dev, mark.st_ino]
+    try:
+        prior = json.loads(raw)
+    except (ValueError, RecursionError):
+        prior = None
+    reuse = (isinstance(prior, dict) and prior.get("key") == key
+             and type(prior.get("timestamp")) is int and 0 < prior["timestamp"] <= now)
+    stamp = prior["timestamp"] if reuse else now
+    if reuse:
+        # build.rs also tracks these two inputs for the CLI revision. This
+        # checkout is detached and has no other refs in the private history.
+        head = checkout / ".git/HEAD"
+        if head.is_symlink() or head.read_text().strip() != report["commit"]:
+            raise ValueError("Unexpected focused checkout identity")
+        for path in (head, checkout / ".git/packed-refs"):
+            if path.is_file():
+                os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
+        # checkout_candidate just created this tree from the specified commit.
+        # No job has run in it. Never traverse a tracked symlink.
+        for directory, children, files in os.walk(checkout, followlinks=False):
+            if Path(directory) == checkout:
+                children[:] = [name for name in children if name != ".git"]
+            for filename in files:
+                path = Path(directory) / filename
+                os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
+    report["same_source_mtimes"] = reuse
+    return dict(key=key, timestamp=stamp)
+
+
 class Runner:
     def __init__(self, args, report):
         self.args, self.report = args, report
@@ -345,7 +391,7 @@ class Runner:
         for path in Path(__file__).parent.glob("local*.py"):
             shutil.copy2(path, harness / path.name)
         self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.lock = (self.cache / "lock").open("w")
+        self.lock = (self.cache / "lock").open("a+b")
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.target.mkdir(parents=True, exist_ok=True)
         self.target_lock = (self.target / ".local-ci.lock").open("w")
@@ -385,6 +431,7 @@ class Runner:
             raise ValueError("Source already contains a root Cargo target")
         self.workspace.rename(self.pristine)
         self.workspace = self.pristine
+        self.focus_source = prepare_focus_source(self.pristine, self.lock, self.target, self.report)
         self.objects = [Path(line) for line in
                         (self.pristine / ".git/objects/info/alternates").read_text().splitlines()]
         self.report["environment"] = {}
@@ -717,6 +764,21 @@ def run_job(runner, args, report, job):
     job["status"] = summarize(job["steps"])
 
 
+def focus_plan(report, request, windows=False):
+    """Run only the diagnostic worker in the same private checkout as normal jobs."""
+    if request is None:
+        return
+    if not request or len(request) > 60000:
+        raise ValueError("Empty or oversized focused selection")
+    payload = base64.b64encode(request.encode()).decode("ascii")
+    interpreter = "python" if windows else "python3"
+    body = f"{interpreter} -B scripts/ci/release_focus.py {payload}"
+    step = dict(index=0, status="not run", name="Exact local diagnostics", directory=".",
+                timeout=1800, env={}, body=body, body_sha256=digest(body.encode()))
+    report.update(diagnostic_only=True, jobs=[
+        dict(id="focus", name="Selected tests only", status="not run", steps=[step])])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", required=True)
@@ -732,6 +794,7 @@ def main(argv=None):
     parser.add_argument("--heavy", type=Path, default=shutil.which("heavy"),
                         help="shared heavy wrapper, held until each original namespace/helper settles")
     parser.add_argument("--max-load", type=float, default=20)
+    parser.add_argument("--focus", help="diagnostic JSON from release.py")
     parser.add_argument("--jobs", help="comma-separated subset; every other job stays explicitly not run")
     parser.add_argument("--match", help="run only matching step names; omitted checks keep job not run")
     parser.add_argument("--plan", action="store_true", help="write plan without starting checks")
@@ -758,6 +821,7 @@ def main(argv=None):
               "rust": RUST, "workers": args.workers, "docker_subnet": args.docker_subnet,
               "heavy_wrapper": str(Path(args.heavy).resolve()) if args.heavy else None,
               "jobs": plan(workflow, cli, selected, args.online, commit), "completed": False}
+    focus_plan(report, args.focus)
     report["harness_files"] = {path.name: file_digest(path) for path in Path(__file__).parent.glob("local*.py")}
     if args.plan:
         args.output.mkdir(parents=True, exist_ok=False)
@@ -799,6 +863,9 @@ def main(argv=None):
                 runner.postgres.finish()
                 runner.postgres = None
     report["completed"] = not args.plan
+    if runner.focus_source and all(j["status"] == "pass" for j in report["jobs"]):
+        runner.lock.write(json.dumps(runner.focus_source).encode())
+        runner.lock.flush()
     save(runner.output / "report.json", report)
     for job in report["jobs"]:
         print(f"{job['status'].upper():7} {job['id']}: {job.get('reason', job['name'])}")

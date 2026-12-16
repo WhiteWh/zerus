@@ -376,7 +376,8 @@ class ClaudeHookCaller(unittest.TestCase):
     def test_lost_pin_before_claim_leaves_the_offer_unclaimed(self):
         worker, directory, other = self.waiting_question()
         self.change_pin(other)
-        time.sleep(.3)  # The worker's normal poll observes the new live record.
+        # waiting_question observed registration. The atomic pin replacement
+        # precedes this offer, so claim must re-read it even within one poll.
         self.offer(directory)
         output, errors = worker.communicate(timeout=8)
         self.assertEqual(output, '')

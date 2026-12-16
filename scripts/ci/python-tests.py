@@ -44,6 +44,23 @@ print(json.dumps([dict(name=name, tests=list(loader.getTestCaseNames(value)),
 '''
 
 
+# Keep the verbose unittest result intact. The small timing record never
+# contains a failure message, parameter values or fixture output.
+TIMED_TESTS = r"""
+import json, time, unittest
+class Result(unittest.TextTestResult):
+    def startTest(self, test):
+        super().startTest(test)
+        self.started = time.monotonic()
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        self.stream.writeln("ZERUS_CASE_TIME=" + json.dumps([test.id(), round(time.monotonic() - self.started, 4)]))
+
+unittest.main(module=None, testRunner=unittest.TextTestRunner(verbosity=2, resultclass=Result))
+"""
+
+
 def environment():
     return dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(TESTS), os.environ.get("PYTHONPATH")])))
 
@@ -74,7 +91,7 @@ def jobs_for(module):
 def run(job):
     job, names = job
     started = time.monotonic()
-    command = [sys.executable, "-m", "unittest", "-v", *names]
+    command = [sys.executable, "-c", TIMED_TESTS, *names]
     # A host's other jobs can deliberately hide process metadata. Cleanup must
     # then retain checkouts; positive deletion fixtures need their own inventory.
     if sys.platform == "linux" and job.split(".")[0] in LINUX_WORKTREE_MODULES:

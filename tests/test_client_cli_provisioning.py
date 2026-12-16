@@ -26,6 +26,10 @@ cli = os.environ.get('HGS_TEST_BIN')
 record['cli_ok'] = bool(cli) and os.path.isabs(cli) and os.path.isfile(cli) and os.access(cli, os.X_OK)
 with open(os.environ['CI_FIXTURE_LOG'], 'a') as stream:
     stream.write(json.dumps(record) + '\n')
+if name == 'python' and args == ['scripts/ci/arch_source_checks.py']:
+    # Keep packaging helpers stubbed. Execute the actual check driver so its
+    # Cargo children must demonstrate the release CLI handoff too.
+    os.execv(sys.executable, [sys.executable, *args])
 if name == 'cargo':
     rest = [a for a in args if not a.startswith('+')]
     if rest[:1] == ['metadata'] and os.environ.get('CI_FIXTURE_BUILD') == 'offline-connector':
@@ -258,6 +262,9 @@ class PackagedCandidateCli(unittest.TestCase):
                 fixture = Fixture(self, [recipe], extra_tools=("npm", "python"))
                 srcdir = fixture.root / "src dir"
                 (srcdir / source / "client").mkdir(parents=True)
+                driver = Path("scripts/ci/arch_source_checks.py")
+                (srcdir / source / driver.parent).mkdir(parents=True)
+                shutil.copyfile(ROOT / driver, srcdir / source / driver)
                 program = ('set -euo pipefail; source "$1"; pkgver=1.2.3; srcdir="$2"; build; check')
                 result, calls = fixture.run(["bash", "-c", program, "recipe", str(fixture.workspace / recipe),
                                              str(srcdir)])
