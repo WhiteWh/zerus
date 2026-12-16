@@ -286,6 +286,11 @@ class NativeBusyClaude(claude.NativeClaudeInput):
     test_leading_absolute_path_is_literal_message_text = None
 
     def setUp(self):
+        if self._testMethodName.startswith('test_busy_long_hgs_reports'):
+            # These sends exercise one continuous foreground queue through a
+            # draft refusal and the final follow-up. Claude 2.1.350 can move
+            # Bash to the background to consume a queued message mid-test.
+            self.native_env = (*self.native_env, 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1')
         if self._testMethodName.startswith('test_no_color_'):
             self.native_env = (*self.native_env, 'NO_COLOR=1')
         super().setUp()
@@ -383,6 +388,7 @@ class NativeBusyClaude(claude.NativeClaudeInput):
             receipt = self.send(payload)
             self.assertEqual(receipt['status'], 'submitted')
             self.assertEqual(self.send(payload), receipt)
+            self.assertEqual(self.queued_messages(), [], "the tool must still hold the queue before release")
             release.touch()
             self.wait_for(lambda: LAST in self.queued_messages())
             queued = self.queued_messages()
