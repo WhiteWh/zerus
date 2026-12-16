@@ -1114,6 +1114,7 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
+    mod restart;
     const ID: &str = "11111111-1111-4111-8111-111111111111";
     fn slot(mode: Mode) -> Slot {
         Slot {

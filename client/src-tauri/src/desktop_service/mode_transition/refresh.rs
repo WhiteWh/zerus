@@ -79,6 +79,43 @@ fn canonical_id(value: &Value) -> Option<&str> {
         .as_str()
         .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == *id))
 }
+
+// Match the native mode journal's ObservedInstance and Ready checks. A task
+// GUID can have braces or upper-case digits. Process IDs can be reused.
+struct Instance<'a> {
+    guid: uuid::Uuid,
+    pid: u32,
+    birth: u64,
+    epoch: &'a str,
+}
+impl<'a> Instance<'a> {
+    fn read(value: &'a Value) -> Option<Self> {
+        let guid = uuid::Uuid::parse_str(value["guid"].as_str()?).ok()?;
+        let pid = u32::try_from(value["pid"].as_u64()?).ok()?;
+        let birth = value["birth"].as_u64()?;
+        let epoch = canonical_id(&value["epoch"])?;
+        (!guid.is_nil() && pid != 0 && birth != 0).then_some(Self {
+            guid,
+            pid,
+            birth,
+            epoch,
+        })
+    }
+}
+fn generation(value: &Value) -> bool {
+    value.as_u64().is_some_and(|n| n <= 9_007_199_254_740_991)
+}
+fn replacement_ready(original: &Value, ready: &Value) -> bool {
+    let (Some(old), Some(new)) = (Instance::read(original), Instance::read(&ready["instance"]))
+    else {
+        return false;
+    };
+    generation(&ready["generation"])
+        && old.guid != new.guid
+        && old.epoch != new.epoch
+        && (old.pid, old.birth) != (new.pid, new.birth)
+}
+
 fn scope(target: &Value) -> Value {
     let mut value = target.clone();
     let object = value.as_object_mut().expect("checked target");
@@ -132,10 +169,8 @@ impl Controller {
             || !target.is_object()
             || target["configuration"] != configuration
             || target["original"]["epoch"] != epoch
-            || canonical_id(&target["original"]["epoch"]).is_none()
-            || !target["original_generation"].is_u64()
-            || !target["original"]["birth"].is_u64()
-            || !target["original"]["pid"].is_u64()
+            || Instance::read(&target["original"]).is_none()
+            || !generation(&target["original_generation"])
             || target["original_image"] == target["replacement_image"]
         {
             return Err(CHANGED);
@@ -169,14 +204,14 @@ impl Controller {
             return Err(UNAVAILABLE);
         }
         let receipt = &value["receipt"];
-        let settled = value["lost_original"].is_null()
+        let settled = value.get("lost_original") == Some(&Value::Null)
+            && value.get("pending") == Some(&Value::Null)
             && value["outcome"] == "settled"
             && receipt["request"] == id
             && receipt["original"] == instance
             && receipt["scope"] == expected_scope
             && receipt["phase"] == "settled"
-            && receipt["ready"]["instance"].is_object()
-            && receipt["ready"]["generation"].is_u64();
+            && replacement_ready(&instance, &receipt["ready"]);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.refresh.view.offer = None;
         state.refresh.view.settled = settled;
@@ -439,11 +474,15 @@ impl Controller {
                 Duration::from_secs(30),
                 Some(veto),
             );
-            if let Err(code) = owner.refresh_lookup(resources) {
+            // Keep the single admission until this submission has captured
+            // its own result. A later status read must never trigger restart.
+            if let Err(code) = owner.refresh_lookup(resources.clone()) {
                 owner.refresh_failed(code);
             }
             drop(_busy);
-            Ok(owner.refresh_view())
+            let result = owner.refresh_view();
+            drop(resources);
+            Ok(result)
         })
         .await
         .map_err(|_| "refresh_unconfirmed")?
@@ -452,3 +491,32 @@ impl Controller {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn replacement_needs_distinct_task_process_and_epoch() {
+    let old = json!({"guid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "pid":8, "birth":100,
+        "epoch":"11111111-1111-4111-8111-111111111111"});
+    let next = json!({"generation":8, "instance":{
+        "guid":"{BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB}", "pid":8, "birth":101,
+        "epoch":"22222222-2222-4222-8222-222222222222"}});
+    assert!(replacement_ready(&old, &next), "OS may reuse a PID");
+    for (field, invalid) in [
+        ("guid", json!("{AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA}")),
+        ("guid", json!("bad")),
+        ("guid", json!(uuid::Uuid::nil().to_string())),
+        ("epoch", old["epoch"].clone()),
+        ("epoch", Value::Null),
+        ("pid", json!(0)),
+        ("pid", json!(u64::from(u32::MAX) + 1)),
+        ("birth", json!(0)),
+        ("birth", old["birth"].clone()),
+    ] {
+        let mut bad = next.clone();
+        bad["instance"][field] = invalid;
+        assert!(!replacement_ready(&old, &bad), "{bad}");
+    }
+    let mut bad = next;
+    bad["generation"] = json!(9_007_199_254_740_992u64);
+    assert!(!replacement_ready(&old, &bad));
+}

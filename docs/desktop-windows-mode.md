@@ -230,7 +230,11 @@ original evidence remains unconfirmed and cannot offer a new operation.
 
 The native confirmation includes restarting the app after the refresh. Only
 the submission that receives its own exact settled receipt initiates that
-restart. The original window stays read-only. Zerus saves drafts and closes
+restart. The window checks that the replacement has a different Scheduler
+instance GUID, service epoch and process identity (PID and creation time).
+It also requires a valid generation and no pending operation for that request.
+An incomplete result leaves the original available for read-only checks.
+The original window stays read-only. Zerus saves drafts and closes
 the old listeners before launching the same app in the foreground through
 ordinary startup. It keeps an explicit CLI selection and drops one-time
 navigation arguments. A fresh process authenticates the new service.
@@ -245,8 +249,10 @@ Revoked/blocked/changed-Origin refresh and default-mode native takeover
 remain unsupported (zerus-5wmh.66.3.40.3.4). The availability guidance preserves
 the selected mode and original request instead of offering a reinstall or mode
 toggle. The installed Windows service has been checked across a Settings
-refresh and manual GUI relaunch. Automatic GUI relaunch after that confirmation
-and Fast Startup still need installed desktop qualification.
+refresh and manual GUI relaunch. After a full Windows boot, the registered
+background service resumed at sign-in and updated presence with the window
+closed. Automatic GUI relaunch after confirmation and Fast Startup still
+need installed desktop qualification.
 
 The closed command forms are:
 
