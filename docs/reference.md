@@ -4512,10 +4512,18 @@ to an hour, and the next full list starts over. A lead in its own turn, or
 asking on its screen, is not reminded, and one tick still sends the lead at
 most one message.
 
-After all tasks are decided, previously announced terminal input blocks stay
-visible in the inbox and on member cards. They no longer cause periodic
-reminders or raise the urgency of other reminders. A new block or a change
-in the refusal reason still triggers a notification.
+Previously announced terminal input blocks count toward periodic reminders
+only while the affected member has unfinished assigned work, an open attempt
+or a pipeline stage in its queue. Other members' work does not keep the
+reminder active. A new block or a changed refusal reason still alerts the lead.
+
+If the dispatcher later observes that member live and idle with a newer
+session event and no such work, the old refusal becomes an informational
+notice. The owner or lead can acknowledge its exact key with
+`hgs team seen --json` using the inbox item's `seen` field. Zerus rechecks
+eligibility when processing the command. It retains the member's refusal
+history and never types into the terminal or assumes delivery. A new refusal
+after acknowledgement alerts again even if its reason is unchanged.
 
 The lead's inbox message reaches a lead in its own turn the same way: for a
 Claude or Codex lead it is stored at once (`InboxWaits`, journal

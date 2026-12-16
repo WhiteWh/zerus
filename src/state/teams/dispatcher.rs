@@ -4343,7 +4343,9 @@ fn input_blocked(store: &mut Store, team_id: &str, member_id: &str, session: &Se
     let raise = own.is_none() && count >= InputBlock::RAISE_AFTER && !member.input_block.as_ref().is_some_and(|block| block.raised);
     let reason = refused.lines().next().unwrap_or_default().split(" [trace:").next().unwrap_or_default().trim().to_owned();
     let changed = own.is_none() && member.input_block.as_ref().is_some_and(|b| b.raised && b.reason != reason);
-    let screen = if raise || changed {
+    let key = format!("input_blocked:{member_id}");
+    let acknowledged = team.seen_notices.iter().any(|seen| seen.key == key);
+    let screen = if raise || changed || acknowledged {
         let snapshot = json!({"request_id":uuid::Uuid::new_v4().to_string(),"action":"snapshot",
             "expected_run_id":session.run_id,"expected_conversation_id":session.conversation_id});
         hgs(&session.host, &["terminal", &session.name, "--json"], Some(&snapshot), Duration::from_secs(30))
@@ -4380,8 +4382,8 @@ fn input_blocked(store: &mut Store, team_id: &str, member_id: &str, session: &Se
                 block.count = count;
                 block.at = at;
                 block.reason = reason.clone();
-                if raise || changed {
-                    let key = format!("input_blocked:{member_id}");
+                if raise || changed || team.seen_notices.iter().any(|seen| seen.key == key) {
+                    team.seen_notices.retain(|seen| seen.key != key);
                     team.inbox.told.retain(|known| known != &key);
                     team.inbox.closed.retain(|known| known.key != key);
                     block.raised = true;
@@ -10430,12 +10432,11 @@ fn tell_lead_inbox(store: &mut Store, team: &Team, ring: bool) -> anyhow::Result
     })
 }
 
-/// A terminal refusal stays visible until a successful hand-out. Once all
-/// work is decided it cannot block delivery, so it must not wake the lead
-/// every hour. New items still use the ordinary inbox notification path.
-fn reminder_items<'a>(team: &Team, items: &'a [inbox::Item]) -> impl Iterator<Item = &'a inbox::Item> {
-    let work_left = team.tasks.iter().any(|task| !task.status.finished());
-    items.iter().filter(move |item| work_left || item.kind != "input_blocked")
+/// Recheck the blocked member at selection and delivery, including when
+/// unrelated members are still working. New refusals use the normal inbox.
+fn reminder_items<'a>(team: &'a Team, items: &'a [inbox::Item]) -> impl Iterator<Item = &'a inbox::Item> {
+    items.iter().filter(move |item| item.kind != "input_blocked"
+        || item.key.strip_prefix("input_blocked:").is_none_or(|id| inbox::has_handout_work(team, id)))
 }
 
 /// Owner, 2026-11-17: remind the free lead that its told items still wait.

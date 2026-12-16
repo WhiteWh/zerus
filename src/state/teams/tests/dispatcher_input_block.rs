@@ -206,3 +206,42 @@ fn changed_terminal_refusal_alerts_again_but_the_same_reason_does_not() {
     assert!(!store.load(&t.id).unwrap().unwrap().inbox.knows(key, now()));
     set_fake_hgs(None);
 }
+
+#[test]
+fn idle_block_can_be_acknowledged_while_another_member_works_and_rearms_on_refusal() {
+    use crate::state::teams::ops::{self, Actor};
+    let (_dir, mut store, mut t) = running();
+    let key = "input_blocked:dev";
+    for task in &mut t.tasks { task.status = TaskStatus::Accepted; }
+    t.task_mut(3).unwrap().status = TaskStatus::Pending;
+    let dev = t.members.iter_mut().find(|member| member.id == "dev").unwrap();
+    dev.input_block = Some(InputBlock {
+        raised: true, since: 1.0, at: 2.0, count: 4, reason: REFUSED.into(), ..Default::default()
+    });
+    dev.seen = Some(MemberSeen { at: 1.0, live: true });
+    dev.seen_activity = "idle".into();
+    dev.seen_phase = "idle".into();
+    dev.seen_event_at = Some(2.0);
+    let session = dev.session.clone().unwrap();
+    let mark = |team: &mut Team| ops::apply(team, "seen", &json!({"items":[key]}),
+        &Actor::Member("lead".into()), &BTreeSet::new(), &mut Vec::new()).unwrap();
+    assert_eq!(mark(&mut t)["unknown"], json!([key]));
+    t.members.iter_mut().find(|m| m.id == "dev").unwrap().seen_event_at = Some(3.0);
+    let items = inbox::items(&t);
+    assert!(items.iter().any(|i| i.key == key && inbox::closable(i)));
+    assert!(!reminder_items(&t, &items).any(|i| i.key == key));
+    t.task_mut(1).unwrap().status = TaskStatus::Pending;
+    assert_eq!(mark(&mut t)["unknown"], json!([key]));
+    assert!(reminder_items(&t, &inbox::items(&t)).any(|i| i.key == key));
+    t.task_mut(1).unwrap().status = TaskStatus::Accepted;
+    assert_eq!(mark(&mut t)["seen"], json!([key]));
+    assert!(!inbox::items(&t).iter().any(|i| i.key == key));
+    t.inbox.told.push(key.into());
+    change(&mut store, &t.id, |saved, _| { *saved = t.clone(); Ok(()) }).unwrap();
+    let _calls = fake_terminal(0, false);
+    input_blocked(&mut store, &t.id, "dev", &session, &Sent::Refused(REFUSED.into())).unwrap();
+    set_fake_hgs(None);
+    let fresh = store.load(&t.id).unwrap().unwrap();
+    assert!(!fresh.inbox.knows(key, now()));
+    assert!(inbox::items(&fresh).iter().any(|i| i.key == key && !inbox::closable(i)));
+}
