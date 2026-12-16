@@ -312,9 +312,10 @@ pub fn trust_sentence(
         });
     }
     let scope = scope.filter(|s| !s.is_empty())?;
-    let trust = categories
-        .as_array()
-        .is_some_and(|ids| ids.iter().any(|id| id == "team_folder_trust" || id == "child_folder_trust"));
+    let trust = categories.as_array().is_some_and(|ids| {
+        ids.iter()
+            .any(|id| id == "team_folder_trust" || id == "child_folder_trust")
+    });
     if !trust {
         return None;
     }
