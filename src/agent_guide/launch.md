@@ -15,8 +15,9 @@ Start a session (hgs guide launch)
   at the person's request (a standing one counts) or for a member of a team
   whose confirm_trust setting is on.
 - Settings > Automatic approvals > Child sessions on the target computer
-  defaults to Manual. The launcher can confirm a selected folder and, in
-  Trusted startup, Codex's installed Zerus hooks. Remote launches need
+  defaults to Trusted startup with no folders selected. For selected
+  folders the launcher can confirm folder trust and, in Trusted startup,
+  Codex's installed Zerus hooks. Remote launches need
   mutual configured peers and reverse SSH. This choice never authorizes
   you to answer any remaining prompt, including a project hook review.
 - A proven live terminal caller becomes the parent of local launches

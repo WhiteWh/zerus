@@ -19,6 +19,17 @@ import test_codex_trust
 import test_codex_input_native
 
 
+# Codex can draw its empty composer just before painting Folder access.
+EARLY_COMPOSER = r'''
+if (root/'early-composer').exists():
+    import time
+    row = os.get_terminal_size(1).lines - 3
+    os.write(1, (f'\x1b[2J\x1b[{row};1H\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m'
+                 f'\r\n\r\n  GPT-6.1-Sol default · /fixture\r\n  ? for shortcuts\x1b[{row};3H').encode())
+    time.sleep(.28)
+'''
+
+
 @unittest.skipUnless(sys.platform in ('linux', 'darwin') and test_pause.TMUX, 'needs private tmux')
 class ChildStartup(test_pause.Harness):
     def setUp(self):
@@ -37,6 +48,7 @@ if sys.argv[1:] == ['--version']:
     print('codex-cli 0.170.0')
     sys.exit(0)
 ''' + test_codex_trust.FAKE.replace("subject to your permission',", "subject to your',")
+            .replace("def render(*args):", EARLY_COMPOSER + "def render(*args):")
             .replace("'settings. Folder settings can run code automatically, even without a model request.',",
                      "'permission settings. Folder settings can run code automatically,', 'even without a model request.',"))
         (self.bin / 'hgs').symlink_to(test_pause.HGS)
@@ -83,6 +95,12 @@ if sys.argv[1:] == ['--version']:
         self.hgs(*self.args)
         self.approved(self.state)
 
+    def test_composer_before_folder_prompt(self):
+        self.enable(self.state)
+        (self.root / 'early-composer').touch()
+        self.hgs(*self.args)
+        self.approved(self.state)
+
     def test_changed_disclosure_stays_manual(self):
         self.enable(self.state)
         (self.root / 'target').write_text('changed')
@@ -105,9 +123,17 @@ if sys.argv[1:] == ['--version']:
         self.wait(lambda: (self.root / 'agent-pid').exists())
         self.assertFalse((self.root / 'received').exists())
 
-    def test_manual_default(self):
+    def test_default_without_folders(self):
+        self.assert_no_confirmation()
+
+    def test_saved_manual_with_selected_folder(self):
+        self.enable(self.state, 'manual')
+        self.assert_no_confirmation()
+
+    def assert_no_confirmation(self):
         self.hgs(*self.args)
         self.wait(lambda: (self.root / 'agent-pid').exists())
+        self.assertFalse((self.root / 'received').exists())
         self.assertFalse((self.root / 'submitted').exists())
         self.assertFalse((self.state / 'approval-audit').exists())
 

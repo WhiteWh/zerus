@@ -2861,15 +2861,19 @@ existing native Answer lane runs under the journal's original request UUID.
 **Child sessions.** On Linux and macOS open Settings > Automatic approvals >
 Child sessions on the computer where the new session will run. Use **Add
 folder** to pick each working directory there. The native picker records
-the canonical path, device and inode for up to 64 folders. Adding the first
-folder leaves **Manual** selected. Confirm a change of mode in the system
-dialog. The tool approval switch and the Teams policy are independent.
+the canonical path, device and inode for up to 64 folders.
+
+**Trusted startup** is the default. An empty folder list grants nothing.
+You can choose a mode before adding the first folder. The system asks for
+confirmation when a change grants access. Removing the last folder keeps
+your selected mode. Existing choices are preserved on upgrade. The tool
+approval switch and the Teams policy are independent.
 
 | Startup trust | What Zerus can confirm |
 | --- | --- |
-| Manual (default) | Nothing under this setting. |
+| Manual | Nothing under this setting. |
 | Trusted folders | One recognized startup folder prompt for the exact selected directory in Claude Code, Codex or Kimi. |
-| Trusted startup | The same folder prompt plus the exact installed Zerus hooks reported by Codex for its account before launch. |
+| Trusted startup (default) | The same folder prompt plus the exact installed Zerus hooks reported by Codex for its account before launch. |
 
 A launch must be a direct agent's new detached `--new -d` session. A single
 initial message is supported. Native command flags, claimed or adopted
@@ -2885,7 +2889,9 @@ environment-only peer list grants nothing. If verification fails the child
 can still start and the native prompt stays manual.
 
 Only the original launcher checks for the folder prompt during the first
-five seconds after launch. A different question, changed folder, wider Git
+five seconds after launch. Codex can show an empty composer briefly before
+its folder prompt. Zerus checks twice more at 140 ms intervals before
+treating that composer as ready. A different question, changed folder, wider Git
 root, missing journal, changed policy or uncertain identity stops automatic
 confirmation. Child launches never trust project hooks or answer Codex's
 hook review. Other prompts still require their usual decision. The CLI

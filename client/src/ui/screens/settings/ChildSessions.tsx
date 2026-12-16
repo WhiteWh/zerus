@@ -17,6 +17,13 @@ export function ChildSessions() {
   const [policy, setPolicy] = createSignal<Policy>();
   const [busy, setBusy] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
+  const hint = () => {
+    const current = policy();
+    if (current?.mode === "manual") return trNoop("You confirm folder and hook trust at startup.");
+    if (!current?.folders.length) return trNoop("Add a working folder to enable automatic confirmation.");
+    if (current.mode === "folders") return trNoop("Only the selected folders are trusted. You review all hooks.");
+    return trNoop("Trusted startup also covers the installed Zerus hooks for Codex. Project hooks stay manual.");
+  };
   const read = async () => {
     try {
       const current = await invoke<Policy | null>("child_startup_view");
@@ -42,11 +49,9 @@ export function ChildSessions() {
         onClick={() => void change("add")}>{tr("Add folder…")}</button>}
       hint={trNoop("For new Codex, Claude Code and Kimi sessions started by an agent on this computer or a verified peer. Tool approvals are separate.")}>
       <Show when={!failed()} fallback={<Status kind="error">{tr("Could not read child session settings.")}</Status>}>
-        <Row label={trNoop("Startup trust")} for="child-startup" hint={policy()?.folders.length
-          ? trNoop("Trusted startup also covers the installed Zerus hooks for Codex. Project hooks stay manual.")
-          : trNoop("Add a working folder to enable automatic confirmation.")}>
-          <Select id="child-startup" label={trNoop("Startup trust")} value={policy()?.mode ?? "manual"}
-            options={modes} onChange={(mode) => void change(mode)} disabled={busy() || !policy()?.folders.length} />
+        <Row label={trNoop("Startup trust")} for="child-startup" hint={hint()}>
+          <Select id="child-startup" label={trNoop("Startup trust")} value={policy()?.mode ?? "startup"}
+            options={modes} onChange={(mode) => void change(mode)} disabled={busy() || !policy()} />
         </Row>
         <For each={policy()?.folders}>{({ path }) =>
           <Row label={<span class="mono" style={{ "overflow-wrap": "anywhere" }}>{path}</span>}>

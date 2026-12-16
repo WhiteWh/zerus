@@ -139,16 +139,12 @@ mod local {
             }
             "remove" => {
                 policy.folders.retain(|f| Some(&f.path) != remove.as_ref());
-                if policy.folders.is_empty() {
-                    policy.mode = Mode::Manual;
-                }
             }
             _ => return Err("Unknown child startup setting".into()),
         }
-        let expands = policy.mode > original.mode || action == "add" && policy.mode != Mode::Manual;
         let bytes = policy.encode().map_err(|e| e.to_string())?;
-        if expands {
-            if policy.folders.is_empty() || !policy.folders.iter().all(Folder::matches) {
+        if policy.expands_access_from(&original) {
+            if !policy.folders.iter().all(Folder::matches) {
                 return Err("Choose each trusted folder again if it moved or was replaced.".into());
             }
             if !confirm(&app, &policy)? {
