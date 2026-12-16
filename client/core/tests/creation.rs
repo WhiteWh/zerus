@@ -908,9 +908,11 @@ fn store_recovery_records_failure_and_ready_state_without_ever_resuming_the_refu
 
 #[test]
 fn a_fresh_lane_uses_the_host_issued_id_and_persists_it_before_creating() {
-    for stopped in [false, true] {
+    for (peer, stopped) in [("", false), ("", true), ("studio", false), ("studio", true)] {
         let mut driver = Driver::loaded();
-        let id = driver.submit(plan(&auto_choices()));
+        let mut request = plan(&auto_choices());
+        request["host"] = json!(peer);
+        let id = driver.submit(request);
         driver.flush();
         let (flight, _) = driver.call();
         driver.answer(flight, identity("/srv/repo"));
@@ -922,7 +924,7 @@ fn a_fresh_lane_uses_the_host_issued_id_and_persists_it_before_creating() {
         assert_eq!(
             call,
             Call::IssueWorktree {
-                host: String::new(),
+                host: peer.into(),
                 expected_machine: MACHINE.into()
             }
         );
@@ -948,7 +950,8 @@ fn a_fresh_lane_uses_the_host_issued_id_and_persists_it_before_creating() {
         } else {
             let (_, call) = driver.call();
             assert!(
-                matches!(call, Call::CreateWorktree { request_id, receipt: true, .. } if request_id == issued)
+                matches!(call, Call::CreateWorktree { request_id, receipt: true, host, expected_machine, .. }
+                    if request_id == issued && host == peer && expected_machine == MACHINE)
             );
             let journal: Value = serde_json::from_slice(&driver.journal).unwrap();
             assert_eq!(journal["operations"][id]["worktree_id"], issued);

@@ -257,17 +257,21 @@ pub(super) fn fresh_configured() -> bool {
 pub(super) fn fresh_control(action: &str, args: &[String]) -> Result<Value> {
     match (action, args) {
         ("recover-receipts", [confirm, json]) if confirm == "--start-fresh" && json == "--json" => {
-            if crate::state::session_graph::hosted_agent_call() {
-                return Err("An agent cannot open a separate worktree receipt store".into());
-            }
+            // The desktop and remote operators pin the creation computer. Keep
+            // the unqualified form local to a person at the original Mac.
             if let Some(refusal) = crate::state::dsh::host_refusal() {
                 return Err(refusal);
             }
-            crate::tasks::person::check().map_err(|error| error.to_string())?;
-            if std::env::var_os("SSH_CONNECTION").is_some() {
-                return Err(
-                    "Open a terminal on this Mac to start a separate worktree receipt store".into(),
-                );
+            if !crate::state::guarded() {
+                if std::env::var_os("SSH_CONNECTION").is_some()
+                    || crate::state::session_graph::hosted_agent_call()
+                {
+                    return Err(
+                        "Worktree recovery requires --expect-machine with the original Mac's ID"
+                            .into(),
+                    );
+                }
+                crate::tasks::person::check().map_err(|error| error.to_string())?;
             }
             store::Store::activate_fresh(&root())?;
             Ok(json!({"schema":1,"status":"fresh_ready","past_outcome":"unknown"}))

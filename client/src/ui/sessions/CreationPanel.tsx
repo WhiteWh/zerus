@@ -109,22 +109,22 @@ export function CreationPanel() {
     <section class="detail cr-detail"><div class="cr-scroll" ref={scroll}>
       <Show when={card()}>{(c) => {
         const buttons = () => panelButtons(c());
+        const peerRefusal = () => c().host && worktreeStoreRefusalId(c());
+        const canRecover = () => c().worktree_recovery && (!c().host ||
+          (peerRefusal() && machineCards[c().host]?.platform === "macos"));
         return (
           <div class="cr-sheet">
             <Progress card={c()} />
-            <Show when={c().host && worktreeStoreRefusalId(c())}>
-              <div class="cr-recovery" role="note">
-                <p>{tr(WORKTREE_STORE_PEER_REVIEW, c().host)}</p>
-                <Show when={machineCards[c().host]?.platform === "macos"}>
-                  <p>{tr(WORKTREE_STORE_PEER_MAC)}</p>
-                </Show>
-              </div>
+            <Show when={peerRefusal() && !canRecover() && !c().worktree_store_ready}>
+              <div class="cr-recovery" role="note"><p>{tr(WORKTREE_STORE_PEER_REVIEW, c().host)}</p></div>
             </Show>
-            <Show when={c().worktree_recovery || c().worktree_store_ready}>
+            <Show when={canRecover() || c().worktree_store_ready}>
               <div class="cr-recovery">
                 <Show when={!c().worktree_store_ready} fallback={<p class="cr-recovery-ready">{tr(WORKTREE_STORE_READY)}</p>}>
-                  <p>{tr(WORKTREE_STORE_EXPLANATION)}</p>
-                  <div class="cr-command"><code>{WORKTREE_STORE_COMMAND}</code><button class="btn small" onClick={copyCommand}>{tr(BUTTON.copy)}</button></div>
+                  <Show when={!c().host} fallback={<p>{tr(WORKTREE_STORE_PEER_MAC, c().host)}</p>}>
+                    <p>{tr(WORKTREE_STORE_EXPLANATION)}</p>
+                    <div class="cr-command"><code>{WORKTREE_STORE_COMMAND}</code><button class="btn small" onClick={copyCommand}>{tr(BUTTON.copy)}</button></div>
+                  </Show>
                   <Show when={c().worktree_recovery_error}>{(error) => <p class="cr-recovery-error" role="alert">{tr(WORKTREE_STORE_FAILED, error())}</p>}</Show>
                   <button class="btn primary" onClick={() => void recoverCreation(c().id)}>{tr(BUTTON.recover)}</button>
                 </Show>
