@@ -71,7 +71,7 @@ use catalog::catalog_loop;
 mod details;
 mod fleet_requests;
 pub mod frontend;
-mod mode_transition;
+pub(crate) mod mode_transition;
 pub(crate) mod notification_controls;
 mod question_route_activity;
 mod question_route_child;
@@ -96,6 +96,10 @@ static MODE: OnceLock<bool> = OnceLock::new();
 pub(crate) fn prepare_mode(eligible: bool) {
     MODE.get_or_init(|| {
         let value = std::env::var_os(service::MODE_ENV);
+        #[cfg(windows)]
+        if mode_transition::setup::prepare(eligible, value.as_deref()) {
+            return true;
+        }
         startup_mode(
             value.as_deref(),
             eligible,

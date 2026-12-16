@@ -1520,12 +1520,21 @@ mod actor {
         let mut intent = original.intent;
         intent.scope = f.original().intent.scope;
         let original = intent.verify().unwrap();
+        #[cfg(not(windows))]
         let staged = wire::staging::stage(
             &f.location.root.join(staging::STAGING),
             &original.plan.request_id,
             &blobs.iter().map(Vec::as_slice).collect::<Vec<_>>(),
         )
         .unwrap();
+        #[cfg(windows)]
+        let staged = {
+            assert_eq!(blobs, [vec![42; 150_000]]);
+            super::windows::AttachmentClient::open(
+                &f.location.root.join(staging::STAGING),
+                &original.plan.request_id,
+            )
+        };
         let offer = |f: &mut Fixture| {
             let queue = Arc::new(Queue::default());
             let request = zerus_client_core::desktop::ui_requests::Request::TaskMessage {
@@ -1546,12 +1555,23 @@ mod actor {
         // the original can finish. No further frontend is needed for drain.
         first.close();
         drop(first);
+        #[cfg(not(windows))]
         drop(staged);
+        #[cfg(windows)]
+        staged.exit();
         release.send(()).unwrap();
         f.until("input released", |f| {
             f.row(&original).receipt.drained && inputs::totals(&f.store.db).unwrap() == (0, 0)
         });
         let query = wire::Query::for_plan(original.intent.scope.clone(), &original.plan).unwrap();
+        // A fresh frontend has only the durable identity. The old service
+        // connection and its in-memory admission reply are both gone.
+        let mut wrong = query.clone();
+        wrong.scope.service_epoch = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            super::super::query(&f.store, &json!({"op":"task_message_result","query":wrong}))["code"],
+            "task_message_result_unavailable"
+        );
         let lookup: wire::Lookup = serde_json::from_value(super::super::query(
             &f.store,
             &json!({"op":"task_message_result","query":query}),

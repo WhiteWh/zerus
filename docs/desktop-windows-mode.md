@@ -32,6 +32,32 @@ started with `--background` can report requested `background` but effective
 presence writer, including while that writer drains. These display fields do
 not grant authority or replace the individual component readiness checks.
 
+## Windows integration
+
+The installed app and portable ZIP have the same setup controls under
+**Settings > Background service > Windows integration**. Keep the matching
+`hgs.exe` next to the app. A custom CLI selection or replay disables these
+controls. To host local sessions, first enable **Local sessions** in Machines.
+
+1. **Check registration** reads the service task and notification registration
+   for this Windows account. Registered components can still be offline.
+2. **Set up background service…** asks before adding the missing components.
+   A fresh task runs in passive mode at the next Windows sign-in. A missing
+   notification registration alone does not require reinstalling the task or
+   restarting the service. Each install must return a matching receipt and
+   pass readback. A changed, partial or uncertain registration stops setup.
+   Check again before deciding what to do. Keep existing entries for review.
+3. **Connect at startup…** saves the current configuration identifier in
+   `HKCU\Software\hgdev\Zerus\DesktopServiceConfiguration`. A normal launch
+   uses the service only if a fresh read confirms the owned registration for
+   that configuration. An explicit `ZERUS_CLIENT_DESKTOP_SERVICE` takes
+   precedence. **Restore default startup…** clears only the saved choice.
+   **Start Zerus at login** controls the separate GUI login item.
+4. If the service is running, choose **Restart Zerus** to reconnect. For a new
+   task, save your work and sign out and back in to Windows before opening
+   Zerus. Grant background access and choose **Use background mode…** separately
+   in Settings when offered. Setup never grants, rearms or changes service mode.
+
 ## Connected service with a warning
 
 Open **Settings > Background service** to see which components are still
@@ -40,7 +66,7 @@ same signed-in Windows account, inspect `hgs desktop status --json` and
 `lifecycle.background` before changing the service mode again.
 
 * If `attention` stays at `awaiting_native_handoff` on a portable installation,
-  check `hgs desktop notification-registration status --json`. A fresh profile
+  use **Windows integration** or check `hgs desktop notification-registration status --json`. A fresh profile
   also needs the separate [Windows notification registration](installation.md#windows-limitations).
   After the maintained desktop task is installed, use the same staged CLI for
   `hgs desktop notification-registration install --json` if registration is

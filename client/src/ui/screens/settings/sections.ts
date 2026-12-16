@@ -131,7 +131,11 @@ export const SECTIONS: readonly Section[] = [
   ] },
   { group: system, id: "service", label: trNoop("Background service"), icon: "power", component: ServiceSection, topics: [
     topic(trNoop("Migration report…"), "migration"),
-    ...(platform === "windows" ? [topic(trNoop("Start Zerus at login"), undefined, trNoop("Startup"))] : []),
+    ...(platform === "windows" ? [
+      topic(trNoop("Windows integration"), "windows-integration", trNoop("Windows notifications")),
+      topic(trNoop("Connect at startup…"), "windows-integration"),
+      topic(trNoop("Start Zerus at login"), undefined, trNoop("Startup")),
+    ] : []),
   ] },
   { group: system, id: "updates", label: trNoop("Updates"), icon: "download", component: UpdatesSection, refresh: refreshUpdates, topics: [
     topic(trNoop("Latest release")), topic(trNoop("Check for updates automatically"), "update-checks"),

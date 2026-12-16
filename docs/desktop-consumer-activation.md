@@ -10,7 +10,8 @@ first. `=1` explicitly selects Service;
 `=0` requests the guarded Native/rollback path. Other explicit values do not
 enable the consumer. A Native request still needs its existing takeover and
 drain checks; the flag supplies no writer authority and never forces a handoff.
-Windows keeps explicit `=1` opt-in and its maintained manual task transition.
+Windows keeps explicit opt-in via [Windows integration](desktop-windows-mode.md#windows-integration)
+or `=1` and its maintained manual task transition.
 
 The registration probe runs before the canonical responder captures its mode.
 It uses the selected helper/CLI, checks the helper's help marker before the

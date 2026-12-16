@@ -126,6 +126,15 @@ begin
       Result := True;
 end;
 
+procedure ServiceSetupWarning(const Detail: String);
+begin
+  Log(Detail);
+  if not WizardSilent then
+    MsgBox('Zerus was installed, but Windows service setup could not be confirmed. ' +
+      'Open Settings > Background service > Windows integration in Zerus to check the registration.',
+      mbInformation, MB_OK);
+end;
+
 { Only the maintained CLI may stage/register the passive service and Toast
   companion. Neither command starts a task, grants background consent or runs
   native agents. A failed/unknown result is kept for manual status inspection. }
@@ -141,19 +150,19 @@ begin
   if not Exec(ExpandConstant('{app}\hgs.exe'), 'desktop registration install --json',
       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) then
   begin
-    Log('Desktop registration could not be invoked; inspect its original status before retrying.');
+    ServiceSetupWarning('Desktop registration could not be invoked; inspect its original status before retrying.');
     Exit;
   end;
   if Code <> 0 then
   begin
-    Log('Desktop registration is unavailable (exit ' + IntToStr(Code) + '); selected CLI/state kept.');
+    ServiceSetupWarning('Desktop registration is unavailable (exit ' + IntToStr(Code) + '); selected CLI/state kept.');
     Exit;
   end;
   if not Exec(ExpandConstant('{app}\hgs.exe'), 'desktop notification-registration install --json',
       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) then
-    Log('Toast registration could not be invoked; inspect status before retrying.')
+    ServiceSetupWarning('Toast registration could not be invoked; inspect status before retrying.')
   else if Code <> 0 then
-    Log('Toast registration is unavailable (exit ' + IntToStr(Code) + '); selected CLI/state kept.');
+    ServiceSetupWarning('Toast registration is unavailable (exit ' + IntToStr(Code) + '); selected CLI/state kept.');
 end;
 
 { WebView2 Evergreen is a shared Microsoft runtime. Detect only its documented
