@@ -1,5 +1,33 @@
 # Zerus iOS
 
+## Using the workspace
+
+Use **All projects** in Sessions to choose a project, including one without
+sessions. The star filters the current list. Swipe a session or open its menu
+to change its favorite on the computer. A change requires a live session and
+support from both the computer and relay. When the result is unclear, check
+the original request in Drafts. A newer confirmed star takes precedence over
+an older list that was already on its way.
+
+Open the sync indicator for the last observation, relay details, individual
+computer status and a manual refresh. The encrypted local index keeps up to
+1,000 sessions, preferring favorites, and a bounded snapshot of projects.
+Saved rows can be read offline. Reconnecting checks live permissions before
+offering an action.
+
+Rotate the phone with a conversation open to see the session list alongside
+it on wide screens. The sidebar button gives the conversation the full width.
+Accessibility text sizes keep a single reader. In a short window, open the
+info button beside the composer to see context details.
+
+Tap a draft preview to expand it. Confirm **Delete** to remove a failed
+outgoing message and its unshared attachments from this phone. **Remove from
+Drafts** for an uncertain delivery hides the warning and preserves the
+original receipt in Activity. Neither action cancels or repeats a send.
+Messages still being sent cannot be removed.
+
+## Delivery
+
 Main Claude, Codex and Kimi sends opt into `send_outcome` only when the relay and
 computer advertise both outcome operations. The encrypted outbox saves the exact
 bounded original binding before the first POST, including the digest of text and
@@ -221,9 +249,9 @@ new question appears, and cached data cannot enable those controls.
 
 ## TestFlight and the App Store
 
-Dev builds reach TestFlight internal testers from every successful main CI run,
-and promoted ones the [public beta](https://testflight.apple.com/join/fywRuW6y);
-Stable builds are uploaded on demand and submitted for review. Uploads use an App
+After successful Nightly verification, Dev builds go to TestFlight internal
+testers and are submitted for [public beta](https://testflight.apple.com/join/fywRuW6y)
+review. Stable builds are uploaded on demand for App Store review. Uploads use an App
 Store Connect API key in a main-only environment. See
 [iOS distribution](../../docs/ios-distribution.md) for the channels, the one-time
 setup and the submission checklist.

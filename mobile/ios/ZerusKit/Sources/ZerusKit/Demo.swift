@@ -85,7 +85,11 @@ public enum DemoCatalog {
                 raw["subagent_counts_complete"] = true
                 raw["subagents"] = ["reviewer": ["label": "Accessibility review", "state": "working", "task": "Checking focus order and contrast in the session list."]]
             }
-            return Session(target: Target(computerId: "demo", session: "example-\(index)", run: "demo-run", conversation: "demo-conversation"),
+            let id = "00000000-0000-4000-8000-00000000000\(index)"
+            raw["session_id"] = .string(id)
+            raw["favorite"] = .bool(index == 0)
+            raw["favorite_revision"] = 1
+            return Session(target: Target(computerId: "demo", session: "example-\(index)", run: "demo-run", conversation: "demo-conversation", sessionId: id),
                            title: row.0, agent: agents[index], status: row.1, project: "Zerus", preview: row.2,
                            pendingCount: index == 0 ? 1 : 0, raw: raw, projectKey: key)
         }

@@ -227,6 +227,7 @@ public enum SessionActionPolicies {
 
     /// Settles one action from its original receipt. Anything not proven is uncertain.
     public static func result(_ action: SessionAction, _ receipt: JSONObject) -> SessionAction {
+        if action.operation == SessionFavorites.operation { return SessionFavorites.result(action, receipt) }
         if action.operation == RepositoryAcquisition.clone { return RepositoryAcquisition.result(action,receipt) }
         var copy = action
         func uncertain(_ message: String) -> SessionAction {

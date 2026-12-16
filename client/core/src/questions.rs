@@ -57,9 +57,8 @@ pub const RETRY_TIP: &str =
 pub const CODEX_QUEUE_UNAVAILABLE: &str = crate::source!(
     "This Codex terminal has several conversations. Zerus can’t verify which one would receive your answer. Select this conversation in Terminal and press Shift+←."
 );
-pub const CODEX_QUEUE_SETTINGS: &str = crate::source!(
-    "A model or effort change is pending. Apply it first or answer in Terminal."
-);
+pub const CODEX_QUEUE_SETTINGS: &str =
+    crate::source!("A model or effort change is pending. Apply it first or answer in Terminal.");
 const LEGACY_CODEX_TASKS: &str =
     "Codex has separate native tasks; this Terminal action cannot verify the selected conversation";
 

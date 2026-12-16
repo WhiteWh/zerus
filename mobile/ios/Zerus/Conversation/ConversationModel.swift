@@ -216,6 +216,8 @@ final class ConversationModel {
     @ObservationIgnored var historyWindows = RecentMap<HistoryWindow>()
     @ObservationIgnored var projectionHeads: [String: (epoch: String, generation: Int64)] = [:]
     @ObservationIgnored var projectionTasks: [String: (target: Target, token: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored let inspectionAvailability = ReadAvailability()
+    @ObservationIgnored let historyAvailability = ReadAvailability()
     @ObservationIgnored var inspections: [String: (target: Target, task: Task<ConversationFrame, Error>)] = [:]
     @ObservationIgnored var historyFlights: [String: (target: Target, task: Task<HistoryPage, Error>)] = [:]
     @ObservationIgnored let detailGate = LoadingGate(now: { ProcessInfo.processInfo.systemUptime })
@@ -248,7 +250,8 @@ final class ConversationModel {
     @ObservationIgnored let questionSendGate = QuestionSendGate()
     @ObservationIgnored var parentSelection: Session?
     @ObservationIgnored var pendingAgentOpen: (navigation: Int64, parent: Target, agentId: String, deadline: Double)?
-    @ObservationIgnored var detailReadErrorOwner: (target: Target, navigation: Int64)?
+    var detailFailure = ""
+    var displayedObservation: Int64?
 
     init(app: AppModel, cache: ConversationCache?, pages: ConversationPageCache?) {
         self.app = app
@@ -325,7 +328,11 @@ final class ConversationModel {
         }
         let warm = frames.touch(key).flatMap { frame -> ConversationFrame? in
             guard frame.target.sameDurableIdentity(as: session.target) else { return nil }
-            if frame.observedAt == 0 { return cache?.memory(frame.target) != nil ? frame : nil }
+            if frame.observedAt == 0 {
+                guard let observed = cache?.memoryObservedAt(frame.target) else { return nil }
+                displayedObservation = observed
+                return frame
+            }
             let age = Clock.milliseconds() - frame.observedAt
             return (0...(7 * 24 * 60 * 60 * 1000)).contains(age) ? frame : nil
         }.map { frame in
@@ -356,6 +363,7 @@ final class ConversationModel {
                                              truncated: decoded.truncated, inspectedEvents: inspected)
                 }.value
                 guard navigationId == navigation, selected?.target == session.target, !activityVerified, activeFrame == nil else { return }
+                displayedObservation = decoded.observedAt
                 rememberFrame(frame)
                 installFrame(frame, verified: false)
             }
@@ -417,8 +425,8 @@ final class ConversationModel {
     }
 
     func cancelDetail() {
-        if detailReadErrorOwner != nil { app.error = "" }
-        detailReadErrorOwner = nil
+        detailFailure = ""
+        displayedObservation = nil
         detailGate.cancel()
         detailTask?.cancel()
         detailTimer?.cancel()
@@ -477,7 +485,7 @@ final class ConversationModel {
                 let frame = try await self.inspectOnce(connection, original.target).value
                 guard self.detailGate.owns(operation.id), self.navigationId == navigation, self.historyIntent == intent,
                       self.selected?.target == original.target else { return }
-                if let owner = self.detailReadErrorOwner, owner.target == original.target, owner.navigation == navigation { self.app.error = "" }
+                self.detailFailure = ""
                 let clear = self.clearExpectation.flatMap { $0.navigation == navigation && ContextPolicies.sameSessionRun($0.target, frame.target) ? $0 : nil }
                 if let clear, frame.target.conversation != clear.target.conversation, !clear.confirmed {
                     // A new conversation is accepted only after the original clear receipt confirms it.
@@ -514,8 +522,7 @@ final class ConversationModel {
                 self.activeFrameVerified = false
                 self.activityVerified = false
                 self.historyCached = self.activity != nil
-                self.app.error = ReadFailure.message(error, "conversation")
-                self.detailReadErrorOwner = (original.target, navigation)
+                self.detailFailure = ReadFailure.message(error, "conversation")
                 if !self.olderLoading {
                     self.readPositionReady = true
                     self.captureUnreadBoundary(original.target, self.events)
@@ -529,15 +536,19 @@ final class ConversationModel {
         let key = JSON([target.key, target.session]).compact
         if fresh, let existing = inspections[key] {
             _ = try? await existing.task.value
+            if inspections[key]?.task == existing.task {
+                inspections[key] = nil
+                inspectionAvailability.changed()
+            }
             try Task.checkCancellation()
         }
         if fresh && !current() { throw CancellationError() }
         while inspections.count >= 4 && inspections[key] == nil {
-            if let first = inspections.values.first { _ = try? await first.task.value }
-            try Task.checkCancellation()
+            try await inspectionAvailability.wait()
         }
         if fresh && !current() { throw CancellationError() }
-        if !fresh, let existing = inspections[key] { return existing.task }
+        if let existing = inspections[key] { return existing.task }
+        guard app.connections.contains(connection) else { throw CancellationError() }
         let observedAt = Clock.milliseconds()
         let client = app.client
         let task = Task<ConversationFrame, Error> { [weak self] in
@@ -594,9 +605,13 @@ final class ConversationModel {
             return frame
         }
         inspections[key] = (target, task)
+        inspectionAvailability.changed()
         Task { [weak self] in
             _ = try? await task.value
-            if let self, self.inspections[key]?.task == task { self.inspections[key] = nil }
+            if let self, self.inspections[key]?.task == task {
+                self.inspections[key] = nil
+                self.inspectionAvailability.changed()
+            }
         }
         return task
     }
@@ -646,6 +661,7 @@ final class ConversationModel {
             if outgoing != prepared.messages { outgoing = prepared.messages }
             if questions != prepared.questions { questions = prepared.questions }
             activity = frame.raw
+            if frame.observedAt > 0 { displayedObservation = frame.observedAt }
             activityVerified = verified
             if verified { noteQuestionProjection(frame.raw) }
             historyCached = !verified
@@ -712,6 +728,7 @@ final class ConversationModel {
             if self.events != merged.events { self.events = merged.events }
             if self.outgoing != messages { self.outgoing = messages }
             self.activity = frame.raw
+            if frame.observedAt > 0 { self.displayedObservation = frame.observedAt }
             self.activityVerified = self.activeFrameVerified
             if self.activeFrameVerified { self.noteQuestionProjection(frame.raw) }
             self.historyCached = !self.activeFrameVerified
@@ -875,6 +892,8 @@ final class ConversationModel {
         currentHistoryHeads.subtract(removed)
         for (_, flight) in historyFlights where flight.target.connectionId == connection { flight.task.cancel() }
         historyFlights = historyFlights.filter { $0.value.target.connectionId != connection }
+        historyAvailability.changed()
+        inspectionAvailability.changed()
         if selected?.target.connectionId == connection {
             navigationId += 1
             cancelDetail()

@@ -809,7 +809,10 @@ fn shared_codex_shows_the_queue_destination_and_explains_older_hosts() {
     let ready = card(&shown, &draft, &ctx());
     assert!(ready.submit.enabled && ready.skip.enabled);
     assert_eq!(ready.submit.label.english(), "Queue answer");
-    assert!(ready.status.english().contains("queued for this conversation"));
+    assert!(ready
+        .status
+        .english()
+        .contains("queued for this conversation"));
     raw["answer_transport"] = json!("codex_tui");
     let direct = card(&question(raw.clone()), &draft, &ctx());
     assert_eq!(direct.submit.label.english(), "Submit answer");

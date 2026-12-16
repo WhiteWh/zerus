@@ -55,6 +55,7 @@ public struct SessionListPresentation: Sendable {
     public var groups: [SessionGroup] = []
     public var counts: [SessionFilter: Int] = Dictionary(uniqueKeysWithValues: SessionFilter.allCases.map { ($0, 0) })
     public var machineCounts: [MachineKey: Int] = [:]
+    public var projectCounts: [ProjectKey: Int] = [:]
     public var readAllTargets: [Target] = []
     public var visibleCount = 0
 
@@ -64,8 +65,9 @@ public struct SessionListPresentation: Sendable {
                                query: String, project: ProjectKey?, filter: SessionFilter, drafts: [Draft],
                                archiveRange: ArchiveRange = ArchiveRange(),
                                readAllCandidate: (Session, Bool) -> Bool = { _, _ in false },
-                               teams: TeamCollapse = TeamCollapse()) -> SessionListPresentation {
-        let scoped = SessionFilters.scoped(sessions, machines, selectedMachines, query, project: project)
+                               teams: TeamCollapse = TeamCollapse(), favoritesOnly: Bool = false) -> SessionListPresentation {
+        let source = favoritesOnly ? sessions.filter { SessionFavorites.read($0)?.on == true } : sessions
+        let scoped = SessionFilters.scoped(source, machines, selectedMachines, query, project: project)
         let drafted = SessionFilters.draftedSessions(sessions, drafts)
         let online = Set(machines.filter(\.online).map(\.key))
         // The list, the tab counts and the machine chooser read one rule (SessionFilters.listed, zerus-sa9qn.19).
@@ -73,6 +75,12 @@ public struct SessionListPresentation: Sendable {
             SessionFilters.listed(row, filter, online.contains(row.target.machineKey), hasDraft: drafted.contains(row.target.key), archiveRange: archiveRange)
         }
         var result = SessionListPresentation()
+        // Project totals span the workspace even when Sessions shows a filtered list.
+        for row in sessions {
+            if let key = row.projectKey, !SessionFilters.archived(row) {
+                result.projectCounts[key, default: 0] += 1
+            }
+        }
         // Child sessions nest under a parent listed in the same project group (zerus-sa9qn.5).
         let uuids = Dictionary(machines.map { ($0.key, $0.machineId) }) { first, _ in first }
         let uuid = { (row: Session) in uuids[row.target.machineKey] }
@@ -83,7 +91,7 @@ public struct SessionListPresentation: Sendable {
                                                    collapsed: { teams.collapsed($0, machine: uuid($0)) }))
         }
         result.counts = SessionFilters.counts(scoped, machines, drafts: drafted, archiveRange: archiveRange)
-        result.machineCounts = SessionFilters.machineCounts(sessions, machines, filter, drafts: drafted, project: project, archiveRange: archiveRange)
+        result.machineCounts = SessionFilters.machineCounts(source, machines, filter, drafts: drafted, project: project, archiveRange: archiveRange)
         result.readAllTargets = filter == .archive ? [] : scoped.filter { readAllCandidate($0, online.contains($0.target.machineKey)) }.map(\.target)
         result.visibleCount = visible.count
         return result

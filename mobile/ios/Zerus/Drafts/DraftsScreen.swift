@@ -8,6 +8,8 @@ struct DraftsScreen: View {
     let onOpen: (Target) -> Void
     @State private var review: Draft?
     @State private var reviewOutgoing: OutgoingMessage?
+    @State private var removeOutgoing: OutgoingMessage?
+    @State private var expanded: String?
     @State private var discard: Draft?
     @State private var reviewContext: ContextOperation?
     @State private var reviewAction: SessionAction?
@@ -18,20 +20,24 @@ struct DraftsScreen: View {
         let unsent = model.drafts
             .filter { (!$0.text.isEmpty || !$0.attachments.isEmpty || !$0.answers.isEmpty) && !["submitted", "recorded"].contains($0.status) && $0.questionId != "__interrupt" }
             .sorted { $0.updatedAt > $1.updatedAt }
-        let unresolved = model.normalizedOutgoing.filter { ["sending", "uncertain", "failed"].contains($0.status) }.sorted { $0.createdAt > $1.createdAt }
+        let unresolved = model.normalizedOutgoing.filter(\.listedInDrafts).sorted { $0.createdAt > $1.createdAt }
         let contexts = model.contextOperations.filter { ["sending", "submitted", "uncertain", "failed"].contains($0.status) }.sorted { $0.createdAt > $1.createdAt }
         let actions = model.sessionActions.filter { ["sending", "uncertain", "failed"].contains($0.status) || $0.needsProjectReview }.sorted { $0.createdAt > $1.createdAt }
         NavigationStack {
             List {
                 Section {
-                    Text("Private to this phone. Kept for the exact machine, session, run, and conversation.")
+                    Text("Private to this phone")
                         .font(.footnote).foregroundStyle(Theme.muted)
                         .listRowBackground(Color.clear)
                 }
                 if !model.actionResultNotice.isEmpty {
                     Text(model.actionResultNotice).font(.footnote).foregroundStyle(Theme.amber)
                 }
-                ForEach(unsent, id: \.key) { draft in draftCard(draft) }
+                if !unsent.isEmpty {
+                    Section("Saved drafts (\(unsent.count))") {
+                        ForEach(unsent, id: \.key) { draft in draftCard(draft) }
+                    }
+                }
                 if !unresolved.isEmpty {
                     Section("Outgoing messages") {
                         ForEach(unresolved, id: \.requestId) { message in outgoingCard(message) }
@@ -62,7 +68,22 @@ struct DraftsScreen: View {
                 }
             }
             .toolbar { MainToolbar(settings: $settings) }
-            .navigationTitle("Saved drafts")
+            .navigationTitle("Drafts")
+            .navigationBarTitleDisplayMode(.inline)
+            .listSectionSpacing(.compact)
+            .font(.footnote)
+            .alert(removeOutgoing?.status == "failed" ? "Delete unsent message?" : "Remove from Drafts?",
+                   isPresented: Binding(get: { removeOutgoing != nil }, set: { if !$0 { removeOutgoing = nil } }),
+                   presenting: removeOutgoing) { message in
+                Button(message.status == "failed" ? "Delete" : "Remove from Drafts", role: .destructive) {
+                    Task { await model.removeFromDrafts(message) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { message in
+                Text(message.status == "failed"
+                     ? "Delete this unsent message for \(message.target.session) and its unshared files from this phone?"
+                     : "The message to \(message.target.session) may already have arrived. This clears the warning on this phone. You can still check the original receipt in Activity. Nothing is cancelled or resent.")
+            }
             .zerusScreen()
             .reviewDialogs(review: $review, reviewOutgoing: $reviewOutgoing, discard: $discard)
             .alert("Review context command", isPresented: Binding(get: { reviewContext != nil }, set: { if !$0 { reviewContext = nil } }), presenting: reviewContext) { operation in
@@ -90,39 +111,79 @@ struct DraftsScreen: View {
         let flight = draft.status == "submitting" || model.receiptFlights.contains(draft.key)
         let label = draft.questionId.isEmpty ? (draft.status == "editing" ? "Draft" : DeliveryLabel.text(draft.status))
             : "Answer " + (draft.status == "editing" ? "draft" : DeliveryLabel.text(draft.status).lowercased())
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(draft.target.session).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Spacer()
                 Tag(text: label, color: draft.status == "editing" ? Theme.mint : Theme.amber)
             }
-            if !draft.text.isEmpty || !draft.answers.isEmpty {
-                Text(verbatim: draft.text.isEmpty ? "Saved question answer" : draft.text).lineLimit(8).textSelection(.enabled)
-            }
-            ForEach(draft.attachments, id: \.id) { file in
-                AttachmentRow(target: draft.target, file: file.displayed())
-            }
-            Text("\(app.machineName(draft.target.machineKey)) · Run \(String(draft.target.run.prefix(12)))").font(.caption2).foregroundStyle(Theme.muted)
-            HStack(spacing: 16) {
+            preview(draft.text.isEmpty && !draft.answers.isEmpty ? "Saved question answer" : draft.text,
+                    key: draft.key, files: draft.attachments, target: draft.target)
+            HStack(spacing: 8) {
+                metadata(draft.target)
+                Spacer(minLength: 0)
                 if let session = session(for: draft.target) {
-                    Button(session.target == draft.target ? "Open conversation" : "Open current conversation") { onOpen(session.target) }
+                    Button(session.target == draft.target ? "Open" : "Open current") { onOpen(session.target) }
+                        .frame(minHeight: 44)
                 }
-                if !draft.detachedId.isEmpty { Button("Restore") { model.restoreDetached(draft) } }
-                if let action = model.confirmedDraftAction(draft) {
-                    Button("Restore to confirmed session") { model.restoreDraftToConfirmedResult(draft, action) }
-                }
-                if draft.status != "editing" { Button("Review") { review = draft }.disabled(flight) }
-                Button("Discard", role: .destructive) { discard = draft }.disabled(flight)
+                Menu {
+                    if !draft.detachedId.isEmpty { Button("Restore") { model.restoreDetached(draft) } }
+                    if let action = model.confirmedDraftAction(draft) {
+                        Button("Restore to confirmed session") { model.restoreDraftToConfirmedResult(draft, action) }
+                    }
+                    if draft.status != "editing" { Button("Review") { review = draft }.disabled(flight) }
+                    Button("Discard", systemImage: "trash", role: .destructive) { discard = draft }.disabled(flight)
+                } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
+                .accessibilityLabel("Draft actions")
             }
             .buttonStyle(.borderless)
             .font(.footnote.weight(.semibold))
         }
-        .padding(.vertical, 4)
+        .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 1, trailing: 10))
+        .listRowBackground(Theme.surface)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button("Discard", systemImage: "trash", role: .destructive) { discard = draft }.disabled(flight)
+        }
+    }
+
+    private func preview(_ text: String, key: String, files: [Attachment], target: Target) -> some View {
+        let open = expanded == key
+        return VStack(alignment: .leading, spacing: 4) {
+            Button { expanded = open ? nil : key } label: {
+                HStack(spacing: 8) {
+                    if !text.isEmpty {
+                        Text(verbatim: open ? text : String(text.prefix(280)))
+                            .lineLimit(open ? nil : 2).multilineTextAlignment(.leading)
+                    }
+                    Spacer(minLength: 0)
+                    if !files.isEmpty { Label("\(files.count)", systemImage: "paperclip").font(.caption) }
+                    Image(systemName: open ? "chevron.up" : "chevron.down").font(.caption2)
+                }
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(open ? "Collapse preview" : "Show complete message and files")
+            if open {
+                ForEach(files, id: \.id) { file in AttachmentRow(target: target, file: file.displayed()) }
+                if !text.isEmpty {
+                    Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
+                        .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+
+    private func metadata(_ target: Target) -> some View {
+        Text("\(app.machineName(target.machineKey, fallback: target.computerId)) · \(String(target.run.prefix(8)))")
+            .font(.caption2).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
     }
 
     private func contextCard(_ operation: ContextOperation) -> some View {
         let flight = model.receiptFlights.contains("context:\(operation.requestId)")
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 4) {
             Text(operation.target.session).font(.subheadline.weight(.semibold)).lineLimit(1)
             Text(ActionText.context(operation.operation, operation.status)).font(.caption).foregroundStyle(Theme.amber)
             if !operation.error.isEmpty { Text(operation.error).font(.footnote).foregroundStyle(Theme.amber) }
@@ -159,10 +220,12 @@ struct DraftsScreen: View {
                     Button("Mark reviewed") { reviewAction = action }
                 }
                 if let session = app.sessions.first(where: { $0.target == action.target }) { Button("Open") { onOpen(session.target) } }
-                if action.status == "uncertain" {
-                    Button("Check original receipt") { model.checkSessionAction(action) }
-                        .disabled(!app.connections.contains { $0.id == action.target.connectionId })
-                    Button("Review") { reviewAction = action }
+                if ["uncertain", "failed"].contains(action.status) {
+                    if action.status == "uncertain" {
+                        Button("Check original receipt") { model.checkSessionAction(action) }
+                            .disabled(model.actionFlights.contains(action.requestId) || !app.connections.contains { $0.id == action.target.connectionId })
+                    }
+                    Button("Review") { reviewAction = action }.disabled(model.actionFlights.contains(action.requestId))
                 }
             }
             .buttonStyle(.borderless)
@@ -172,27 +235,48 @@ struct DraftsScreen: View {
     }
 
     private func outgoingCard(_ message: OutgoingMessage) -> some View {
-        let flight = model.receiptFlights.contains("outgoing:\(message.requestId)")
-        return VStack(alignment: .leading, spacing: 8) {
+        let flight = model.deliveryFlights.contains(message.requestId) || model.receiptFlights.contains("outgoing:\(message.requestId)")
+        let failed = message.status == "failed"
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(message.target.session).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Spacer()
-                Tag(text: DeliveryLabel.text(message.status), color: ["sending", "uncertain", "failed"].contains(message.status) ? Theme.amber : Theme.mint)
+                Tag(text: DeliveryLabel.text(message.status), color: message.recoverable ? Theme.amber : Theme.mint)
             }
-            if !message.text.isEmpty { Text(verbatim: message.text).lineLimit(8).textSelection(.enabled) }
-            if !message.error.isEmpty && !message.deliveryDismissed { Text(message.error).font(.footnote).foregroundStyle(Theme.amber) }
-            HStack(spacing: 16) {
+            preview(message.text, key: message.requestId, files: message.attachments, target: message.target)
+            if !message.error.isEmpty && !message.deliveryDismissed {
+                Text(message.error).font(.caption).foregroundStyle(Theme.amber).lineLimit(expanded == message.requestId ? nil : 2)
+            }
+            HStack(spacing: 8) {
+                metadata(message.target)
+                Spacer(minLength: 0)
                 if let session = app.sessions.first(where: { message.belongs(to: $0.target) }) {
-                    Button("Open") { onOpen(session.target) }
+                    Button("Open") { onOpen(session.target) }.frame(minHeight: 44)
                 }
-                if message.status == "uncertain" {
-                    Button("Check delivery") { Task { await model.checkOutgoing(message) } }.disabled(flight)
+                if message.recoverable {
+                    if failed {
+                        Button("Review") { reviewOutgoing = message }.disabled(flight)
+                    } else {
+                        Button("Check") { Task { await model.checkOutgoing(message) } }.disabled(flight)
+                            .accessibilityLabel("Check delivery")
+                    }
+                    removeButton(message, failed: failed).disabled(flight)
                 }
-                if message.recoverable { Button("Review") { reviewOutgoing = message }.disabled(flight) }
             }
             .buttonStyle(.borderless)
             .font(.footnote.weight(.semibold))
         }
-        .padding(.vertical, 4)
+        .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 1, trailing: 10))
+        .listRowBackground(Theme.surface)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if message.recoverable { removeButton(message, failed: failed).disabled(flight) }
+        }
+    }
+
+    private func removeButton(_ message: OutgoingMessage, failed: Bool) -> some View {
+        Button(role: .destructive) { removeOutgoing = message } label: {
+            Image(systemName: failed ? "trash" : "tray.and.arrow.up").frame(width: 44, height: 44)
+        }
+        .accessibilityLabel(failed ? "Delete unsent message" : "Remove from Drafts")
     }
 }

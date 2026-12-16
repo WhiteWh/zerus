@@ -276,7 +276,13 @@ extension ConversationModel {
             })
         } catch {
             app.error = "Could not save the action result. Its original request remains recoverable."
-            if action.operation == SessionNotificationPreferences.operation { return }
+            if [SessionNotificationPreferences.operation, SessionFavorites.operation].contains(action.operation) { return }
+        }
+        if action.operation == SessionFavorites.operation {
+            guard messageState.sessionActions.contains(result) else { return }
+            if result.status == "completed" { await app.confirmedFavorite(result) }
+            else { app.notice = result.error }
+            app.refresh()
         }
         if ["archive", "terminate", "restore", "forget", "rename"].contains(action.operation) { app.archive.refresh() }
         // The computer's listing and inspection show the confirmed switch.
@@ -404,7 +410,7 @@ extension ConversationModel {
     func reviewSessionAction(_ action: SessionAction) {
         guard !actionFlights.contains(action.requestId) else { return }
         app.editMessages { state in
-            guard var current = state.sessionActions.first(where: { $0.requestId == action.requestId && ($0.blocksSending || $0.needsProjectReview) }) else { return state }
+            guard var current = state.sessionActions.first(where: { $0.requestId == action.requestId && ($0.blocksSending || $0.needsProjectReview || $0.status == "failed") }) else { return state }
             current.status = "reviewed"
             return state.action(current)
         }
