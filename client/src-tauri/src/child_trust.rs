@@ -77,9 +77,16 @@ mod local {
     fn confirm(app: &AppHandle, policy: &Policy) -> Result<bool, String> {
         let window = crate::main_window(app).ok_or("The main window is unavailable.")?;
         let render = |t: zerus_client_core::text::Text| crate::native_text::render(&t);
-        let title = render(text!("Allow child sessions to trust these folders?"));
+        let all = policy.mode == Mode::All;
+        let title = if all {
+            render(text!("Trust every folder and Codex startup hook?"))
+        } else {
+            render(text!("Allow child sessions to trust these folders?"))
+        };
         let summary = render(text!("Agents here and on verified peers can confirm folder trust for new Codex, Claude Code and Kimi sessions on this computer. The account’s permissions apply, including bypass mode. Trust may persist for the account and subfolders after you turn this off."));
-        let hooks = if policy.mode == Mode::Startup {
+        let hooks = if all {
+            render(text!("This includes all working folders, Git roots and Codex account and project hooks. Hooks can run code without asking you."))
+        } else if policy.mode == Mode::Startup {
             render(text!("Codex can also save trust for the installed Zerus hooks on the launching account. Project hooks still require review."))
         } else {
             String::new()
@@ -99,9 +106,14 @@ mod local {
                 policy.folders.len()
             ));
         }
+        let message = if all {
+            format!("{summary}\n\n{hooks}")
+        } else {
+            format!("{summary}\n{hooks}\n\n{paths}")
+        };
         Ok(app
             .dialog()
-            .message(format!("{summary}\n{hooks}\n\n{paths}"))
+            .message(message)
             .title(title)
             .parent(&window)
             .kind(MessageDialogKind::Warning)
@@ -130,21 +142,22 @@ mod local {
             "manual" => policy.mode = Mode::Manual,
             "folders" => policy.mode = Mode::Folders,
             "startup" => policy.mode = Mode::Startup,
-            "add" => {
+            "all" => policy.mode = Mode::All,
+            "add" if policy.mode != Mode::All => {
                 let Some(path) = picked else { return view() };
                 let folder =
                     Folder::pick(Path::new(&path)).ok_or("Choose a local working folder.")?;
                 policy.folders.retain(|f| f.path != folder.path);
                 policy.folders.push(folder);
             }
-            "remove" => {
+            "remove" if policy.mode != Mode::All => {
                 policy.folders.retain(|f| Some(&f.path) != remove.as_ref());
             }
             _ => return Err("Unknown child startup setting".into()),
         }
         let bytes = policy.encode().map_err(|e| e.to_string())?;
         if policy.expands_access_from(&original) {
-            if !policy.folders.iter().all(Folder::matches) {
+            if policy.mode != Mode::All && !policy.folders.iter().all(Folder::matches) {
                 return Err("Choose each trusted folder again if it moved or was replaced.".into());
             }
             if !confirm(&app, &policy)? {

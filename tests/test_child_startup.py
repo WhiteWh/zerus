@@ -23,10 +23,12 @@ import test_codex_input_native
 EARLY_COMPOSER = r'''
 if (root/'early-composer').exists():
     import time
-    row = os.get_terminal_size(1).lines - 3
-    os.write(1, (f'\x1b[2J\x1b[{row};1H\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m'
-                 f'\r\n\r\n  GPT-6.1-Sol default · /fixture\r\n  ? for shortcuts\x1b[{row};3H').encode())
-    time.sleep(.28)
+    columns, rows = os.get_terminal_size(1)
+    border = '─' * columns
+    os.write(1, (f'\x1b[2J\x1b[H>_ OpenAI Codex (v0.178.0)\r\n  ~/project\x1b[{rows-3};1H{border}'
+                 f'\r\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m'
+                 f'\r\n{border}\r\n  ? for shortcuts\x1b[{rows-2};3H').encode())
+    time.sleep(1.1)
 '''
 
 
@@ -41,6 +43,8 @@ class ChildStartup(test_pause.Harness):
         (self.root / 'folder').write_text(str(self.project.resolve()))
         self.script('codex', '''#!/usr/bin/env python3
 import sys
+if sys.argv[1:2] == ['app-server']:
+    sys.exit(1)
 if sys.argv[1:] == ['--help']:
     print('--no-daemon')
     sys.exit(0)
@@ -102,19 +106,27 @@ if sys.argv[1:] == ['--version']:
         self.approved(self.state)
 
     def test_changed_disclosure_stays_manual(self):
-        self.enable(self.state)
         (self.root / 'target').write_text('changed')
-        self.hgs(*self.args)
-        self.wait(lambda: (self.root / 'agent-pid').exists())
-        self.assertFalse((self.root / 'received').exists())
-        self.assertFalse((self.state / 'approval-audit').exists())
+        self.assert_no_confirmation()
+
+    def git_prompt(self, disclosed):
+        subprocess.run(['git', 'init', '-q', str(self.root)], env=self.env, check=True)
+        (self.root / 'note').write_text(
+            'Note: You’re in a subdirectory of a Git project. Trusting will apply\n'
+            'to the repository root:\n' + str(disclosed))
+
+    def test_default_refuses_an_unrelated_disclosed_root(self):
+        self.git_prompt(self.root.parent)
+        self.assert_no_confirmation()
+
+    def test_selected_folder_does_not_cover_a_wider_git_root(self):
+        self.enable(self.state)
+        self.git_prompt(self.root)
+        self.assert_no_confirmation()
 
     def test_missing_parent_stays_manual(self):
-        self.enable(self.state)
         del self.env['HGS_SESSION'], self.env['HGS_RUN_ID']
-        self.hgs(*self.args)
-        self.wait(lambda: (self.root / 'agent-pid').exists())
-        self.assertFalse((self.root / 'received').exists())
+        self.assert_no_confirmation()
 
     def test_failed_reservation_prevents_terminal_input(self):
         self.enable(self.state)
@@ -123,7 +135,20 @@ if sys.argv[1:] == ['--version']:
         self.wait(lambda: (self.root / 'agent-pid').exists())
         self.assertFalse((self.root / 'received').exists())
 
-    def test_default_without_folders(self):
+    def test_default_covers_a_new_folder(self):
+        self.hgs(*self.args)
+        self.approved(self.state)
+
+    def test_saved_startup_without_folders(self):
+        self.enable(self.state, 'startup')
+        policy = self.state / 'child-startup-trust-v1.json'
+        policy.write_text(json.dumps(dict(json.loads(policy.read_text()), folders=[])))
+        self.assert_no_confirmation()
+
+    def test_invalid_policy_never_inherits_all(self):
+        policy = self.state / 'child-startup-trust-v1.json'
+        policy.write_text('{}')
+        policy.chmod(0o600)
         self.assert_no_confirmation()
 
     def test_saved_manual_with_selected_folder(self):
@@ -141,7 +166,6 @@ if sys.argv[1:] == ['--version']:
         peer = self.root / 'peer'
         peer.mkdir()
         (peer / 'local-sessions').touch()
-        self.enable(peer)
         del self.env['HGS_PEERS']
         (self.root / 'cfg/config').write_text('HGS_PEERS=peer\n')
         (self.root / 'remote').mkdir()
@@ -195,7 +219,7 @@ esac
 class NativeChildStartup(test_codex_input_native.StartupFixture):
     """Keyless real Codex with the native folder chooser and installed hooks."""
 
-    def start_child(self):
+    def start_child(self, mode=None, git=False):
         self.state = self.root / 'state'
         self.state.mkdir(exist_ok=True)
         (self.state / 'local-sessions').touch()
@@ -206,16 +230,24 @@ class NativeChildStartup(test_codex_input_native.StartupFixture):
             config.write_text(config.read_text().split('[projects.', 1)[0])
             (self.project / '.codex').mkdir(exist_ok=True)
             (self.project / '.codex/config.toml').write_text('# Synthetic project\n')
-            ChildStartup.enable(self, self.state, 'startup')
+            scope = self.project
+            if git:
+                subprocess.run(['git', 'init', '-q', str(scope)], check=True, env=self.env)
+                self.project = scope / 'nested'
+                self.project.mkdir()
+                (self.root / 'cfg/projects.local').write_text('p=' + str(self.project) + '\n')
+            if mode:
+                ChildStartup.enable(self, self.state, mode)
             self.name = 'codex/p/kid'
             self.hgs(*self.args[:-2])
         finally:
             self.lead_path.unlink(missing_ok=True)
-        self.until('Expected a folder grant', lambda: tomllib.loads(config.read_text()).get('projects', {}).get(str(self.project), {}).get('trust_level') == 'trusted')
+        self.until('Expected a folder grant', lambda: tomllib.loads(config.read_text()).get('projects', {}).get(str(scope), {}).get('trust_level') == 'trusted')
         with closing(sqlite3.connect(self.state / 'approval-audit/journal.sqlite3')) as db:
             rows = db.execute('SELECT status,question FROM attempts ORDER BY id').fetchall()
         self.assertEqual([(status, json.loads(q)['categories']) for status, q in rows],
                          [('approved', ['child_hook_trust']), ('approved', ['child_folder_trust'])])
+        self.assertEqual(json.loads(rows[1][1])['scope'], str(scope))
         self.assertFalse(self.server.requests)
         return json.loads(rows[0][1])['question']['hooks']
 
@@ -223,11 +255,24 @@ class NativeChildStartup(test_codex_input_native.StartupFixture):
         self.start_child()
         self.until('Expected native child startup', lambda: self.inspect().get('first_message_can_send'))
 
-    def test_project_hooks_still_need_native_review(self):
+    def project_hook(self):
         hooks = dict(hooks=dict(SessionStart=[dict(hooks=[dict(type='command', command='true')])]))
         (self.project / '.codex').mkdir()
         (self.project / '.codex/hooks.json').write_text(json.dumps(hooks))
+
+    def test_default_trusts_the_disclosed_git_root(self):
+        self.start_child(git=True)
+        self.until('Expected native child startup', lambda: self.inspect().get('first_message_can_send'))
+
+    def test_default_trusts_the_listed_project_hook(self):
+        self.project_hook()
         granted = self.start_child()
+        self.assertTrue(any(hook['key'].startswith(str(self.project / '.codex/hooks.json') + ':') for hook in granted), granted)
+        self.until('Expected native child startup', lambda: self.inspect().get('first_message_can_send'))
+
+    def test_project_hooks_still_need_native_review(self):
+        self.project_hook()
+        granted = self.start_child('startup')
         self.assertTrue(granted)
         for hook in granted:
             self.assertTrue(hook['key'].startswith(str(self.native_home / 'hooks.json') + ':'))

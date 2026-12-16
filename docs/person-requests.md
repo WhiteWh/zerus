@@ -22,9 +22,12 @@ itself stays with the person (`zerus-f67qp`, decision 4).
 The person may ask an agent to turn automatic tool approvals on (decision 2).
 
 The desktop's Child sessions setting is a separate standing instruction
-for the original launcher. It covers only the exact selected folder and,
-in Trusted startup, the installed Zerus hooks on the Codex account. It
-never gives a parent permission to answer a remaining card. See the
+for the original launcher. Trust everything (dangerous) defaults to all
+working folders, verified Git roots and the Codex account and project
+command hooks listed before launch. The two folder-list modes require
+a selected folder. Trusted startup also covers installed Zerus hooks.
+Manual delegates nothing. These modes never give a parent permission
+to answer a remaining card. See the
 [child session settings](reference.md#child-sessions) for scope and limits.
 
 Until S1 the rule is an instruction (AGENTS.md, CLAUDE.md, `hgs guide`). Where a

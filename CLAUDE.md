@@ -283,12 +283,14 @@ answers them, or an agent does at the person's request, a standing one included.
 An agent may turn this opt-in on at the person's request.
 
 Settings > Automatic approvals > Child sessions is a separate standing
-choice on the computer running the child. Trusted startup is the default
-with no folders selected. Only the original proven agent launch may
-confirm an exact selected working folder for a new detached Claude Code,
-Codex or Kimi child. Trusted startup can also record trust for the
-installed Zerus hooks on the Codex account before launch. A forwarded
-link alone grants nothing. Each action needs its own private reservation.
+choice on the computer running the child. Trust everything (dangerous)
+is the default for new detached Claude Code, Codex and Kimi children of
+a proven agent launcher. It covers working folders, verified Git roots
+and the account and project command hooks Codex lists before launch.
+Trusted folders covers selected folders only. Trusted startup adds the
+installed Zerus hooks for Codex in those folders.
+Manual delegates nothing. Only the original launcher may act, with a
+private reservation for each grant. A forwarded link alone grants nothing.
 Never answer a remaining prompt on the strength of this setting, including
 Codex hook review. See docs/reference.md.
 

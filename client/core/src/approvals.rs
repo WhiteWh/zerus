@@ -294,7 +294,7 @@ pub fn trust_sentence(
 ) -> Option<String> {
     if standing_kind(categories).as_deref() == Some("child_hook_trust") {
         return Some(if status == Some("approved") {
-            "Codex recorded trust for the installed Zerus hooks".to_owned()
+            "Codex recorded trust for the startup hooks listed in this entry".to_owned()
         } else {
             "Codex hook trust was requested; it was not confirmed".to_owned()
         });
@@ -372,6 +372,24 @@ pub fn detail(reply: &Map<String, Value>) -> String {
                 }
             }
         }
+    }
+    if let Some(hooks) = reply
+        .get("question")
+        .filter(|q| q["source"] == "child_hook_trust")
+        .and_then(|q| q["hooks"].as_array())
+    {
+        // Show the exact config files and event keys, never hook commands.
+        // This is a bounded preview of one private journal entry.
+        let mut keys: Vec<String> = hooks
+            .iter()
+            .take(32)
+            .filter_map(|hook| hook["key"].as_str())
+            .map(|key| key.escape_debug().take(512).collect())
+            .collect();
+        if hooks.len() > keys.len() {
+            keys.push("…".to_owned());
+        }
+        parts.push(keys.join("\n"));
     }
     let outcome = reply.get("detail").map(text).unwrap_or_default();
     if !outcome.is_empty() {
