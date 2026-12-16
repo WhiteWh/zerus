@@ -108,7 +108,8 @@ An explicit passive choice or retained revoke instead offers **Resume background
 work**. One explicit Resume performs the required Rearm and maintained background
 selection. Automatic reconnect never repeats those actions. `=0` requests the
 guarded Native/rollback path; it cannot override ownership or drain checks.
-Windows stays explicit `=1` opt-in. Helper refusal, Grant timeout and service-crash
+On Windows, opt in through **Settings → Background service → Windows integration →
+Connect at startup…** or explicitly select `=1`. Helper refusal, Grant timeout and service-crash
 recovery remain usable through the explicit actions in
 [Service consumer activation](desktop-consumer-activation.md).
 For a persistent desktop rollback use that page's maintained previous-version
@@ -459,6 +460,14 @@ Install and start:
    owned Windows Toast identity. Neither step starts the service or grants
    background consent. UI-only uninstall removes the separate UI login entry
    and preserves the staged CLI, service task and Toast identity.
+   For a portable ZIP or an incomplete installation, open **Settings →
+   Background service → Windows integration**. Choose **Set up background
+   service…** to add missing registrations. Choose **Connect at startup…** to
+   use the service when Zerus opens. If the task is new, save your work and
+   sign out and back in to Windows. If the service is already running,
+   **Restart Zerus** reopens the app. Follow the separate access and background
+   mode prompts in Settings. [Windows setup](desktop-windows-mode.md#windows-integration)
+   explains the choices and what to do if a check fails.
 4. To manage remote machines, add them in **Machines**. Accept a new host key once
    with **Open SSH terminal**, then use **Test connection**.
    **Install / update HGS…** builds `hgs` on the remote machine from a Zerus source
@@ -637,8 +646,9 @@ stops an idle session host without disabling anything.
   `com.hgdev.hgs-tray` AppUserModelID and Toast activator as the native registry
   registration. `hgs` does not create or modify shortcuts; portable ZIP users
   use the existing registry-based notification registration.
-- For service-owned Windows alerts, install the passive service registration
-  first, then run `hgs.exe desktop notification-registration install --json`.
+- For service-owned Windows alerts use **Windows integration** above. For CLI
+  setup, install the passive service registration first, then run
+  `hgs.exe desktop notification-registration install --json`.
   `status --json` reports only registration, not service readiness or delivered
   alerts. These commands keep the `com.hgdev.hgs-tray` identity and bind its COM
   activation registration to the exact selected stable CLI/configuration. A

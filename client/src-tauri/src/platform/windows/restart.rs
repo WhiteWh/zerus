@@ -35,11 +35,19 @@ impl Launch {
     }
 
     fn command(&self) -> io::Result<Command> {
+        self.command_for_source(crate::desktop_service::mode_transition::setup::uses_bundle())
+    }
+
+    fn command_for_source(&self, bundled: bool) -> io::Result<Command> {
         self.image.revalidate()?;
         let mut next = Command::new(self.image.path());
         next.arg("--sessions");
         if let Some(hgs) = &self.hgs {
             next.arg("--hgs").arg(hgs);
+        } else if bundled {
+            // select_hgs exports its result for workers after startup. A new
+            // app must select again, without mistaking it for a user override.
+            next.env_remove("ZERUS_CLIENT_HGS");
         }
         Ok(next)
     }
@@ -101,5 +109,19 @@ mod tests {
             ["--sessions", "--hgs", cli]
         );
         assert!(Launch::prepare(&["--install-login-item".into()]).is_err());
+    }
+
+    #[test]
+    fn relaunch_drops_only_an_internally_selected_cli() {
+        let launch = Launch::prepare(&[]).unwrap();
+        let clears = |bundled| {
+            launch
+                .command_for_source(bundled)
+                .unwrap()
+                .get_envs()
+                .any(|(name, value)| name == "ZERUS_CLIENT_HGS" && value.is_none())
+        };
+        assert!(clears(true));
+        assert!(!clears(false));
     }
 }

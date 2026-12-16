@@ -136,7 +136,7 @@ pub fn prepare(args: &[String], id: &str) {
 /// No launch invokes this automatically. Existing Startup shortcuts still work.
 pub fn login_item(enabled: bool, executable: &Path, args: &[String]) -> Result<(), String> {
     let command = login_command(executable, args);
-    set_login_item(RUN_KEY, RUN_VALUE, enabled.then_some(command.as_str()))
+    set_value(RUN_KEY, RUN_VALUE, enabled.then_some(command.as_str()))
 }
 fn login_command(executable: &Path, args: &[String]) -> String {
     zerus_client_core::shell::windows_program_line(
@@ -148,6 +148,16 @@ fn login_command(executable: &Path, args: &[String]) -> String {
 /// cannot be read as text, or is implausibly long, is unreadable.
 pub fn read_login_item() -> Result<Option<String>, crate::login_item::Unreadable> {
     read_value(RUN_KEY, RUN_VALUE)
+}
+// A source preference for the signed-in user. It never sets a Run value,
+// authorizes background work, or changes the environment of other programs.
+const SETTINGS: &str = r"Software\hgdev\Zerus";
+const SERVICE_SOURCE: &str = "DesktopServiceConfiguration";
+pub(crate) fn service_source() -> Result<Option<String>, crate::login_item::Unreadable> {
+    read_value(SETTINGS, SERVICE_SOURCE)
+}
+pub(crate) fn save_service_source(configuration: Option<&str>) -> Result<(), String> {
+    set_value(SETTINGS, SERVICE_SOURCE, configuration)
 }
 fn read_value(key: &str, value: &str) -> Result<Option<String>, crate::login_item::Unreadable> {
     let mut text = vec![0u16; 16 * 1024];
@@ -178,7 +188,7 @@ fn read_value(key: &str, value: &str) -> Result<Option<String>, crate::login_ite
         _ => Err(crate::login_item::Unreadable),
     }
 }
-fn set_login_item(key: &str, value: &str, command: Option<&str>) -> Result<(), String> {
+fn set_value(key: &str, value: &str, command: Option<&str>) -> Result<(), String> {
     let key = wide(key);
     let value = wide(value);
     let mut handle = std::ptr::null_mut();
@@ -196,9 +206,7 @@ fn set_login_item(key: &str, value: &str, command: Option<&str>) -> Result<(), S
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(format!(
-            "Cannot open the per-user login registration ({status})"
-        ));
+        return Err(format!("Cannot open the per-user setting ({status})"));
     }
     let status = if let Some(command) = command {
         let text = wide(command);
@@ -221,9 +229,7 @@ fn set_login_item(key: &str, value: &str, command: Option<&str>) -> Result<(), S
     if status == ERROR_SUCCESS || (command.is_none() && status == ERROR_FILE_NOT_FOUND) {
         Ok(())
     } else {
-        Err(format!(
-            "Cannot change the per-user login registration ({status})"
-        ))
+        Err(format!("Cannot change the per-user setting ({status})"))
     }
 }
 
@@ -261,9 +267,9 @@ mod tests {
         use crate::login_item::Unreadable;
         let key = format!(r"Software\Zerus\Tests\{}", uuid::Uuid::new_v4());
         assert_eq!(read_value(&key, "Zerus"), Ok(None), "absent key");
-        set_login_item(&key, "other", Some("keep")).unwrap();
+        set_value(&key, "other", Some("keep")).unwrap();
         assert_eq!(read_value(&key, "Zerus"), Ok(None), "absent value");
-        set_login_item(&key, "Zerus", Some(r#""C:\Z\hgs-tray.exe" --background"#)).unwrap();
+        set_value(&key, "Zerus", Some(r#""C:\Z\hgs-tray.exe" --background"#)).unwrap();
         assert_eq!(
             read_value(&key, "Zerus"),
             Ok(Some(r#""C:\Z\hgs-tray.exe" --background"#.to_owned()))
@@ -302,16 +308,16 @@ mod tests {
     #[test]
     fn explicit_login_registration_only_touches_its_selected_value() {
         let key = format!(r"Software\Zerus\Tests\{}", uuid::Uuid::new_v4());
-        set_login_item(&key, "other", Some("keep")).unwrap();
-        set_login_item(
+        set_value(&key, "other", Some("keep")).unwrap();
+        set_value(
             &key,
             "Zerus",
             Some(r#""C:\Program Files\Zerus\hgs-tray.exe" --background"#),
         )
         .unwrap();
-        set_login_item(&key, "Zerus", None).unwrap();
+        set_value(&key, "Zerus", None).unwrap();
         // Deleting an absent own value is idempotent, not an error or re-enable.
-        set_login_item(&key, "Zerus", None).unwrap();
+        set_value(&key, "Zerus", None).unwrap();
         let mut size = 0;
         assert_eq!(
             unsafe {

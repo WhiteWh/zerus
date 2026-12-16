@@ -10656,7 +10656,9 @@ status confirms an owned registration. Otherwise startup stays guarded Native;
 app/cask or AUR installation alone does not register a service. Run
 `zerus-setup --desktop-service` on Linux, or plain `zerus-setup` on macOS,
 first. Explicit `=1` selects Service on all supported
-desktop platforms; Windows keeps that opt-in until its PC acceptance. Explicit
+desktop platforms. Windows also accepts a configuration-specific opt-in under
+**Settings > Background service > [Windows integration](desktop-windows-mode.md#windows-integration)**.
+An explicit environment selection takes precedence. Explicit
 `=0` requests the guarded Native/rollback path, which still needs a verified
 takeover and drain. It never forces a writer or starts the Qt rollback directly.
 An already-background installation is unchanged. Explicit passive choices and

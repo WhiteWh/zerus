@@ -6,6 +6,76 @@ use std::{
 };
 use zerus_client_core::desktop::task_message::{review::Observation, staging::stage};
 
+// Only this synthetic sender owns the frontend handles. Exit the process
+// without Rust destructors while the service is still delivering the bytes.
+pub(super) struct AttachmentClient(std::process::Child);
+
+impl AttachmentClient {
+    pub(super) fn open(root: &std::path::Path, request: &str) -> Self {
+        let signal = tempfile::tempdir().unwrap();
+        let ready = signal.path().join("ready");
+        let mut client = Self(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "desktop::task_message::tests::windows::attachment_sender",
+                ])
+                .env("ZERUS_TEST_ATTACHMENT_ROOT", root)
+                .env("ZERUS_TEST_ATTACHMENT_ID", request)
+                .env("ZERUS_TEST_ATTACHMENT_READY", &ready)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let until = deadline();
+        while !ready.exists() {
+            assert!(
+                client.0.try_wait().unwrap().is_none(),
+                "sender exited before staging"
+            );
+            assert!(Instant::now() < until, "sender did not stage its input");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        client
+    }
+
+    pub(super) fn exit(mut self) {
+        drop(self.0.stdin.take());
+        let until = deadline();
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            assert!(Instant::now() < until, "sender did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for AttachmentClient {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[test]
+fn attachment_sender() {
+    use std::io::Read;
+    let Some(root) = std::env::var_os("ZERUS_TEST_ATTACHMENT_ROOT") else {
+        return;
+    };
+    zerus_windows_private::own_new_files().unwrap();
+    let id = std::env::var("ZERUS_TEST_ATTACHMENT_ID").unwrap();
+    let _hold = stage(std::path::Path::new(&root), &id, &[&vec![42; 150_000]]).unwrap();
+    fs::File::create_new(std::env::var_os("ZERUS_TEST_ATTACHMENT_READY").unwrap()).unwrap();
+    assert_eq!(std::io::stdin().read(&mut [0u8]).unwrap(), 0);
+    std::process::exit(0);
+}
+
 fn fresh() -> (tempfile::TempDir, Roots) {
     zerus_windows_private::own_new_files().unwrap();
     let scratch = tempfile::tempdir().unwrap();

@@ -7,6 +7,7 @@ import { ServiceModeReview } from "./ServiceModeReview";
 import { ServiceRefresh } from "./ServiceRefresh";
 import { ServiceFirstChoice } from "./ServiceFirstChoice";
 import LoginEntrySetting from "./LoginEntrySetting";
+import { WindowsServiceSetup } from "./WindowsServiceSetup";
 import { tr, trNoop } from "../../../i18n";
 import { lazyView } from "../../lazy-view";
 import { LazyBoundary } from "../../lazy-boundary";
@@ -25,6 +26,7 @@ export function ServiceSection() {
       <ServiceModeReview />
       <ServiceFirstChoice />
       <ServiceRefresh />
+      <WindowsServiceSetup />
       <LoginEntrySetting />
       <Group title={trNoop("Diagnostics")} anchor="migration">
         <Actions>

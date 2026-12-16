@@ -117,7 +117,8 @@ request identity. Both clients accept drive links as well as file URIs.
 | Priority | Workflow | Next check |
 | --- | --- | --- |
 | P3 | Windows interactive checks | Native drive, loopback UNC, ConPTY and synthetic Media Foundation H.264/AAC tests passed. Check visible Explorer windows in a signed-in desktop and microphone capture with an installed model. [Windows project folder coverage](windows-project-folders.md#native-pc-qualification) includes the private PC procedure. |
-| P2 | Windows service handoff | Test the installed Settings grant, close the window during delivery, then reopen and confirm the original receipt. Run this in the signed-in profile. |
+| P1 | Windows setup and updates | Check [Windows integration](desktop-windows-mode.md#windows-integration), automatic GUI relaunch after a confirmed refresh, Restart and Fast Startup in the signed-in profile. The installed Settings grant, manual relaunch and service reconnect passed. |
+| P2 | Windows service handoff | The Windows actor test exits a separate attachment sender before delivery settles and checks the original receipt. Check the same flow through the installed window with a real queued task. |
 | P2 | Interrupted Homebrew switch | The signed fixture, service replacement and recovery tests cover the separate steps. Check a real interrupted cask switch with a draft and a live session in an isolated Mac account. |
 | P3 | Additional Mac Git layouts | Active sparse checkout and reftable require distinct index and reference publication support. Use an existing checkout for those repositories. |
 | P3 | Mobile delivery | Exercise a slow upload, lost response and reconnect on both physical phones. Confirm that the original receipt is recovered without a second send. |

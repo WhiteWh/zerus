@@ -1714,6 +1714,10 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::perf_away,
         commands::perf_resize,
         desktop_service::desktop_service_mode,
+        #[cfg(windows)]
+        desktop_service::mode_transition::setup::windows_service_setup_status,
+        #[cfg(windows)]
+        desktop_service::mode_transition::setup::windows_service_setup,
         desktop_service::desktop_service_retry,
         desktop_service::desktop_service_repair,
         desktop_service::desktop_service_check_status,
