@@ -102,7 +102,7 @@ export function createActions(
       const verb = action.kind === "archive" ? "Archive" : ["terminate", "kill", "terminate_shell"].includes(action.kind) ? "Terminate" : "Forget";
       notify("info", `${verb} cancelled: the session changed.`); return;
     }
-    if (out.outcome === "failed") { notify("error", out.detail, true); return; }
+    if (out.outcome === "failed") { notify("error", action.kind === "archive" ? tr(out.detail) : out.detail, true); return; }
     if (out.outcome === "uncertain" && (action.kind === "archive" || action.kind === "restore" || action.kind === "stop_saved" || action.kind === "rename")) {
       notify("warn", tr(out.detail), true);
       return;
@@ -143,7 +143,7 @@ export function createActions(
     if (interrupt ? interrupts[id] : writes[id]) return { out: failed("busy"), busy: true };
     if (interrupt) setInterrupts(id, true); else setWrites(id, action.kind);
     try {
-      if (folder && action.kind === "terminate" && !cleanupId) {
+      if (folder && !cleanupId && (action.kind === "terminate" || action.kind === "archive" && folder.choice === "keep")) {
         return { out: await bridge.runAction(target, action, delay, folder.choice), busy: false };
       }
       return { out: await (cleanupId ? (delay ? bridge.terminationCleanupConfirm(cleanupId, delay) : bridge.terminationCleanupConfirm(cleanupId)) : (delay ? bridge.runAction(target, action, delay) : bridge.runAction(target, action))), busy: false };

@@ -47,7 +47,9 @@ impl FolderChoice {
         }
         let mut body: Value = serde_json::from_slice(inv.stdin.as_deref().ok_or(STATE_CHANGED)?)
             .map_err(|_| STATE_CHANGED)?;
-        if body["action"] != "terminate"
+        let accepted = body["action"] == "terminate"
+            || (body["action"] == "archive" && self == Self::Keep);
+        if !accepted
             || body["request_id"].as_str() != inv.request_id.as_deref()
             || body["expected_conversation_id"]
                 .as_str()

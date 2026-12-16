@@ -1246,10 +1246,15 @@ pub async fn run_action(
     // Without a delay reference an Archive, Terminate, Kill or Forget is
     // refused at the dispatcher's entry, before any lane, probe or hgs call
     // (`uncaptured_end`, zerus-sa9qn.25).
-    if folder.is_some() && (action != Action::Terminate || delay.is_none()) {
+    let ending = matches!(action, Action::Archive | Action::Terminate);
+    if folder.is_some()
+        && (!ending
+            || delay.is_none()
+            || (action == Action::Archive
+                && folder != Some(zerus_client_core::end_action::FolderChoice::Keep)))
+    {
         return Err(zerus_client_core::end_action::STATE_CHANGED.into());
     }
-    let ending = matches!(action, Action::Archive | Action::Terminate);
     let stop_saved = matches!(action, Action::StopSaved);
     let machine = if ending {
         let source = app.state::<crate::commands::AppState>();

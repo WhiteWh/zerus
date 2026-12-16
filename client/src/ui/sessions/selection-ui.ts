@@ -108,6 +108,17 @@ export function splitTools<T>(tools: readonly T[], capacity: number): { shown: T
   return { shown: tools.slice(0, keep), more: tools.slice(keep) };
 }
 
+/** Archive keeps a dedicated text button even at the narrowest pane width.
+ * The overflow menu preserves the warning style of destructive actions. */
+export function selectionBarTools(tools: readonly SelectionTool[], capacity: number) {
+  const archive = tools.find(t => t.action === "archive");
+  const secondary = tools.filter(t => t !== archive && !t.danger);
+  const destructive = tools.filter(t => t.danger);
+  if (!destructive.length) return { archive, ...splitTools(secondary, capacity) };
+  const keep = Math.max(0, capacity - 1);
+  return { archive, shown: secondary.slice(0, keep), more: [...secondary.slice(keep), ...destructive] };
+}
+
 /** An overflow entry for a tool. */
 function toolEntry(t: SelectionTool, run: (a: SelectionAction) => void): MenuEntry {
   return { label: t.text, icon: t.icon, danger: t.danger, disabled: !t.enabled, hint: t.action === "move" && !t.enabled ? t.hint : undefined, action: () => run(t.action) };

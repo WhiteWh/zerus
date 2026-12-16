@@ -311,16 +311,23 @@ fn guard_for(state: &RootPin, name: &str) -> Result<Option<storage::Guard>> {
 pub(super) fn request() {}
 #[cfg(not(test))]
 pub(super) fn request() {
-    request_worker(false);
+    request_worker(false, false);
+}
+
+/// A guarded archive may follow a cleanup that just changed the directory
+/// stamp. A worker launched for the previous generation cannot cover it.
+pub(in crate::state) fn request_for_writer() {
+    #[cfg(not(test))]
+    request_worker(false, true);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn request_for_team() {
-    request_worker(true);
+    request_worker(true, false);
 }
 
 #[cfg(any(not(test), target_os = "linux", target_os = "macos"))]
-fn request_worker(team: bool) {
+fn request_worker(team: bool, writer: bool) {
     let launch = (|| -> Result<()> {
         let Some(_launch) = guard("launch.lock")? else {
             return Ok(());
@@ -347,16 +354,25 @@ fn request_worker(team: bool) {
             }
             Err(error) => return Err(fail(error)),
         };
-        let at = raw
+        let last = raw
             .as_deref()
-            .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
-            .and_then(|row| row["at"].as_f64());
+            .and_then(|raw| serde_json::from_slice::<Value>(raw).ok());
+        let at = last.as_ref().and_then(|row| row["at"].as_f64());
         // A malformed or future-dated reservation admits one replacement
         // under both locks. Reserve it before spawning, including on failure.
-        if at.is_some_and(|at| (0.0..interval).contains(&(current - at))) {
+        let recent = at.is_some_and(|at| (0.0..interval).contains(&(current - at)));
+        if recent && !writer {
             return Ok(());
         }
-        atomic(&path, &json!({"at":current}).to_string())?;
+        let mut attempt = json!({"at":current});
+        if !team {
+            let stamp = directory()?;
+            if recent && last.as_ref().is_some_and(|row| row["directory"] == stamp) {
+                return Ok(());
+            }
+            attempt["directory"] = json!(stamp);
+        }
+        atomic(&path, &attempt.to_string())?;
         // The child acquires the same worker exclusion as the ordinary
         // catalog refresh. Release the probe before it can try to acquire it.
         drop(probe);

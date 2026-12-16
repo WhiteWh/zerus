@@ -79,7 +79,7 @@ beforeEach(() => {
 
 describe("the app's end actions always carry a delay reference", () => {
   it("Move to archive from the menu", async () => {
-    const [kept] = rows(["kept", { state: "stopped" }]);
+    const [kept] = rows(["kept", { state: "stopped", git_worktree: false }]);
     actionEntries(listed(kept)).archive!.action();
     await flush();
     expect(calls()).toEqual([[`claude/p/${kept}`, "archive", { id: "delay-1", index: 0 }]]);

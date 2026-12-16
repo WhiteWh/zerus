@@ -28,7 +28,7 @@ fn shell_identity() -> crate::untracked_shell::Identity {
 }
 
 #[test]
-fn folder_choice_binds_once_to_a_guarded_terminate_and_never_grants_deletion() {
+fn folder_choices_bind_once_and_archive_can_only_request_protection() {
     let c = capture(Action::Terminate);
     let id = "11111111-1111-4111-8111-111111111111";
     let mut inv = c.invocation(id).unwrap();
@@ -45,7 +45,13 @@ fn folder_choice_binds_once_to_a_guarded_terminate_and_never_grants_deletion() {
         assert!(choice.bind(&bound).is_err());
     }
     let mut archive = capture(Action::Archive).invocation(id).unwrap();
+    assert!(FolderChoice::Keep.bind(&archive).is_err());
     crate::worktrees::guard(&mut archive.args, id);
+    let keep = FolderChoice::Keep.bind(&archive).unwrap();
+    let body: Value = serde_json::from_slice(keep.stdin.as_ref().unwrap()).unwrap();
+    assert_eq!(body["action"], "archive");
+    assert_eq!(body["folder_choice"], "keep");
+    assert!(FolderChoice::Keep.bind(&keep).is_err());
     assert!(FolderChoice::Review.bind(&archive).is_err());
     assert!(serde_json::from_str::<FolderChoice>(r#""remove""#).is_err());
 }

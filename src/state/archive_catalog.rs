@@ -166,6 +166,7 @@ std::thread_local! {
 }
 
 mod refresh;
+pub(super) use refresh::request_for_writer;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use refresh::team_worker;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
