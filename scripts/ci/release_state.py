@@ -97,7 +97,8 @@ def qualified(api, run, flow, jobs):
                                (ROOT / '.github/workflows/checks.yml').read_text()))
         if flow == 'release':
             for name in ('Stable source recipe / source', 'seal'):
-                if sum(j['name'] == name and j['conclusion'] == 'success' for j in jobs) != 1:
+                rows = [j for j in jobs if j['name'] == name]
+                if len(rows) != 1 or rows[0]['status'] != 'completed' or rows[0]['conclusion'] != 'success':
                     return False
         return True
     except ValueError:
@@ -175,7 +176,7 @@ def observe(api, number):
         raise ValueError('Wrong run')
     flow = Path(run['path']).stem
     jobs = attempt(api, run, flow)
-    failed = [j for j in jobs if j['conclusion'] == 'failure'
+    failed = [j for j in jobs if j['conclusion'] in ('failure', 'timed_out', 'action_required', 'startup_failure')
               and j['name'].split(' / ')[-1] not in AGGREGATES]
     with ThreadPoolExecutor(max_workers=3) as pool:
         problems = list(pool.map(lambda j: scan(api, j), failed[:16]))

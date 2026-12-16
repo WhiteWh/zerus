@@ -124,7 +124,7 @@ def observations(job, text):
     for (kind, name), count in sorted(failures.items()):
         runnable = (count == 1 and kind != 'unknown' and (lane(job) != 'arch' or kind.startswith('arch-'))
                     and 'native' not in job.lower() and 'real-agent' not in job.lower()
-                    and (kind != 'python' or '_native.' not in name))
+                    and (kind != 'python' or ('_native.' not in name and not name.startswith('test_worktree'))))
         cases.append(dict(kind=kind, name=name, count=count, runnable=runnable))
     return dict(cases=cases, complete=complete, outcomes=outcomes, seconds=seconds)
 

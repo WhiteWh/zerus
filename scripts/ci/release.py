@@ -188,6 +188,8 @@ def select(states, platform, sha, explicit, related, repeat):
     for state in states:
         if state['omitted']:
             outstanding.append(dict(run=state['run'], reason='Job budget exceeded'))
+        if state['state'] not in ('success', 'failure'):
+            outstanding.append(dict(run=state['run'], reason='Run was interrupted or is still active'))
         if state['state'] != 'success' and not state['failures']:
             outstanding.append(dict(run=state['run'], reason='No completed primary failures'))
         for job in state['failures']:
@@ -200,7 +202,12 @@ def select(states, platform, sha, explicit, related, repeat):
                 outstanding.append(dict(run=state['run'], job=job['id'], platform=job['platform'],
                                         reason=job.get('reason', 'Other platform')))
         if related and any(s.startswith('python:') for s in cases):
-            for module in changed_tests(ROOT, state['source'], sha):
+            try:
+                modules = changed_tests(ROOT, state['source'], sha)
+            except (ValueError, subprocess.SubprocessError):
+                outstanding.append(dict(run=state['run'], reason='Check changed test modules in a full checkout'))
+                continue
+            for module in modules:
                 if module.endswith('_native') or module.startswith('test_worktree'):
                     outstanding.append(dict(run=state['run'], module=module, reason='Dedicated harness required'))
                 else:

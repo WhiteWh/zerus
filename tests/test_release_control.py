@@ -233,6 +233,14 @@ class Focus(unittest.TestCase):
         with self.assertRaises(ValueError):
             linux.focus_plan({}, '')
 
+    def test_partial_run_and_missing_history_keep_the_primary_selection(self):
+        data = dict(state='cancelled', source=SOURCE, run=1, omitted=0, failures=[
+            dict(id=1, platform='linux', cases=[dict(runnable=True, kind='python', name=CASE)])])
+        with patch.object(release, 'changed_tests', side_effect=ValueError('too broad')):
+            selected, missing = release.select([data], 'linux', SOURCE, [], True, 1)
+        self.assertEqual(selected['cases'], ['python:' + CASE])
+        self.assertEqual(len(missing), 2)
+
 
 class Evidence(unittest.TestCase):
     def test_preflight_observes_newly_started_verification_before_printing_a_pin(self):

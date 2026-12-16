@@ -60,6 +60,10 @@ def output(command):
 
 def rust(kind, names, related):
     command = [*CARGO, 'test', '--locked', *TARGETS[kind], '--']
+    if kind == 'tauri' and sys.platform == 'linux':
+        command = ['env', '-u', 'DISPLAY', 'WAYLAND_DISPLAY=zerus-none', 'GDK_BACKEND=x11',
+                   'WEBKIT_DISABLE_DMABUF_RENDERER=1', 'ZERUS_CLIENT_HEADLESS=1',
+                   'xvfb-run', '-a', '-s', '-screen 0 1440x900x24', *command]
     if related:
         prefixes = {name.rpartition('::')[0] + '::' for name in names if '::' in name}
         available = output(command + ['--list', '--format', 'terse'])
@@ -92,6 +96,8 @@ def python(names, modules, related, reverse):
     # discovers test cases from the repository module and checks exact IDs.
     failures = []
     checked = []
+    tests = str(Path('tests').resolve())
+    os.environ['PYTHONPATH'] = tests
     for module in sorted({n.split('.')[0] for n in names} | set(modules), reverse=reverse):
         selected = [n for n in names if n.startswith(module + '.')]
         worktree = module.startswith('test_worktree')
@@ -102,7 +108,9 @@ def python(names, modules, related, reverse):
             text = output([sys.executable, '-B', 'scripts/ci/release_focus.py', 'unittest', module,
                            mode, *selected, *(['--reverse'] if reverse else [])])
             passed = json.loads(text.splitlines()[-1])
-            if not isinstance(passed, list) or not set(selected) <= set(passed):
+            if (not isinstance(passed, list) or not passed or
+                    any(not isinstance(n, str) or not PYTHON.fullmatch(n) for n in passed)
+                    or not set(selected) <= set(passed)):
                 raise ValueError('Missing Python test results')
             checked.extend(passed)
         except (ValueError, IndexError, OSError) as error:
@@ -158,10 +166,16 @@ def execute(data):
         build = [*CARGO, 'build', '--locked', '--bin', 'hgs']
         if 'python' in groups or 'module' in groups:
             build += ['--example', 'fake_agent']
+            if any(name.split('.')[0] == 'test_task_exchange'
+                   for name in groups.get('python', []) + groups.get('module', [])):
+                build += ['--example', 'task_phone_cache']
         output(build)
         cli = Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'debug' / (
             'hgs.exe' if os.name == 'nt' else 'hgs')
         os.environ['HGS_TEST_BIN'] = str(cli.resolve(strict=True))
+        if 'task_phone_cache' in build:
+            phone = cli.parent / 'examples' / ('task_phone_cache' + cli.suffix)
+            os.environ['HGS_TEST_TASK_PHONE_BIN'] = str(phone.resolve(strict=True))
     threads = os.environ.get('RUST_TEST_THREADS')
     for attempt in range(1, data['repeat'] + 1):
         serial = attempt % 2 == 0

@@ -723,7 +723,7 @@ jobs:
     env:
       # The cache keeps dependency builds; incremental state of this crate
       # changes with every commit and would only enlarge it.
-      CARGO_INCREMENTAL: "0"
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -856,7 +856,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     env:
-      CARGO_INCREMENTAL: "0"
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1041,7 +1041,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CARGO_INCREMENTAL: "0"
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1098,9 +1098,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1133,9 +1133,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1182,9 +1182,9 @@ jobs:
       run:
         shell: bash
     env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - name: Check out text files unchanged
         run: git config --global core.autocrlf false
@@ -1687,7 +1687,7 @@ jobs:
       CARGO_TERM_COLOR: always
       # Line tables keep test backtraces readable and bound the cached target size.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_INCREMENTAL: "0"
+      CARGO_INCREMENTAL: 0
       CARGO_BUILD_JOBS: 4
       ZERUS_BUILD_JOBS: 4
     steps:
@@ -1827,7 +1827,7 @@ jobs:
       CARGO_TERM_COLOR: always
       # Line tables keep test backtraces readable and bound the cached target size.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_INCREMENTAL: "0"
+      CARGO_INCREMENTAL: 0
       CARGO_BUILD_JOBS: 4
       ZERUS_BUILD_JOBS: 4
     steps:
@@ -1887,7 +1887,7 @@ jobs:
       CARGO_TERM_COLOR: always
       # Line tables keep test backtraces readable and bound the cached target size.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_INCREMENTAL: "0"
+      CARGO_INCREMENTAL: 0
       CARGO_BUILD_JOBS: 4
       ZERUS_BUILD_JOBS: 4
     steps:
@@ -2103,7 +2103,7 @@ jobs:
         shell: bash
     env:
       CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
+      CARGO_INCREMENTAL: 0
     steps:
       - name: Check out text files unchanged
         run: git config --global core.autocrlf false
