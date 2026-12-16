@@ -114,7 +114,7 @@ class NightlyTests(unittest.TestCase):
         self.assertTrue(text.startswith('cask "zerus@nightly" do\n'))
         self.assertIn(f'version "{version}"', text)
         self.assertIn("releases/download/nightly-123/zerus-#{version}-macos-arm64.zip", text)
-        self.assertIn('conflicts_with cask: ["zerus", "zerus@dev"]\n', text)
+        self.assertIn('conflicts_with cask: [\n    "zerus",\n    "zerus@dev",\n  ]\n', text)
         self.assertEqual(macos_release.cask_fields(text), {"version": version, "sha256": "c" * 64})
         self.assertNotRegex(text, r"@[A-Z_]+@", "template markers must all be replaced")
         for stanza in ("preflight", "postflight", "zap", "uninstall", "uninstall_preflight", "launchctl", "quit", "auto_updates"):

@@ -84,14 +84,20 @@ def require_template_cask(text, version, digest, channel="stable", tag=None):
 def reviewed_cask_templates(version, digest, channel="stable", tag=None):
     """Expected bytes for validating existing casks, never for creating new ones."""
     templates = [render_cask(version, digest, channel, tag)]
+    previous = ROOT / "packaging/homebrew/previous"
+    # Preserve exact sealed bytes from before Homebrew required multiline
+    # conflict arrays. Only Stable and Nightly have an earlier Qt template.
+    directories = [previous / "inline"]
     if channel in ("stable", "nightly"):
-        previous = (ROOT / "packaging/homebrew/previous" / f"{cask_for(channel)}.rb.in").read_text()
-        templates.append(_render_cask(previous, version, digest, channel, tag))
+        directories.append(previous)
+    for directory in directories:
+        text = (directory / f"{cask_for(channel)}.rb.in").read_text()
+        templates.append(_render_cask(text, version, digest, channel, tag))
     return tuple(templates)
 
 
 def require_sealed_cask(text, version, digest, channel="stable", tag=None):
-    """Retain the exact pre-Next cask when retrying a sealed stable/nightly candidate.
+    """Retain the exact reviewed cask when retrying a sealed candidate.
 
     New candidates always render the current template. Old ones must not be
     rebuilt or rewritten just because the reviewed template changed.
