@@ -323,11 +323,58 @@ async function catalogLayout() {
   pick<HTMLButtonElement>("[data-clean-archives]").click();
   pick<HTMLInputElement>(".cleanup-choice input").click();
   await pause();
+  check("checking an archive keeps the roster closed", !pick(".cleanup-session"));
+  check("archive preview offers confirmation only when read", !pick<HTMLButtonElement>(".solid-danger").disabled);
+  const inspect = pick<HTMLButtonElement>(".archive-inspect");
+  inspect.click();
+  await pause();
   check("archive preview names the exact session", host.textContent?.includes(row.lead_session.session_id));
   check("archive worktree has a separate review", pick(".cleanup-session button") && host.textContent?.includes("/workspace/example-team-lead"));
-  check("archive preview offers confirmation only when read", !pick<HTMLButtonElement>(".solid-danger").disabled);
+  check("inspection cannot delete the selection", !pick(".solid-danger"));
   await snapshot("archive-cleanup");
   pick<HTMLButtonElement>("[data-initial]").click();
+  await pause();
+  check("leaving the preview restores focus", document.activeElement === inspect);
+  pick<HTMLButtonElement>("[data-initial]").click();
+  applySkin(skins[0]);
+  host.style.width = "calc(100vw - 32px)";
+  const archiveRows = Array.from({ length: 42 }, (_, i) => ({
+    ...row, name: ["Release checks", "Mobile", "Mobile", "Design system", "Project dashboard", "Indexing", "Build tools"][i] ?? `Iteration ${i + 1}`,
+    project: i === 4 ? "A long project title ".repeat(6) : "example-project",
+    id: row.id.slice(0, -4) + (1000 + i).toString(),
+    progress: { ...row.progress, tasks: (i * 3 + 4) % 7, members: i % 2 ? 1 : 5 },
+  }));
+  for (const count of [3, 42]) {
+    teams.apply([{ computer: "", key: "list", kind: "list", payload: { ...archived.list, teams: archiveRows.slice(0, count) } }]);
+    pick<HTMLButtonElement>("[data-clean-archives]").click();
+    await pause();
+    const scroll = pick(".archive-list"), popup = pick("dialog.team-confirm");
+    const boxes = host.querySelectorAll<HTMLInputElement>(".cleanup-choice input");
+    const before = box(popup), footer = box(pick(".dlg-foot"));
+    if (count > 3) scroll.scrollTop = 520;
+    const top = scroll.scrollTop;
+    const first = count > 3 ? 11 : 0;
+    for (let i = first; i < first + 3; i++) {
+      boxes[i].click();
+      const { id, name } = archiveRows[i];
+      teams.apply([{ computer: "", key: "team:" + id, kind: "team", payload: { ...archived.team, bar: { ...archived.team.bar, id, name } } }]);
+      await pause();
+    }
+    check(`selection and reads preserve list position with ${count} archives`, near(top, scroll.scrollTop) && near(box(popup).height, before.height)
+      && near(footer.y, box(pick(".dlg-foot")).y) && !pick(".cleanup-session"));
+    check(`archive list fits with ${count} teams`, popup.scrollWidth <= popup.clientWidth + 1 && scroll.scrollWidth <= scroll.clientWidth + 1
+      && (count === 3 ? scroll.scrollHeight <= scroll.clientHeight + 1 : scroll.scrollHeight > scroll.clientHeight));
+    check(`archive selection verified with ${count} teams`, !pick<HTMLButtonElement>(".solid-danger").disabled);
+    await snapshot("archive-list-" + count);
+    check(`archive controls fit at ${window.innerWidth} px with ${count} teams`, popup.scrollWidth <= popup.clientWidth + 1
+      && scroll.scrollWidth <= scroll.clientWidth + 1 && box(pick(".dlg-foot")).bottom <= window.innerHeight && box(scroll).height >= 50);
+    const arrow = host.querySelectorAll<HTMLButtonElement>(".archive-inspect")[first];
+    arrow.click(); await pause();
+    pick<HTMLButtonElement>("[data-initial]").click(); await pause();
+    check(`details return to the same position with ${count} archives`, near(top, scroll.scrollTop) && document.activeElement === arrow);
+    pick<HTMLButtonElement>("[data-initial]").click();
+  }
+  teams.apply([{ computer: "", key: "list", kind: "list", payload: archived.list }]);
   closeList();
   await teams.closeTeam().catch(() => {});
   applySkin(skins[0]);

@@ -868,8 +868,12 @@ to waiting for you with an Integration card.
 - To remove an archive permanently, choose **Show archived**, open its
   **…** menu and choose **Delete permanently…**. **Clean up archive…**
   beside **Show archived** also works when archives are hidden. Select up to
-  ten teams on the current page. The preview links to each team's tasks and
-  available sessions and shows the recorded worktrees. **Review worktree…**
+  ten teams on the current page. For longer lists, search by team, project
+  or ID. Click the selection count to show just the selected teams. If a
+  search hides any selection, **Show selected** brings it back before deletion.
+- Use the arrow on a row to inspect one team's tasks, sessions and recorded
+  worktrees. **Back** or Escape returns to the same row and keeps the
+  selection. Viewing details never selects a team. **Review worktree…**
   opens the separate worktree review with its own checks and confirmation.
 - The system dialog identifies every selected team by name and full ID.
   The desktop service rechecks the owner, archived state, name, revision,

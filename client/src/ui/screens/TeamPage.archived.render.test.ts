@@ -112,13 +112,17 @@ it("previews the archived roster and keeps a changed selection from reaching nat
   teams.apply([entry(`team:${archived.id}`, "team", data.team)]);
   await flush();
   expect(submit.disabled).toBe(false);
+  expect(element.querySelector(".cleanup-session")).toBeNull();
+  element.querySelector<HTMLButtonElement>(".archive-inspect")!.click();
+  expect(button(element, "Delete permanently")).toBeUndefined();
   expect(element.textContent).toContain(archived.lead_session!.session_id);
   expect(element.textContent).toContain("/workspace/example-team-lead");
   expect(button(element, "Review worktree…")).toBeDefined();
   expect(element.textContent).toContain("View tasks (0)");
+  button(element, "Back")!.click();
   teams.apply([entry("list", "list", { ...data.list, teams: [{ ...archived, revision: archived.revision + 1 }] })]);
-  expect(submit.disabled).toBe(true);
-  submit.click();
+  expect(button(element, "Delete permanently")!.disabled).toBe(true);
+  button(element, "Delete permanently")!.click();
   button(element, "Cancel")!.click();
   expect(element.querySelector("dialog")).toBeNull();
   expect(f.actions).toEqual([]);
@@ -156,11 +160,79 @@ it("shows task titles, blocks pending cleanup and opens the separate checkout re
   teams.apply([entry(`team:${archived.id}`, "team", { ...data.team, bar: { ...data.team.bar, archive_cleanup_pending: true },
     groups: [{ state: "accepted", cards: [{ node: 17, title: "Keep my result", task: { project: "example-project", uuid: "task" } }] }] })]);
   await flush();
+  expect(element.textContent).not.toContain("Keep my result");
+  expect(element.textContent).toContain("Pending work");
+  expect(button(element, "Delete permanently")!.disabled).toBe(true);
+  element.querySelector<HTMLButtonElement>(".archive-inspect")!.click();
   expect(element.textContent).toContain("Keep my result");
   expect(element.textContent).toContain("pending work or decisions");
-  expect(button(element, "Delete permanently")!.disabled).toBe(true);
+  expect(button(element, "Delete permanently")).toBeUndefined();
   button(element, "Review worktree…")!.click();
   expect(open).toHaveBeenCalledWith("", "/workspace/example-team-lead", "/workspace/example-team-lead");
   expect(f.actions).toEqual([]);
   open.mockRestore();
+});
+
+it("filters dozens of archives, keeps the batch bounded and never deletes a hidden selection", async () => {
+  const rows = Array.from({ length: 42 }, (_, index) => ({ ...archived,
+    id: archived.id.slice(0, -3) + String(index).padStart(3, "0"), name: `Team ${index}` }));
+  teams.apply([entry("list", "list", { ...data.list, teams: rows })]);
+  const element = await list();
+  button(element, "Clean up archive…")!.click();
+  const inputs = () => element.querySelectorAll<HTMLInputElement>(".cleanup-choice input");
+  const search = () => element.querySelector<HTMLInputElement>("dialog input[type=search]")!;
+  const filter = (value: string) => {
+    search().value = value;
+    search().dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  expect(inputs().length).toBe(42);
+  expect(f.follows.some(call => call.team)).toBe(false);
+  button(element, "Select first 10")!.click();
+  await flush();
+  expect(inputs().length).toBe(10);
+  button(element, "Selected 10 of 42")!.click();
+  expect([...inputs()].filter(input => input.checked)).toHaveLength(10);
+  expect(inputs()[10].disabled).toBe(true);
+  for (const row of rows.slice(0, 10)) {
+    expect(f.follows.at(-1)?.team).toBe(row.id);
+    teams.apply([entry(`team:${row.id}`, "team", { ...data.team, bar: { ...data.team.bar, id: row.id, name: row.name } })]);
+    await flush();
+  }
+  expect(element.querySelector(".cleanup-session")).toBeNull();
+  const remove = button(element, "Delete permanently")!;
+  expect(remove.disabled).toBe(false);
+  filter("Team 38");
+  expect(inputs().length).toBe(1);
+  expect(button(element, "Delete permanently")).toBeUndefined();
+  remove.click();
+  expect(f.actions).toEqual([]);
+  button(element, "Show selected")!.click();
+  expect(inputs().length).toBe(10);
+  expect(search().value).toBe("");
+  button(element, "Clear selection")!.click();
+  expect(inputs().length).toBe(42);
+  filter(rows[26].id);
+  expect(inputs().length).toBe(1);
+  button(element, "Select matches")!.click();
+  await flush();
+  expect(f.follows.at(-1)?.team).toBe(rows[26].id);
+  button(element, "Cancel")!.click();
+  expect(f.actions).toEqual([]);
+});
+
+it("inspects one unselected archive, then returns to the same row without changing the selection", async () => {
+  const element = await list();
+  button(element, "Clean up archive…")!.click();
+  const inspect = element.querySelector<HTMLButtonElement>(".archive-inspect")!;
+  inspect.click();
+  await flush();
+  expect(f.follows.at(-1)?.team).toBe(archived.id);
+  teams.apply([entry(`team:${archived.id}`, "team", data.team)]);
+  await flush();
+  expect(element.querySelectorAll(".cleanup-session")).toHaveLength(1);
+  element.querySelector("dialog")!.dispatchEvent(new Event("cancel", { cancelable: true }));
+  expect(document.activeElement).toBe(inspect);
+  expect(element.querySelector<HTMLInputElement>(".cleanup-choice input")!.checked).toBe(false);
+  expect(button(element, "Delete permanently")!.disabled).toBe(true);
+  expect(f.actions).toEqual([]);
 });
