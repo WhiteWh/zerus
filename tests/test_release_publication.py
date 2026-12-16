@@ -110,7 +110,7 @@ class PublicationTests(unittest.TestCase):
         self.assertIn(f'version "{VERSION}"', text)
         self.assertIn('sha256 "' + "c" * 64 + '"', text)
         self.assertIn("releases/download/v#{version}/zerus-#{version}-macos-arm64.zip", text)
-        self.assertIn('conflicts_with cask: ["zerus@nightly", "zerus@dev"]', text)
+        self.assertIn('conflicts_with cask: [\n    "zerus@dev",\n    "zerus@nightly",\n  ]', text)
         self.assertEqual(macos_release.cask_fields(text), {"version": VERSION, "sha256": "c" * 64})
         self.assertNotRegex(text, r"@[A-Z_]+@", "template markers must all be replaced")
         for stanza in ("preflight", "postflight", "zap", "uninstall", "uninstall_preflight", "launchctl", "quit", "auto_updates"):
@@ -121,6 +121,26 @@ class PublicationTests(unittest.TestCase):
             macos_release.render_cask("0.37", "c" * 64)
         with self.assertRaisesRegex(ValueError, "digest"):
             macos_release.render_cask(VERSION, "C" * 64)
+
+    def test_inline_conflicts_are_only_accepted_as_exact_prior_casks(self):
+        for channel, version, tag, conflicts in (
+            ("stable", VERSION, None, '["zerus@nightly", "zerus@dev"]'),
+            ("nightly", "0.49.0.r1.gaaaaaaa.n1", "nightly-101", '["zerus", "zerus@dev"]'),
+            ("dev", "0.49.1-dev.2", "dev-desktop-202", '["zerus", "zerus@nightly"]'),
+        ):
+            with self.subTest(channel=channel):
+                args = version, "c" * 64, channel, tag
+                current = macos_release.render_cask(*args)
+                start = current.index("  conflicts_with cask: ")
+                end = current.index("\n  ]\n", start) + len("\n  ]")
+                inline = current[:start] + "  conflicts_with cask: " + conflicts + current[end:]
+                macos_release.require_sealed_cask(inline, *args)
+                with self.assertRaisesRegex(ValueError, "template"):
+                    macos_release.require_template_cask(inline, *args)
+                for changed in (inline.replace(conflicts, '["other"]'), inline + "# edited\n",
+                                inline.replace("c" * 64, "d" * 64)):
+                    with self.assertRaisesRegex(ValueError, "template"):
+                        macos_release.require_sealed_cask(changed, *args)
 
     def test_cask_versions_compare_numerically(self):
         self.assertLess(macos_release.cask_version_key("0.9.9"), macos_release.cask_version_key("0.10.0"))

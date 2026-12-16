@@ -22,15 +22,18 @@ spec.loader.exec_module(upgrade)
 
 
 class PublicCaskBoundaries(unittest.TestCase):
-    def cask(self, channel="stable", legacy=False, previous=False):
+    def cask(self, channel="stable", template="current"):
         version = "0.44.0" if channel == "stable" else "0.44.0.r1558.gacbbee6.n19"
         tag = "nightly-39002487144" if channel == "nightly" else None
-        if previous:
-            text = (ROOT / "packaging/homebrew/previous" / f"{upgrade.cask_for(channel)}.rb.in").read_text().replace(
+        if template != "current":
+            directory = ROOT / "packaging/homebrew/previous"
+            if template == "inline":
+                directory /= "inline"
+            text = (directory / f"{upgrade.cask_for(channel)}.rb.in").read_text().replace(
                 "@VERSION@", version).replace("@SHA256@", "a" * 64).replace("@RELEASE_TAG@", tag or "")
         else:
             text = upgrade.render_cask(version, "a" * 64, channel, tag)
-        if legacy:
+        if template == "legacy":
             text = text.replace('        "com.hgdev.zerus-mobile-connector",\n', "").replace(
                 '        "~/Library/LaunchAgents/com.hgdev.zerus-mobile-connector.plist",\n', "")
         return text
@@ -289,14 +292,14 @@ class PublicCaskBoundaries(unittest.TestCase):
 
     def test_only_literal_current_or_retained_casks_are_accepted(self):
         for channel in ("stable", "nightly"):
-            self.assertNotEqual(self.cask(channel), self.cask(channel, previous=True))
-            for previous, legacy in ((False, False), (True, False), (True, True)):
-                text = self.cask(channel, legacy=legacy, previous=previous)
+            self.assertNotEqual(self.cask(channel), self.cask(channel, template="previous"))
+            for template in ("current", "inline", "previous", "legacy"):
+                text = self.cask(channel, template=template)
                 self.assertEqual(upgrade.accepted_cask(text, channel)["channel"], channel)
                 for injected in [text + "system 'touch /tmp/unreviewed'\n",
                                  text.replace('  app "Zerus.app"', '  uninstall quit: "com.hgdev.hgs-tray"'),
                                  text.replace("https://github.com/ufna/zerus/", "https://example.org/")]:
-                    with self.subTest(channel=channel, previous=previous, legacy=legacy), self.assertRaises(ValueError):
+                    with self.subTest(channel=channel, template=template), self.assertRaises(ValueError):
                         upgrade.accepted_cask(injected, channel)
 
     def test_release_metadata_seal_source_and_asset_identity(self):
