@@ -827,7 +827,7 @@ class WatchStream(unittest.TestCase):
         stream, *_ = self.start()
         cache, = (self.state / 'git-status-cache').glob('*.json')
         old = json.loads(cache.read_text())
-        old['at'] = time.time() - 56
+        old['at'] = int(time.time()) - 56
         cache.write_text(json.dumps(old))
         self.assertEqual(self.git_status(repo)['remote_checked_at'], old['at'])
         stream.send(op='subscribe', topic='git', path=str(repo))
