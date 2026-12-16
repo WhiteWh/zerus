@@ -282,6 +282,15 @@ trust and broader persistent permission changes remain manual: the person
 answers them, or an agent does at the person's request, a standing one included.
 An agent may turn this opt-in on at the person's request.
 
+Settings > Automatic approvals > Child sessions is a separate standing
+choice on the computer running the child. Manual is the default. Only the
+original proven agent launch may confirm an exact selected working folder
+for a new detached Claude Code, Codex or Kimi child. Trusted startup can
+also record trust for the installed Zerus hooks on the Codex account before
+launch. A forwarded link alone grants nothing. Each action needs its own
+private reservation. Never answer a remaining prompt on the strength of
+this setting, including Codex hook review. See docs/reference.md.
+
 A team's standing confirmations are a separate bounded exception with their
 own audit categories: the startup folder trust prompt of a member whose
 worktree Zerus created for that team; under the same delegation, the Codex

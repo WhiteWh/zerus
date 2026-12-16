@@ -82,6 +82,17 @@ impl Account {
 }
 
 #[test]
+fn child_startup_excludes_every_project_hook_even_when_committed() {
+    let a = account();
+    let hooks = a.hooks();
+    let (grant, other) = a.classify_with(&hooks, &a.file(), &mut |_| Ok(false)).unwrap();
+    assert_eq!((grant.len(), other.len()), (4, 4));
+    for (key, hash) in grant {
+        assert!(hooks.iter().any(|h| h["source"] == "user" && h["key"] == key && h["currentHash"] == hash));
+    }
+}
+
+#[test]
 fn zerus_entries_and_committed_project_hooks_are_trusted_with_codexs_keys_and_hashes() {
     let a = account();
     let hooks = a.hooks();

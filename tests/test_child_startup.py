@@ -1,0 +1,209 @@
+"""A real hgs parent, launch, terminal adapter and audit on one private socket.
+
+Both sides of the simulated SSH link use isolated state and a scripted Codex.
+No user's account, network or native trust store is used.
+"""
+from contextlib import closing
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tomllib
+import unittest
+import uuid
+
+import test_pause
+import test_codex_trust
+import test_codex_input_native
+
+
+@unittest.skipUnless(sys.platform in ('linux', 'darwin') and test_pause.TMUX, 'needs private tmux')
+class ChildStartup(test_pause.Harness):
+    def setUp(self):
+        super().setUp()
+        self.state = self.root / 'state'
+        self.state.mkdir()
+        (self.state / 'local-sessions').touch()
+        self.env['INPUT_FIXTURE'] = str(self.root)
+        (self.root / 'folder').write_text(str(self.project.resolve()))
+        self.script('codex', '''#!/usr/bin/env python3
+import sys
+if sys.argv[1:] == ['--help']:
+    print('--no-daemon')
+    sys.exit(0)
+if sys.argv[1:] == ['--version']:
+    print('codex-cli 0.170.0')
+    sys.exit(0)
+''' + test_codex_trust.FAKE.replace("subject to your permission',", "subject to your',")
+            .replace("'settings. Folder settings can run code automatically, even without a model request.',",
+                     "'permission settings. Folder settings can run code automatically,', 'even without a model request.',"))
+        (self.bin / 'hgs').symlink_to(test_pause.HGS)
+        self.parent()
+
+    def parent(self):
+        self.lead = 'claude/example/lead'
+        start = subprocess.check_output(['ps', '-p', str(os.getpid()), '-o', 'lstart='],
+                                        env=dict(self.env, LC_ALL='C', TZ='UTC'), text=True).strip()
+        record = dict(version=1, name=self.lead, agent='claude', run_id='run-lead',
+                      conversation_id='conversation-lead', session_id=str(uuid.uuid4()),
+                      subagents={}, pid=os.getpid(), process_start=start)
+        self.lead_path = self.state / (hashlib.sha256(self.lead.encode()).hexdigest() + '.json')
+        self.lead_path.write_text(json.dumps(record))
+        self.hgs('reference', self.lead, '--json')
+        self.env.update(HGS_SESSION=self.lead, HGS_RUN_ID='run-lead')
+        self.args = ['codex', 'p', '--new', '-n', 'kid', '-d', '--launch-id', str(uuid.uuid4()), '--', 'Example task']
+
+    def tearDown(self):
+        # The lead is this test process. Only the private terminal is ours to drain.
+        self.lead_path.unlink(missing_ok=True)
+        super().tearDown()
+
+    def enable(self, state, mode="folders"):
+        meta = self.project.stat()
+        folder = dict(path=str(self.project.resolve()), device=str(meta.st_dev), inode=str(meta.st_ino))
+        policy = state / 'child-startup-trust-v1.json'
+        policy.write_text(json.dumps(dict(revision=str(uuid.uuid4()), mode=mode, folders=[folder])))
+        policy.chmod(0o600)
+
+    def approved(self, state):
+        self.assertTrue((self.root / 'submitted').exists(), self.t('capture-pane', '-p'))
+        self.assertEqual((self.root / 'submitted').read_text(), 'Trust and continue')
+        with closing(sqlite3.connect(state / 'approval-audit/journal.sqlite3')) as db:
+            rows = db.execute('SELECT status,question FROM attempts').fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], 'approved')
+        saved = json.loads(rows[0][1])
+        self.assertEqual(saved['categories'], ['child_folder_trust'])
+        self.assertEqual(saved['scope'], str(self.project.resolve()))
+
+    def test_exact_parent_and_folder(self):
+        self.enable(self.state)
+        self.hgs(*self.args)
+        self.approved(self.state)
+
+    def test_changed_disclosure_stays_manual(self):
+        self.enable(self.state)
+        (self.root / 'target').write_text('changed')
+        self.hgs(*self.args)
+        self.wait(lambda: (self.root / 'agent-pid').exists())
+        self.assertFalse((self.root / 'received').exists())
+        self.assertFalse((self.state / 'approval-audit').exists())
+
+    def test_missing_parent_stays_manual(self):
+        self.enable(self.state)
+        del self.env['HGS_SESSION'], self.env['HGS_RUN_ID']
+        self.hgs(*self.args)
+        self.wait(lambda: (self.root / 'agent-pid').exists())
+        self.assertFalse((self.root / 'received').exists())
+
+    def test_failed_reservation_prevents_terminal_input(self):
+        self.enable(self.state)
+        (self.state / 'approval-audit').touch()
+        self.hgs(*self.args)
+        self.wait(lambda: (self.root / 'agent-pid').exists())
+        self.assertFalse((self.root / 'received').exists())
+
+    def test_manual_default(self):
+        self.hgs(*self.args)
+        self.wait(lambda: (self.root / 'agent-pid').exists())
+        self.assertFalse((self.root / 'submitted').exists())
+        self.assertFalse((self.state / 'approval-audit').exists())
+
+    def start_peer(self):
+        peer = self.root / 'peer'
+        peer.mkdir()
+        (peer / 'local-sessions').touch()
+        self.enable(peer)
+        del self.env['HGS_PEERS']
+        (self.root / 'cfg/config').write_text('HGS_PEERS=peer\n')
+        (self.root / 'remote').mkdir()
+        (self.root / 'remote/config').write_text('HGS_PEERS=test\n')
+        (self.root / 'remote/projects.local').write_text('p=' + str(self.project) + '\n')
+        self.script('ssh', '''#!/bin/sh
+set -eu
+for arg in "$@"; do remote=$arg; done
+unset HGS_SESSION HGS_RUN_ID
+case "$remote" in
+  *child-launch-proof-v1*)
+    if test -f "$HOME/offline"; then exit 255; fi
+    export HGS_STATE_DIR="$HOME/state" HGS_CONFIG_DIR="$HOME/cfg" HGS_SELF=test
+    sh -c "$remote"
+    if sh -c "$remote" > /dev/null; then exit 1; fi
+    touch "$HOME/replay-denied"
+    ;;
+  *)
+    export HGS_STATE_DIR="$HOME/peer" HGS_CONFIG_DIR="$HOME/remote" HGS_SELF=peer
+    if test -f "$HOME/changed"; then remote=$(printf '%s' "$remote" | sed 's/Example task/Different task/g'); fi
+    exec sh -c "$remote"
+    ;;
+esac
+''')
+        self.env['HGS_SSH'] = str(self.bin / 'ssh')
+        self.hgs('@peer', *self.args)
+        return peer
+
+    def test_peer_proves_the_launch_once(self):
+        peer = self.start_peer()
+        self.approved(peer)
+        self.assertTrue((self.root / 'replay-denied').exists())
+        self.assertFalse(list((self.state / 'child-launch-proofs').iterdir()))
+
+
+    def test_tampering_with_peer_command_stays_manual(self):
+        (self.root / 'changed').touch()
+        peer = self.start_peer()
+        self.wait(lambda: (self.root / 'agent-pid').exists())
+        self.assertFalse((self.root / 'received').exists())
+        self.assertFalse((peer / 'approval-audit').exists())
+
+    def test_unreachable_issuer_does_not_prevent_launch(self):
+        (self.root / 'offline').touch()
+        peer = self.start_peer()
+        self.wait(lambda: (self.root / 'agent-pid').exists())
+        self.assertFalse((self.root / 'received').exists())
+        self.assertFalse((peer / 'approval-audit').exists())
+
+
+class NativeChildStartup(test_codex_input_native.StartupFixture):
+    """Keyless real Codex with the native folder chooser and installed hooks."""
+
+    def start_child(self):
+        self.state = self.root / 'state'
+        self.state.mkdir(exist_ok=True)
+        (self.state / 'local-sessions').touch()
+        ChildStartup.parent(self)
+        try:
+            self.server.collaboration = False
+            config = self.native_home / 'config.toml'
+            config.write_text(config.read_text().split('[projects.', 1)[0])
+            (self.project / '.codex').mkdir(exist_ok=True)
+            (self.project / '.codex/config.toml').write_text('# Synthetic project\n')
+            ChildStartup.enable(self, self.state, 'startup')
+            self.name = 'codex/p/kid'
+            self.hgs(*self.args[:-2])
+        finally:
+            self.lead_path.unlink(missing_ok=True)
+        self.until('Expected a folder grant', lambda: tomllib.loads(config.read_text()).get('projects', {}).get(str(self.project), {}).get('trust_level') == 'trusted')
+        with closing(sqlite3.connect(self.state / 'approval-audit/journal.sqlite3')) as db:
+            rows = db.execute('SELECT status,question FROM attempts ORDER BY id').fetchall()
+        self.assertEqual([(status, json.loads(q)['categories']) for status, q in rows],
+                         [('approved', ['child_hook_trust']), ('approved', ['child_folder_trust'])])
+        self.assertFalse(self.server.requests)
+        return json.loads(rows[0][1])['question']['hooks']
+
+    def test_child_startup_on_the_default_account(self):
+        self.start_child()
+        self.until('Expected native child startup', lambda: self.inspect().get('first_message_can_send'))
+
+    def test_project_hooks_still_need_native_review(self):
+        hooks = dict(hooks=dict(SessionStart=[dict(hooks=[dict(type='command', command='true')])]))
+        (self.project / '.codex').mkdir()
+        (self.project / '.codex/hooks.json').write_text(json.dumps(hooks))
+        granted = self.start_child()
+        self.assertTrue(granted)
+        for hook in granted:
+            self.assertTrue(hook['key'].startswith(str(self.native_home / 'hooks.json') + ':'))
+        self.until('Project hook must stay pending', lambda: any(
+            q['source'] == 'codex_hooks_trust' for q in self.inspect().get('pending_questions', [])))

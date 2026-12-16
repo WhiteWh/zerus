@@ -112,7 +112,9 @@ export const SECTIONS: readonly Section[] = [
   ] },
   { group: automation, id: "approvals", label: trNoop("Automatic approvals"), icon: "shield-check", component: ApprovalsSection, topics: [
     topic(trNoop("Automatically approve tool requests (dangerous)"), undefined, trNoop("Permissions")),
-    topic(trNoop("Categories"), "approval-categories"), topic(trNoop("Approval journal"), "approval-journal"),
+    topic(trNoop("Categories"), "approval-categories"),
+    ...(platform === "windows" ? [] : [topic(trNoop("Child sessions"), "child-sessions", trNoop("Startup trust"))]),
+    topic(trNoop("Approval journal"), "approval-journal"),
   ] },
   { group: automation, id: "recovery", label: trNoop("Automatic recovery"), icon: "rotate-ccw", component: RecoverySection, refresh: refreshRecovery, topics: [
     topic(trNoop("Recover automatically after temporary failures"), undefined, trNoop("Retry delays")),

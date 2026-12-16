@@ -236,6 +236,8 @@ mod notifications;
 /// The per-child switch of the owner-approved question route (zerus-sa9qn.32).
 pub(crate) mod question_routing;
 pub(crate) mod question_route_outcomes;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod child_trust;
 pub(crate) mod parent_link;
 pub(crate) mod person_turn;
 mod recipes;

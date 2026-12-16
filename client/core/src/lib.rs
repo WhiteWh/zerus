@@ -17,6 +17,8 @@ pub mod attention_store;
 pub mod batch;
 pub mod cache;
 pub mod child_environment;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod child_trust;
 pub mod clear_input;
 #[cfg(windows)]
 mod conpty;

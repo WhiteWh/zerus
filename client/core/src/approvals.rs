@@ -258,6 +258,8 @@ pub fn page(reply: &Map<String, Value>) -> Result<Page, String> {
 /// (zerus-63rru.66 round 5). Kept out of the ordinary category names.
 pub(crate) fn standing_kind(value: &Value) -> Option<String> {
     value.as_array()?.iter().find_map(|id| match id.as_str()? {
+        "child_folder_trust" => Some("child_folder_trust".to_owned()),
+        "child_hook_trust" => Some("child_hook_trust".to_owned()),
         "team_folder_trust" => Some("team_folder_trust".to_owned()),
         "team_hook_trust" => Some("team_hook_trust".to_owned()),
         _ => None,
@@ -290,6 +292,13 @@ pub fn trust_sentence(
     categories: &Value,
     status: Option<&str>,
 ) -> Option<String> {
+    if standing_kind(categories).as_deref() == Some("child_hook_trust") {
+        return Some(if status == Some("approved") {
+            "Codex recorded trust for the installed Zerus hooks".to_owned()
+        } else {
+            "Codex hook trust was requested; it was not confirmed".to_owned()
+        });
+    }
     // A team's Codex hook-trust record says what it covered (zerus-f67qp).
     if categories
         .as_array()
@@ -305,7 +314,7 @@ pub fn trust_sentence(
     let scope = scope.filter(|s| !s.is_empty())?;
     let trust = categories
         .as_array()
-        .is_some_and(|ids| ids.iter().any(|id| id == "team_folder_trust"));
+        .is_some_and(|ids| ids.iter().any(|id| id == "team_folder_trust" || id == "child_folder_trust"));
     if !trust {
         return None;
     }

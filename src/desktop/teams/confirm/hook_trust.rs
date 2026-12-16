@@ -223,6 +223,22 @@ pub(in crate::desktop::teams) fn prepare(
     main: Option<&Path>,
     base: &str,
 ) -> Result<Prepared, String> {
+    prepare_with(home, folder, &mut |path| committed(path, folder, main, base))
+}
+
+/// Ordinary children have no delegated team base commit. Only the exact
+/// installed user-level Zerus entries may be recorded, never a project hook.
+pub(crate) fn child_hooks(home: &Path, folder: &Path) -> Result<(Value, impl FnOnce() -> Result<bool, String>), String> {
+    crate::state::install_codex_hooks(home, "codex")?;
+    let prepared = prepare_with(home, folder, &mut |_| Ok(false))?;
+    Ok((grant_json(&prepared.grant), move || prepared.write()))
+}
+
+fn prepare_with(
+    home: &Path,
+    folder: &Path,
+    project: &mut dyn FnMut(&Path) -> Result<bool, String>,
+) -> Result<Prepared, String> {
     let expected = Expected::current(home)?;
     let mut session = Session::open(home, folder)?;
     // The account's file Codex hashed is the one compared: the same before
@@ -239,9 +255,7 @@ pub(in crate::desktop::teams) fn prepare(
     } else {
         serde_json::from_str(&account).map_err(|_| "The account's hooks.json cannot be parsed")?
     };
-    let (grant, uncovered) = classify(&hooks, &expected, &account, &mut |path| {
-        committed(path, folder, main, base)
-    })?;
+    let (grant, uncovered) = classify(&hooks, &expected, &account, project)?;
     let read = session.request("config/read", json!({ "includeLayers": true }))?;
     let version = user_version(&read)?;
     let before = config(home)?;

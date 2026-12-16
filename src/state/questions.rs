@@ -986,6 +986,18 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         return Err("answer payload exceeds128 KiB".into());
     }
     let input = crate::state::without_bom(&input);
+    let receipt = submit(&args[0], input, |_, _| Ok(()))?;
+    println!("{receipt}");
+    Ok(0)
+}
+
+/// Extra admission runs under the regular per-run answer and state locks.
+/// The native adapter still verifies the exact screen before every delivery.
+pub(super) fn submit(
+    name: &str,
+    input: &[u8],
+    check: impl FnOnce(&Value, &[Value]) -> Result<()>,
+) -> Result<Value> {
     let request = read_request(input)?;
     let request_id = uuid::Uuid::parse_str(&request.request_id)
         .map_err(|_| "request_id must be a UUID")?
@@ -994,7 +1006,6 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let receipt_path = absolute_root()?
         .join("question_receipts")
         .join(format!("{request_id}.json"));
-    let name = &args[0];
     // Serialize all answers to this run, including requests arriving through
     // different hosts or carrying different UUIDs. Provider hooks never take
     // this lock, and must remain free to acknowledge completion.
@@ -1014,8 +1025,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
                 return Err("answer request ID was already used for different content".into());
             }
             if receipt["status"] == "answered" || receipt["status"] == "submitted" {
-                println!("{contents}");
-                return Ok(0);
+                return Ok(receipt);
             }
             if receipt["status"] == "rejected" {
                 return Err(string(&receipt, "error").to_owned());
@@ -1024,8 +1034,9 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         }
         receipt_wait.prioritize(&absolute_root()?)?;
         let record = matching_record(name, &request)?;
-        let question = current(&record)?
-            .into_iter()
+        let questions = current(&record)?;
+        check(&record, &questions)?;
+        let question = questions.into_iter()
             .find(|question| string(question, "question_id") == request.question_id)
             .ok_or("question is no longer pending; refresh before answering")?;
         if string(&question, "question_hash") != request.expected_question_hash {
@@ -1116,7 +1127,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         receipt["status"]=json!(status);receipt["skipped"]=json!(answers[0]["skip"]==true);
         if status == "answered" { receipt["answered_at"]=json!(now()); }
         receipt_index::persist(&receipt_path,&receipt).map_err(|e|format!("delivery uncertain: {e}"))?;
-        println!("{receipt}");return Ok(0);
+        return Ok(receipt);
     }
     if question["source"] == cursor::SOURCE {
         cursor::answer(&record, &question, &answers, &request_id)?;
@@ -1124,8 +1135,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         receipt["answered_at"] = json!(now());
         receipt["transport"] = json!(cursor::SOURCE);
         receipt_index::persist(&receipt_path, &receipt).map_err(|e| format!("delivery uncertain: {e}"))?;
-        println!("{receipt}");
-        return Ok(0);
+        return Ok(receipt);
     }
     // Update now says whether Codex still runs its installer.
     let mut update_phase = None;
@@ -1234,8 +1244,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         receipt["answered_at"] = json!(now());
         receipt_index::persist(&receipt_path, &receipt)
             .map_err(|e| format!("delivery uncertain: {e}"))?;
-        println!("{receipt}");
-        return Ok(0);
+        return Ok(receipt);
     }
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
@@ -1261,8 +1270,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
             receipt["answered_at"] = json!(now());
             receipt_index::persist(&receipt_path, &receipt)
                 .map_err(|error| format!("delivery uncertain: {error}"))?;
-            println!("{receipt}");
-            return Ok(0);
+            return Ok(receipt);
         }
         if Instant::now() >= deadline {
             return Err("delivery uncertain: provider has not confirmed the answer; inspect Terminal before retrying".into());

@@ -297,3 +297,23 @@ it("offers Check result with the original request when the committed snapshot ne
     vi.useRealTimers();
   }
 });
+
+it("adds a child folder through the native picker and leaves tool approvals alone", async () => {
+  native.inTauri = true;
+  const page = { entries: [], next: 0, previous: 0 };
+  native.invoke.mockImplementation(async (command: string) => {
+    if (command === "child_startup_view") return { mode: "manual", revision: "", folders: [] };
+    if (command === "child_startup_change") return { mode: "manual", revision: "new", folders: [{ path: "/work/example" }] };
+    return page;
+  });
+  const host = mount();
+  await vi.waitFor(() => expect(host.querySelector<HTMLButtonElement>('[data-setting="child-sessions"] button')?.disabled).toBe(false));
+  const startup = () => host.querySelector<HTMLButtonElement>("#child-startup")!;
+  expect(startup().disabled).toBe(true);
+  host.querySelector<HTMLButtonElement>('[data-setting="child-sessions"] button')!.click();
+  await vi.waitFor(() => expect(host.textContent).toContain("/work/example"));
+  expect(native.invoke).toHaveBeenCalledWith("child_startup_change", { revision: "", action: "add", remove: undefined });
+  expect(startup().disabled).toBe(false);
+  expect(startup().textContent).toContain("Manual");
+  expect(approvalCalls()).toHaveLength(0);
+});
