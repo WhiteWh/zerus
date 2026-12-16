@@ -12,6 +12,8 @@
 //! inside the section. Those external facts retain the window of spawn itself.
 mod engine;
 pub(super) mod hook_trust;
+pub(crate) use hook_trust::child_hooks;
+pub(crate) use policy::child_folder;
 mod ledger;
 mod native;
 mod policy;

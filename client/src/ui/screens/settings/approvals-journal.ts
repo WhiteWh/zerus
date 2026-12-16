@@ -12,13 +12,18 @@ export interface Entry { id: number; at: number; host: string; session: string; 
  * trust; anything else says trust was requested. A team's Codex hook-trust
  * record says what it covered, by the same rule (zerus-f67qp). */
 export function trustSentence(entry: Entry): string | null {
+  if (entry.standing === "child_hook_trust") {
+    return entry.result === "Approved once"
+      ? tr("Codex recorded trust for the installed Zerus hooks")
+      : tr("Codex hook trust was requested; it was not confirmed");
+  }
   if (entry.standing === "team_hook_trust") {
     return entry.result === "Approved once"
       ? tr("Codex hook trust recorded before start for Zerus's own and the team's committed hooks")
       : tr("Codex hook trust was requested; it was not confirmed");
   }
   const scope = entry.scope?.trim();
-  if (!scope || entry.standing !== "team_folder_trust") return null;
+  if (!scope || (entry.standing !== "team_folder_trust" && entry.standing !== "child_folder_trust")) return null;
   return entry.result === "Approved once"
     ? tr("Trusted for %1 and its subfolders on this account", scope)
     : tr("Trust was requested for %1 and its subfolders; it was not confirmed", scope);
@@ -27,6 +32,7 @@ export function trustSentence(entry: Entry): string | null {
  * English (zerus-f67qp review): each translated where shown. The agent's
  * question and choices, and any other recorded text, stay as recorded. */
 const DETAIL_SENTENCES: readonly string[] = [
+  trNoop("Codex recorded trust for the installed Zerus hooks"),
   trNoop("Approved once"), trNoop("Failed"), trNoop("Cancelled"), trNoop("Unconfirmed"),
   trNoop("Codex hook trust recorded before start for Zerus's own and the team's committed hooks"),
   trNoop("Codex hook trust was requested; it was not confirmed"),

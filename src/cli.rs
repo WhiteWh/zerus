@@ -284,6 +284,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        session-parent-v1
        session-parent-project-v1
        launch-parent-v1
+       child-startup-trust-v1
        claimed-parent-v1
        hgs [@host] dirs [--hidden] [path]   directories as JSON (default: home)
        hgs [@host] dirs --create <path> [--request-id UUID]   create one folder (existing parent)
@@ -870,6 +871,14 @@ pub(crate) fn dispatch_at(args: Vec<String>, entered: Instant) -> Result<i32> {
 }
 
 fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if args.first().is_some_and(|s| s == "__state") && args.get(1).is_some_and(|s| s == "child-launch-proof-v1") {
+        if args.len() == 4 && state::child_trust::proof::redeem(&Config::load()?.state, &args[2], &args[3]).is_some() {
+            println!("verified");
+            return Ok(0);
+        }
+        return Ok(1);
+    }
     // This self-image owner inherits the original caller's already-selected
     // executable search/locale context. Repeating prepare_environment would
     // prepend PATH again before its exact context check. The shared state
@@ -2801,6 +2810,8 @@ fn remote_via(
         None => remote_args,
     };
     let wrapped_path_info = command == "--expect-machine" && args.get(1).is_some_and(|actual| actual == "path-info");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut _startup_proof = None;
     let remote = if let Some(markers) = selector_markers(command, &args)? {
         // An older peer must refuse before it sees a new selector or stop flag.
         if markers.iter().any(|marker| matches!(marker, Marker::Line(STOP_SAVED))) {
@@ -2912,15 +2923,25 @@ fn remote_via(
         .then(state::parent_link::forwarded_argument)
         .flatten()
     {
-        // The peer records this agent as the new session's parent only if it
-        // advertises launch-parent-v1; an older peer launches without it.
-        let mut with = remote_args.clone();
-        let at = with.iter().position(|arg| arg == "--").unwrap_or(with.len());
-        with.splice(at..at, ["--parent-link".to_owned(), link]);
+        // A legacy peer must never receive the one-use identifier in a
+        // parent link it may save verbatim. Check both markers in one read.
+        let at = remote_args.iter().position(|arg| arg == "--").unwrap_or(remote_args.len());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let upgrade = {
+            let mut proof = link.clone();
+            if !global_dry {
+                _startup_proof = state::child_trust::proof::issue(config, target, command, &args, &mut proof);
+            }
+            if _startup_proof.is_some() {
+                format!(r#"if printf '%s\n' "$caps" | grep -qEx '[[:space:]]*child-startup-trust-v1[[:space:]]*'; then set -- --parent-link {proof}; fi;"#)
+            } else { String::new() }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let upgrade = "";
         platform::remote_sh(&format!(
-            "if ~/.local/bin/hgs --help 2>/dev/null | grep -qEx '[[:space:]]*launch-parent-v1[[:space:]]*'; then exec ~/.local/bin/hgs {}; else exec ~/.local/bin/hgs {}; fi",
-            platform::join(&with),
-            platform::join(&remote_args)
+            r#"caps=$(~/.local/bin/hgs --help 2>/dev/null); set --; if printf '%s\n' "$caps" | grep -qEx '[[:space:]]*launch-parent-v1[[:space:]]*'; then set -- --parent-link {link}; {upgrade} fi; exec ~/.local/bin/hgs {} "$@" {}"#,
+            platform::join(&remote_args[..at]),
+            platform::join(&remote_args[at..])
         ))
     } else {
         format!("~/.local/bin/hgs {}", platform::remote_join(&remote_args))
@@ -4868,6 +4889,10 @@ fn launch(
     // runs under `--run` as well: the host starts every root process as a new
     // process group, which ignores Ctrl+C together with everything it starts,
     // and only the supervisor turns Ctrl+C back on for its child (spec D11).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let child_candidate = options.new_only && !experimental && !auto && options.model_server.is_none()
+        && matches!(command, "codex" | "claude" | "kimi")
+        && options.extra.len() <= 1 && options.extra.iter().all(|arg| !arg.starts_with('-'));
     let command = if command_name == "sh" && cfg!(unix) {
         base
     } else {
@@ -4909,6 +4934,9 @@ fn launch(
         println!("{}", terminal().describe(&DryRun::Launch(&spec)));
         return Ok(0);
     }
+    let parent = if tracked {
+        state::parent_link::launcher_value().map_err(|e| Error::new(1, e))?
+    } else { String::new() };
     if tracked {
         spec.env.extend([
             format!("HGS_SESSION={session}"),
@@ -4922,7 +4950,7 @@ fn launch(
             format!("HGS_EXECUTABLE={executable}"),
             // An explicit live parent claim, otherwise the process-proven
             // launcher; empty without either (zerus-sa9qn.2, zerus-cgl5w).
-            format!("{}={}", state::parent_link::ENV, state::parent_link::launcher_value().map_err(|e| Error::new(1, e))?),
+            format!("{}={parent}", state::parent_link::ENV),
             "HGS_RESUME_SESSION_ID=".into(),
             "HGS_EXPECTED_ID=".into(),
             "HGS_ARCHIVE_ID=".into(),
@@ -4954,6 +4982,14 @@ fn launch(
         }
     }
     if options.detached {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let startup = allocation.as_ref().filter(|_| child_candidate && !parent.is_empty()).and_then(|allocation| {
+            state::child_trust::Launch {
+                config, agent: &command_name, account: options.account.as_deref().unwrap_or(""),
+                name: &session, folder: &spec.cwd, allocation,
+                id_layout: creation == Some(state::launch_identity::Layout::Id),
+            }.prepare(&parent, args)
+        });
         let rc = terminal().launch(&spec)?.code;
         if rc == 0 {
             if let Some(id) = &options.launch_id {
@@ -4967,6 +5003,8 @@ fn launch(
                     eprintln!("hgs: cannot record launch {id}: {error}");
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(startup) = startup { startup.started(); }
             println!("hgs: started {session}");
         }
         return Ok(rc);

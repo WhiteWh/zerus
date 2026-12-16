@@ -19,7 +19,7 @@ use std::{
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod team;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use team::{begin_team, TeamKind};
+pub(crate) use team::{begin_child, begin_team, TeamKind};
 
 const MAX_INPUT: u64 = 128 * 1024;
 const PAGE: usize = 50;

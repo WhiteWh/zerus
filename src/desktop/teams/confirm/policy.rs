@@ -139,7 +139,23 @@ pub(super) fn trust(b: &Binding, s: &Snapshot) -> Result<Value, String> {
         s.conversation.is_empty(),
         "The folder prompt is not a startup prompt",
     )?;
-    let expected = provider(&b.agent)?;
+    checked_folder(q, &b.agent, &b.folder, b.agent == "codex")?;
+    Ok(q.clone())
+}
+
+/// The child setting covers the picked directory only. A repository-root
+/// escalation from a subdirectory, even a linked worktree, needs the person.
+pub(crate) fn child_folder(q: &Value, agent: &str, folder: &str, run: &str) -> Result<(), String> {
+    need(
+        q["can_answer"] == true && q["run_id"] == run
+            && crate::state::native_identity(q, "conversation_id") == Some(""),
+        "The startup prompt changed",
+    )?;
+    checked_folder(q, agent, folder, false)
+}
+
+fn checked_folder(q: &Value, agent: &str, folder: &str, repository_ok: bool) -> Result<(), String> {
+    let expected = provider(agent)?;
     need(
         q["source"] == expected.0 && q["answer_transport"] == expected.1,
         "This prompt needs a person",
@@ -162,13 +178,12 @@ pub(super) fn trust(b: &Binding, s: &Snapshot) -> Result<Value, String> {
     need(items.len() == 1, "The prompt contains multiple questions")?;
     folder_item(
         &items[0],
-        &b.folder,
+        folder,
         expected.2,
         expected.3,
-        b.agent == "kimi",
-        b.agent == "codex",
-    )?;
-    Ok(q.clone())
+        agent == "kimi",
+        repository_ok,
+    )
 }
 
 fn provider(

@@ -21,6 +21,12 @@ team's committed hooks, recorded before a Codex member starts; Codex's hook revi
 itself stays with the person (`zerus-f67qp`, decision 4).
 The person may ask an agent to turn automatic tool approvals on (decision 2).
 
+The desktop's Child sessions setting is a separate standing instruction
+for the original launcher. It covers only the exact selected folder and,
+in Trusted startup, the installed Zerus hooks on the Codex account. It
+never gives a parent permission to answer a remaining card. See the
+[child session settings](reference.md#child-sessions) for scope and limits.
+
 Until S1 the rule is an instruction (AGENTS.md, CLAUDE.md, `hgs guide`). Where a
 product check below still refuses, the agent reports the refusal to the person
 and never routes around it (no detaching, other service managers, accounts or

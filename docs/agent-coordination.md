@@ -292,8 +292,9 @@ recipe. Neither adds a protocol.
 
 The commands pick a worker from another provider unless `--agent` or `--to`
 says otherwise; `--to` reuses an idle worker for another round with its
-context. They report a startup trust, hook or update screen that only the
-person may answer and never answer it. A worker in another folder or on
+context. A new worker follows the computer's [Child sessions
+setting](reference.md#child-sessions). The commands report remaining
+startup trust, hook or update screens for the person. A worker in another folder or on
 another computer is refused before the wait is declared, its reference is
 pinned to the inspected run and conversation, and a claimed caller passes its
 own reference as `waiter_reference`.

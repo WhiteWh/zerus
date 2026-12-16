@@ -120,6 +120,8 @@ pub(super) fn caller_is_parent(child: &Value) -> bool {
 }
 
 /// A link another computer's hgs forwarded with this launch (zerus-sa9qn.7).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) static STARTUP: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
 static FORWARDED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// `HGS_PARENT`'s value for a session this process launches: an explicit live
@@ -186,12 +188,19 @@ pub(crate) fn accept_forwarded(hex: &str) -> std::result::Result<(), String> {
     if local.as_deref() == Some(string(&link, "machine")) {
         return Err("A link for a parent on this computer comes from this computer's own proof".into());
     }
+    // A one-use launch proof never becomes part of a durable parent link.
+    if let Some(_id) = link.as_object_mut().and_then(|o| o.remove("startup")) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(id) = _id.as_str().and_then(|s| uuid::Uuid::parse_str(s).ok()) {
+            let _ = STARTUP.set(id);
+        }
+    }
     link["source"] = json!(FORWARDED_SOURCE);
     FORWARDED.set(link.to_string()).map_err(|_| "--parent-link may be given once".to_owned())
 }
 
 /// The well-formed `launch` link `--parent-link` carries, hex-encoded JSON.
-fn forwarded_link(hex: &str) -> std::result::Result<Value, String> {
+pub(super) fn forwarded_link(hex: &str) -> std::result::Result<Value, String> {
     let refuse = || "--parent-link needs a launch link from another computer".to_owned();
     // ASCII hex digits only, checked before any slicing (zerus-so6hr).
     if hex.is_empty() || hex.len() > 8192 || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {

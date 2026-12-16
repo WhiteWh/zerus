@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { inTauri } from "../../../bridge";
 import { flag, text, setSetting } from "../../../store/settings";
 import { bus } from "../../../store/notices";
+import { ChildSessions } from "./ChildSessions";
 import ApprovalsConfirm from "./ApprovalsConfirm";
 import { APPROVALS_KEY, APPROVALS_WARNING, APPROVALS_HINT, createApprovalOptIn } from "./approval-opt-in";
 import { Icon } from "../../lib/icons";
@@ -101,6 +102,8 @@ export function ApprovalsSection() {
         <Show when={desktopService.enabled() && !serviceCategories()}><p class="set-group-hint">{tr(SERVICE_CATEGORIES_UNKNOWN)}</p></Show>
       </Group>
 
+      <ChildSessions />
+
       <Group anchor="approval-journal" title={trNoop("Approval journal")}>
         <Actions>
           <TextInput class="field grow" placeholder={tr("Exact computer name (optional)")} aria-label={tr("Exact computer name (optional)")}
@@ -118,7 +121,7 @@ export function ApprovalsSection() {
               { key: "computer", label: "Computer", render: (e) => <span title={e.host}>{e.host}</span> },
               { key: "session", label: "Session", render: (e) => <span title={e.session}>{e.session}</span> },
               { key: "question", label: "Question", class: "ell-cell", render: (e) => <span title={e.prompt}>{e.prompt}</span> },
-              { key: "category", label: trNoop("Category"), render: (e) => { const names = categoryLabels(e.categories).map((label) => tr(label)).join(", "); return <span title={names}>{names}</span>; } },
+              { key: "category", label: trNoop("Category"), render: (e) => { const names = e.standing === "child_hook_trust" ? tr("Child session hooks") : e.standing === "child_folder_trust" ? tr("Child session folder") : categoryLabels(e.categories).map((label) => tr(label)).join(", "); return <span title={names}>{names}</span>; } },
               { key: "scope", label: trNoop("Scope"), render: (e) => { const sentence = trustSentence(e); return <span title={sentence ?? ""}>{sentence ?? ""}</span>; } },
               { key: "result", label: "Result", render: (e) => <span title={e.result}>{e.result}</span> },
             ]} />

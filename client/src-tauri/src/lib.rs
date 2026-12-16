@@ -17,6 +17,8 @@ mod analytics;
 #[cfg(feature = "live")]
 mod approvals;
 #[cfg(feature = "live")]
+mod child_trust;
+#[cfg(feature = "live")]
 mod catalog_editor;
 // The path-shared child_environment module must use the linked core gate,
 // never a second copy of unix_spawn.rs and its process-local mutex.
@@ -1786,6 +1788,8 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         analytics::analytics_save_review,
         approvals::approvals_list,
         approvals::approvals_detail,
+        child_trust::child_startup_view,
+        child_trust::child_startup_change,
         claude_gateway::claude_gateway,
         worktree_policy::worktree_policy_view,
         worktree_policy::worktree_policy_read,
