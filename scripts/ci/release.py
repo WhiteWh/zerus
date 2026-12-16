@@ -57,6 +57,7 @@ def delivery(api, platform, source, version, code=None):
             matches = [api.get('releases/tags/' + tag)]
         except urllib.error.HTTPError as error:
             if error.code == 404:
+                error.close()
                 return dict(tag=tag, state='no public tag observed')
             raise
     release, = matches
@@ -167,6 +168,7 @@ def prepare(api):
     except urllib.error.HTTPError as error:
         if error.code != 404:
             raise
+        error.close()
     else:
         return dict(source=source, next='inspect published version before preparing another candidate')
     if prior := existing(api, overlap, source):
