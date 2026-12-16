@@ -7,6 +7,7 @@ remain NOT RUN. Independent steps continue after failure, including CLI smoke
 and Python integration, which CI's cli.sh normally short-circuits.
 """
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -717,6 +718,21 @@ def run_job(runner, args, report, job):
     job["status"] = summarize(job["steps"])
 
 
+def focus_plan(report, request, windows=False):
+    """Run only the diagnostic worker in the same private checkout as normal jobs."""
+    if not request:
+        return
+    if len(request) > 60000:
+        raise ValueError("Oversized focused selection")
+    payload = base64.b64encode(request.encode()).decode("ascii")
+    interpreter = "python" if windows else "python3"
+    body = f"{interpreter} -B scripts/ci/release_focus.py {payload}"
+    step = dict(index=0, status="not run", name="Exact local diagnostics", directory=".",
+                timeout=1800, env={}, body=body, body_sha256=digest(body.encode()))
+    report.update(diagnostic_only=True, jobs=[
+        dict(id="focus", name="Selected tests only", status="not run", steps=[step])])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", required=True)
@@ -732,6 +748,7 @@ def main(argv=None):
     parser.add_argument("--heavy", type=Path, default=shutil.which("heavy"),
                         help="shared heavy wrapper, held until each original namespace/helper settles")
     parser.add_argument("--max-load", type=float, default=20)
+    parser.add_argument("--focus", help="diagnostic JSON from release.py")
     parser.add_argument("--jobs", help="comma-separated subset; every other job stays explicitly not run")
     parser.add_argument("--match", help="run only matching step names; omitted checks keep job not run")
     parser.add_argument("--plan", action="store_true", help="write plan without starting checks")
@@ -758,6 +775,7 @@ def main(argv=None):
               "rust": RUST, "workers": args.workers, "docker_subnet": args.docker_subnet,
               "heavy_wrapper": str(Path(args.heavy).resolve()) if args.heavy else None,
               "jobs": plan(workflow, cli, selected, args.online, commit), "completed": False}
+    focus_plan(report, args.focus)
     report["harness_files"] = {path.name: file_digest(path) for path in Path(__file__).parent.glob("local*.py")}
     if args.plan:
         args.output.mkdir(parents=True, exist_ok=False)
