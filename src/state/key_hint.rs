@@ -220,7 +220,7 @@ fn one(word: &str) -> Option<String> {
     }
 }
 
-/// A modifier combination (`ctrl+g`, `shift+tab`, `^g`), a function key from
+/// A modifier combination (`ctrl+g`, `shift+tab`, `^g`, `⌃g`), a function key from
 /// `f1` to `f24`, or one printable character.
 fn combined(word: &str) -> Option<String> {
     if let Some((modifier, base)) = word.split_once('+') {
@@ -235,7 +235,7 @@ fn combined(word: &str) -> Option<String> {
     }
     let mut characters = word.chars();
     match (characters.next(), characters.next(), characters.next()) {
-        (Some('^'), Some(character), None) if character.is_ascii_graphic() => {
+        (Some('^' | '⌃'), Some(character), None) if character.is_ascii_graphic() => {
             Some(format!("ctrl+{character}"))
         }
         _ if word.strip_prefix('f').is_some_and(|digits| {
@@ -324,6 +324,15 @@ mod tests {
         assert_eq!(parse("s to use this session only · shift+tab to cycle").unwrap().action("s"), Some("use this session only"));
         // Two or more spaces separate bindings as the dot does.
         assert_eq!(parse("enter approve   esc cancel").unwrap().bindings.len(), 2);
+    }
+    #[test]
+    fn mac_control_glyph_names_the_same_key_as_caret() {
+        let expected = parse("Ctrl+C to quit").unwrap();
+        assert_eq!(parse("⌃c quit"), Some(expected.clone()));
+        assert_eq!(parse("⌃C quit"), Some(expected));
+        for invalid in ["⌃ quit", "⌃cc quit", "⌘c quit", "⌃ c quit"] {
+            assert!(parse(invalid).is_none(), "{invalid}");
+        }
     }
     #[test]
     fn a_key_confirms_only_for_the_actions_that_confirm() {
