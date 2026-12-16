@@ -83,7 +83,7 @@ class ServerScope(unittest.TestCase):
         # The launcher's plain `tmux` reaches only this test's server.
         self.script('tmux', f'#!/bin/sh\nexec {shlex.quote(TMUX)} -S {shlex.quote(str(self.socket))} -f /dev/null "$@"\n')
         (self.root / 'cfg/config').write_text('HGS_SELF="testhost"\nHGS_PEERS=""\n')
-        self.id = uuid.uuid4().hex[:12]
+        self.unit_nonce = uuid.uuid4().hex[:12]
         self.units = []
         # Runs after the private server is gone, so no pane is left in a stopped unit.
         self.addCleanup(self.stop_units)
@@ -113,7 +113,7 @@ class ServerScope(unittest.TestCase):
 
     def launcher(self, *command, kill_mode='process'):
         """Run `command` to completion in a new transient service that stays active."""
-        unit = f'hgs-test-launcher-{self.id}-{len(self.units)}.service'
+        unit = f'hgs-test-launcher-{self.unit_nonce}-{len(self.units)}.service'
         self.units.append(unit)
         env = dict(PATH=f'{self.root / "bin"}:/usr/bin:/bin', HOME=self.root / 'home', XDG_RUNTIME_DIR=RUNTIME,
                    HGS_CONFIG_DIR=self.root / 'cfg', HGS_STATE_DIR=self.root / 'state',
