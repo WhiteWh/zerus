@@ -28,7 +28,8 @@ export function confirmationWords(asking: Asking): Words {
 // title and text; its action button sends the same intent again marked
 // confirmed, and Cancel drops it. Escape and closing cancel.
 
-export function TeamConfirmation(props: { name: string; title: string; text: string; action: string; children?: JSX.Element; disabled?: boolean; onCancel: () => void; onConfirm: () => void }) {
+export function TeamConfirmation(props: { name: string; title: string; text: string; action: string; children?: JSX.Element;
+  inspecting?: boolean; reviewSelection?: () => void; disabled?: boolean; onCancel: () => void; onConfirm: () => void }) {
   let dialog!: HTMLDialogElement;
   const origin = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
   onMount(() => {
@@ -40,12 +41,16 @@ export function TeamConfirmation(props: { name: string; title: string; text: str
     <dialog ref={dialog} class="dlg team-confirm" data-name={props.name}
       aria-labelledby="team-confirm-title" aria-describedby="team-confirm-text"
       onCancel={(event) => { event.preventDefault(); props.onCancel(); }}>
-      <div class="dlg-head"><Icon name="triangle-alert" size={18} class="warn" /><h2 id="team-confirm-title">{props.title}</h2></div>
+      <div class="dlg-head"><Show when={props.inspecting} fallback={<Icon name="triangle-alert" size={18} class="warn" />}><Icon name="users" size={18} /></Show><h2 id="team-confirm-title">{props.title}</h2></div>
       <div class="dlg-body"><p id="team-confirm-text" class="team-confirm-text">{props.text}</p>{props.children}</div>
       <div class="dlg-foot">
         <span class="spacer" />
-        <button type="button" class="btn solid-danger" disabled={props.disabled} onClick={props.onConfirm}>{props.action}</button>
-        <button type="button" class="btn primary" data-initial="" autofocus onClick={props.onCancel}>{tr("Cancel")}</button>
+        <Show when={!props.inspecting}>
+          <Show when={props.reviewSelection} fallback={<button type="button" class="btn solid-danger" disabled={props.disabled} onClick={props.onConfirm}>{props.action}</button>}>
+            {review => <button type="button" class="btn" onClick={() => review()()}>{tr("Show selected")}</button>}
+          </Show>
+        </Show>
+        <button type="button" class="btn primary" data-initial="" autofocus onClick={props.onCancel}>{props.inspecting ? tr("Back") : tr("Cancel")}</button>
       </div>
     </dialog>
   );

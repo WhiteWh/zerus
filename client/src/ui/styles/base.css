@@ -376,7 +376,7 @@
       .sw-review, .tasks-list, .tasks-detail, .tk-scroll, .tk-create, .act-tasks, .tk-damaged-review, .tv-scroll, .tk-assign, .tk-session-menu, .wtl-panel, .wto-tree, .term-host--codex, .xterm-viewport, .ms-list, .ms-raw, .ms-logs,
       .nt-body, .nt-blocker, .newteam-page, .catalog-page, .nt-lead-pane, .nt-template-list, .nt-intro, .nt-phases, .team-canvas,
       .team-drawer, .team-drawer-rows, .team-members-list, .team-proposals, .lead-proposals, .team-waiting-list, .team-waiting-output,
-      .team-questions, .team-findings-list, .team-plan-scroll, .team-overview, .team-toolbar, .team-board, .team-lane-body, .team-members, .team-task-detail-body, .team-body, .phase-layers, .phase-editor-list, .phase-metric-findings, .newteam-page-dialog, .waiting-page, .clear-input-text):not(
+      .team-questions, .team-findings-list, .team-plan-scroll, .team-overview, .team-toolbar, .team-board, .team-lane-body, .team-members, .team-task-detail-body, .team-body, .phase-layers, .phase-editor-list, .phase-metric-findings, .newteam-page-dialog, .waiting-page, .archive-list, .archive-details, .clear-input-text):not(
       :is(.menu, .att-pop, .archive-pop, .acct-more, .acct-connection[open], .ns-choice-list, .tk-tip, .goto-scrim, dialog.ns-model-pop[open], .phase-metric-warnings[open], :popover-open) *) {
     scrollbar-width: none;
   }
