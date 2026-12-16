@@ -13,8 +13,9 @@ pub const MAX_FOLDERS: usize = 64;
 pub enum Mode {
     Manual,
     Folders,
-    #[default]
     Startup,
+    #[default]
+    All,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,12 +108,23 @@ impl Policy {
         Ok(bytes)
     }
 
-    pub fn permits(&self, folder: &str) -> bool {
-        self.mode != Mode::Manual && self.folders.iter().any(|f| f.path == folder && f.matches())
+    /// Pin the actual launch directory even when no picker entry is required.
+    pub fn bind(&self, folder: &str) -> Option<Folder> {
+        match self.mode {
+            Mode::Manual => None,
+            Mode::All => Folder::pick(Path::new(folder)).filter(|f| f.path == folder),
+            Mode::Folders | Mode::Startup => self
+                .folders
+                .iter()
+                .find(|f| f.path == folder && f.matches())
+                .cloned(),
+        }
     }
 
-    /// An empty list grants nothing, even when a higher mode is selected.
     pub fn expands_access_from(&self, previous: &Self) -> bool {
+        if self.mode == Mode::All || previous.mode == Mode::All {
+            return self.mode > previous.mode;
+        }
         self.mode != Mode::Manual
             && !self.folders.is_empty()
             && (self.mode > previous.mode
@@ -134,29 +146,39 @@ mod tests {
         std::fs::create_dir_all(project.join("sub")).unwrap();
         let name = project.to_str().unwrap();
         let mut policy = Policy::load(&dir).unwrap();
-        assert_eq!(policy.mode, Mode::Startup);
-        assert!(!policy.permits(name));
+        assert_eq!(policy.mode, Mode::All);
+        let bound = policy.bind(name).unwrap();
+        assert!(policy.bind(project.join("sub").to_str().unwrap()).is_some());
+        policy.mode = Mode::Startup;
+        assert!(policy.bind(name).is_none());
+        let empty = policy.clone();
         policy.folders.push(Folder::pick(&project).unwrap());
-        assert!(policy.expands_access_from(&Policy::default()));
-        assert!(policy.permits(name));
-        policy.mode = Mode::Manual;
-        assert!(!policy.permits(name));
+        assert!(policy.expands_access_from(&empty));
+        assert!(policy.bind(name).is_some());
         let file = path(&dir);
         std::fs::write(&file, policy.encode().unwrap()).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(Policy::load(&dir).unwrap(), policy);
+        policy.mode = Mode::Manual;
+        assert!(policy.bind(name).is_none());
+        std::fs::write(&file, policy.encode().unwrap()).unwrap();
+        assert_eq!(Policy::load(&dir).unwrap(), policy);
         policy.mode = Mode::Folders;
         std::fs::write(&file, policy.encode().unwrap()).unwrap();
         assert_eq!(Policy::load(&dir).unwrap(), policy);
-        assert!(policy.permits(name));
-        assert!(!policy.permits(project.join("sub").to_str().unwrap()));
+        assert!(policy.bind(name).is_some());
+        assert!(policy.bind(project.join("sub").to_str().unwrap()).is_none());
         std::fs::rename(&project, dir.join("old")).unwrap();
         std::fs::create_dir(&project).unwrap();
-        assert!(!policy.permits(name));
+        assert!(policy.bind(name).is_none());
+        assert!(!bound.matches());
         let mut replacement = policy.clone();
         replacement.folders[0] = Folder::pick(&project).unwrap();
         assert!(replacement.expands_access_from(&policy));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Policy::load(&dir).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&file, b"{}").unwrap();
         assert!(Policy::load(&dir).is_err());
         std::fs::rename(&file, dir.join("backup")).unwrap();
         symlink(dir.join("backup"), &file).unwrap();
@@ -170,7 +192,13 @@ mod tests {
             mode: Mode::Manual,
             ..Policy::default()
         };
-        let mut startup = Policy::default();
+        let all = Policy::default();
+        let mut startup = Policy {
+            mode: Mode::Startup,
+            ..Policy::default()
+        };
+        assert!(all.expands_access_from(&manual));
+        assert!(all.expands_access_from(&startup));
         assert!(!startup.expands_access_from(&manual));
         let folder = Folder::pick(&std::env::temp_dir()).unwrap();
         manual.folders.push(folder.clone());
@@ -183,6 +211,9 @@ mod tests {
         assert!(folders.expands_access_from(&manual));
         assert!(startup.expands_access_from(&folders));
         assert!(!folders.expands_access_from(&startup));
-        assert!(!Policy::default().expands_access_from(&folders));
+        assert!(!startup.expands_access_from(&all));
+        assert!(all.expands_access_from(&folders));
+        startup.folders.clear();
+        assert!(!startup.expands_access_from(&folders));
     }
 }

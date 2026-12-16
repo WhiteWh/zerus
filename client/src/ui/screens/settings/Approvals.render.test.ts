@@ -319,3 +319,17 @@ it.each([["startup", "Trusted startup"], ["folders", "Trusted folders"], ["manua
     expect(startup().textContent).toContain(label);
     expect(approvalCalls()).toHaveLength(0);
   });
+
+it("warns about Trust everything and hides the inactive folder list without enabling tool approvals", async () => {
+  native.inTauri = true;
+  native.invoke.mockImplementation(async (command: string) => command === "child_startup_view"
+    ? { mode: "all", revision: "saved", folders: [{ path: "/work/inactive" }] }
+    : { entries: [], next: 0, previous: 0 });
+  const host = mount();
+  const group = host.querySelector<HTMLElement>('[data-setting="child-sessions"]')!;
+  await vi.waitFor(() => expect(group.querySelector(".notice.danger")?.textContent).toContain("Hooks can run code"));
+  expect(group.querySelector("#child-startup")?.textContent).toContain("Trust everything (dangerous)");
+  expect(group.textContent).not.toContain("/work/inactive");
+  expect(group.textContent).not.toContain("Add folder");
+  expect(approvalCalls()).toHaveLength(0);
+});

@@ -2859,27 +2859,33 @@ existing native Answer lane runs under the journal's original request UUID.
 <a id="child-sessions"></a>
 
 **Child sessions.** On Linux and macOS open Settings > Automatic approvals >
-Child sessions on the computer where the new session will run. Use **Add
-folder** to pick each working directory there. The native picker records
-the canonical path, device and inode for up to 64 folders.
+Child sessions on the computer where the new session will run.
 
-**Trusted startup** is the default. An empty folder list grants nothing.
-You can choose a mode before adding the first folder. The system asks for
-confirmation when a change grants access. Removing the last folder keeps
-your selected mode. Existing choices are preserved on upgrade. The tool
-approval switch and the Teams policy are independent.
+**Trust everything (dangerous)** is the default for child startup. It applies
+to new working folders without any setup. Project hooks can run code with
+the launching account’s permissions without asking you, including in a
+fresh checkout or a project chosen by a verified peer. Choose a narrower
+mode before starting a child in an unfamiliar project.
 
 | Startup trust | What Zerus can confirm |
 | --- | --- |
 | Manual | Nothing under this setting. |
 | Trusted folders | One recognized startup folder prompt for the exact selected directory in Claude Code, Codex or Kimi. |
-| Trusted startup (default) | The same folder prompt plus the exact installed Zerus hooks reported by Codex for its account before launch. |
+| Trusted startup | The same folder prompt plus the exact installed Zerus hooks reported by Codex for its account before launch. |
+| Trust everything (dangerous) | A working folder without a list, including a verified Git root disclosed by Codex. Also covers new and changed account and project command hooks in the Codex inventory for this launch. |
+
+In either selected-folder mode, use **Add folder** to pick each working
+directory. The native picker records the canonical path, device and inode
+for up to 64 folders. An empty list grants nothing in those modes. Switching
+to Trust everything keeps the saved list for later use. The system asks for
+confirmation when you increase access. Existing saved modes survive an
+upgrade. The tool approval switch and Teams policy are independent.
 
 A launch must be a direct agent's new detached `--new -d` session. A single
 initial message is supported. Native command flags, claimed or adopted
 parents, resumes and forks do not qualify. Only a live process-proven caller
-can originate a grant. For example, when a Linux agent launches a child
-on a Mac, pick the working directory on the Mac. Both computers must run
+can originate a grant. For a Linux agent launching a child on a Mac,
+the Mac's policy applies. Both computers must run
 a compatible hgs, list one another as enabled peers under their own host
 names and allow a noninteractive SSH connection in both directions. The
 receiving hgs calls back to the sender with a three-second timeout. The
@@ -2889,22 +2895,29 @@ environment-only peer list grants nothing. If verification fails the child
 can still start and the native prompt stays manual.
 
 Only the original launcher checks for the folder prompt during the first
-five seconds after launch. Codex can show an empty composer briefly before
-its folder prompt. Zerus checks twice more at 140 ms intervals before
-treating that composer as ready. A different question, changed folder, wider Git
-root, missing journal, changed policy or uncertain identity stops automatic
-confirmation. Child launches never trust project hooks or answer Codex's
-hook review. Other prompts still require their usual decision. The CLI
+five seconds after launch. Codex can show an empty composer before its
+folder prompt. Zerus waits through the loading screen and checks twice
+more at 140 ms intervals before treating a composer as ready. A different
+question, replaced directory, unverified Git root, missing journal, changed
+policy or uncertain identity stops automatic confirmation. The launcher binds even an unlisted folder to
+its path, device and inode. The folder audit names the actual granted scope.
+Codex hook trust is recorded by key and hash against a specific version of
+the account configuration before launch. In Trust everything, the short-lived
+inventory process previews the project as trusted so Codex can list its
+hooks. This preview does not save folder trust. The interactive agent still
+handles the actual folder prompt. Managed and plugin hooks stay
+outside this grant. Zerus never answers a remaining hook review panel.
+Other prompts still require their usual decision. The CLI
 does not change account permission modes or enable automatic tool approvals.
 The private journal reserves `child_folder_trust` and `child_hook_trust`
 separately before delivery. An uncertain attempt cannot be replayed.
 
-Returning to Manual or removing a folder stops new grants. Agents may
+Switching to Manual stops new grants. Agents may
 remember trust on the account, including subfolders and other sessions,
 even if a launch subsequently fails. Remove existing trust in the provider's
 own settings. The local policy file `child-startup-trust-v1.json` in the
-session state directory is private. A missing or unreadable policy gives
-no authority.
+session state directory is private. A missing file selects the default.
+An unreadable, malformed or non-private file blocks automatic confirmation.
 
 The same Settings page contains this computer's private approval journal, naming
 the computer, session, time, question, approval categories, selected answer and
