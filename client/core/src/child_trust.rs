@@ -11,9 +11,9 @@ pub const MAX_FOLDERS: usize = 64;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    #[default]
     Manual,
     Folders,
+    #[default]
     Startup,
 }
 
@@ -110,6 +110,14 @@ impl Policy {
     pub fn permits(&self, folder: &str) -> bool {
         self.mode != Mode::Manual && self.folders.iter().any(|f| f.path == folder && f.matches())
     }
+
+    /// An empty list grants nothing, even when a higher mode is selected.
+    pub fn expands_access_from(&self, previous: &Self) -> bool {
+        self.mode != Mode::Manual
+            && !self.folders.is_empty()
+            && (self.mode > previous.mode
+                || self.folders.iter().any(|f| !previous.folders.contains(f)))
+    }
 }
 
 #[cfg(test)]
@@ -126,23 +134,55 @@ mod tests {
         std::fs::create_dir_all(project.join("sub")).unwrap();
         let name = project.to_str().unwrap();
         let mut policy = Policy::load(&dir).unwrap();
-        policy.folders.push(Folder::pick(&project).unwrap());
+        assert_eq!(policy.mode, Mode::Startup);
         assert!(!policy.permits(name));
-        policy.mode = Mode::Folders;
+        policy.folders.push(Folder::pick(&project).unwrap());
+        assert!(policy.expands_access_from(&Policy::default()));
+        assert!(policy.permits(name));
+        policy.mode = Mode::Manual;
+        assert!(!policy.permits(name));
         let file = path(&dir);
         std::fs::write(&file, policy.encode().unwrap()).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(Policy::load(&dir).unwrap(), policy);
+        policy.mode = Mode::Folders;
+        std::fs::write(&file, policy.encode().unwrap()).unwrap();
         assert_eq!(Policy::load(&dir).unwrap(), policy);
         assert!(policy.permits(name));
         assert!(!policy.permits(project.join("sub").to_str().unwrap()));
         std::fs::rename(&project, dir.join("old")).unwrap();
         std::fs::create_dir(&project).unwrap();
         assert!(!policy.permits(name));
+        let mut replacement = policy.clone();
+        replacement.folders[0] = Folder::pick(&project).unwrap();
+        assert!(replacement.expands_access_from(&policy));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Policy::load(&dir).is_err());
         std::fs::rename(&file, dir.join("backup")).unwrap();
         symlink(dir.join("backup"), &file).unwrap();
         assert!(Policy::load(&dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changes_only_require_confirmation_when_they_grant_access() {
+        let mut manual = Policy {
+            mode: Mode::Manual,
+            ..Policy::default()
+        };
+        let mut startup = Policy::default();
+        assert!(!startup.expands_access_from(&manual));
+        let folder = Folder::pick(&std::env::temp_dir()).unwrap();
+        manual.folders.push(folder.clone());
+        assert!(!manual.expands_access_from(&Policy::default()));
+        startup.folders.push(folder);
+        let folders = Policy {
+            mode: Mode::Folders,
+            ..startup.clone()
+        };
+        assert!(folders.expands_access_from(&manual));
+        assert!(startup.expands_access_from(&folders));
+        assert!(!folders.expands_access_from(&startup));
+        assert!(!Policy::default().expands_access_from(&folders));
     }
 }

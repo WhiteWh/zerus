@@ -164,6 +164,7 @@ impl Startup<'_> {
             storage::label_record_path(l.name)
         };
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready_samples = 0;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(140));
             if !path.exists() {
@@ -175,16 +176,27 @@ impl Startup<'_> {
             if !self.matches(&record) {
                 return;
             }
-            // One read per observation. Stop as soon as the composer or a
-            // different prompt is ready, including a manual hook review.
+            // One read per observation. Any different prompt, including a
+            // manual hook review, ends startup delegation immediately.
             let Ok(Some(cards)) =
                 super::kimi_tui_choice::observing(|| questions::current_until(&record, deadline))
             else {
                 return;
             };
             let [q] = cards.as_slice() else {
-                if !cards.is_empty() || super::input::checked_terminal(&record, true).is_ok() {
+                if !cards.is_empty() {
                     return;
+                }
+                // Codex can paint an empty composer before Folder access.
+                // Allow two more observations for that transient frame. A
+                // real composer can defer SessionStart until the first turn.
+                if super::input::checked_terminal(&record, true).is_ok() {
+                    ready_samples += 1;
+                    if l.agent != "codex" || ready_samples >= 3 {
+                        return;
+                    }
+                } else {
+                    ready_samples = 0;
                 }
                 continue;
             };
