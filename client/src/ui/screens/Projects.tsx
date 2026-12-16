@@ -1,3 +1,4 @@
+import { rememberList, viewSlot, type ListPosition } from "../view-memory";
 import { CatalogHeader, CatalogSidebar } from "../components/CatalogSidebar";
 import { CatalogSearch } from "../components/CatalogSearch";
 import { TextInput } from "../lib/TextField";
@@ -106,16 +107,22 @@ function RemoveFolderDialog(props: { target: Removal; enabled: boolean; close():
   </dialog>;
 }
 
+const useProjectsView = viewSlot(() => ({
+  query: "", page: 0, sort: { column: "name", ascending: true } as Sort, list: {} as ListPosition,
+}));
+
 export function ProjectsScreen() {
   const view = projectsPage;
   const [colorProject, setColorProject] = createSignal<{ project: Project; origin: HTMLElement }>();
   const [defaultBusy, setDefaultBusy] = createSignal(false);
   const chooseDefault = async (id: string) => { setDefaultBusy(true); try { await organization.setDefaultProject(id); } finally { if (!left) setDefaultBusy(false); } };
-  const [sort, setSort] = createSignal<Sort>({ column: "name", ascending: true });
+  const saved = useProjectsView();
+  const returning = !projectToShow() && saved.list.top !== undefined;
+  const [sort, setSort] = createSignal(saved.sort);
   const projects = createMemo(() => shownProjects(view(), allSwarm()));
   const byId = createMemo(() => new Map(projects().map(p => [p.id, p])));
   const project = createMemo(() => byId().get(selectedProject() ?? "") ?? projects().find((p) => p.accessible));
-  const [query, setQuery] = createSignal("");
+  const [query, setQuery] = createSignal(returning ? saved.query : "");
   const filter = () => query().trim().toLocaleLowerCase();
   const folderMatches = (folder: Folder, term: string) =>
     [folder.name, folder.computer, folder.path].some(value => value.toLocaleLowerCase().includes(term));
@@ -127,7 +134,7 @@ export function ProjectsScreen() {
       || p.folders.some(folder => folderMatches(folder, term)));
   });
   const pageSize = 200;
-  const [page, setPage] = createSignal(0);
+  const [page, setPage] = createSignal(returning ? saved.page : 0);
   const position = createMemo(() => new Map(listed().map((p, index) => [p.id, index])));
   const lastPage = () => Math.max(0, Math.ceil(listed().length / pageSize) - 1);
   const offset = () => Math.min(page(), lastPage()) * pageSize;
@@ -138,12 +145,14 @@ export function ProjectsScreen() {
   let detail!: HTMLElement;
   let projectList: HTMLUListElement | undefined;
   const selectedPosition = createMemo(() => position().get(project()?.id ?? "") ?? 0);
-  createEffect(() => setPage(Math.floor(selectedPosition() / pageSize)));
+  createEffect(on(selectedPosition, index => setPage(Math.floor(index / pageSize)), { defer: returning }));
+  onCleanup(() => Object.assign(saved, { query: query(), sort: sort(), page: offset() / pageSize }));
   createEffect(on(() => project()?.id, () => {
     detail.scrollTop = 0;
     queueMicrotask(() => projectList?.querySelector(".proj-item.on")?.scrollIntoView({ block: "nearest" }));
   }));
   createEffect(on([offset, filter], () => { if (projectList) projectList.scrollTop = 0; }));
+  rememberList(saved.list, () => projectList, returning, () => !!pageIds().length);
   const [dragSplit, setSplit] = createSignal<number>();
   const split = () => Math.max(160, Math.min(Math.max(160, window.innerHeight - 360), dragSplit() ?? num("workspace/projectFolderSplit")));
   let stopSplit: (() => void) | undefined;
@@ -346,7 +355,7 @@ export function ProjectsScreen() {
       <CatalogSidebar class="catalog-list-pane">
         <CatalogHeader title={tr("Projects")}>
           <span class="grow" />
-          <button class="btn primary" disabled={!edits.enabled()} title={editHint()} aria-describedby={editDescription()} onClick={(event) => edits.openNew(event.currentTarget)}><Icon name="plus" size={14} />{tr("New project…")}</button>
+          <button class="btn primary catalog-add" aria-label={tr("New project…")} disabled={!edits.enabled()} title={editHint() || tr("New project…")} aria-describedby={editDescription()} onClick={(event) => edits.openNew(event.currentTarget)}><Icon name="plus" size={16} /><span>{tr("New project…")}</span></button>
         </CatalogHeader>
         <CatalogSearch label={tr("Search projects and folders")} value={query()} onChange={value => { setQuery(value); setPage(0); }}
           openFirst={() => openProject(listed().find(p => p.accessible))} />
@@ -359,7 +368,7 @@ export function ProjectsScreen() {
             <li role="option" aria-setsize={listed().length} aria-posinset={(position().get(id) ?? 0) + 1} data-id={p().id} aria-selected={p().id === project()?.id} classList={{ "drop-before": dropBefore() === p().id }}
               onDragOver={(event) => { if (dragging() && edits.canEdit(p().id)) { event.preventDefault(); event.stopPropagation(); setDropBefore(p().id); } }} onDrop={(event) => drop(event, p().id)}>
               <Show when={p().accessible} fallback={<div class="proj-item remote" title={p().name}><ProjectLabel project={p()} /></div>}>
-                <button class="proj-item" classList={{ on: p().id === project()?.id, dragging: dragging() === p().id }} data-id={p().id} tabindex={p().id === tabStop() ? 0 : -1}
+                <button class="proj-item" classList={{ on: p().id === project()?.id, dragging: dragging() === p().id }} data-id={p().id} data-view-key={p().id} tabindex={p().id === tabStop() ? 0 : -1}
                   draggable={!filter() && !POINTER_DRAG && edits.canEdit(p().id)} onPointerDown={(event) => pointerReorder(event, p().id)} onDragStart={(event) => { if (filter() || !edits.canEdit(p().id)) { event.preventDefault(); return; } setDragging(p().id); event.dataTransfer?.setData("application/x-zerus-project", p().id); if (event.dataTransfer) event.dataTransfer.effectAllowed = "move"; }} onDragEnd={endDrag}
                   title={filter() ? p().name : `${p().is_default ? tr("%1, default project for sessions started outside Zerus", p().name) : p().name}\n${tr("Drag to reorder, or use Alt+Up / Alt+Down.")}`}
                   onClick={() => choose(p())} onContextMenu={(e) => listMenu(e, p().id)}>

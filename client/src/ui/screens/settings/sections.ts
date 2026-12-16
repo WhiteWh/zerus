@@ -157,7 +157,9 @@ export function resolveSection(requested: string | null): SectionId {
 const params = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
 export const [section, setSection] = createSignal<SectionId>(resolveSection(params.get("section")), { equals: false });
 
+export let settingsDestination = 0;
 export function openSettings(id: SectionId = section()) {
+  settingsDestination++;
   setSection(id);
   setPage("settings");
 }

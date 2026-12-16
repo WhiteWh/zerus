@@ -516,7 +516,7 @@ describe("local message rows (ActivityView.cpp:665-720, 1053-1068)", () => {
   it("local rows follow Qt's stamps and buttons", () => {
     const items = buildTranscript([], {}, [local("sending"), local("error"), local("error", true), local("sent")]) as ActivityItem[];
     expect(items.map((i) => i.local?.stamp)).toEqual(["Sending…", "Not sent", "Delivery not confirmed", "Sent"]);
-    expect(items.at(-1)?.local?.stampHint).toBe("Submitted to terminal");
+    expect(items.at(-1)?.local).toMatchObject({ transport: "terminal", stampHint: "Submitted to terminal" });
     expect(items[1].local?.actions).toEqual(["retry", "delete"]);
     expect(items[2].local?.actions).toEqual(["inspect", "delete"]);
     expect(items[2].local?.inspectLabel).toBe("Check Terminal");
@@ -1657,7 +1657,7 @@ it("folds only an adjacent, unique, complete Codex input after an acknowledged t
   const build = (events: ActivityEvent[], local = [send]) =>
     createTranscriptProjection().build(events, scope, local, [], [], { terminalScope: scope });
   expect(build([native])).toMatchObject([
-    { id: "local-" + request, body: send.text, local: { stamp: "Sent", stampHint: "Accepted into the Codex queue" } },
+    { id: "local-" + request, body: send.text, local: { stamp: "Sent", transport: "codex-queue", stampHint: "Accepted into the Codex queue" } },
     { id: "s10", body: send.text, compactNativeInput: "codex" },
   ]);
   const expectSeparate = (rows: ReturnType<typeof build>) => expect(rows.some(item => "compactNativeInput" in item)).toBe(false);

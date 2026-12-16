@@ -181,26 +181,26 @@ export function createModelServers(port: Port, clock: Clock = realClock) {
       const key = upKey(target, model);
       if (upping().has(key)) return;
       setUpping(new Set([...upping(), key]));
-      say(tr("Up %1 on %2…", model, target));
+      say(tr("Starting %1 on %2…", model, target));
       void port.up(target, model).then((start) => {
         if (!start.started) { finishUp(target, model, start.outcome); return; }
-        say(tr("Up %1 on %2 is running once; its result shows here when it ends.", model, target));
+        say(tr("Starting %1 on %2. The result will appear here when the command finishes.", model, target));
         refreshStatus(target);
         pollUp(target, model, start.id, clock.now() + start.limit_ms);
-      }, (error) => finishUp(target, model, { text: { source: "Up %1 on %2 failed: %3", args: [{ kind: "verbatim", value: model }, { kind: "verbatim", value: target }, { kind: "verbatim", value: words(error) }] }, error: true }));
+      }, (error) => finishUp(target, model, { text: { source: "Could not start %1 on %2. %3", args: [{ kind: "verbatim", value: model }, { kind: "verbatim", value: target }, { kind: "verbatim", value: words(error) }] }, error: true }));
     },
     sessions: (target: string) => port.sessions(target),
     /** One down per model, one after the other, after the owner confirmed. */
     async down(target: string, models: string[]) {
       const failures: string[] = [];
       for (const model of models) {
-        say(tr("Down %1 on %2…", model, target));
+        say(tr("Stopping %1 on %2…", model, target));
         try { const why = await port.down(target, model); if (why) failures.push(`${model}: ${trText(why)}`); }
         catch (error) { failures.push(`${model}: ${words(error)}`); }
         refreshStatus(target);
       }
-      if (failures.length) say(tr("Down on %1 failed: %2", target, failures.join("; ")), true);
-      else say(models.length === 1 ? tr("Down ran once on %1.", target) : tr("Down ran once for %1 models on %2.", models.length, target));
+      if (failures.length) say(tr("Stop failed on %1. %2", target, failures.join("; ")), true);
+      else say(models.length === 1 ? tr("The stop command ran once on %1.", target) : tr("The stop command ran once for each of %1 models on %2.", models.length, target));
     },
     /** model-catalog/2: one confirmed variant change, then reads until it settles. */
     async variant(target: string, model: string, variant: string, restart: boolean) {

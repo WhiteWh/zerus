@@ -40,7 +40,10 @@ export function DeliveryHeader(props: { item: ActivityItem } | { outbox: OutboxI
   const compacting = () => it.outbox?.state === "reserved" && composer.view()?.queue_compacting
     && composer.waitingMessages()[0]?.request_id === it.outbox.request_id;
   const label = () => cold() ? tr("Review cold cache") : compacting() ? tr("Compacting…")
-    : it.outbox ? outboxStamp(it.outbox) : it.local?.stamp ?? it.receipt;
+    : it.outbox ? outboxStamp(it.outbox)
+    : it.local?.transport === "codex-queue" ? tr("Queued in Codex")
+    : it.local?.transport === "terminal" || it.terminalReceipt ? tr("Sent to terminal")
+    : it.local?.stamp ?? it.receipt;
   const hint = () => {
     if (cold()) return tr("Choose how to send this queued message.");
     if (compacting()) return tr("Waiting for compaction before sending this message.");
@@ -58,8 +61,8 @@ export function DeliveryHeader(props: { item: ActivityItem } | { outbox: OutboxI
     if ("outbox" in props && queue?.state === "waiting") return "waiting";
     if (queue?.state === "unknown" || queue?.blockedBy || queue?.target_changed || it.local?.uncertain || it.receiptUnconfirmed) return "unknown";
     if (it.local?.error) return "failed";
-    if (queue || it.inbox || it.receiptQueued) return "waiting";
-    return it.receipt || it.local?.stampHint ? "sent" : "waiting";
+    if (queue || it.inbox || it.receiptQueued || it.local?.transport === "codex-queue") return "waiting";
+    return it.receipt || it.local?.sent ? "sent" : "waiting";
   };
   let stamp: HTMLSpanElement | undefined;
   statusMotion(() => stamp, label);
@@ -74,7 +77,7 @@ export function DeliveryHeader(props: { item: ActivityItem } | { outbox: OutboxI
     <Show when={label()}>{(text) =>
       <span ref={stamp} data-delivery={delivery()} data-undelivered={it.inbox?.state === "not_delivered" || undefined} class={it.receipt ? "act-receipt" : "act-stamp"} title={hint()}
         classList={{ failed: it.outbox?.state === "unknown" || it.outbox?.state === "failed" || !!it.local?.error || !!it.local?.uncertain,
-          sent: !!it.local?.stampHint }}>
+          sent: !!it.local && delivery() === "sent" }}>
         <Icon name={delivery() === "failed" ? "circle-alert" : delivery() === "unknown" ? "circle-question-mark"
           : delivery() === "sent" ? "check" : "clock"} size={11} />
         <Show when={cold()} fallback={<span class="ell">{text()}</span>}>

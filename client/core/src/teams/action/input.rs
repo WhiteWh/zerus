@@ -438,7 +438,7 @@ impl TeamAction {
             Self::Stop {} => (
                 "teamStopConfirm",
                 source!("Stop team?"),
-                source!("Stop team"),
+                source!("Stop permanently"),
             ),
             Self::Archive {} => ("teamArchiveConfirm", source!("Archive team?"), "Archive"),
             Self::DeleteArchived { .. } => (
@@ -487,7 +487,7 @@ impl TeamAction {
                 target(member.clone()), team
             ),
             Self::Stop {} => text!(
-                "Stop %1? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while.",
+                "All open tasks for %1 will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop.",
                 team
             ),
             Self::Archive {} => text!(

@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
 import { createComponent } from "solid-js";
 import { render } from "solid-js/web";
+import { ViewMemory } from "../view-memory";
 import { expect, it, vi } from "vitest";
 import * as bridge from "../../bridge";
 import { emptyAccounts } from "../../types";
 import { project, type Query, type Result } from "./report";
 import { analyticsProfile, page, setPage, showProfileUsage } from "../../store/ui";
 import TokenUsage from "./TokenUsage";
+import { range, revisit } from "./time";
 
 const loads = vi.fn();
 let withForecast = false;
@@ -286,4 +288,50 @@ it("applies a profile for one visit and returns to Accounts", async () => {
     root.remove();
     setPage("sessions");
   }
+});
+
+it("restores only the applied report, independently of profile links and unfinished calendar edits", async () => {
+  const root = document.body.appendChild(document.createElement("div"));
+  const memory = new Map<symbol, unknown>();
+  const open = (direct = false) => render(() => createComponent(ViewMemory.Provider, {
+    value: memory,
+    get children() { return createComponent(TokenUsage, { profile: direct
+      ? { id: "p", provider: "codex", label: "Example", machine: "local" } : undefined }); },
+  }), root);
+  const click = (selector: string) => document.querySelector<HTMLButtonElement>(selector)!.click();
+  const bars = (count: number) => vi.waitFor(() => expect(root.querySelectorAll(".tu-bar")).toHaveLength(count));
+  let stop = open();
+  try {
+    await bars(24);
+    click(".tu-period .tu-segment button:nth-child(4)");
+    await bars(7);
+    click(".tu-accounts");
+    click(".tu-picker nav button:nth-child(6)");
+    await vi.waitFor(() => expect(document.querySelector(".tu-choices")?.textContent).toContain("gpt-6.3-astra"));
+    click(".tu-choices input");
+    click(".tu-picker .primary");
+    click(".tu-date");
+    const from = document.querySelector<HTMLInputElement>("#usage-from")!;
+    from.value = "2024-12-14";
+    from.dispatchEvent(new Event("input", { bubbles: true }));
+    stop();
+    stop = open(true);
+    await vi.waitFor(() => expect(root.querySelector(".tu-strip")?.textContent).toContain("Example"));
+    expect(root.querySelector(".tu-period [aria-pressed=true]")?.textContent).toBe("24 hours");
+    stop();
+    stop = open();
+    await bars(7);
+    expect(root.querySelector(".tu-strip")?.textContent).toContain("gpt-6.3-astra");
+    expect(root.querySelector(".tu-period [aria-pressed=true]")?.textContent).toBe("7 days");
+    expect(document.querySelector("#usage-from")).toBeNull();
+    expect(root.querySelector(".tu-strip")?.textContent).not.toContain("Example");
+  } finally { stop(); root.remove(); }
+});
+
+it("recomputes relative periods and keeps custom bounds across midnight", () => {
+  const yesterday = range("week", Date.parse("2026-12-15T23:59:00Z"), true);
+  const now = Date.parse("2026-12-16T00:01:00Z");
+  expect(revisit(yesterday, now)).toEqual({ period: "week", from: "2026-12-10", until: "2026-12-16", utc: true, now });
+  const calendar = { ...yesterday, period: "custom" as const };
+  expect(revisit(calendar, now)).toEqual({ ...calendar, now });
 });

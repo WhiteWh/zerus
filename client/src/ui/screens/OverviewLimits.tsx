@@ -1,6 +1,7 @@
-import { For, Show, createMemo, createSignal, type Accessor } from "solid-js";
-import { tr } from "../../i18n";
-import { accountsPage, activeAccounts, loadAccounts, setAccountMachine, setRequestedProfile } from "../../store/accounts";
+import { viewSlot } from "../view-memory";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, type Accessor } from "solid-js";
+import { tr, trc } from "../../i18n";
+import { accountsPage, activeAccounts, loadAccounts, targetAccountMachine, setRequestedProfile } from "../../store/accounts";
 import { agentKind } from "../../store/catalog";
 import { setPage } from "../../store/ui";
 import { UsageMeters } from "../components/UsageMeter";
@@ -20,24 +21,42 @@ const pageSize = 12;
 const directorySize = 24;
 const limitOffset = (offset: number, count: number, size: number) => Math.min(offset, Math.max(0, Math.ceil(count / size) - 1) * size);
 function manage(key?: string) {
-  setAccountMachine("*");
+  targetAccountMachine("*");
   setRequestedProfile(key);
   setPage("accounts");
 }
+
+const useLimitsView = viewSlot(() => ({
+  sort: { key: "risk", desc: true } as Sort, offset: 0, first: undefined as string | undefined,
+}));
 
 export function overviewLimits(now: Accessor<number>) {
   const view = createMemo(() => {
     const v = accountsPage();
     return { ...v, accounts: activeAccounts(v.accounts), overview: activeAccounts(v.overview) };
   });
-  const [sort, setSort] = createSignal<Sort>({ key: "risk", desc: true });
-  const [offset, setOffset] = createSignal(0);
+  const saved = useLimitsView();
+  const [sort, setSort] = createSignal(saved.sort);
+  const [offset, setOffset] = createSignal(saved.offset);
   const [directory, show] = createSignal<"all" | "risk">();
   const rows = createMemo(() => view().overview.map(account => limitRow(account, now())));
   const byId = createMemo(() => new Map(rows().map(r => [r.account.key, r])));
   const sorted = createMemo(() => orderedLimits(rows(), sort()));
   const risk = createMemo(() => rows().filter(r => r.status === "risk").length);
+  let first = saved.first;
+  createEffect(() => {
+    if (!first || !sorted().length) return;
+    const index = sorted().findIndex(row => row.account.key === first);
+    first = undefined;
+    if (index >= 0) setOffset(Math.floor(index / pageSize) * pageSize);
+  });
+  onCleanup(() => {
+    saved.sort = sort();
+    saved.offset = limitOffset(offset(), sorted().length, pageSize);
+    saved.first = sorted()[saved.offset]?.account.key;
+  });
   function order(key: Sort["key"]) {
+    first = undefined;
     setSort({ key, desc: key === sort().key ? !sort().desc : key !== "name" && key !== "provider" });
     setOffset(0);
   }
@@ -157,7 +176,10 @@ export function OverviewLimits(p: { model: Model }) {
   const note = createMemo(() => accountsNote(m.view()));
   return <aside class="ov-limits">
     <div class="ov-heading">
-      <h2>{tr("Account limits")}</h2><span class="ov-count">{total()}</span>
+      <h2 title={tr("Account limits")} aria-label={tr("Account limits")}>
+        <span class="ov-limits-full">{tr("Account limits")}</span>
+        <span class="ov-limits-short">{trc("account usage", "Limits")}</span>
+      </h2><span class="ov-count">{total()}</span>
       <Show when={m.risk()}><button class="btn tu-coverage" onClick={() => m.show("risk")}>{tr("%1 at risk", m.risk())}</button></Show>
       <span class="grow" />
       <button class="icon-btn" data-tip={tr("Refresh account limits")} aria-label={tr("Refresh account limits")} disabled={m.view().busy} onClick={() => void loadAccounts(true)}>

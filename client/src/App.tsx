@@ -11,6 +11,7 @@ import { taskExecutorReview } from "./store/taskExecutors";
 import { taskStartReview } from "./store/taskStart";
 import { taskSettings } from "./store/taskSettings";
 import { taskCancellation } from "./store/taskCancel";
+import { ViewMemory } from "./ui/view-memory";
 import { Match, Show, Suspense, Switch, createEffect, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { Rail } from "./ui/components/Rail";
 import { MenuLayer, Toasts } from "./ui/components/Overlays";
@@ -168,28 +169,30 @@ export function App(props: { mode: () => BridgeMode | "starting" }) {
     <div class="app" classList={{ "rail-labeled": skin().layout.rail === "labeled" }}>
       <Rail />
       <main class="page">
-        <Switch>
-          <Match when={page() === "sessions"}>
-            <div class="sessions-page" classList={{ "layout-right": skin().layout["sessions-pane"] === "right" }}>
-              <LazyBoundary loading={
-                <section class="sessions-pane" aria-busy="true" aria-label={tr("Sessions")}
-                  style={{ "--pane-w": `${stripMode() ? STRIP_WIDTH : sessionsWidth()}px` }} />
-              }><SessionList /></LazyBoundary>
-              <Show when={selectedCreation() !== undefined} fallback={<SessionDetail />}><CreationPanel /></Show>
-            </div>
-          </Match>
-          <Match when={page() === "dashboard"}><Suspense><OverviewScreen /></Suspense></Match>
-          <Match when={page() === "machines"}><MachinesScreen /></Match>
-          <Match when={page() === "accounts"}><Suspense><AccountsScreen /></Suspense></Match>
-          <Match when={page() === "analytics"}><Suspense><AnalyticsScreen profile={analyticsProfile()} /></Suspense></Match>
-          <Match when={page() === "projects"}><Suspense><ProjectsScreen /></Suspense></Match>
-          <Match when={page() === "waiting"}><Suspense><WaitingScreen /></Suspense></Match>
-          <Match when={page() === "team-catalog"}><Suspense><CatalogPage /></Suspense></Match>
-          <Match when={page() === "teams"}><Suspense><TeamsScreen /></Suspense></Match>
-          <Match when={page() === "team"}><Suspense><TeamPage /></Suspense></Match>
-          <Match when={page() === "modelservers"}><Suspense><ModelServersScreen /></Suspense></Match>
-          <Match when={page() === "settings"}><Suspense><SettingsScreen /></Suspense></Match>
-        </Switch>
+        <ViewMemory.Provider value={new Map()}>
+          <Switch>
+            <Match when={page() === "sessions"}>
+              <div class="sessions-page" classList={{ "layout-right": skin().layout["sessions-pane"] === "right" }}>
+                <LazyBoundary loading={
+                  <section class="sessions-pane" aria-busy="true" aria-label={tr("Sessions")}
+                    style={{ "--pane-w": `${stripMode() ? STRIP_WIDTH : sessionsWidth()}px` }} />
+                }><SessionList /></LazyBoundary>
+                <Show when={selectedCreation() !== undefined} fallback={<SessionDetail />}><CreationPanel /></Show>
+              </div>
+            </Match>
+            <Match when={page() === "dashboard"}><Suspense><OverviewScreen /></Suspense></Match>
+            <Match when={page() === "machines"}><MachinesScreen /></Match>
+            <Match when={page() === "accounts"}><Suspense><AccountsScreen /></Suspense></Match>
+            <Match when={page() === "analytics"}><Suspense><AnalyticsScreen profile={analyticsProfile()} /></Suspense></Match>
+            <Match when={page() === "projects"}><Suspense><ProjectsScreen /></Suspense></Match>
+            <Match when={page() === "waiting"}><Suspense><WaitingScreen /></Suspense></Match>
+            <Match when={page() === "team-catalog"}><Suspense><CatalogPage /></Suspense></Match>
+            <Match when={page() === "teams"}><Suspense><TeamsScreen /></Suspense></Match>
+            <Match when={page() === "team"}><Suspense><TeamPage /></Suspense></Match>
+            <Match when={page() === "modelservers"}><Suspense><ModelServersScreen /></Suspense></Match>
+            <Match when={page() === "settings"}><Suspense><SettingsScreen /></Suspense></Match>
+          </Switch>
+        </ViewMemory.Provider>
       </main>
       <StatusBar mode={props.mode} />
       <MenuLayer />

@@ -6,7 +6,7 @@ import { composer } from "../../store/composer";
 import { composerCheckDelivery } from "../../bridge";
 import type { DeliveryObservation, SkipWaiting } from "../../types";
 import { DeliveryHeader, OutboxActions, OutboxScope } from "./OutboxMessage";
-import type { OutboxItem } from "./types";
+import type { ActivityItem, LocalItem, OutboxItem } from "./types";
 
 vi.mock("../../bridge", () => ({ composerCheckDelivery: vi.fn() }));
 vi.mock("../../i18n", () => ({ tr: (source: string, ...values: unknown[]) => values.reduce<string>((text, value, index) =>
@@ -248,4 +248,21 @@ it("binds ordinary removal to its reviewed queue and never falls back after a re
   await Promise.resolve();
   expect(refused).toHaveBeenCalledOnce();
   expect(composer.removeWaiting).toHaveBeenCalledExactlyOnceWith(head.handle, head.request_id, { kind: "skip_unknown", binding });
+});
+
+it("distinguishes confirmed queue admission, terminal submission and native history in one delivery slot", () => {
+  const local: LocalItem = { id: "m", stamp: "Sent", sent: true, error: "", uncertain: false, actions: [], inspectLabel: "", available: [] };
+  const rows: Partial<ActivityItem>[] = [
+    { local: { ...local, transport: "codex-queue", stampHint: "Accepted into the Codex queue" } },
+    { local: { ...local, transport: "terminal", stampHint: "Submitted to terminal" } },
+    { receipt: "Sent", terminalReceipt: true }, { receipt: "Sent" },
+  ];
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => rows.map((row, i) => createComponent(DeliveryHeader, {
+    item: { id: String(i), kind: "user", at: "14:30", ...row },
+  })), host);
+  expect([...host.querySelectorAll<HTMLElement>("[data-delivery]")].map(e => [e.dataset.delivery, e.textContent])).toEqual([
+    ["waiting", "Queued in Codex"], ["sent", "Sent to terminal"], ["sent", "Sent to terminal"], ["sent", "Sent"],
+  ]);
+  expect(host.querySelectorAll(".act-time")).toHaveLength(4);
 });

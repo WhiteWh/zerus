@@ -239,6 +239,8 @@ export interface LocalItem {
   /** "Sending…", "Not sent", "Delivery not confirmed" or "Sent". */
   stamp: string;
   stampHint?: string;
+  sent?: boolean;
+  transport?: "codex-queue" | "terminal";
   /** A failed row's error line. */
   error: string;
   uncertain: boolean;
@@ -324,6 +326,7 @@ export interface ActivityItem {
   /** Receipt line under a user message ("Sent", "Queued at this time"). */
   receipt?: string;
   receiptHint?: string;
+  terminalReceipt?: boolean;
   /** A transport-only receipt with text also present in nearby native history. */
   compactTerminalReceipt?: boolean;
   /** Independent native input beside a matching submission. */

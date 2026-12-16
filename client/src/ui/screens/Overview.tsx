@@ -1,4 +1,5 @@
-import { Index, Show, createMemo, createSignal } from "solid-js";
+import { rememberList, viewSlot, type ListPosition } from "../view-memory";
+import { Index, Show, createMemo, createSignal, onCleanup } from "solid-js";
 import { tr } from "../../i18n";
 import { refreshDashboard, refreshingDashboard, useDashboardFeed } from "../../store/dashboard";
 import { shortcutTooltip } from "../../store/shortcuts";
@@ -100,6 +101,8 @@ function MachineDetails(p: { m: MachineCardModel; stats: OverviewStats; now: num
 /** Attention & in progress lists main sessions only unless the person asks for sub-sessions too (owner 2026-11-07). */
 const withSubSessions = () => flag("client/overviewSubSessions");
 
+const useDashboardView = viewSlot(() => ({ collapsed: false, offset: 0, scroll: {} as ListPosition }));
+
 export function OverviewScreen() {
   let scroller!: HTMLDivElement;
   const ov = createOverview(plainRows, plainComputers, () => machineCards);
@@ -112,8 +115,11 @@ export function OverviewScreen() {
   const main = createMemo(() => new Set(mainSessions(ov.live(), plainRows(), parentKeyOf(), favorite).map(row => row.key)));
   const groups = createMemo(() => withSubSessions() ? ov.bands() : ov.bands().map(group => group.filter(s => main().has(s.key))));
   const online = () => ov.cards().filter(m => m.connection.fresh).length;
-  const [collapsed, collapse] = createSignal(false);
-  const [offset, setOffset] = createSignal(0);
+  const saved = useDashboardView();
+  const [collapsed, collapse] = createSignal(saved.collapsed);
+  const [offset, setOffset] = createSignal(saved.offset);
+  rememberList(saved.scroll, () => scroller, true);
+  onCleanup(() => { saved.collapsed = collapsed(); saved.offset = start(); });
   const [detail, inspect] = createSignal<string>();
   const machine = () => ov.cards().find(m => m.computer === detail());
   const size = 3;

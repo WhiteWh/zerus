@@ -1,7 +1,8 @@
+import { rememberList, viewSlot, type ListPosition } from "../view-memory";
 import { CatalogHeader, CatalogSidebar } from "../components/CatalogSidebar";
 import { CatalogSearch } from "../components/CatalogSearch";
 import { TextInput } from "../lib/TextField";
-import { Index, Show, Suspense, createEffect, createMemo, createSignal, lazy, on, splitProps, type JSX } from "solid-js";
+import { Index, Show, Suspense, createEffect, createMemo, createSignal, lazy, on, onCleanup, splitProps, type JSX } from "solid-js";
 import { Icon } from "../lib/icons";
 import { OS_NAME } from "../lib/os-icons";
 import { MachineTile, type MachineState } from "../components/MachineTile";
@@ -15,7 +16,7 @@ import { tr, trNoop } from "../../i18n";
 import type { MachineMeta, MachineRow } from "../../types";
 import { catalog } from "../../store/catalog";
 import { machineCards, machinesPage, requestedMachine, resolveMachine, setRequestedMachine, testConnection } from "../../store/machines";
-import { setAccountMachine } from "../../store/accounts";
+import { targetAccountMachine } from "../../store/accounts";
 import { connectionOf, osOf } from "../../store/overview";
 import { settingsLoaded } from "../../store/settings";
 import { setMachineFilter, setPage } from "../../store/ui";
@@ -54,7 +55,7 @@ function MetaLine(props: { meta: MachineMeta }) {
 function MachineCard(props: { selection: string; alias: string; line: string; tile: MachineState; meta: MachineMeta | undefined; showMeta: boolean; offline: boolean }) {
   const on = () => selected() === props.selection;
   return (
-    <button class="mach-card" classList={{ on: on(), offline: props.offline }} aria-current={on()} disabled={editingLocked()} onClick={() => setSelected(props.selection)}>
+    <button class="mach-card" data-view-key={props.selection} classList={{ on: on(), offline: props.offline }} aria-current={on()} disabled={editingLocked()} onClick={() => setSelected(props.selection)}>
       <MachineTile os={osOf(props.meta?.platform)} state={props.tile} />
       <span class="mach-col">
         <span class="row"><MachineLabel alias={props.alias} /></span>
@@ -141,7 +142,7 @@ function Editor(props: { local: LocalState; peers: { row: MachineRow; state: Pee
               <button class="btn" disabled={editingLocked()} onClick={() => { setMachineFilter([name()]); setPage("sessions"); }}>
                 <Icon name="rows-3" size={13} />{tr("View sessions")}
               </button>
-              <button class="btn" disabled={editingLocked()} onClick={() => { setAccountMachine(isLocal() ? "" : selected()); setPage("accounts"); }}>
+              <button class="btn" disabled={editingLocked()} onClick={() => { targetAccountMachine(isLocal() ? "" : selected()); setPage("accounts"); }}>
                 <Icon name="user-round-cog" size={13} />{tr("Agent accounts…")}
               </button>
             </Show>
@@ -229,6 +230,8 @@ function Editor(props: { local: LocalState; peers: { row: MachineRow; state: Pee
   );
 }
 
+const useMachinesView = viewSlot(() => ({ query: "", list: {} as ListPosition }));
+
 export function MachinesScreen() {
   const view = machinesPage;
   // Rows per computer from the row ids alone (computer + "\n" + key): one pass per batch.
@@ -242,7 +245,10 @@ export function MachinesScreen() {
   });
   const local = () => localState(machineCards[""], view().local);
   const peers = createMemo(() => view().machines.map((row) => ({ row, state: peerState(row, catalog.computers[row.alias], sessions()[row.alias] ?? 0) })));
-  const [query, setQuery] = createSignal("");
+  const saved = useMachinesView();
+  const returning = requestedMachine() === undefined;
+  const [query, setQuery] = createSignal(returning ? saved.query : "");
+  onCleanup(() => { saved.query = query(); });
   const matches = (value: string) => value.toLocaleLowerCase().includes(query().trim().toLocaleLowerCase());
   const filtered = createMemo(() => peers().filter(({ row }) => [row.alias, row.hostname, row.user].some(value => value && matches(value))));
   let list!: HTMLDivElement, detail!: HTMLElement;
@@ -270,6 +276,7 @@ export function MachinesScreen() {
       if (key === NEW_MACHINE) detail.querySelector<HTMLInputElement>("#mach-alias")?.focus();
     });
   }));
+  rememberList(saved.list, () => list, returning, () => view().loaded);
   // Another screen asked for a machine (Overview's Machine settings).
   createEffect(() => {
     const alias = requestedMachine();
@@ -289,12 +296,12 @@ export function MachinesScreen() {
     <div class="catalog-layout mach-page">
       <CatalogSidebar class="catalog-list-pane">
         <CatalogHeader class="mach-head" title={tr("Machines")}>
+          <span class="grow" />
           <button class="icon-btn" title={tr("Refresh machines")} aria-label={tr("Refresh machines")} aria-busy={view().refreshing} disabled={busy()} onClick={editor.refresh}>
             <Icon name="refresh-cw" size={16} class={view().refreshing ? "su-spin" : undefined} />
           </button>
-          <span class="grow" />
-          <button class="btn primary" disabled={editingLocked() || editor.isNew()} onClick={() => { setQuery(""); setSelected(NEW_MACHINE); }}>
-            <Icon name="plus" size={14} />{tr("Add machine")}
+          <button class="btn primary catalog-add" aria-label={tr("Add machine")} title={tr("Add machine")} disabled={editingLocked() || editor.isNew()} onClick={() => { setQuery(""); setSelected(NEW_MACHINE); }}>
+            <Icon name="plus" size={16} /><span>{tr("Add machine")}</span>
           </button>
         </CatalogHeader>
         <CatalogSearch label={tr("Search machines")} value={query()} onChange={setQuery}

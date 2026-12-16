@@ -2,6 +2,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createComponent, createSignal } from "solid-js";
 import { render } from "solid-js/web";
+import { ViewMemory } from "../view-memory";
 import { translateWithCatalog } from "../../i18n";
 import ru from "../../i18n.ru.json";
 import { SettingsScreen } from "./Settings";
@@ -148,4 +149,29 @@ it("filters commands by name or actual chord, and never resets an invisible row"
   expect(find(".kb-row[tabindex='0']").textContent).toContain("Go to Overview");
   key(field, "Escape");
   expect(document.querySelectorAll(".kb-row").length).toBeGreaterThan(10);
+});
+
+it("restores a window search, opens a direct destination and can go back to results", async () => {
+  const memory = new Map<symbol, unknown>();
+  const open = () => {
+    dispose = render(() => createComponent(ViewMemory.Provider, {
+      value: memory, get children() { return createComponent(SettingsScreen, {}); },
+    }), document.body.appendChild(document.createElement("div")));
+  };
+  open();
+  type(find(".set-sidebar input"), "worktree");
+  dispose!();
+  open();
+  expect((find(".set-sidebar input") as HTMLInputElement).value).toBe("worktree");
+  expect(find(".set-result")).toBeTruthy();
+  dispose!();
+  openSettings("keyboard");
+  open();
+  expect((find(".set-sidebar input") as HTMLInputElement).value).toBe("");
+  expect(find("#set-nav-keyboard").getAttribute("aria-selected")).toBe("true");
+  find(".catalog-header button").click();
+  await Promise.resolve();
+  expect((find(".set-sidebar input") as HTMLInputElement).value).toBe("worktree");
+  key(find(".set-sidebar input"), "Escape");
+  expect(find(".set-result")).toBeNull();
 });

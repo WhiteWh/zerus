@@ -19,13 +19,12 @@ export default function AccountCatalogDialog(props: { prompt: AccountPrompt; clo
   return <dialog ref={dialog} class="dlg" aria-labelledby="account-catalog-title" style={{width:rename ? "420px" : "460px"}}
     onCancel={(event)=>{event.preventDefault();props.close(view.handle);}} onClose={()=>props.close(view.handle)}>
     <form onSubmit={submit}>
-      <div class="dlg-head"><Icon name={rename ? "pencil" : "triangle-alert"} size={18} class={rename ? "accent" : "danger"} />
-        <h2 id="account-catalog-title">{rename ? tr("Rename account") : tr("Remove account from Zerus")}</h2><span class="grow" />
+      <div class="dlg-head"><Icon name={rename ? "pencil" : "triangle-alert"} size={18} class={rename ? "accent" : "warn"} />
+        <h2 id="account-catalog-title">{rename ? tr("Rename account") : tr("Remove profile “%1” from %2?", view.label, [view.machine, view.profileTag].filter(Boolean).join(" "))}</h2><span class="grow" />
         <button type="button" class="icon-btn" aria-label={tr("Close")} onClick={()=>props.close(view.handle)}><Icon name="x" size={16}/></button>
       </div>
       <div class="dlg-body">
         <Show when={rename} fallback={<div class="confirm-body">
-          <p class="acct-confirm-name"><b>{tr("Remove “%1” from %2?", view.label, [view.machine, view.profileTag].filter(Boolean).join(" "))}</b></p>
           <p>{tr("This profile will disappear from Accounts and New session on every desktop connected to %1.", view.machine)}</p>
           <p class="muted">{view.provider === "opencode"
             ? tr("OpenCode configuration, provider credentials and existing sessions will stay on %1.", view.machine)
@@ -37,8 +36,8 @@ export default function AccountCatalogDialog(props: { prompt: AccountPrompt; clo
       </div>
       <div class="dlg-foot"><span class="spacer" />
         <Show when={rename} fallback={<>
-          <button type="button" class="btn" data-initial autofocus onClick={()=>props.close(view.handle)}>{tr("Cancel")}</button>
           <button type="button" class="btn solid-danger" onClick={confirm}>{tr("Remove from %1", view.machine)}</button>
+          <button type="button" class="btn primary" data-initial autofocus onClick={()=>props.close(view.handle)}>{tr("Cancel")}</button>
         </>}>
           <button type="button" class="btn" onClick={()=>props.close(view.handle)}>{tr("Cancel")}</button>
           <button type="submit" class="btn primary" disabled={!label().trim() || label().trim() === view.label}>{tr("Save")}</button>

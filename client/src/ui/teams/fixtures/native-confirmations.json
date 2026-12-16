@@ -7,7 +7,7 @@
       "team_name": "Orchard"
     },
     "confirmation": {
-      "action": "Stop team",
+      "action": "Stop permanently",
       "message": {
         "args": [
           {
@@ -15,16 +15,16 @@
             "value": "Orchard"
           }
         ],
-        "source": "Stop %1? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while."
+        "source": "All open tasks for %1 will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop."
       },
       "name": "teamStopConfirm",
-      "text": "Stop Orchard? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while.",
+      "text": "All open tasks for Orchard will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop.",
       "title": "Stop team?"
     },
     "from": "native prompt",
     "rendered": {
-      "en": "Stop Orchard? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while.",
-      "ru": "Остановить команду Orchard? Все открытые задачи будут отменены, и новые задачи больше не будут выдаваться. Сессии участников продолжат работать; их текущие ходы завершатся. Остановленную команду нельзя запустить снова; чтобы остановить её на время, используйте «Приостановить»."
+      "en": "All open tasks for Orchard will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop.",
+      "ru": "Все открытые задачи команды Orchard будут отменены. Новые задачи выдаваться не будут.\n\nСессии участников продолжат работать и завершат текущие ходы.\n\nОстановленную команду нельзя запустить снова. Для временной остановки выберите «Приостановить»."
     }
   },
   {
@@ -104,7 +104,7 @@
       "team_name": ""
     },
     "confirmation": {
-      "action": "Stop team",
+      "action": "Stop permanently",
       "message": {
         "args": [
           {
@@ -114,16 +114,16 @@
             }
           }
         ],
-        "source": "Stop %1? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while."
+        "source": "All open tasks for %1 will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop."
       },
       "name": "teamStopConfirm",
-      "text": "Stop this team? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while.",
+      "text": "All open tasks for this team will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop.",
       "title": "Stop team?"
     },
     "from": "window message",
     "rendered": {
-      "en": "Stop this team? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while.",
-      "ru": "Остановить команду (без названия)? Все открытые задачи будут отменены, и новые задачи больше не будут выдаваться. Сессии участников продолжат работать; их текущие ходы завершатся. Остановленную команду нельзя запустить снова; чтобы остановить её на время, используйте «Приостановить»."
+      "en": "All open tasks for this team will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop.",
+      "ru": "Все открытые задачи команды (без названия) будут отменены. Новые задачи выдаваться не будут.\n\nСессии участников продолжат работать и завершат текущие ходы.\n\nОстановленную команду нельзя запустить снова. Для временной остановки выберите «Приостановить»."
     }
   }
 ]

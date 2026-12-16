@@ -216,7 +216,7 @@ fn up_reports_its_start_then_its_own_outcome() {
     );
     assert_eq!(
         refused.outcome.unwrap().text.english(),
-        "Up small on lab failed: already running"
+        "Could not start small on lab. already running"
     );
     assert!(
         up_poll(
@@ -235,7 +235,7 @@ fn up_reports_its_start_then_its_own_outcome() {
         Ok(&json!({"status": "running"})),
         true,
     );
-    assert_eq!(expired.outcome.unwrap().text.english(), "Up small on lab failed: No result within its time limit; it may still be running (hgs run r1)");
+    assert_eq!(expired.outcome.unwrap().text.english(), "Could not start small on lab. No result within its time limit; it may still be running (hgs run r1)");
     let ok = up_poll(
         "lab",
         "small",
@@ -248,7 +248,7 @@ fn up_reports_its_start_then_its_own_outcome() {
     assert!(!ok.error);
     assert_eq!(
         ok.text.english(),
-        "Up small on lab finished: exit 0. Nothing starts it again on its own."
+        "The start command for small on lab finished with exit code 0. It will not run again automatically."
     );
     let exit = up_outcome(
         "lab",
@@ -257,7 +257,7 @@ fn up_reports_its_start_then_its_own_outcome() {
     );
     assert_eq!(
         exit.text.english(),
-        "Up small on lab failed: exit 2: out of memory"
+        "Could not start small on lab. exit 2: out of memory"
     );
     let timed = up_outcome(
         "lab",
@@ -266,7 +266,7 @@ fn up_reports_its_start_then_its_own_outcome() {
     );
     assert_eq!(
         timed.text.english(),
-        "Up small on lab failed: stopped at its 30 min limit"
+        "Could not start small on lab. stopped at its 30 min limit"
     );
 }
 

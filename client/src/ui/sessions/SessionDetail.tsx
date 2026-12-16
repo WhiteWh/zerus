@@ -16,7 +16,8 @@ import { ActivityView, columnStyle } from "./Activity";
 import { KeepWarmChip } from "./KeepWarmChip";
 import { ShowInListButton } from "./ShowInList";
 import { AgentBadge, MachineBadge, captionText, openCodeAvailabilityCaption, statusOf, folderOf } from "./SessionCard";
-import { detailTab, page, selected, setDetailTab, setMenu, subagentOpen, type MenuEntry } from "../../store/ui";
+import { useFeedReturn } from "../screens/overview-return";
+import { detailTab, page, setPage, selected, setDetailTab, setMenu, subagentOpen, type MenuEntry } from "../../store/ui";
 import { teams } from "../../store/teams";
 import { rowIdentity } from "../teams/session-binding";
 import { navigationTeamFor } from "../teams/lead-navigation";
@@ -80,6 +81,7 @@ function EmptyDetail() {
 }
 
 function Header() {
+  const feed = useFeedReturn();
   const s = () => selected()!;
   const tone = () => (statusOf(s()) === "attention" ? "attention" : statusOf(s()));
   // Details come from the followed session's Activity state value; the store
@@ -137,6 +139,10 @@ function Header() {
   return (
     <header class="detail-head">
       <div class="dh-row1">
+        <Show when={!subagentOpen() && feed.position?.id === s().key}>
+          <button type="button" class="icon-btn" title={tr("Back to dashboard list")} aria-label={tr("Back to dashboard list")}
+            onClick={() => { feed.back = true; setPage("dashboard"); }}><Icon name="chevron-left" size={16} /></button>
+        </Show>
         <h1 class="ell" title={s().name}>{s().project} / {sessionTitle(s())}<Show when={subagentOpen()}> / {s().subagents?.find((k) => k.id === subagentOpen())?.name}</Show></h1>
         <ShowInListButton />
         <Show when={s().computer !== "" && statusOf(s()) === "working" && !activity.loaded()}><span class="busy-arc" title={tr("Waiting for the remote read")} /></Show>

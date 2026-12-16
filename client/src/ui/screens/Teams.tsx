@@ -96,7 +96,7 @@ export function TeamsScreen(props: TeamsScreenProps = {}) {
       <button type="button" class="btn primary" disabled={teams.available() !== true} onClick={() => void teams.openNewTeam()}><Icon name="plus" size={14} />{tr("New team")}</button>
     </TeamsHeader>
     {props.notices}
-    <Show when={teams.available() !== false} fallback={<p class="notice team-notice" role="status"><TeamsOffNotice /></p>}>
+    <Show when={teams.available() !== false} fallback={<p class="notice team-notice" role="status"><Icon name="info" size={16} /><TeamsOffNotice /></p>}>
       <Show when={notice()}><p class="notice danger team-notice" role="alert">{notice()}</p></Show>
       <Show when={readFailure()}>{(failure) => <p class="notice danger team-notice" role="alert">{tr("Teams could not be read: %1", failure().message)}</p>}</Show>
       <Show when={pending()}><p class="teams-reading dim" role="status">{tr("Reading teams…")}</p></Show>

@@ -35,7 +35,7 @@ const PAGES: Page[] = ["dashboard", "sessions", "projects", "machines", "account
 // `?page=settings` opens a screen (headless screenshots), as in the mockup.
 export const [page, setPage] = createSignal<Page>(PAGES.find((p) => p === params.get("page")) ?? "sessions");
 // An Accounts shortcut applies to just this visit, even if a lazy import is
-// still loading when the user leaves. Direct rail and keyboard visits start unfiltered.
+// still loading when the user leaves. Ordinary visits restore the standalone report.
 export type UsageProfile = Pick<Profile, "id" | "provider" | "label" | "machine"> & { host?: string };
 const [analyticsProfile, setAnalyticsProfile] = createSignal<UsageProfile>();
 export { analyticsProfile };
