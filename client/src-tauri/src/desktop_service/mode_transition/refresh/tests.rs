@@ -34,7 +34,8 @@ elif a[:5] == ['desktop','registration','refresh','--json','--request-id']:
     if s.get('unknown'):
         save(); sys.exit(1)
     s['receipt']=dict(request=request,original=original,scope=scope,phase='settled',
-      ready=dict(instance=dict(guid='new',pid=9,birth=101,epoch='22222222-2222-4222-8222-222222222222'),generation=8))
+      ready=dict(instance=dict(guid='{BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB}',pid=9,birth=101,epoch='22222222-2222-4222-8222-222222222222'),generation=8))
+    if 'ready' in s: s['receipt']['ready']=s['ready']
     s['pending']=None
     save()
     print(json.dumps(dict(ok=True)))
@@ -59,7 +60,7 @@ impl Fixture {
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
         let own = Self { root, cli };
         own.write(json!({"target":{"configuration":CONFIG,"selection":"a".repeat(64),"mode":"background",
-          "original":{"guid":"original","pid":8,"birth":18446744073709551614u64,"epoch":EPOCH},"original_generation":7,
+          "original":{"guid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","pid":8,"birth":18446744073709551614u64,"epoch":EPOCH},"original_generation":7,
           "journal":"33333333-3333-4333-8333-333333333333","owner_epoch":"44444444-4444-4444-8444-444444444444",
           "grant_binding":"d".repeat(64),"original_image":"e".repeat(48),"replacement_image":"f".repeat(48)}}));
         own
@@ -232,6 +233,29 @@ fn settled_refresh_reads_exact_original_receipt_and_never_opens_business() {
     );
     f.patch("forged", json!(true));
     assert!(!f.observe(&c).settled);
+}
+#[test]
+fn incomplete_ready_receipt_cannot_restart_and_later_checks_only_observe() {
+    let f = Fixture::new();
+    let c = f.controller();
+    f.patch("ready", json!({"instance":{}, "generation":8}));
+    let view = tauri::async_runtime::block_on(c.apply_refresh(f.prepared(&c))).unwrap();
+    assert!(!view.settled);
+    assert_eq!(view.code, "refresh_unconfirmed");
+    let mut state = f.read();
+    state["receipt"]["ready"]["instance"] = json!({
+        "guid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "pid":8,"birth":101,"epoch":"22222222-2222-4222-8222-222222222222"
+    });
+    f.write(state.clone());
+    let observed = f.observe(&c);
+    assert!(observed.settled);
+    assert_eq!(observed.request_id, view.request_id);
+    assert!(observed.offer.is_none());
+    state["pending"] = json!({"request_id":view.request_id});
+    f.write(state);
+    assert!(!f.observe(&c).settled);
+    assert_eq!(f.effects().len(), 1);
 }
 #[test]
 fn lost_reply_and_gui_restart_only_read_the_same_native_original() {
