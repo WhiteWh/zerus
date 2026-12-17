@@ -1,5 +1,120 @@
 # Local CI before GitHub
 
+## Rehearse a release across three computers
+
+Run `scripts/ci/local_matrix.py` from the coordinating Arch checkout. It
+resolves one reviewed commit already contained in the local `origin/main`,
+starts the selected adapters concurrently and writes a private
+`summary.json` as each finishes. There is no workflow dispatch, signing or
+publication. The final release still needs its own hosted qualification.
+
+```sh
+sha=$(git rev-parse origin/main)
+python3 -B scripts/ci/local_matrix.py --sha "$sha" --plan
+python3 -B scripts/ci/local_matrix.py --sha "$sha"
+python3 -B scripts/ci/local_matrix.py --sha "$sha" --base BASE_COMMIT
+python3 -B scripts/ci/local_matrix.py --sha "$sha" --job client-native-macos-core
+python3 -B scripts/ci/local_matrix.py --sha "$sha" --platform windows \
+  --case python:test_ci_local_windows.WorkflowBodies.test_private_python_decodes_utf8_cli_error_output
+```
+
+By default the command requests the local matrix, including the host-only
+ZerusKit tests. `--base` compares the two commits, including both sides of
+renames. Known platform-only paths narrow the jobs. Shared or unknown inputs
+retain full coverage. Repeat `--platform` to select machines explicitly.
+Repeat `--job` for missing Linux or Mac jobs or independent Windows
+`rust-*` and `native-*` steps. Mac CLI consumers include the exact-source
+debug producer. Windows package checks share one guest and its producer
+chain. The VM controller accepts repeated `--check` arguments for the
+independent steps. A partial selection cannot qualify a full matrix.
+`--case` selects exact diagnostics and can be repeated to group failures.
+The plan shows each machine's selection. Windows and macOS Python suites
+and Arch-specific Rust tests stay on their respective platforms. Shared
+cases run on all selected machines. An incompatible filter is rejected
+if it would drop an explicit case. Use the disposable Windows matrix for
+installer survival, which needs the freshly verified ZIP and setup program.
+Use `--repeat 2` to check order or scheduling effects. A plan or incomplete
+selection returns 2, a detected failure returns 1, and a successful requested
+selection returns 0. Review exclusions separately from the result.
+Each platform records time spent inside completed checks in `check_seconds`.
+Linux reports time waiting for the shared slot separately in `queue_seconds`.
+The controller keeps reports private. Unix step shells use `umask 022`
+inside their isolated workspaces so that permission fixtures can create
+both public and private directories with the requested modes.
+The separate `elapsed` value covers the coordinator call, including any
+queueing and VM startup. For imported reports it measures only the import.
+Retries retain their own durations.
+
+Keep the machine inventory private. Pass `--config PATH` or create
+`~/.config/zerus/local-matrix.toml` with absolute paths appropriate to each
+computer. For example, a preprovisioned lab could use
+
+```toml
+results = "/srv/example/diagnostics"
+[linux]
+cache = "/srv/example/ci-cache"
+online = true
+slirp = "/srv/example/private-bin/slirp4netns"
+tool_bin = "/srv/example/private-bin"
+android_cache = "/srv/example/android"
+[macos]
+host = "example-mac"
+root = "/Users/example/ci"
+repo = "/Users/example/zerus"
+python = "/Users/example/ci/venv/bin/python3"
+[windows]
+lab = "/srv/example/windows-lab"
+```
+
+The Linux section also accepts `heavy`, `kernel` and `docker_subnet` under the same
+constraints as the individual adapter. The Mac must already have an SSH
+alias, a local public repository and an isolated Python environment with
+PyYAML. The coordinator transfers the selected commit's CI helpers with
+batch-mode SSH. The Mac verifies their bytes and keeps the original logs.
+Before starting the Mac adapter the coordinator waits up to 20 minutes for
+another local build to release the shared slot. The adapter still acquires
+the lock itself. The connector smoke suite receives its explicit build path
+in the private checkout. Historical fixture manifests receive no cache links.
+
+The Windows entry selects a provisioned VM controller on Arch. Its
+`check REPO SHA --receipt NEW_FILE` command writes one job ID and accepts
+`--mode matrix` or repeated exact cases. It owns overlay creation,
+offline dependencies, limited-user submission, evidence collection and
+rollback. The controller must return the request, process exit, guest report
+and confirmed rollback in `runs/ID`. The disposable guest runs
+`scripts/ci/disposable-windows.py` only from a new instance with a dedicated
+profile. It checks hashes of the CLI, GUI, ZIP and installer before handing
+them to subsequent steps, and exercises registration and installer survival.
+Provision both `python.exe` and `python3.exe` in the guest. The latter must
+run the same pinned interpreter for the legacy pipe fixture. A missing
+command presents as a timeout while waiting for the synthetic child process.
+For the full Windows rehearsal or `rust-14` and `native-9`, start a single
+limited worker in an interactive session on that disposable guest. Clear
+any temporary logon configuration before testing. The coordinator also
+requests `--interactive` for focused desktop, Windows platform and Tauri
+cases. The controller records
+`interactive: true` in the request and captures `desktop.json` with the
+same run ID, `interactive: true` and a positive integer `session`. The
+worker independently checks its process session and interactive status.
+After verification, it logs `Verified limited desktop SESSION for ID` in
+the first 64 KiB of `run.log`. A missing or mismatched proof invalidates
+desktop success. Never configure a persistent desktop login on the host.
+
+The standalone Windows core checks exclude the hosted frontend adversary.
+The local shell checks retain the native runtime tests and exclude the
+three hosted adversaries and failure-only hosted loader. The adapter pins
+the source recipe and refuses unknown edits. It never sets a hosted
+identity. The original scripts and release requirements remain unchanged.
+Keep the ordinary owner-machine exclusions below. Hosted membership,
+authenticated agents and system-wide runtime installation stay separate.
+
+To collect results already being produced, supply `--evidence linux=REPORT`,
+`--evidence macos=REPORT` and `--evidence windows=REPORT` as appropriate.
+Omitted selected platforms start a new local job. Use `--linux-retry REPORT`
+with original Linux evidence to attach a later exact-step retry. The report
+keeps recovered jobs separate from first-attempt passes. A different SHA,
+workflow, step body, missing log or unexecuted step cannot clear a failure.
+
 On Arch, run the command from the checkout containing the runner, choosing an
 exact commit hash. The checked commit does not itself need to contain the runner.
 The runner fetches the commit and its full ancestry into a private bare
@@ -68,11 +183,19 @@ are rebuilt before Python integration; failure refuses reuse of an older binary.
 The CLI's debug, shell smoke, Python and release-build bodies are read from its
 own script. Shell failure does not conceal the later Python failures. An unknown
 script layout refuses rather than guessing how to split it.
+When the same run has already executed the pinned root Rust suite in
+`quick`, the CLI uses the script's separate debug phase. Its receipts link
+to the original unit log hash. A shared failure remains red. A filtered
+request, missing receipt, changed log or different recipe keeps the inline
+suite. Both paths retain the dedicated one-shot CLI probes.
 Replica (including `test-without-team`), the parallel `client-core` format/lint/test
 job and latest-agent steps call the same scripts as GitHub. The runner substitutes
 only the resolved source commit in that native step; unknown workflow expressions remain not run.
 
 On Linux the namespace mounts the Cargo cache at the root target directory.
+The fast source checks have their own checkout without that mount. Scanning
+compiled Rust metadata from another job can flag embedded test fixtures.
+Keep the full scan of source, history and files generated in the same job.
 The Arch package builder creates a second source tree inside its container.
 There the Cargo wrapper keeps the target directory real and links only the
 debug and release profiles to the cache. The previous-version verifier
@@ -85,6 +208,28 @@ and ownership as observed by the program. For failures at that boundary, keep
 the failing report and check the same binary in an isolated VM with its own
 kernel, a disk-backed temporary filesystem and the same fixture tools. Never
 disable caller checks or expose live sessions to make these tests pass.
+Use a unique guest machine ID, devpts, a working C toolchain and the
+complete verified fixture receipts. Confirm a tiny C program links before
+starting tests that compile their own native helpers.
+Set `kernel = "installed"` under `[linux]` or pass `--kernel installed`
+to `local-linux.py` to use an isolated KVM guest for exact selections,
+root units, CLI integration and native agents, the relay compatibility
+step and Tauri tests. The installed Arch `linux` package must resolve to
+one module tree with a matching kernel. To select a specific installed
+release, supply the directory name under `/usr/lib/modules`. The profile
+requires UID and GID 1000, access to KVM, QEMU with virtio-9p, cpio,
+zstd, kmod, e2fsprogs, 12 GiB guest RAM and a sparse 12 GiB scratch disk.
+The existing bubblewrap mounts, CPU limit, network policy and shared
+build slot remain in effect. The guest sees its private checkout and
+build cache, a read-only system tree, a fresh machine ID and its own
+disk-backed temporary filesystem. The Codex compatibility step stages a
+private 2 GiB ext4 source volume so its time-bounded Git check runs on a
+local filesystem. Test commands run unprivileged.
+The report includes kernel and initramfs hashes. A successful QEMU
+exit without a single valid guest exit record is inconclusive.
+For example, the root-owned connector fixture needs a real UID 0 for
+`/bin/echo`. A single-user namespace can report the overflow UID instead
+and show its own PID 1 as the user running the tests.
 
 `report.json` is saved after checks, with the commit, workflow/runner hashes,
 step bodies and hashes, tool versions, exit codes and raw-log SHA256 values.
@@ -134,6 +279,17 @@ not run here; Linux fixture success is not native Mac or Windows qualification.
 
 ## Focused release checks
 
+The diagnostic worker skips the CLI and fake agent builds for reviewed
+controller-only Python suites. Unknown modules and mixed integration
+selections retain their required binaries. On Windows, repeat `--focus` on
+the native adapter for up to 16 independent groups in a single guest. Each
+gets a new checkout and process tree. A locked receipt permits reuse of
+source file timestamps only after success with the same commit, helper
+hashes, compiler environment, tool versions and target volume. Consume the
+receipt before execution. Failure, interruption or a full run invalidates it.
+The Linux `fast` job gets its own target directory so the source scanner
+still sees files created by the job without unrelated build metadata.
+
 Set `PRIVATE_ROOT` to a persistent private directory outside the checkout.
 Use a reviewed commit on the current computer. Each invocation gets a clean
 checkout, independent results and a selection record. The local wrapper uses
@@ -151,7 +307,13 @@ Use `--plan` to inspect the command, `--sha` to pin a full commit, or
 branch. The watcher stops on a merge, branch switch, rewrite or multiple
 new commits. It never fetches code. Combine several `--run` and `--case`
 arguments to consolidate failures. For Rust use `cli:`, `core:`, `tauri:`,
-`arch-cli:` or `arch-tauri:` and the full libtest name. Python takes a
+`arch-cli:` or `arch-tauri:` and the full libtest name. For a core integration
+test use `core-test:TARGET::CASE` with the Cargo test target and the exact
+libtest name in that target. For focused checks the Linux and Windows
+adapters stage the reviewed diagnostic worker separately from the source
+under test and record both identities. The Mac uses the worker from the
+selected revision, so a new selector requires a revision that supports it.
+Python takes a
 discovered unittest method. Related checks include the Rust module, Python
 class and changed Python test modules with their import and literal users
 on both sides of the fix. `--exact-only` narrows this to named failures.
@@ -199,6 +361,35 @@ records the system and copied hashes and mode. It queries actual current-user
 kernel data; it is not a fake process table or an installed helper observation.
 The startup canary is created with exclusive, no-follow creation inside an atomically created private directory outside the test sandbox. Cleanup verifies the original directory and leaf identities, retaining replacements. Before any check, the runner also verifies its own Seatbelt policy denies SecurityServer and the securityd/secd credential-service namespaces. That control uses `sandbox_check` only: it makes no service lookup or keychain-item request. A check that needs these denied services stays unavailable; the runner never widens the boundary for it.
 
+Worktree removal tests can require an inner `sandbox-exec` to protect
+AppleDouble files. On a restricted Mac the outer Seatbelt policy can refuse
+this second sandbox and strip the setuid bit from a synthetic lock file.
+Reproduce on an empty private directory with the original profile before
+attributing those failures to the product. Keep failures visible until
+the cases are checked on an independent Mac runner.
+
+Run the affected cases in a fresh macOS clone with the same controller.
+
+```bash
+python3 scripts/ci/local_matrix.py --sha FULL_COMMIT --mac-guest --platform macos \
+  --case cli:state::worktree_cleanup::tests::a_search_only_ancestor_does_not_stop_the_deletion
+python3 scripts/ci/local_matrix.py --sha FULL_COMMIT --mac-guest --job ios-kit
+```
+
+In the Mac adapter root, provision a private `isolated/` directory with a
+verified Tart executable named `tart`, a reviewed copy of
+`scripts/ci/local_mac_guest.py`, and an Xcode template with Tart Guest
+Agent named `zerus-mac-base` under `TART_HOME=isolated/tart-home`.
+Keep accounts and signing assets out of the template. The coordinator
+verifies the installed helper's hash against its own copy. The helper
+uses the shared build lock, checks the public commit, and stages a
+read-only share containing that source, the private pinned Rust toolchain
+and public registry inputs. Each clone runs without a network uplink,
+clipboard, audio or shared writable directory. No test code runs in the
+Mac host process. The report requires actual case results or a positive
+Swift test count and confirmation of clone deletion. The package check
+does not cover simulators, signing or upload.
+
 The system binary and keychains stay untouched. Native original-child/signature
 controls continue to select their own original executables.
 
@@ -225,14 +416,19 @@ failures. For CLI targets, include `cli-macos-debug` as their required exact-sou
 binary producer.
 
 Self-contained Git snapshots require no external object directory grant.
+The private Mac snapshot uses the public upstream URL for `origin` so
+historical source checks can retrieve pinned commits missing from a shallow
+cache without access to the owner's checkout.
 Mac CLI jobs link the debug and release profiles inside the ignored root
 target directory. The debug script's known allocation under `/tmp` uses
 the existing private short directory instead. The runner records that
 command's hash separately and retains the executed script with the report.
 
-Independent exact-source CLI and fake-agent builds precede integration and
-real-agent tests. Their executable hashes bind that local handoff; a failed
-unit suite still fails its job and cannot conceal those independent suites;
+Run the ordinary units first. Cargo can relink the debug CLI during unit
+compilation. The separate debug phase then builds both executables and
+runs the one-shot checks even after a unit failure. Only that successful
+phase records executable hashes for integration and real-agent tests.
+The original unit failure still fails its job.
 GitHub artifact admission/download/sealing is explicitly local infrastructure,
 not a claimed artifact acceptance. The source script's remaining shell, Python
 and release bodies run independently. Build/test results, sandbox prerequisite
@@ -304,3 +500,9 @@ installed toolchain and SDK support them. Simulator, signing and upload
 remain excluded. The runner refuses mixed commands that select global Xcode.
 The other Mac jobs use the supplied SDK through a private DEVELOPER_DIR, without
 changing global tool selection or accepting a licence.
+The host test requires the five Rust targets listed in
+`mobile/ios/scripts/build-replica.sh` in the runner's private Rustup cache.
+On hosts that refuse nested Seatbelt profiles, the SwiftPM manifest
+compilation can fail even after the replica has built. Keep the isolation
+in place and record this as missing Swift test coverage. Verify the host
+package in a disposable Mac environment before relying on its results.

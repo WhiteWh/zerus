@@ -44,6 +44,11 @@ class MacPlan(unittest.TestCase):
         self.assertIn('tempfile.mkdtemp(', changes[0][0])
         self.assertEqual(changes[0][1].strip(), 'cli_fixture_tmp="${TMPDIR:?}"')
         self.assertEqual(MAC.local_debug_body('unknown'), 'bash scripts/ci/cli.sh debug')
+        for phase in ('units', 'debug separate'):
+            args = MAC.shlex.split(MAC.local_debug_body(cli, phase))
+            self.assertEqual(args, [*command[:-1], *phase.split()])
+        with self.assertRaises(ValueError):
+            MAC.local_debug_body(cli, 'other')
 
     def test_native_cli_receipt_observes_clean_source_and_real_builds(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -77,6 +82,21 @@ class MacPlan(unittest.TestCase):
             MAC.prepare_targets(workspace, target, 'client-native-macos')
             self.assertTrue((workspace / 'target').samefile(target))
             self.assertEqual(list(fixture.iterdir()), [fixture / 'Cargo.toml'])
+
+    def test_connector_smoke_uses_the_built_binary_without_linking_snapshot_crates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace, target = root / 'src', root / 'cache'
+            connector = workspace / 'services/mobile/connector'
+            connector.mkdir(parents=True)
+            fixture = workspace / 'history/services/mobile/connector'
+            fixture.mkdir(parents=True)
+            (target / 'debug').mkdir(parents=True)
+            binary = target / 'debug/zerus-mobile-connector'
+            binary.touch()
+            MAC.prepare_targets(workspace, target, 'connector-macos')
+            self.assertTrue((connector / 'target/debug/zerus-mobile-connector').samefile(binary))
+            self.assertFalse((fixture / 'target').exists())
 
     def test_self_contained_snapshot_needs_no_additional_object_access(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,8 +145,13 @@ class MacPlan(unittest.TestCase):
         for suffix in ('', " ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}"):
             rows = MAC.plan(self.workflow([dict(run='bash scripts/ci/cli.sh debug' + suffix)]),
                             (ROOT / 'scripts/ci/cli.sh').read_text())[0]['steps']
-            self.assertEqual([row['body'] for row in rows], ['cargo build --locked\n',
-                             'cargo build --locked --example fake_agent\n', 'bash scripts/ci/cli.sh debug'])
+            self.assertEqual([row['body'] for row in rows], ['bash scripts/ci/cli.sh units',
+                             'bash scripts/ci/cli.sh debug separate'])
+            rows[0]['status'] = 'fail'
+            rows[1]['status'] = 'pass'
+            self.assertEqual(MAC.CI.summarize(rows), 'fail')
+        with self.assertRaises(RuntimeError):
+            MAC.plan(self.workflow([dict(run='bash scripts/ci/cli.sh debug')]), 'unknown')
 
     def test_unknown_node_major_leaves_a_gap(self):
         step = {'uses': 'actions/setup-node@123', 'with': {'node-version': '26'}}

@@ -1,5 +1,7 @@
 """Windows local planning must not turn unexecuted checks green."""
 import importlib.util
+import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -22,6 +24,47 @@ def rows(steps, **fields):
 
 
 class WorkflowBodies(unittest.TestCase):
+    def test_consecutive_success_only_for_same_source_controller_and_compiler(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'src'
+            target = root / 'target'
+            target.mkdir()
+            (source/'.git').mkdir(parents=True)
+            sha = 'a' * 40
+            (source/'.git/HEAD').write_text(sha)
+            file = source / 'fixture.rs'
+            file.touch()
+            report = dict(commit=sha, diagnostic_only=True, runner_sha256='runner',
+                          harness_files={}, tool_versions={}, compiler_identity='compiler')
+            job = {}
+            def use(receipt):
+                return WINDOWS.reuse_checkout(source, target, receipt, report, job)
+            record = use(io.BytesIO())
+            self.assertFalse(job['same_source_mtimes'])
+            previous = json.dumps(record).encode()
+            lease = io.BytesIO(previous)
+            os.utime(file, (12345, 12345))
+            self.assertEqual(use(lease), record)
+            self.assertTrue(job['same_source_mtimes'])
+            self.assertAlmostEqual(file.stat().st_mtime_ns, record['timestamp'], delta=1000)
+            use(lease)  # No success after consuming the receipt.
+            self.assertFalse(job['same_source_mtimes'])
+            for key in ('commit', 'compiler_identity', 'runner_sha256', 'harness_files', 'tool_versions'):
+                with patch.dict(report, {key: 'changed'}):
+                    use(io.BytesIO(previous))
+                    self.assertFalse(job['same_source_mtimes'], key)
+
+    def test_batch_is_bounded_and_gives_each_group_its_own_workspace(self):
+        report = {}
+        WINDOWS.focus_jobs(report, ['first', 'second'])
+        self.assertEqual([j['id'] for j in report['jobs']], ['focus','focus1'])
+        self.assertNotEqual(*[j['steps'][0]['body_sha256'] for j in report['jobs']])
+        self.assertTrue(report['diagnostic_only'])
+        for invalid in (['x']*17, ['x'*60000, 'x'], ['']):
+            with self.assertRaises(ValueError):
+                WINDOWS.focus_jobs({}, invalid)
+
     def test_mixed_infrastructure_keeps_its_actual_body(self):
         body = WINDOWS.CI.RUST_CACHE.format(toolchain='') + '\nexit 19\n'
         result = rows([{'name': 'Rust cache identity', 'run': body}])[0]

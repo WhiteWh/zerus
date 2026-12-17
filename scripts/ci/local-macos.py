@@ -92,7 +92,7 @@ def plan(workflow, cli, selected=None):
             item = dict(name=name, index=index, status='not run')
             row['steps'].append(item)
             body = step.get('run', '')
-            # Local plans always execute the full inline suite.
+            # Always include the ordinary units as well as native debug probes.
             if key == 'cli-macos-debug' and body == "bash scripts/ci/cli.sh debug ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}":
                 body = 'bash scripts/ci/cli.sh debug'
             action = step.get('uses', '')
@@ -133,13 +133,15 @@ def plan(workflow, cli, selected=None):
                 continue
             units = [(name, body)]
             if key == 'cli-macos-debug' and body.strip() == 'bash scripts/ci/cli.sh debug':
-                builds = []
-                for title, command in [('Rebuild exact-SHA CLI', 'cargo build --locked'),
-                                       ('Build exact-SHA fake agent', 'cargo build --locked --example fake_agent')]:
-                    if cli.splitlines().count(command) != 1:
-                        raise RuntimeError('unrecognized exact Mac CLI build recipe')
-                    builds.append((title, command + '\n'))
-                units = [*builds, (name, body)]
+                # cargo test may relink target/debug/hgs even on a test
+                # failure. Build and pin the producer only after units finish.
+                required = ('cargo build --locked', 'cargo build --locked --example fake_agent',
+                            'if [ "$phase" = units ]; then exit 0; fi')
+                if ('debug:separate)' not in cli or 'units:inline)' not in cli
+                        or any(cli.splitlines().count(line) != 1 for line in required)):
+                    raise RuntimeError('unrecognized exact Mac CLI build recipe')
+                units = [('CLI unit tests', 'bash scripts/ci/cli.sh units'),
+                         ('Build and verify debug executables', 'bash scripts/ci/cli.sh debug separate')]
                 row['steps'].pop()
             if body.strip() == 'bash scripts/ci/cli.sh remaining':
                 units = CI.cli_units(cli, phase='remaining')[1:]
@@ -395,14 +397,16 @@ def outside_signal_target():
                 child.wait(timeout=5)
 
 
-def local_debug_body(cli):
+def local_debug_body(cli, phase='debug'):
     """Keep the CLI phase intact while using the runner's private short directory."""
+    if phase not in ('units', 'debug', 'debug separate'):
+        raise ValueError('unknown local CLI phase')
     allocation = '''    cli_fixture_tmp="$(python3 -c 'from pathlib import Path; import tempfile; print(Path(tempfile.mkdtemp(prefix="zerus-cli-", dir="/tmp")).resolve(strict=True))')"'''
     if cli.splitlines().count(allocation) != 1:
         # A newer script may already use the runner's private TMPDIR.
-        return 'bash scripts/ci/cli.sh debug'
+        return 'bash scripts/ci/cli.sh ' + phase
     script = cli.replace(allocation + '\n', '    cli_fixture_tmp="${TMPDIR:?}"\n')
-    return 'bash -c ' + shlex.quote(script) + ' scripts/ci/cli.sh debug'
+    return 'bash -c ' + shlex.quote(script) + ' scripts/ci/cli.sh ' + phase
 
 
 def prepare_targets(workspace, target, job):
@@ -414,8 +418,10 @@ def prepare_targets(workspace, target, job):
         for profile in ('debug', 'release'):
             (root / profile).symlink_to(target / profile)
         return
-    # Cargo already uses CARGO_TARGET_DIR. Never add cache links to nested
-    # manifests, which include immutable copies of earlier source trees.
+    # The connector smoke script runs this path literally. Only its known
+    # build directory may follow the cache. Historical sources stay untouched.
+    if job == 'connector-macos':
+        (workspace / 'services/mobile/connector/target').symlink_to(target)
     (workspace / 'target').symlink_to(target)
 
 
@@ -441,7 +447,6 @@ class Runner:
         self.lock = Path.home() / 'zerus-dev/.heavy.lock'
         self.held = False
         self.producer = None
-        self.producer_builds = {}
         self.environment = {}
 
     def prepare(self):
@@ -460,6 +465,10 @@ class Runner:
                                  'HOME': str(self.root), 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
         subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', 'clone', '--shared', '--no-checkout',
                         str(self.args.repo), str(self.snapshot)], env=self.host_environment, check=True, timeout=180)
+        # The local object cache can be shallow. Provenance tests fetching
+        # a pinned historical commit must never reach into the owner's repo.
+        subprocess.run(['git', '-C', str(self.snapshot), 'remote', 'set-url', 'origin',
+                        'https://github.com/ufna/zerus.git'], env=self.host_environment, check=True, timeout=30)
         subprocess.run(['git', '-C', str(self.snapshot), '-c', 'credential.helper=', 'fetch', '--no-tags',
                         'https://github.com/ufna/zerus.git', self.report['commit']], env=self.host_environment, check=True, timeout=300)
         subprocess.run(['git', '-C', str(self.snapshot), '-c', 'core.hooksPath=/dev/null', 'checkout',
@@ -571,10 +580,12 @@ class Runner:
         name = f"{job['id']}-{step['index']:02d}-{step.get('part', 0)}"
         script = self.output / (name + '.sh')
         body = step['body']
-        if job['id'] == 'cli-macos-debug' and body.strip() == 'bash scripts/ci/cli.sh debug':
-            body = local_debug_body((self.snapshot / 'scripts/ci/cli.sh').read_text())
+        if job['id'] == 'cli-macos-debug' and body.strip().startswith('bash scripts/ci/cli.sh '):
+            phase = body.strip().removeprefix('bash scripts/ci/cli.sh ')
+            body = local_debug_body((self.snapshot / 'scripts/ci/cli.sh').read_text(), phase)
+        if body != step['body']:
             step['local_body_sha256'] = CI.digest(body.encode())
-        script.write_text('set -euo pipefail\nmkdir -p artifacts/test-results\n' + body)
+        script.write_text('set -euo pipefail\numask 022\nmkdir -p artifacts/test-results\n' + body)
         log = self.output / (name + '.log')
         # Leave space for the fixture root, private state and host socket in
         # Darwin's 104-byte sockaddr_un.sun_path.
@@ -732,15 +743,11 @@ PYPROBE
                     runner.check(job, step, workspace, home)
                 except (OSError, RuntimeError) as error:
                     step.update(status='fail', reason=str(error))
-                if job['id'] == 'cli-macos-debug' and step['status'] == 'pass':
-                    names = {'Rebuild exact-SHA CLI': ('hgs_sha256', 'debug/hgs'),
-                             'Build exact-SHA fake agent': ('fake_agent_sha256', 'debug/examples/fake_agent')}
-                    if step['name'] in names:
-                        key, leaf = names[step['name']]
-                        runner.producer_builds[key] = CI.file_digest(runner.target / leaf)
-                    if len(runner.producer_builds) == 2:
-                        runner.producer = dict(commit=args.sha, **runner.producer_builds)
-                        report['local_debug_producer'] = runner.producer
+                if (job['id'] == 'cli-macos-debug' and step['status'] == 'pass'
+                        and step['body'] == 'bash scripts/ci/cli.sh debug separate'):
+                    runner.producer = dict(commit=args.sha, hgs_sha256=CI.file_digest(runner.target / 'debug/hgs'),
+                                           fake_agent_sha256=CI.file_digest(runner.target / 'debug/examples/fake_agent'))
+                    report['local_debug_producer'] = runner.producer
                 job['status'] = CI.summarize(job['steps'])
                 CI.save(args.output / 'report.json', report)
         report['completed'] = True
