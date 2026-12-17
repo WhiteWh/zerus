@@ -55,8 +55,9 @@ local reset time when available. It keeps both launchers separate even
 when they use the same email.
 
 The usage service can be unavailable while sign-in still works. Zerus
-checks the email again before showing usage and omits the meter if it
-cannot confirm the same login. Classic Cursor CLI has no verified usage
+checks the login again even when the usage request fails. It shows a
+meter only if the email and any native user ID still match. The ID is
+compared in memory and never returned. Classic Cursor CLI has no verified usage
 command here. Check the subscription in the native CLI in Terminal if
 limits are missing. Account listing alone runs neither probe.
 

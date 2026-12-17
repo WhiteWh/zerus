@@ -154,21 +154,22 @@ class CursorNative(unittest.TestCase):
     def test_grok_usage_requires_a_stable_sign_in_and_survives_service_failures(self):
         self.env["CURSOR_FIXTURE_DIALECT"] = "grok"
         calls = self.root / "account-calls"
-        for scenario in ("out", "offline", "malformed", "partial", "switch"):
+        for scenario in ("out", "offline", "malformed", "partial", "switch", "switch-offline", "logout", "changed-id"):
             with self.subTest(scenario=scenario):
                 calls.unlink(missing_ok=True)
                 self.env["CURSOR_FIXTURE_ACCOUNT"] = scenario
                 result = self.call("account", "inspect", "native-cursor", "--refresh")
                 data = json.loads(result.stdout)
                 self.assertEqual(data["windows"], [])
-                self.assertNotIn("fixture-private", result.stdout + result.stderr)
-                if scenario == "out":
-                    self.assertEqual(calls.read_text().splitlines(), ["whoami"])
+                for private in ("userId", "123456789", "987654321", "fixture-private"):
+                    self.assertNotIn(private, result.stdout + result.stderr)
+                expected = ["whoami"] if scenario == "out" else ["whoami", "usage", "whoami"]
+                self.assertEqual(calls.read_text().splitlines(), expected)
+                if scenario in ("out", "logout"):
                     self.assertEqual(data["identity"], {})
                     self.assertEqual((data["status"], data["auth_status"]), ("signed_out", "signed_out"))
                 else:
-                    self.assertIn("usage", calls.read_text().splitlines())
-                    address = "second@example.com" if scenario == "switch" else "first@example.com"
+                    address = "second@example.com" if scenario in ("switch", "switch-offline") else "first@example.com"
                     self.assertEqual(data["identity"], {"email": address})
                     self.assertEqual((data["status"], data["auth_status"]), ("unavailable", "signed_in"))
 

@@ -107,19 +107,25 @@ fn probe(id: &str, report: &mut Value) {
     if kind != Dialect::Grok || report["auth_status"] != "signed_in" || email(&login).is_none() {
         return;
     }
-    let Some(usage) = read(
+    let usage = read(
         &program,
         &["usage", "--json"],
         start + Duration::from_secs(18),
-    ) else {
-        return;
-    };
-    // Usage has no identity. A native login may change while the service responds.
+    );
+    // Login may change even if the request times out or returns malformed JSON.
     let Some(current) = whoami() else {
         return;
     };
     apply_login(report, &current);
-    if report["auth_status"] == "signed_in" && email(&login) == email(&current) {
+    let Some(usage) = usage else {
+        return;
+    };
+    // Usage has no identity. Compare the optional native ID only in memory:
+    // two different accounts can report the same email.
+    if report["auth_status"] == "signed_in"
+        && email(&login) == email(&current)
+        && login["userInfo"]["userId"] == current["userInfo"]["userId"]
+    {
         apply_usage(report, &usage);
     }
 }

@@ -32,13 +32,16 @@ if args in (["whoami", "--format", "json"], ["usage", "--json"]):
     with calls.open("a") as stream:
         print(args[0], file=stream)
     if args[0] == "whoami":
-        switched = scenario == "switch" and "usage" in calls.read_text()
+        after_usage = "usage" in calls.read_text().splitlines()
+        switched = scenario in ("switch", "switch-offline") and after_usage
         address = "second@example.com" if switched else "first@example.com"
-        print(json.dumps(dict(isAuthenticated=scenario != "out",
-                              userInfo=dict(email=address, userId=123456789, extra="fixture-private"))))
+        signed_out = scenario == "out" or (scenario == "logout" and after_usage)
+        user = 987654321 if scenario == "changed-id" and after_usage else 123456789
+        print(json.dumps(dict(isAuthenticated=not signed_out,
+                              userInfo=dict(email=address, userId=user, extra="fixture-private"))))
         sys.exit()
     assert not cursor
-    if scenario == "offline":
+    if scenario in ("offline", "switch-offline"):
         sys.exit("fixture-private service error")
     if scenario == "malformed":
         print("fixture-private invalid JSON")
