@@ -1629,12 +1629,12 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
       <span class="sr-only" role="status">{mainComposer() && composer.queuedAnnouncement() ? tr("Queued in Zerus") : ""}</span>
       <Show when={!placed() && (showOpeningProgress() || openingControls())}>
         <div class="act-col" style={{ position: "absolute", inset: "0", "min-height": "0", "pointer-events": "none", "z-index": "1" }} role="status">
-          <div class="act-label eyebrow">{tr("Recorded activity")}</div>
+          <Show when={!openingControls()}><div class="act-label eyebrow">{tr("Recorded activity")}</div></Show>
           {/* Placement waits for a first page, which a shell session and a
               stalled read never have: their states show here, above the
               hidden column and its scroller, and take clicks (zerus-soudn). */}
           <Show when={!states().archived && !view.loaded} fallback={<div class="act-older hint">{tr("Reading activity…")}</div>}>
-            <div style={{ "pointer-events": "auto" }}><ActivityPending source={source()} session={s()} /></div>
+            <div classList={{ "act-pending": openingControls() }} style={{ "pointer-events": "auto" }}><ActivityPending source={source()} session={s()} /></div>
           </Show>
         </div>
       </Show>

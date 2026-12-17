@@ -267,6 +267,17 @@
   .act-tool-more { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-xs); }
   .act-tool-process, .act-tool-more .link { font-size: var(--fs-xs); }
   /* An empty Activity's guidance (ActivityView.cpp:1145-1150). */
+  /* The opening overlay has no transcript to scroll. Keep its controls
+     reachable when a short pane or larger text needs more room. */
+  .act-pending { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; container: pending / size; }
+  .act-pending .empty { margin-block: auto; padding-block: 12px; }
+  .act-pending .empty p { line-height: 1.45; text-wrap: balance; }
+  .act-pending .empty .btn { margin-top: 6px; }
+  @container pending (max-height: 142px) {
+    .act-pending .empty { padding-block: 0; gap: 4px; }
+    .act-pending .empty > svg { display: none; }
+    .act-pending .empty .btn { margin-top: 4px; }
+  }
   .act-empty { padding: 18px 2px 6px; font-size: var(--fs-sm); }
   .act-empty p { margin-top: 4px; }
   .act-thinking { padding: 2px var(--act-gutter) 4px calc(var(--act-gutter) - 2px); border-left: 2px solid var(--z-color-divider); color: var(--z-color-dim); font-size: var(--fs-sm); }

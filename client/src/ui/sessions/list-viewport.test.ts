@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { listLayout, sameLayout } from "./list-layout";
+import { listLayout, sameLayout, ROW_HEIGHT } from "./list-layout";
 import { anchoredTop, visibleKeys } from "./list-viewport";
 import type { Row } from "./group-rows";
 
@@ -9,6 +9,24 @@ const card = (id: string, compactRow = false): Row => ({
 const group = (name: string, n: number) => Array.from({ length: n }, (_, i) => card(name + i));
 
 describe("project geometry and the session viewport", () => {
+  it("keeps the following row fixed as a terminal is selected, identified and linked", () => {
+    const build = listLayout(false);
+    const ordinary = build([[card("terminal"), card("next")]]);
+    for (const program of ["unknown", "sh", "codex"]) {
+      for (const fromParent of [undefined, { name: "codex/p/owner" }]) {
+        const row = card("terminal");
+        if (row.type !== "card") throw Error("expected a session card");
+        row.session.discovered = { machine: "peer", id: "42:1:100", program };
+        row.fromParent = fromParent;
+        const loaded = build([[row, card("next")]]);
+        expect(loaded.height(0)).toBe(ROW_HEIGHT.card);
+        expect(loaded.start(1)).toBe(ordinary.start(1));
+        expect(sameLayout(loaded, ordinary)).toBe(true);
+        expect(build([[{ ...row, compactRow: true }]]).height(0)).toBe(ROW_HEIGHT.collapsedRow);
+      }
+    }
+  });
+
   it("reuses just the unchanged projects across filters, reorders and a same-length edit", () => {
     const build = listLayout(false);
     const a = group("a", 240), b = group("b", 20), c = group("c", 2);
