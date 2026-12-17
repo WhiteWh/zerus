@@ -133,7 +133,7 @@ pub(crate) mod creation_test {
     }
 }
 
-const USAGE: &str = "usage: hgs desktop serve [--config-dir DIR --state-dir DIR] [--background] | status [--json] | startup --json | owner-status --json | ownership-status --json | ownership-result --json | swarm-restart --json (Windows) | watch --json | feed --json | request --json | catalog-relay --json | registration --json [--background] | registration install|remove|status --json (Windows) | registration install --mode background|passive --json [--after-review UUID --request-id NEW_UUID] (Windows) | registration install --mode background --json --request-id NEW_UUID (Windows first choice) | registration cancel-rollback --json --request-id UUID (Windows) | registration review-mode --json --request-id UUID (Windows) | registration mode-result --json --request-id UUID (Windows) | notification-registration install|status --json | notification-registration remove --json --request-id UUID (Windows) | revoke --json [--request-id UUID] [--reason rollback] | import-evidence --json | import-status --json --import-id UUID";
+const USAGE: &str = "usage: hgs desktop serve [--config-dir DIR --state-dir DIR] [--background] | status [--json] | startup --json | owner-status --json | ownership-status --json | ownership-result --json | swarm-restart --json (Windows) | watch --json | feed --json | request --json | catalog-relay --json | registration --json [--background] | folder-ownership status --json (Windows) | registration install|remove|status --json (Windows) | registration install --mode background|passive --json [--after-review UUID --request-id NEW_UUID] (Windows) | registration install --mode background --json --request-id NEW_UUID (Windows first choice) | registration cancel-rollback --json --request-id UUID (Windows) | registration review-mode --json --request-id UUID (Windows) | registration mode-result --json --request-id UUID (Windows) | notification-registration install|status --json | notification-registration remove --json --request-id UUID (Windows) | revoke --json [--request-id UUID] [--reason rollback] | import-evidence --json | import-status --json --import-id UUID";
 const HEARTBEAT: Duration = Duration::from_secs(10);
 pub const STARTUP_REFUSED: i32 = 78;
 
@@ -235,6 +235,23 @@ pub fn dispatch(config: &Config, target: &str, args: &[String], dry: bool) -> cl
             .collect::<Vec<_>>()
             .as_slice()
         {
+            #[cfg(windows)]
+            ["folder-ownership", "status", "--json"] => {
+                let plan = platform::FolderOwnership::inspect(config, &location.configuration)?;
+                println!("{}", plan.status()?);
+                Ok(())
+            }
+            #[cfg(windows)]
+            ["folder-ownership", "repair", "--review", review, "--json"] => {
+                let scope = ui_authority::Scope::new(config, &location);
+                let caller = ui_authority::registration::Caller::capture(&scope)?;
+                ensure!(caller.source() == "installed_frontend", "Use Windows integration in Settings");
+                let mut plan = platform::FolderOwnership::inspect(config, &location.configuration)?;
+                plan.apply(review, || caller.check(&scope))?;
+                location.check_existing()?;
+                println!("{}", json!({"schema":1,"configuration":location.configuration,"repaired":review}));
+                Ok(())
+            }
             ["serve"] => serve(config, location, false, false),
             ["serve", "--background"] => serve(config, location, true, false),
             ["serve", "--config-dir", dir, "--state-dir", state]

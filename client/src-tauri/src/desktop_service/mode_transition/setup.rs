@@ -26,6 +26,69 @@ pub(crate) enum Action {
     Install,
     Connect,
     Forget,
+    Repair,
+}
+
+// Unverified registration is not equivalent to a missing task. Offer only
+// ownership review until registration can be read independently.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Recovery {
+    schema: u32,
+    configuration: String,
+    folders: Vec<String>,
+    review: String,
+}
+
+impl Recovery {
+    fn read(value: Value) -> Checked<Self> {
+        let review: Self = serde_json::from_value(value).map_err(|_| UNAVAILABLE)?;
+        if review.schema != 1
+            || !zerus_client_core::desktop::digest(&review.configuration)
+            || !zerus_client_core::desktop::digest(&review.review)
+            || !(1..=3).contains(&review.folders.len())
+            || review
+                .folders
+                .iter()
+                .any(|path| path.is_empty() || path.chars().any(char::is_control))
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(review)
+    }
+
+    fn verify(&self, receipt: &Value) -> Checked<()> {
+        if receipt["schema"] != 1
+            || receipt["configuration"] != self.configuration
+            || receipt["repaired"] != self.review
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Panel {
+    Registration(View),
+    Recovery(Recovery),
+}
+
+impl Panel {
+    fn configuration(&self) -> &str {
+        match self {
+            Self::Registration(view) => &view.configuration,
+            Self::Recovery(recovery) => &recovery.configuration,
+        }
+    }
+
+    fn permits(&self, action: Action) -> bool {
+        match self {
+            Self::Registration(view) => view.permits(action),
+            Self::Recovery(_) => action == Action::Repair,
+        }
+    }
 }
 
 fn registration(value: &Value, component: &str, operation: &str) -> Checked<bool> {
@@ -118,6 +181,7 @@ impl View {
             Action::Install => !self.task || !self.notifications,
             Action::Connect => self.task && self.notifications && !self.selected,
             Action::Forget => self.selected,
+            Action::Repair => false,
         }
     }
 }

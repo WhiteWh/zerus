@@ -42,6 +42,10 @@ impl Probe {
             .map(str::to_owned)
             .to_vec();
         let timeout = if operation == "install" { 60 } else { 20 };
+        self.run(args, timeout)
+    }
+
+    fn run(&self, args: Vec<String>, timeout: u64) -> Checked<Value> {
         let raw = self
             .owner
             .call_bounded(
@@ -54,7 +58,28 @@ impl Probe {
         serde_json::from_slice(&raw).map_err(|_| UNAVAILABLE)
     }
 
-    fn read(&self) -> Checked<View> {
+    fn read(&self) -> Checked<Panel> {
+        let registration = self.registration();
+        // An older elevated install can block the status call itself, or
+        // leave only the host folder unusable for the first registration.
+        if !matches!(&registration, Ok(view) if view.task) {
+            if let Ok(recovery) = self
+                .call("folder-ownership", "status")
+                .and_then(Recovery::read)
+            {
+                if registration
+                    .as_ref()
+                    .is_ok_and(|view| view.configuration != recovery.configuration)
+                {
+                    return Err(UNAVAILABLE);
+                }
+                return Ok(Panel::Recovery(recovery));
+            }
+        }
+        registration.map(Panel::Registration)
+    }
+
+    fn registration(&self) -> Checked<View> {
         let task = self.call(TASK, "status")?;
         let alerts = self.call(ALERTS, "status")?;
         let preference = service_source().map_err(|_| UNAVAILABLE)?;
@@ -115,7 +140,7 @@ pub(crate) fn prepare(eligible: bool, value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 #[tauri::command]
-pub(crate) async fn windows_service_setup_status() -> Checked<Option<View>> {
+pub(crate) async fn windows_service_setup_status() -> Checked<Option<Panel>> {
     if crate::actions::blocked() || BUNDLED.get().is_none() {
         return Ok(None);
     }
@@ -127,9 +152,9 @@ pub(crate) async fn windows_service_setup_status() -> Checked<Option<View>> {
 #[tauri::command]
 pub(crate) async fn windows_service_setup(
     app: tauri::AppHandle,
-    display: View,
+    display: Panel,
     action: Action,
-) -> Checked<View> {
+) -> Checked<Panel> {
     if crate::actions::blocked() {
         return Err(UNAVAILABLE);
     }
@@ -140,6 +165,11 @@ pub(crate) async fn windows_service_setup(
         if display != before || !before.permits(action) { return Err(UNAVAILABLE); }
         let text = |msg: zerus_client_core::text::Text| crate::native_text::render(&msg);
         let (title, body) = match action {
+            Action::Repair => {
+                let Panel::Recovery(recovery) = &before else { return Err(UNAVAILABLE) };
+                let body = text(zerus_client_core::text!("Change the owner of these folders from Administrators to your Windows account? Files, access rules and background permissions will stay unchanged."));
+                (text(zerus_client_core::text!("Repair folder ownership")), format!("{body}\n\n{}", recovery.folders.join("\n")))
+            }
             Action::Install => (
                 text(zerus_client_core::text!("Set up background service")),
                 text(zerus_client_core::text!("Zerus will add missing registrations for this Windows account. A new task uses the bundled CLI and starts in passive mode at sign-in. Existing background access and running sessions stay unchanged.")),
@@ -154,21 +184,26 @@ pub(crate) async fn windows_service_setup(
             ),
         };
         let confirmed = app.dialog().message(format!("{body}\n\n{}: {}",
-            text(zerus_client_core::text!("Configuration")), before.configuration))
+            text(zerus_client_core::text!("Configuration")), before.configuration()))
             .title(title.clone()).parent(&window).kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom(title, text(zerus_client_core::text!("Cancel"))))
             .blocking_show();
         if !confirmed { return Ok(before); }
         if crate::actions::blocked() || probe.read()? != before { return Err(UNAVAILABLE); }
-        match action {
-            Action::Install => install(&before, |component, operation| probe.call(component, operation))?,
-            Action::Connect | Action::Forget => {
-                let configuration = (action == Action::Connect).then_some(before.configuration.as_str());
+        match (&before, action) {
+            (Panel::Recovery(recovery), Action::Repair) => {
+                let args = ["desktop", "folder-ownership", "repair", "--review", &recovery.review, "--json"];
+                recovery.verify(&probe.run(args.map(str::to_owned).to_vec(), 20)?)?;
+            }
+            (Panel::Registration(view), Action::Install) => install(view, |component, operation| probe.call(component, operation))?,
+            (Panel::Registration(view), Action::Connect | Action::Forget) => {
+                let configuration = (action == Action::Connect).then_some(view.configuration.as_str());
                 save_service_source(configuration).map_err(|_| UNAVAILABLE)?;
             }
+            _ => return Err(UNAVAILABLE),
         }
         let after = probe.read()?;
-        if after.configuration != before.configuration || after.permits(action) {
+        if after.configuration() != before.configuration() || !matches!(&after, Panel::Registration(_)) || after.permits(action) {
             return Err(UNAVAILABLE);
         }
         Ok(after)
@@ -188,4 +223,14 @@ pub(super) fn probe_fixture(executable: PathBuf) {
     assert!(!view.task && !view.notifications);
     drop(probe);
     assert!(Probe::open().is_ok());
+}
+
+#[cfg(test)]
+pub(super) fn recovery_fixture(executable: PathBuf) {
+    // Opt-in inspection only. No repair, confirmation or registration.
+    BUNDLED.set(executable).unwrap();
+    let probe = Probe::open().unwrap();
+    let panel = probe.read().unwrap();
+    assert!(panel.permits(Action::Repair));
+    assert_eq!(probe.read().unwrap(), panel);
 }

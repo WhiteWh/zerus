@@ -37,6 +37,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_TRAVERSE, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 
+#[path = "windows_repair/ownership.rs"]
+pub(crate) mod ownership;
+
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
@@ -524,7 +527,7 @@ mod tests {
         FILE_SHARE_WRITE,
     };
 
-    fn open_for_acl(path: &Path) -> fs::File {
+    pub(super) fn open_for_acl(path: &Path) -> fs::File {
         fs::OpenOptions::new()
             .access_mode(READ_CONTROL)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -595,7 +598,7 @@ mod tests {
             .unwrap()
     }
 
-    fn icacls(path: &Path, args: &[&str]) {
+    pub(super) fn icacls(path: &Path, args: &[&str]) {
         let output = std::process::Command::new("icacls")
             .arg(path)
             .args(args)
