@@ -19,9 +19,11 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+// HGS_CLIENT is the last client to attach, including to a plain tmux
+// session. Only creation and run markers identify managed sessions.
 const LIST_FORMAT: &str = concat!(
     "#{session_name}\t#{session_attached}\t#{session_created}\t#{session_id}\t#{HGS_LAUNCH_ID}",
-    "\t#{pid}\t#{?HGS_CLIENT,1,0}\t#{session_windows}\t#{window_panes}",
+    "\t#{pid}\t#{?HGS_SESSION,1,#{?@hgs_run,1,0}}\t#{session_windows}\t#{window_panes}",
     "\t#{?#{m/r:^[a-zA-Z0-9._-]+$,#{pane_current_command}},#{pane_current_command},-}",
     "\t#{?#{m/r:^[0-9a-f:-]+$,#{HGS_DISPLAY_PARENT}},#{HGS_DISPLAY_PARENT},-}"
 );
@@ -38,7 +40,7 @@ fn discovery<'a>(row: &SessionRow, mut fields: impl Iterator<Item = &'a str>) ->
     let parent = fields.next().and_then(|value| value.split_once(':')).filter(|(id, run)| {
         zerus_client_core::creation::canonical_uuid(id) && zerus_client_core::creation::canonical_uuid(run)
     });
-    if server < 2 || row.created == 0 || !row.launch_id.is_empty() || (managed && parent.is_none()) {
+    if server < 2 || row.created == 0 || !row.launch_id.is_empty() || managed {
         return None;
     }
     let id = row.id.strip_prefix('$')?.parse::<u64>().ok()?;
@@ -199,7 +201,7 @@ fn field_format(field: PaneField) -> &'static str {
         PaneField::InMode => "#{pane_in_mode}",
         PaneField::CurrentCommand => "#{pane_current_command}",
         PaneField::Dead => "#{pane_dead}",
-        PaneField::ManagedTerminal => "#{?HGS_LAUNCH_ID,1,#{?HGS_CLIENT,1,0}}",
+        PaneField::ManagedTerminal => "#{?HGS_LAUNCH_ID,1,#{?HGS_SESSION,1,0}}",
         PaneField::RunMarker => "#{@hgs_run}",
         PaneField::BracketedPaste => "#{bracket_paste_flag}",
         PaneField::Tty => "#{pane_tty}",
@@ -1088,7 +1090,7 @@ mod tests {
         assert_eq!(observed("44 0 1 2 codex -").unwrap()["program"], "unknown");
         assert!(observed("44 1 1 1 bash -").is_none());
         assert!(observed("44 1 1 1 bash invalid").is_none());
-        let hint = observed("44 1 1 1 bash 843112d5-2d12-4592-9d4c-88bda4e57df1:6b1f91ba-5b2b-496f-84cf-f04baccda78b").unwrap();
+        let hint = observed("44 0 1 1 bash 843112d5-2d12-4592-9d4c-88bda4e57df1:6b1f91ba-5b2b-496f-84cf-f04baccda78b").unwrap();
         assert_eq!(hint["launcher"], "843112d5-2d12-4592-9d4c-88bda4e57df1");
     }
 

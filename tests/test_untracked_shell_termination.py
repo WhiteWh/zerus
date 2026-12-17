@@ -166,6 +166,21 @@ class UntrackedShellTermination(test_pause.Harness):
         self.assertIn('exit', result['untracked_terminal_reason'])
         self.assertTrue(self.alive())
 
+    def test_attaching_a_client_never_converts_a_terminal_to_a_managed_agent(self):
+        def listing():
+            rows = json.loads(self.hgs('ls', '--json', '--no-archives'))[0]['sessions']
+            return next(row for row in rows if row['name'] == self.name)
+
+        initial = listing()['discovered_terminal']
+        # hgs a writes this to the tmux environment before each attach.
+        self.t('set-environment', '-t', '='+self.name, 'HGS_CLIENT', 'fixture')
+        self.assertEqual(listing().get('discovered_terminal'), initial)
+        self.t('set-environment', '-t', '='+self.name, 'HGS_SESSION', 'codex/project/managed')
+        self.assertNotIn('discovered_terminal', listing())
+        self.t('set-environment', '-u', '-t', '='+self.name, 'HGS_SESSION')
+        self.t('set-option', '-t', self.identity()['session_id'], '@hgs_run', str(uuid.uuid4()))
+        self.assertNotIn('discovered_terminal', listing())
+
     def test_discovered_program_requires_a_current_terminal_and_unchanged_program(self):
         def listing():
             rows = json.loads(self.hgs('ls', '--json', '--no-archives'))[0]['sessions']
@@ -200,6 +215,11 @@ class UntrackedShellTermination(test_pause.Harness):
                 break
         identity = value['discovered_program']
         self.assertEqual(identity['version'], 2)
+        self.t('set-environment', '-t', '='+self.name, 'HGS_CLIENT', 'fixture')
+        self.t('set-environment', '-t', '='+self.name, 'HGS_SESSION', 'codex/project/managed')
+        self.request(identity, ok=False)
+        self.assertTrue(self.alive())
+        self.t('set-environment', '-u', '-t', '='+self.name, 'HGS_SESSION')
         self.assertTrue(self.request(identity)['terminal_closed'])
         self.assertFalse(self.alive())
         self.assertTrue(self.alive('private-neighbour'))
