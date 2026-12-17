@@ -184,7 +184,8 @@ class NativeBusyCodex(codex.NativeCodexInput):
                 self.wait_for(lambda: '↳ ' + text in self.screen())
             queue = transport.inspect(self)['input_queue']
             self.assertFalse(queue['can_send_now'])
-            self.assertTrue(queue['text'].endswith('shift+← edit last queued message'))
+            self.assertIn(queue['text'].splitlines()[-1], (
+                '    shift+← edit last queued message', '    ⇧← edit last queued message'))
             receipt = SessionActions.request(self, 'interrupt', dict(
                 SessionActions.identity(self), expected_turn_started=self.record['turn_started']))
             self.assertEqual(receipt['status'], 'submitted')
