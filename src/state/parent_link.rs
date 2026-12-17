@@ -1415,6 +1415,26 @@ mod tests {
         counts.extend([find(), find()]);
         println!("overflow-find-scans={counts:?}");
         assert_eq!(counts, [1, 0, 1, 0]);
+
+        // A slow filesystem can exhaust the body scan before it reaches
+        // the entry limit already observed by the metadata inventory.
+        changed["overflow_change"] = json!("another revision");
+        fs::write(
+            provider.label_path(string(&changed, "name")),
+            changed.to_string(),
+        )
+        .unwrap();
+        let before = provider_binding::complete_scan_count();
+        let error = provider_binding::find_with_scan_budget(
+            provider,
+            native,
+            &home,
+            std::time::Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(error.contains("metadata bound"), "{error}");
+        assert_eq!(provider_binding::complete_scan_count() - before, 1);
+        assert_eq!(find(), 0);
     }
 
     #[test]

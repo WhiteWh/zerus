@@ -4,7 +4,9 @@
 use super::*;
 mod native_identity;
 #[cfg(test)]
-pub(in crate::state) use native_identity::{cache_path_for, complete_scan_count};
+pub(in crate::state) use native_identity::{
+    cache_path_for, complete_scan_count, find_with_scan_budget,
+};
 
 const BYTES: u64 = 1 << 20;
 const RECORDS: usize = 5_000;
