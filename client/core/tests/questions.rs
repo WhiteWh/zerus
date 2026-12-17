@@ -1166,17 +1166,23 @@ fn codex_update_follow_ups() {
     let update =
         question(json!({"question_id": format!("codex-update:{hash}"), "question_hash": hash}));
     let receipt = json!({"question_hash": "a".repeat(64), "run_id": "run-1", "open_terminal": true, "codex_update": "installing"});
+    let supervised = question(json!({"question_id": format!("codex-update:{hash}"),
+        "question_hash": hash, "tool_call_id":"codex_update_supervised"}));
+    assert_eq!(
+        answered_follow_up(&supervised, &receipt, Some("run-1"), "codex/p (studio)"),
+        Default::default()
+    );
     let follow = answered_follow_up(&update, &receipt, Some("run-1"), "codex/p (studio)");
     assert!(follow.open_terminal);
     assert_eq!(
         follow.notice.as_deref(),
-        Some("Codex in codex/p (studio) is installing its update in Terminal. Resume the session after Codex exits.")
+        Some("Codex in codex/p (studio) is installing its update. Check Activity for the result.")
     );
     let mut exited = receipt.clone();
     exited["codex_update"] = json!("exited");
     assert_eq!(
         answered_follow_up(&update, &exited, None, "codex/p (studio)").notice.as_deref(),
-        Some("Codex in codex/p (studio) exited after its update. Check the result in Terminal, then resume the session.")
+        Some("Codex in codex/p (studio) finished running the installer. Check Activity for the result.")
     );
     assert!(
         !answered_follow_up(&update, &receipt, None, "x").open_terminal,

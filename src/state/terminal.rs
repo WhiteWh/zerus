@@ -474,6 +474,13 @@ fn input(name: &str, request: &Request, path: &Path, hash: &str) -> Result<Value
             return Err(error);
         }
     }
+    // Capture before the last deadline/binding check. Do not spend the
+    // remaining input lease on extra observation after that check.
+    let key_update = if request.key.as_deref() == Some("Enter") {
+        codex_update::enter(&record)
+    } else {
+        None
+    };
     if let Err(error) = check_handoff(name, request) {
         cleanup();
         return Err(error);
@@ -486,6 +493,9 @@ fn input(name: &str, request: &Request, path: &Path, hash: &str) -> Result<Value
         let pane = string(&record, "pane");
         if let Some(key) = &request.key {
             terminal.send(pane, &[backend::Key::Named(key)])?;
+            if let Some(command) = key_update {
+                codex_update::remember(&record, command)?;
+            }
         } else {
             if staged {
                 // Use literal stdin buffers even for a single line; terminal
@@ -497,8 +507,12 @@ fn input(name: &str, request: &Request, path: &Path, hash: &str) -> Result<Value
                 if staged {
                     std::thread::sleep(std::time::Duration::from_millis(180));
                 }
+                let update = codex_update::enter(&record);
                 check_handoff(name, request)?;
                 terminal.send(pane, &[backend::Key::Named("Enter")])?;
+                if let Some(command) = update {
+                    codex_update::remember(&record, command)?;
+                }
             }
         }
         Ok(())

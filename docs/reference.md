@@ -3701,22 +3701,29 @@ For Codex hooks, **Review hooks** opens the native browser in Terminal;
 **Trust all and continue** and **Continue without trusting** are explicit choices.
 Review input with an uncertain result is never retried automatically.
 Codex's **Update available** picker shows both versions and the exact update
-command. **Update now** switches to Terminal while Codex runs that command; Codex
-then exits and the session needs an explicit resume. Codex leaves the picker and
-input mode at once and prints `Updating Codex via` with the command before running
-it. That announcement for the exact command, or Codex exiting, confirms the choice
-within 15 seconds, however long the installer takes. Zerus does not wait for the
-installer: the `hgs answer` receipt's `codex_update` is `installing` while Codex
-runs it, or `exited`. Without either confirmation, delivery stays uncertain and
-Enter is never sent again. **Skip** and **Skip until next version** continue
-startup, and Codex records the dismissal itself. Only reviewed npm, Bun, Vite+,
-pnpm, Homebrew and standalone Unix commands are recognized; other or clipped
-commands stay in Terminal.
+command. **Update now** lets Codex run that command in Terminal. Its matching
+announcement or an exit within 15 seconds confirms delivery of the choice.
+The `hgs answer` receipt carries `codex_update` as `installing` or `exited`.
+Neither proves success. Uncertain input is never replayed. **Skip** and **Skip
+until next version** continue startup and leave dismissal to Codex. Only
+reviewed npm, Bun, Vite+, pnpm, Homebrew and standalone Unix commands have
+cards. Unknown or clipped prompts stay in Terminal.
 
-After **Update now**, the desktop shows a notice for that state: Codex is still
-installing its update, or it has exited and the session needs a resume. An
-older host's receipt has no `codex_update`; the desktop then only switches to
-Terminal.
+On Linux and macOS, a fresh supervised Codex session with no prompt, input
+or conversation can stay in Activity throughout an update, including one
+longer than the startup diagnostic window. Selecting **Update now** in
+Activity or pressing Enter on it in Zerus Terminal records the selection.
+After a zero exit, the original supervisor checks the command announcement
+and Codex's final success message in the same pane. It can start Codex
+automatically once, keeping the session, run, account and working folder.
+The project launcher runs again and may ask you to unlock it. Zerus never
+replays a message or supplies a password.
+
+An unconfirmed result or a second update offers **Start again** and **Close**
+in Activity. Closing ends this launch and keeps the folder. A direct tmux
+attachment without a recorded selection can only offer a manual choice.
+Resumes, forks and launches with an initial message do not automatically
+restart. Older hosts still show the native installer in Terminal.
 
 Codex's **Approaching rate limits** chooser also appears in Activity and on the
 phone after a turn. Its reviewed **Switch to gpt-6-luna**, **Keep current model**

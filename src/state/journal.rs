@@ -1067,7 +1067,18 @@ fn observed_summary(
             output["attention_id"] = question["question_id"].clone();
             output["status_detail"] = json!(startup_choice::detail(record, &question));
         }
-        if shown {
+        if !shown && codex_update::updating(record) {
+            output["activity"] = json!("busy");
+            output["phase"] = json!("working");
+            output["codex_updating"] = json!(true);
+            output["activity_detail"] = json!(codex_update::INSTALLING);
+        } else if !shown && codex_update::needs_unlock(record) {
+            output["activity"] = json!("busy");
+            output["phase"] = json!("input");
+            output["attention_id"] = json!(format!("codex-unlock:{}", string(record,"run_id")));
+            output["codex_project_unlock"] = json!(true);
+        }
+        if shown || output["codex_project_unlock"] == true {
             wait_for_chooser(&mut output);
         }
     }

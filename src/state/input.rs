@@ -847,6 +847,9 @@ fn checked_bound_record_gate(
     if codex_hooks_trust::current(&record).is_some() {
         return Err(Gate::Waiting { reason: "Codex is waiting for hook trust review. Choose an option in Activity or Terminal before sending a message.".into(), dialog: Some(Dialog::CodexHooksTrust) });
     }
+    if codex_update::updating(&record) {
+        return Err(Gate::Waiting { reason: codex_update::INSTALLING.into(), dialog: Some(Dialog::CodexUpdate) });
+    }
     if codex_update::current(&record).is_some() {
         return Err(Gate::Waiting { reason: "Codex is waiting for an update choice. Choose an option in Activity or Terminal before sending a message.".into(), dialog: Some(Dialog::CodexUpdate) });
     }
