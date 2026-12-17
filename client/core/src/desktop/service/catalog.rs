@@ -62,6 +62,8 @@ pub struct CatalogPage {
     pub stale: bool,
     pub complete: bool,
     pub items: Vec<CatalogItem>,
+    #[serde(default)]
+    pub preview: Vec<CatalogItem>,
     pub next_cursor: Option<String>,
 }
 fn envelope(value: &Value, request: &str, epoch: &str, computer: &str) -> bool {
@@ -97,6 +99,27 @@ impl CatalogPage {
             return Err("invalid_catalog_page");
         }
         let page: Self = serde_json::from_value(value).map_err(|_| "invalid_catalog_page")?;
+        if !page.preview.is_empty() {
+            let mut keys = std::collections::BTreeSet::new();
+            if !page.online
+                || !page.last_known
+                || page.stale
+                || page.complete
+                || page.identity.projection.is_some()
+                || page.start_revision.is_some()
+                || page.revision.is_some()
+                || page.next_cursor.is_some()
+                || !page.items.is_empty()
+                || page.preview.len() > zerus_watch_protocol::PREVIEW_ROWS
+                || page.preview.iter().any(|i| {
+                    !keys.insert(&i.key)
+                        || !key_valid(&i.key)
+                        || zerus_watch_protocol::preview_key(&i.row).as_ref() != Some(&i.key)
+                })
+            {
+                return Err("invalid_catalog_preview");
+            }
+        }
         if !page.identity.valid()
             || page.items.len() > CATALOG_ROWS
             || page

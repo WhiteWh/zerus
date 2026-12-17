@@ -29,11 +29,11 @@ def auto_worker(hgs, env, root):
         scale.disable_worker(hgs, env, root)
 
 
-def startup(hgs, env, root, size, run):
+def startup(hgs, env, root, size, run, preview):
     """Time one new Watch process against a disposable catalog."""
     watch = scale.Watch(hgs, env, root, 240, private_log=True)
     try:
-        catalog = watch.first_catalog()
+        catalog = watch.first_catalog(preview)
         if (catalog["unique_keys"] != size or catalog["rows"] != size
                 or len(catalog["cursors"]) != 1 or catalog["listing_failures"]):
             raise RuntimeError("Incomplete or inconsistent first catalog")
@@ -55,6 +55,7 @@ def startup(hgs, env, root, size, run):
             raise RuntimeError("Missing admission of the first catalog")
         admitted = starts[-1]
         print(json.dumps(dict(
+            **({k: catalog[k] for k in ("preview_seconds", "preview_rows")} if preview else {}),
             run=run, rows=size, mode="warm" if run else "cold",
             attempts=len(starts), opens=sum(1 + s["start_wait_count"] for s in starts),
             admission_ms=admitted["finish_ms"], certificate_age_ms=admitted["certificate"]["age_ms"],
@@ -67,7 +68,7 @@ def startup(hgs, env, root, size, run):
         watch.stop()
 
 
-def measure(hgs, root, size, visible, startup_runs, foreground):
+def measure(hgs, root, size, visible, startup_runs, foreground, preview):
     generator = scale.generator(ROOT)
     generator.generate(root, size, 0)
     env = {k: v for k, v in generator.environment(root).items() if not k.startswith("GIT_")}
@@ -98,7 +99,7 @@ def measure(hgs, root, size, visible, startup_runs, foreground):
     with worker:
         if startup_runs:
             for run in range(startup_runs):
-                startup(hgs, env, root, size, run)
+                startup(hgs, env, root, size, run, preview)
             return
         watch = scale.Watch(hgs, env, root, 240, private_log=True)
         try:
@@ -153,6 +154,7 @@ def main():
     parser.add_argument("--visible", type=int, default=48)
     parser.add_argument("--startup-runs", type=int, default=0,
                         help="Only measure the first catalog, with one cold run and N-1 warm restarts")
+    parser.add_argument("--preview", action="store_true", help="Request a display-only startup sample")
     parser.add_argument("--foreground-worker", action="store_true",
                         help="Start the publisher before Watch for startup measurements")
     args = parser.parse_args()
@@ -169,7 +171,7 @@ def main():
         with tempfile.TemporaryDirectory(dir=args.scratch_parent) as tmp:
             scale.compile_darwin_metrics(Path(tmp))
             measure(args.hgs.resolve(strict=True), Path(tmp).resolve(), size, args.visible,
-                    args.startup_runs, args.foreground_worker)
+                    args.startup_runs, args.foreground_worker, args.preview)
 
 
 if __name__ == "__main__":

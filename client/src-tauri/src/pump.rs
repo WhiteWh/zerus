@@ -41,6 +41,9 @@ pub struct ApprovalCursor {
 #[derive(Default)]
 struct Inner {
     coalescer: Coalescer,
+    // At most one bounded display sample per bootstrapping source. These
+    // rows bypass the action mirror, desk, grouping and notification indexes.
+    previews: BTreeMap<String, Vec<(String, ViewRow)>>,
     /// Ordering hints only. These never enter the mirror or identify a target.
     viewport: Vec<zerus_client_core::git::RowInterest>,
     startup: Vec<zerus_client_core::git::RowInterest>,
@@ -221,6 +224,39 @@ impl Pump {
     pub fn push(&self, change: Change) {
         let mut inner = self.lock();
         inner.publish(change);
+        self.wake(inner);
+    }
+
+    pub(crate) fn startup_preview(&self, host: &str, sample: Vec<(String, ViewRow)>) {
+        let mut inner = self.lock();
+        if sample.is_empty() {
+            if let Some(rows) = inner.previews.remove(host) {
+                for (key, _) in rows {
+                    inner.coalescer.push(Change::Remove {
+                        computer: ComputerId::from(host),
+                        key,
+                        reason: None,
+                    });
+                }
+                self.wake(inner);
+            }
+            return;
+        }
+        if inner.previews.contains_key(host)
+            || inner.mirror.computers.get(host).is_none_or(|rows| {
+                !rows.rows.is_empty() || !matches!(rows.status, Some(ComputerStatus::Reconnecting { .. }))
+            })
+        {
+            return;
+        }
+        for (key, row) in &sample {
+            inner.coalescer.push(Change::Upsert {
+                computer: ComputerId::from(host),
+                key: key.clone(),
+                row: row.clone(),
+            });
+        }
+        inner.previews.insert(host.into(), sample);
         self.wake(inner);
     }
 
@@ -418,6 +454,22 @@ impl Inner {
     /// either the tray tap or the webview sees an incoming row. The indexes
     /// name only service-scoped rows in this mirror.
     fn publish(&mut self, mut change: Change) {
+        if !self.previews.is_empty() {
+            match &change {
+                Change::Upsert { computer, key, .. } | Change::Remove { computer, key, .. } => {
+                    if let Some(sample) = self.previews.get_mut(&computer.0) {
+                        sample.retain(|(old, _)| old != key);
+                        if sample.is_empty() {
+                            self.previews.remove(&computer.0);
+                        }
+                    }
+                }
+                Change::Replace { computer, .. } => {
+                    self.previews.remove(&computer.0);
+                }
+                _ => {}
+            }
+        }
         match &mut change {
             Change::Computer { computer, status }
                 if computer.is_local()
@@ -533,6 +585,18 @@ impl Pump {
         batch
     }
 
+    fn replay_previews(inner: &mut Inner) {
+        for (host, sample) in &inner.previews {
+            for (key, row) in sample {
+                inner.coalescer.push(Change::Upsert {
+                    computer: ComputerId(host.clone()),
+                    key: key.clone(),
+                    row: row.clone(),
+                });
+            }
+        }
+    }
+
     /// Only a new, empty webview may consume a mirror as insertions.
     pub fn replay_window(&self) {
         let mut inner = self.lock();
@@ -541,6 +605,7 @@ impl Pump {
         for change in inner.mirror.changes(false) {
             inner.coalescer.push(change);
         }
+        Self::replay_previews(&mut inner);
         if let Some(status) = inner.local_service_status {
             inner.coalescer.push(Change::Computer {
                 computer: ComputerId::local(),
@@ -596,6 +661,7 @@ impl Pump {
         for change in changes {
             inner.coalescer.push(change);
         }
+        Self::replay_previews(&mut inner);
         if let Some(status) = inner.local_service_status {
             inner.coalescer.push(Change::Computer {
                 computer: ComputerId::local(),
@@ -654,6 +720,9 @@ impl Pump {
     /// Membership only: do not clone another complete row snapshot while
     /// bounded service pages flow through the existing mirror and coalescer.
     pub fn service_catalog_finish(&self, computer: &ComputerId, seen: impl Fn(&str) -> bool) {
+        // Every real upsert already superseded its preview. Remove any
+        // remaining sample keys before the source becomes live.
+        self.startup_preview(&computer.0, Vec::new());
         let missing: Vec<String> = self
             .lock()
             .mirror
@@ -2096,6 +2165,33 @@ mod tests {
         });
         assert_eq!(pump.take(Duration::ZERO).replaces[0].rows.len(), 1);
         assert!(pump.take(Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn previews_are_display_only_and_never_undo_real_rows() {
+        let pump = Pump::default();
+        let host = ComputerId::local();
+        pump.push(Change::Computer {
+            computer: host.clone(),
+            status: ComputerStatus::Reconnecting { attempt: 0 },
+        });
+        let sample = || vec![("run:a".into(), row("a")), ("run:b".into(), row("b"))];
+        pump.startup_preview("", sample());
+        assert_eq!(pump.take(PARK).upserts.len(), 2);
+        assert!(pump.take(Duration::ZERO).upserts.is_empty());
+        assert!(pump.row("", "run:a").is_none());
+        assert!(!pump.live(""));
+        pump.replay_window();
+        assert_eq!(pump.take(PARK).upserts.len(), 2);
+        pump.push(upsert("run:a", "renamed"));
+        pump.startup_preview("", sample());
+        pump.service_catalog_finish(&host, |key| key == "run:a");
+        let done = pump.take(PARK);
+        assert_eq!(done.removes.len(), 1);
+        assert_eq!(done.removes[0].key, "run:b");
+        assert_eq!(pump.row("", "run:a").unwrap().name, "renamed");
+        pump.startup_preview("", sample());
+        assert!(pump.take(Duration::ZERO).upserts.is_empty());
     }
 
     #[test]

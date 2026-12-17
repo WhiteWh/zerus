@@ -294,6 +294,31 @@ fn catalog_workers_skip_busy_sources_and_keep_one_pending_successor() {
 }
 
 #[test]
+fn startup_preview_reaches_the_window_without_arming_actions() {
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(json!({"startup_preview":true}));
+        let _release = ReleaseFixtureGate(fixture.0.join("publish"));
+        let (service, pump) = fixture.start(true);
+        eventually("early display sample", || {
+            pump.take(Duration::ZERO)
+                .upserts
+                .iter()
+                .any(|r| r.key == "run:pending")
+        })
+        .await;
+        assert!(pump.row("", "run:pending").is_none());
+        assert!(!pump.live(""));
+        assert!(!fixture.0.join("delta-number").exists());
+        fs::write(fixture.0.join("publish"), []).unwrap();
+        eventually("complete view", || pump.live("") && pump.row("", "row").is_some()).await;
+        let final_batch = pump.take(Duration::ZERO);
+        assert!(final_batch.removes.iter().any(|r| r.key == "run:pending"));
+        service.join().await.unwrap();
+    });
+}
+
+#[test]
 fn dirty_walk_finishes_its_cursor_and_coalesces_one_refresh_without_deleting_rows() {
     let _process = crate::PROCESS_TREE.read().unwrap();
     tauri::async_runtime::block_on(async {

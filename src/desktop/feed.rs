@@ -209,7 +209,52 @@ impl Ingress {
         }
     }
 }
+// Only a service-owned, freshly greeted source without a retained view
+// can opt in. Keep one encoded sample, outside SQLite and the change log.
+#[derive(Default)]
+struct Startup {
+    sample: Option<String>,
+}
+
+impl Startup {
+    fn accept(&mut self, packet: &Packet) -> bool {
+        let Packet::Watch { frame, .. } = packet else {
+            return false;
+        };
+        let Body::Snapshot(s) = &frame.body else {
+            return false;
+        };
+        if self.sample.is_some()
+            || s.topic != watch::topic::CATALOG_PREVIEW
+            || s.key.is_some()
+            || s.value.is_some()
+            || !s.last
+            || s.page != 0
+            || s.cursor != 0
+        {
+            return false;
+        }
+        let Some(items) = &s.items else { return false };
+        let mut keys = BTreeSet::new();
+        if items.is_empty()
+            || items.len() > watch::PREVIEW_ROWS
+            || !items.iter().all(|i| {
+                i["key"].as_str().is_some_and(|key| {
+                    keys.insert(key) && watch::preview_key(&i["row"]).as_deref() == Some(key)
+                })
+            })
+        {
+            return false;
+        }
+        self.sample = serde_json::to_string(items)
+            .ok()
+            .filter(|s| s.len() <= watch::PREVIEW_BYTES + 1);
+        self.sample.is_some()
+    }
+}
+
 struct Entry {
+    startup: Option<Startup>,
     source: Source,
     complete: bool,
     valid: bool,
@@ -286,6 +331,40 @@ impl Broker {
             "ingress_bytes":usage.bytes,"ingress_items":usage.items,"high_ingress_bytes":usage.high_bytes,
             "sources":self.sources.iter().map(|(computer,e)|json!({"computer":computer,"incarnation":e.source.incarnation,"generation":e.source.generation,"complete":e.complete && active,"authority":false})).collect::<Vec<_>>()})
     }
+    pub(super) fn subscribe_startup(&mut self, packet: &Packet, change: &Value) -> Option<watch::Control> {
+        let Packet::Watch { computer, frame, .. } = packet else {
+            return None;
+        };
+        let Body::Hello(hello) = &frame.body else {
+            return None;
+        };
+        if !change["projection"].is_null() || !hello.topics.iter().any(|t| t == watch::topic::CATALOG_PREVIEW) {
+            return None;
+        }
+        self.sources.get_mut(computer)?.startup = Some(Startup::default());
+        Some(watch::Control::Subscribe(watch::Subscription {
+            topic: watch::topic::CATALOG_PREVIEW.into(),
+            ..Default::default()
+        }))
+    }
+
+    pub(super) fn startup(&self, computer: &str, preferred: &[String]) -> Option<Vec<Value>> {
+        let entry = self.sources.get(computer)?;
+        if !self.available(computer) || entry.complete {
+            return None;
+        }
+        let mut items: Vec<Value> = serde_json::from_str(entry.startup.as_ref()?.sample.as_deref()?).ok()?;
+        if !preferred.is_empty() {
+            items.sort_by_key(|i| {
+                preferred
+                    .iter()
+                    .position(|k| i["key"] == *k)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        Some(items)
+    }
+
     pub fn coverage(&self, computer: &str) -> bool {
         !self.error
             && self.producer.as_ref().is_some_and(|p| p.alive())
@@ -450,9 +529,21 @@ impl Broker {
             Applied::Staging | Applied::Incomplete => false,
             Applied::Unchanged => old.is_some_and(|e| e.complete),
         };
+        let mut startup = if !starting
+            && !complete
+            && old.is_some_and(|e| e.valid)
+            && matches!(outcome, Applied::Unchanged | Applied::Staging)
+        {
+            self.sources.get_mut(computer).and_then(|e| e.startup.take())
+        } else {
+            None
+        };
+        let changed = outcome == Applied::Unchanged && startup.as_mut().is_some_and(|s| s.accept(packet));
+        let staging = outcome == Applied::Staging && startup.is_some();
         self.sources.insert(
             computer.into(),
             Entry {
+                startup,
                 source,
                 complete,
                 valid: true,
@@ -474,7 +565,9 @@ impl Broker {
         }
         let metadata = matches!(packet, Packet::Watch { frame, .. }
             if matches!(&frame.body, Body::Snapshot(s) if s.topic==watch::topic::CATALOG_META));
-        if outcome == Applied::Unchanged && !metadata {
+        // Incoming private pages cannot change an empty visible projection.
+        // Repeated resets would otherwise cancel a read of the same sample.
+        if staging || (outcome == Applied::Unchanged && !metadata && !changed) {
             return Ok(None);
         }
         let mark = catalog::changes::watermark(&store.db, computer)?;

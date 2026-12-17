@@ -681,6 +681,16 @@ fn saved_row(record: &Value, shared: &Shared<'_>, counts: bool) -> Value {
 
 pub(super) fn project_saved_points<'a>(records: impl IntoIterator<Item = &'a Value>) -> anyhow::Result<Vec<Value>> {
     let until = Instant::now() + Duration::from_millis(250);
+    project_saved_rows(records, until, |rows, marks| {
+        finish_rows(rows, marks, &BTreeMap::new())
+    })
+}
+
+pub(super) fn project_saved_rows<'a>(
+    records: impl IntoIterator<Item = &'a Value>,
+    until: Instant,
+    finish: impl FnOnce(&mut [Value], &Value),
+) -> anyhow::Result<Vec<Value>> {
     let observation = storage::listing_scope::Scope::enter(until);
     let marks = read_marks::load();
     let preferences = notifications::load();
@@ -698,7 +708,7 @@ pub(super) fn project_saved_points<'a>(records: impl IntoIterator<Item = &'a Val
         readiness_until: until,
     };
     let mut rows: Vec<_> = records.into_iter().map(|record| saved_row(record, &shared, false)).collect();
-    finish_rows(&mut rows, &marks, &BTreeMap::new());
+    finish(&mut rows, &marks);
     observation.verify().map_err(anyhow::Error::msg)?;
     Ok(rows)
 }

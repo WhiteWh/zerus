@@ -338,6 +338,11 @@ def desktop_request():
                                            git_metadata_state='ok', activity_summary=f'catalog write {number}')
         if config.get('peer_choices') and value['computer'] == 'offline':
             page['start_revision'] = None
+        if config.get('startup_preview') and not (root / 'publish').exists():
+            sample = resumed('run:pending', 'pending', 'stopped')
+            sample['row']['cwd_source'] = 'saved'
+            page.update(projection=None, revision=None, start_revision=None, items=[],
+                        complete=False, last_known=True, preview=[sample])
         if config.get('dirty_walk'):
             if number == 1:
                 (root / 'page-started').touch()
@@ -770,6 +775,9 @@ elif args == ['desktop', 'watch', '--json']:
         frame(3, 'heartbeat', status())
     if config.get('details'):
         frame(7, 'status', status())  # No replacement lease on ordinary status.
+    if config.get('startup_preview'):
+        wait(root / 'publish')
+        hint(1, '0')
     if config.get('dirty_walk'):
         wait(root / 'page-started')
         hint(1, '2')

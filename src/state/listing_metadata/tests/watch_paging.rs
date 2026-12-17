@@ -1545,3 +1545,63 @@ fn ordinary_listing_retries_a_new_canonical_source_before_publication() {
     names.sort_unstable();
     assert_eq!(names, ["codex/example/row-0000", "codex/example/row-0001"]);
 }
+
+#[test]
+fn startup_preview_precedes_the_authoritative_catalog_only_when_requested() {
+    let mut fixture = Fixture::new(ROWS);
+    fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("initial");
+    fixture.held("initial", &mut stream);
+    writeln!(
+        stream.child.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"op":"subscribe","topic":"catalog.preview"})
+    )
+    .unwrap();
+    stream.ping();
+    stream.quiescent_through_pong();
+    fixture.write_gate("initial-release", "");
+    let preview = loop {
+        let frame = stream.frame();
+        if frame["t"] != "heartbeat" {
+            break frame;
+        }
+    };
+    assert_eq!(preview["topic"], "catalog.preview");
+    assert_eq!(preview["cursor"], 0);
+    assert_eq!(preview["last"], true);
+    let sample = preview["items"].as_array().unwrap();
+    assert!(!sample.is_empty() && sample.len() <= zerus_watch_protocol::PREVIEW_ROWS);
+    let (_, roster) = stream.snapshot(&fixture.names);
+    for item in sample {
+        let row = &item["row"];
+        assert!(row.get(crate::state::WATCH_SAVED_SOURCE).is_none());
+        assert_eq!(item["key"], roster[string(row, "name")]);
+    }
+}
+
+#[test]
+fn startup_hints_require_the_unchanged_binding_and_never_admit_a_cut() {
+    let mut fixture = Fixture::new(ROWS);
+    for _ in 0..64 {
+        let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+        assert!(!step.complete);
+        if step.rows > 0 {
+            break;
+        }
+    }
+    let sample = WatchWalk::startup_rows(&fixture.state).unwrap();
+    assert!(!sample.is_empty() && sample.len() <= 32);
+    for row in &sample {
+        assert!(row.get("git_metadata_state").is_none());
+        assert!(public_listing::SELECTED_ONLY_FIELDS
+            .iter()
+            .all(|field| row.get(*field).is_none()));
+    }
+    let name = string(&sample[0], "name");
+    assert!(fixture.names.contains(name));
+    assert!(fixture.reader().active_cut().unwrap().is_none());
+    fixture.replace_prompt(name, "newer record");
+    assert!(WatchWalk::startup_rows(&fixture.state).is_err());
+}
