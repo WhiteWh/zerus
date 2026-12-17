@@ -17,89 +17,144 @@ struct DraftsScreen: View {
     private var model: ConversationModel { app.conversation }
 
     var body: some View {
-        let unsent = model.drafts
-            .filter { (!$0.text.isEmpty || !$0.attachments.isEmpty || !$0.answers.isEmpty) && !["submitted", "recorded"].contains($0.status) && $0.questionId != "__interrupt" }
-            .sorted { $0.updatedAt > $1.updatedAt }
-        let unresolved = model.normalizedOutgoing.filter(\.listedInDrafts).sorted { $0.createdAt > $1.createdAt }
-        let contexts = model.contextOperations.filter { ["sending", "submitted", "uncertain", "failed"].contains($0.status) }.sorted { $0.createdAt > $1.createdAt }
-        let actions = model.sessionActions.filter { ["sending", "uncertain", "failed"].contains($0.status) || $0.needsProjectReview }.sorted { $0.createdAt > $1.createdAt }
         NavigationStack {
-            List {
-                Section {
-                    Text("Private to this phone")
-                        .font(.footnote).foregroundStyle(Theme.muted)
-                        .listRowBackground(Color.clear)
+            draftListWithConfirmation
+                .zerusScreen()
+                .reviewDialogs(review: $review, reviewOutgoing: $reviewOutgoing, discard: $discard)
+                .alert("Review context command", isPresented: Binding(get: { reviewContext != nil }, set: { if !$0 { reviewContext = nil } }), presenting: reviewContext) { operation in
+                    Button("Mark reviewed") { model.reviewContextOperation(operation) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { operation in
+                    Text("\(ActionText.context(operation.operation, operation.status))\n\nThe command may already have changed \(operation.target.session). Check its original receipt and the native conversation before allowing another context command. Reviewing does not repeat the command or send a message.")
                 }
-                if !model.actionResultNotice.isEmpty {
-                    Text(model.actionResultNotice).font(.footnote).foregroundStyle(Theme.amber)
+                .alert("Review native action?", isPresented: Binding(get: { reviewAction != nil }, set: { if !$0 { reviewAction = nil } }), presenting: reviewAction) { action in
+                    Button("Mark reviewed") { model.reviewSessionAction(action) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { action in
+                    Text(action.needsProjectReview
+                         ? "\(action.resultTarget?.session ?? "")\nThe session was created. Review its project placement before dismissing this notice. Marking reviewed never creates another session."
+                         : "\(ActionText.title(action))\nThis action may already have changed the machine. Check its original receipt and native state first. Marking it reviewed does not undo or repeat it.")
                 }
-                if !unsent.isEmpty {
-                    Section("Saved drafts (\(unsent.count))") {
-                        ForEach(unsent, id: \.key) { draft in draftCard(draft) }
-                    }
-                }
-                if !unresolved.isEmpty {
-                    Section("Outgoing messages") {
-                        ForEach(unresolved, id: \.requestId) { message in outgoingCard(message) }
-                    }
-                }
-                if !contexts.isEmpty {
-                    Section("Context commands") {
-                        ForEach(contexts, id: \.requestId) { operation in contextCard(operation) }
-                    }
-                }
-                if !actions.isEmpty {
-                    Section("Native actions") {
-                        ForEach(actions, id: \.requestId) { action in actionCard(action) }
-                    }
-                }
-                if app.voice.draft != nil || app.voice.recording || app.voice.savingRecording {
-                    Section("Voice recording") { VoiceComposerStatus() }
-                }
-                // Confirmed submitted recordings stay in conversation history and leave Saved drafts.
-                let reviewable = app.voice.outgoing.contains(where: \.needsDraftReview)
-                if reviewable {
-                    Section("Voice and video messages") { VoiceSavedMessages() }
-                }
-                if unsent.isEmpty && unresolved.isEmpty && contexts.isEmpty && actions.isEmpty && !reviewable && app.voice.draft == nil {
-                    ContentUnavailableView("No saved drafts", systemImage: "square.and.pencil",
-                                           description: Text("Your unsent messages will appear here."))
-                        .listRowBackground(Color.clear)
-                }
-            }
-            .toolbar { MainToolbar(settings: $settings) }
-            .navigationTitle("Drafts")
-            .navigationBarTitleDisplayMode(.inline)
-            .listSectionSpacing(.compact)
-            .font(.footnote)
-            .alert(removeOutgoing?.status == "failed" ? "Delete unsent message?" : "Remove from Drafts?",
-                   isPresented: Binding(get: { removeOutgoing != nil }, set: { if !$0 { removeOutgoing = nil } }),
-                   presenting: removeOutgoing) { message in
-                Button(message.status == "failed" ? "Delete" : "Remove from Drafts", role: .destructive) {
-                    Task { await model.removeFromDrafts(message) }
-                }
-                Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var draftListWithConfirmation: some View {
+        let title: String = removeOutgoing?.status == "failed" ? "Delete unsent message?" : "Remove from Drafts?"
+        let presented = Binding<Bool>(
+            get: { removeOutgoing != nil },
+            set: { if !$0 { removeOutgoing = nil } }
+        )
+        return draftList
+            .alert(title, isPresented: presented, presenting: removeOutgoing) { message in
+                removalButtons(message)
             } message: { message in
-                Text(message.status == "failed"
-                     ? "Delete this unsent message for \(message.target.session) and its unshared files from this phone?"
-                     : "The message to \(message.target.session) may already have arrived. This clears the warning on this phone. You can still check the original receipt in Activity. Nothing is cancelled or resent.")
+                removalExplanation(message)
             }
-            .zerusScreen()
-            .reviewDialogs(review: $review, reviewOutgoing: $reviewOutgoing, discard: $discard)
-            .alert("Review context command", isPresented: Binding(get: { reviewContext != nil }, set: { if !$0 { reviewContext = nil } }), presenting: reviewContext) { operation in
-                Button("Mark reviewed") { model.reviewContextOperation(operation) }
-                Button("Cancel", role: .cancel) {}
-            } message: { operation in
-                Text("\(ActionText.context(operation.operation, operation.status))\n\nThe command may already have changed \(operation.target.session). Check its original receipt and the native conversation before allowing another context command. Reviewing does not repeat the command or send a message.")
+    }
+
+    @ViewBuilder
+    private func removalButtons(_ message: OutgoingMessage) -> some View {
+        let label: String = message.status == "failed" ? "Delete" : "Remove from Drafts"
+        Button(label, role: .destructive) {
+            Task { await model.removeFromDrafts(message) }
+        }
+        Button("Cancel", role: .cancel) {}
+    }
+
+    private func removalExplanation(_ message: OutgoingMessage) -> Text {
+        if message.status == "failed" {
+            return Text("Delete this unsent message for \(message.target.session) and its unshared files from this phone?")
+        }
+        return Text("The message to \(message.target.session) may already have arrived. This clears the warning on this phone. You can still check the original receipt in Activity. Nothing is cancelled or resent.")
+    }
+
+    private var draftList: some View {
+        let unsent = savedDrafts
+        let unresolved = model.normalizedOutgoing.filter(\.listedInDrafts).sorted { $0.createdAt > $1.createdAt }
+        let contexts = contextCommands
+        let actions = nativeActions
+        let reviewable = app.voice.outgoing.contains(where: \.needsDraftReview)
+        let empty = unsent.isEmpty && unresolved.isEmpty && contexts.isEmpty && actions.isEmpty
+        return List {
+            Section {
+                Text("Private to this phone")
+                    .font(.footnote).foregroundStyle(Theme.muted)
+                    .listRowBackground(Color.clear)
             }
-            .alert("Review native action?", isPresented: Binding(get: { reviewAction != nil }, set: { if !$0 { reviewAction = nil } }), presenting: reviewAction) { action in
-                Button("Mark reviewed") { model.reviewSessionAction(action) }
-                Button("Cancel", role: .cancel) {}
-            } message: { action in
-                Text(action.needsProjectReview
-                     ? "\(action.resultTarget?.session ?? "")\nThe session was created. Review its project placement before dismissing this notice. Marking reviewed never creates another session."
-                     : "\(ActionText.title(action))\nThis action may already have changed the machine. Check its original receipt and native state first. Marking it reviewed does not undo or repeat it.")
+            if !model.actionResultNotice.isEmpty {
+                Text(model.actionResultNotice).font(.footnote).foregroundStyle(Theme.amber)
             }
+            messageSections(unsent, unresolved)
+            commandSections(contexts, actions)
+            voiceSections(reviewable: reviewable)
+            if empty && !reviewable && app.voice.draft == nil {
+                ContentUnavailableView("No saved drafts", systemImage: "square.and.pencil",
+                                       description: Text("Your unsent messages will appear here."))
+                    .listRowBackground(Color.clear)
+            }
+        }
+        .toolbar { MainToolbar(settings: $settings) }
+        .navigationTitle("Drafts")
+        .navigationBarTitleDisplayMode(.inline)
+        .listSectionSpacing(.compact)
+        .font(.footnote)
+    }
+
+    private var savedDrafts: [Draft] {
+        model.drafts.filter { draft in
+            let hasContent = !draft.text.isEmpty || !draft.attachments.isEmpty || !draft.answers.isEmpty
+            return hasContent && !["submitted", "recorded"].contains(draft.status) && draft.questionId != "__interrupt"
+        }.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    private var contextCommands: [ContextOperation] {
+        model.contextOperations.filter {
+            ["sending", "submitted", "uncertain", "failed"].contains($0.status)
+        }.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    private var nativeActions: [SessionAction] {
+        model.sessionActions.filter {
+            ["sending", "uncertain", "failed"].contains($0.status) || $0.needsProjectReview
+        }.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    @ViewBuilder
+    private func messageSections(_ unsent: [Draft], _ unresolved: [OutgoingMessage]) -> some View {
+        if !unsent.isEmpty {
+            Section("Saved drafts (\(unsent.count))") {
+                ForEach(unsent, id: \.key) { draft in draftCard(draft) }
+            }
+        }
+        if !unresolved.isEmpty {
+            Section("Outgoing messages") {
+                ForEach(unresolved, id: \.requestId) { message in outgoingCard(message) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func commandSections(_ contexts: [ContextOperation], _ actions: [SessionAction]) -> some View {
+        if !contexts.isEmpty {
+            Section("Context commands") {
+                ForEach(contexts, id: \.requestId) { operation in contextCard(operation) }
+            }
+        }
+        if !actions.isEmpty {
+            Section("Native actions") {
+                ForEach(actions, id: \.requestId) { action in actionCard(action) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func voiceSections(reviewable: Bool) -> some View {
+        if app.voice.draft != nil || app.voice.recording || app.voice.savingRecording {
+            Section("Voice recording") { VoiceComposerStatus() }
+        }
+        // Confirmed submitted recordings stay in conversation history and leave Saved drafts.
+        if reviewable {
+            Section("Voice and video messages") { VoiceSavedMessages() }
         }
     }
 
