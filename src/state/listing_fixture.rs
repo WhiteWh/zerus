@@ -15,6 +15,7 @@ pub(crate) fn listed_live_row(mut record: Value) -> Result<Value> {
     let listing = backend::Listing {
         clients: Vec::new(),
         sessions: vec![backend::SessionRow {
+            discovery: None,
             name: terminal_name(&record).to_owned(),
             id: "$1".into(),
             attached: 0,

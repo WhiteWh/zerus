@@ -141,6 +141,7 @@ pub(crate) struct SessionRow {
     pub attached: u64,
     pub created: u64,
     pub launch_id: String,
+    pub discovery: Option<serde_json::Value>,
 }
 
 /// The `hgs ls --json` view of the terminal: clients, then sessions.
@@ -229,6 +230,7 @@ pub(crate) enum PaneField {
     CurrentCommand,
     Dead,
     RunMarker,
+    ManagedTerminal,
     /// "1" when the application enabled bracketed paste.
     BracketedPaste,
     Tty,

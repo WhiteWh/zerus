@@ -1,3 +1,4 @@
+import { terminalHidden, terminalVisibility } from "../../store/discovered";
 import { countBlocks, countRow, stableBlocks } from "../../store/countBlocks";
 import { appendFlatCards, addHeader, projectHeader, groupRows, type Row, type ListInput } from "./group-rows";
 import { teams } from "../../store/teams";
@@ -47,11 +48,11 @@ export function groupMembers(order: readonly string[], rows: Record<string, Sess
     // Preserve first-seen project order, including a move of the first
     // arrival. Unaffected groups need no proxy lookups or rank comparisons.
     if (reuse && !reuse.affected.has(group)) {
-      if (!map.has(group)) map.set(group, reuse.previous.get(group)!);
+      if (!map.has(group) && reuse.previous.has(group)) map.set(group, reuse.previous.get(group)!);
       continue;
     }
     const s = rows[id];
-    if (!s) continue;
+    if (!s || terminalHidden(s)) continue;
     const value = a?.rank ?? Number.MAX_SAFE_INTEGER;
     if (value < (lastRank.get(group) ?? -Infinity)) unsorted.add(group);
     lastRank.set(group, value);
@@ -75,8 +76,13 @@ const scoped = createMemo(() => compileScopes(scopes()));
 
 /** The list's rows by project, from the row ids and the assignments only. */
 const readMembership = createMembershipReader();
+let lastVisibility = 0;
 export const membersByGroup = createMemo<Map<string, Session[]>>(previous => {
-  const { order, from, affected, fallback, assigned } = readMembership();
+  const membership = readMembership();
+  const { order, fallback, assigned } = membership;
+  const reset = terminalVisibility() !== lastVisibility;
+  lastVisibility = terminalVisibility();
+  const from = reset ? 0 : membership.from, affected = reset ? undefined : membership.affected;
   return untrack(() => {
     const page = groupMembers(from ? order.slice(from) : order, catalog.rows, assigned, fallback,
       affected ? { previous, affected } : undefined);

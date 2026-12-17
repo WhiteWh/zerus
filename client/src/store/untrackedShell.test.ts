@@ -21,6 +21,13 @@ describe("untracked shell confirmation", () => {
     await expect(captureUntrackedShell(source)).rejects.toBe(UNVERIFIED_SHELL);
     expect(bridge.untrackedShellIdentity).not.toHaveBeenCalled();
   });
+  it("refuses a new terminal with the same name before confirmation", async () => {
+    vi.mocked(bridge.untrackedShellIdentity).mockResolvedValue(identity);
+    const s = { ...row(), cmd: "tmux", discovered: { machine: "host", id: "100:2:1700000000", program: "sh" } };
+    await expect(captureUntrackedShell(s)).rejects.toBe(UNVERIFIED_SHELL);
+    s.discovered.id = "100:1:1700000000";
+    expect((await captureUntrackedShell(s)).identity).toEqual(identity);
+  });
   it("never replaces a failed proof lookup with a name-only kill", async () => {
     vi.mocked(bridge.untrackedShellIdentity).mockRejectedValue(UNVERIFIED_SHELL);
     await expect(captureUntrackedShell(row())).rejects.toBe(UNVERIFIED_SHELL);

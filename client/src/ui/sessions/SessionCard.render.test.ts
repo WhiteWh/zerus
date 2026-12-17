@@ -90,6 +90,15 @@ describe("the compact row's tooltip (Qt SessionCardDelegate.h:125-138, SessionLi
     expect(attribute(html, "cc-expand", "title")).toBe("Expand session row\nreviewer\ncodex/project/reviewer\nWorking\nCodex");
     expect(attribute(html, "cc-expand", "aria-description")).toBe("reviewer\ncodex/project/reviewer\nWorking\nCodex");
   });
+  it("labels discovered terminals without a guessed provider or placeholder", () => {
+    const s = row({ title: "build", name: "build", cmd: "tmux", agent: "unknown", caption: "tmux", status: "ready",
+      summary: "Status unavailable", cwd: "", branch: undefined, discovered: { id: "22:3:100", program: "unknown", machine: "host" } });
+    for (const compact of [false, true]) {
+      const html = render(compact, s);
+      expect(html).toContain("tmux");
+      expect(html).not.toMatch(/Status unavailable|Not tracked|Claude/);
+    }
+  });
   it("gives a name once when the title is the name", () => {
     const html = render(true, row({ title: "codex/project/reviewer", caption: "Ready" }));
     expect(attribute(html, "sc-title", "title")).toBe("codex/project/reviewer\nReady\nCodex");

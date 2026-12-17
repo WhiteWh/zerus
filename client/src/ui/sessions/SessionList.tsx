@@ -5,6 +5,9 @@ import { ListingIssues } from "./ListingIssues";
 import { steadyTitle } from "../lib/steady-title";
 import { advisorBinding, inspectSession, sessionListPreview, windowVisibility } from "../../bridge";
 import { openSession } from "../../store/desk";
+import { terminal } from "../../store/terminal";
+import { saveTerminal, terminalHidden } from "../../store/discovered";
+import { parentEntries } from "./session-extra-entries";
 import { sessionTerminalEntry } from "../../store/sessionTerminal";
 import { groupOf } from "../../store/organization";
 import { taskDragOver, taskDrop } from "../../store/taskAssignment";
@@ -224,6 +227,20 @@ function clearEntry(s: Session, prepared?: ClearRead): MenuEntry {
 export function sessionMenu(s: Session, inspected?: import("../../types").Details, preparedClear?: ClearRead): MenuEntry[] {
   const details = inspected ?? (s.key === selectedKey() && !subagentOpen() ? detailsFor(s, !computerOffline(s.computer), followedFor(s.key)) : undefined);
   const act = actionEntries(s, undefined, { context: true });
+  if (s.discovered) {
+    const id = s.discovered.id;
+    const current = () => catalog.rows[s.key]?.discovered?.id === id;
+    return [
+      { label: tr("Open terminal"), icon: "square-terminal", disabled: computerOffline(s.computer) || !s.terminalSupported,
+        action: () => { if (current()) selectSession(s.key); } },
+      moveEntry(s), ...parentEntries(s),
+      { label: tr("Hide from list"), icon: "minus", action: () => {
+        if (!current() || !saveTerminal(s, { hidden: true })) return;
+        if (selectedKey() === s.key) { setSelectedKey(undefined); setSubagentOpen(undefined); }
+      } },
+      { separator: true }, act.end,
+    ];
+  }
   const cp = copyEntries(s, details);
   const mute = muteEntry(s), mark = markEntry(s), fresh = freshActionEntry(s);
   const archived = s.state === "archived";
@@ -315,8 +332,11 @@ function headerMenu(project: string): MenuEntry[] {
 }
 
 function batchMenu(): MenuEntry[] {
+  const hidden = Object.values(catalog.rows).filter(terminalHidden);
   return [
     ...machineMenu(),
+    ...(hidden.length ? [{ label: tr("Show hidden terminals (%1)", hidden.length), icon: "square-terminal",
+      action: () => { for (const row of hidden) if (terminalHidden(row)) saveTerminal(row, { hidden: false }); } }] : []),
     { label: tr("Expand all collapsed"), icon: "expand-row", action: expandCompactRows },
     markAllEntry(),
     clearArchiveMenuEntry(),
@@ -356,6 +376,11 @@ function selectSession(key: string, e?: MouseEvent) {
   setAnchor(key);
   setSelectedKey(key);
   setSubagentOpen(undefined);
+  const row = catalog.rows[key];
+  if (row?.discovered && row.terminalSupported && !computerOffline(row.computer)) {
+    terminal.opened();
+    setDetailTab("terminal");
+  }
   if (peek()) setPeek(false);
 }
 
@@ -969,7 +994,7 @@ function cardDescription(row: Row | undefined): string | undefined {
   if (row?.type !== "card") return undefined;
   const parts: string[] = [];
   if (row.session.advisorBindingId) parts.push(tr("Has an advisor"));
-  if (row.fromParent) parts.push(parentBadgeText(row.fromParent, row.session.parent?.state === "live"));
+  if (row.fromParent) parts.push(parentBadgeText(row.fromParent, !row.session.discovered && row.session.parent?.state === "live"));
   else if (row.depth && row.parentKey) parts.push(tr("Child of %1, level %2", catalog.rows[row.parentKey]?.title ?? "", row.depth + 1));
   if (row.team) {
     parts.push(row.team.collapsed ? tr("%1 child sessions, collapsed", row.team.total) : tr("%1 child sessions, expanded", row.team.total));

@@ -5,7 +5,7 @@ import { Show, createEffect, createMemo, createSignal } from "solid-js";
 import { Icon } from "../lib/icons";
 import { chooseParent, detachParent, parentCandidates, parentChangeBusy, parentDialog, parentProjects, setParentDialog, type ParentProjectChoice } from "../../store/parentLinks";
 import type { Session } from "./types";
-import { computerFresh } from "../../store/catalog";
+import { catalog, computerFresh } from "../../store/catalog";
 import { grouping } from "../../store/organization";
 import { tr } from "../../i18n";
 
@@ -16,14 +16,18 @@ const close = () => setParentDialog(undefined);
 const short = (name: string) => name.split("/").pop() || name;
 
 function DetachDialog(props: { child: Session }) {
-  const parent = () => props.child.parent?.name ?? "";
+  const parent = () => catalog.rows[parentKeyOf()(props.child) ?? ""]?.name || props.child.parent?.name || tr("Parent session");
   const run = async () => { if (await detachParent(props.child)) close(); };
   return (
     <>
       <div class="dlg-head"><Icon name="git-branch" size={18} class="accent" /><h2 id="parent-dlg-title">{tr("Detach from %1?", short(parent()))}</h2></div>
       <div class="dlg-body" id="parent-dlg-body">
+        <Show when={props.child.discovered} fallback={<>
         <p>{tr("%1 stops being a child of %2. Its requests draw your attention again, and it moves to the top level of its project.", props.child.title, parent())}</p>
         <p class="dim">{tr("Nothing else changes. The parent session can adopt it again.")}</p>
+        </>}>
+          <p>{tr("The terminal will return to the top level of its project on this device. It will keep running.")}</p>
+        </Show>
       </div>
       <div class="dlg-foot"><span class="spacer" />
         <button type="button" class="btn" data-initial disabled={parentChangeBusy()} onClick={close}>{tr("Cancel")}</button>
@@ -51,7 +55,7 @@ function SetDialog(props: { child: Session; parent?: Session }) {
   const projectsChanged = () => !!placement() && !choice();
   const canSubmit = () => !parentChangeBusy() && !!chosen() && projectReady() && !projectsChanged()
     && (!crossProject() || !!choice());
-  const current = () => props.child.parent?.name;
+  const current = () => catalog.rows[parentKeyOf()(props.child) ?? ""]?.name || props.child.parent?.name;
   const run = async () => {
     const parent = chosen(), pair = projects();
     if (parent && pair && canSubmit()
@@ -81,7 +85,7 @@ function SetDialog(props: { child: Session; parent?: Session }) {
         )}</Show>
         <Show when={chosen() && !projectReady()}><p class="dim">{tr("Wait for this computer and project sync to be ready.")}</p></Show>
         <Show when={projectsChanged() && !crossProject()}><p class="warn-text">{tr("The sessions or projects changed. Open Set parent again.")}</p></Show>
-        <p>{tr("Its replies, questions and errors go quietly to the parent while the parent runs. Approvals and sign-in still draw your attention.")}</p>
+        <p>{props.child.discovered ? tr("This link only groups the terminal on this device. Ending the parent will leave the terminal running.") : tr("Its replies, questions and errors go quietly to the parent while the parent runs. Approvals and sign-in still draw your attention.")}</p>
         <Show when={current()}>{(old) => <p class="warn-text">{tr("It is now a child of %1; this replaces that parent.", old())}</p>}</Show>
       </div>
       <div class="dlg-foot">

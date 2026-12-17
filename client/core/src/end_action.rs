@@ -165,7 +165,7 @@ impl Captured {
                     .get("runtime_state")
                     .is_none_or(|v| v.as_str() == Some("live"))
                 && serde_json::from_value::<crate::untracked_shell::Identity>(
-                    value["untracked_terminal"].clone(),
+                    value[identity.field()].clone(),
                 )
                 .is_ok_and(|current| &current == identity);
         }

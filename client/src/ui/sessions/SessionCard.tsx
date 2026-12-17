@@ -168,6 +168,7 @@ export function StatusBadge(props: { kind: BadgeKind; title?: string; caption: s
 
 // Provider glyphs from IdentityBadges::paint (pen 1.4), centred at x+10.
 const PROVIDER_GLYPH: Record<AgentKind, string> = {
+  unknown: `<path d="M3.5 4a2.5 2.5 0 1 1 4 2C6.5 6.5 6 7 6 8M6 10h.01"/>`,
   claude: Array.from({ length: 8 }, (_, i) => `<path transform="rotate(${i * 45} 6 6)" d="M6 8V11"/>`).join(""),
   kimi: `<path d="M3 2V10M3 6L9 2M3 6L9 10"/>`,
   cursor: `<path d="M2.5 1.5L10 6L6.5 7L5 10.5Z"/>`,
@@ -256,6 +257,7 @@ export function AdvisorMark(props: { session: Session; onOpen?: (session: Sessio
 const [agentLogos, setAgentLogos] = createSignal<Readonly<Record<string, readonly LogoPath[]>>>();
 let logosRequested = false;
 function logoOf(agent: AgentKind): readonly LogoPath[] | undefined {
+  if (agent === "sh" || agent === "unknown") return undefined;
   if (!logosRequested) {
     logosRequested = true;
     void import("../lib/agent-logos").then((module) => setAgentLogos(module.AGENT_LOGOS)).catch(() => {});
@@ -468,6 +470,7 @@ export function AgentsCounter(props: { label: string; expandable: boolean; expan
 const titleReserve = (name: string, max: number) => ({ "min-width": `${Math.min(max, Math.ceil(name.length * 7.6))}px` });
 
 function detailText(s: Session): string {
+  if (s.discovered) return "";
   if (s.summary) return s.summary;
   if (visibleUnreadReply(s, computerConnected(s.computer))) return tr("Response ready to read");
   if (s.status === "ready") return tr("Waiting for your next message");
@@ -559,7 +562,7 @@ export function SessionCard(props: {
       <div class="sc-l1">
         {/* Supervision and Mute are independent: the arrow before the name,
             the crossed bell right after it (owner, 2026-11-08). */}
-        <Show when={s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
+        <Show when={!s().discovered && s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
         <span class="sc-title ell" style={titleReserve(sessionTitle(s()), 72)} title={s().name}>{sessionTitle(s())}</span>
         <FavoriteMark session={s()} />
         <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
@@ -573,8 +576,8 @@ export function SessionCard(props: {
         <Show when={props.onCompact}><RowDensityButton expanded onToggle={() => props.onCompact?.()} /></Show>
       </div>
       <div class="sc-l2">
-        <Icon name={s().branch ? "git-branch" : "folder"} size={14} class="sc-meta-ico" />
-        <span class="sc-meta ell">{folderOf(s())}{s().branch ? ` / ${s().branch}` : ""}</span>
+        <Show when={s().cwd || s().branch}><Icon name={s().branch ? "git-branch" : "folder"} size={14} class="sc-meta-ico" /></Show>
+        <span class="sc-meta ell">{[folderOf(s()), s().branch].filter(Boolean).join(" / ")}</span>
         <span class="grow" />
         <Show when={s().git && s().status !== "ended"}><GitMarks session={s()} /></Show>
         <MachineBadge alias={s().machine} computer={s().computer} offline={statusOf(s()) === "offline"} />
@@ -582,7 +585,7 @@ export function SessionCard(props: {
       <div class="sc-l3">
         <Show when={props.agentTeamName}>{(name) => <span class="sc-team-role">{tr("Team: %1", name())}</span>}</Show>
         <Show when={props.agentTeamRole}>{(role) => <span class="sc-team-role">{role()}</span>}</Show>
-        <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} live={s().parent?.state === "live"} onOpen={props.onOpenParent} />}</Show>
+        <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} live={!s().discovered && s().parent?.state === "live"} onOpen={props.onOpenParent} />}</Show>
         <Show when={s().reviewLater}><Icon name="attention" size={14} class="sc-review" /></Show>
         <RequestRefusal session={s()} onOpenActivity={props.onOpenActivity} />
         <Show when={s().providerRefusal !== "current" || !refusalCaption(s())}><span class="ell">{detailText(s())}</span></Show>
@@ -772,7 +775,7 @@ export function CompactCard(props: { session: Session; agentTeamRole?: string; a
       <div class="cc-line">
       <span class="cc-tile"><AgentTile agent={s().agent} size={22} /></span>
       <Show when={sessionMark(s())}>{(m) => <span class="cc-mark" title={markTooltip(s(), m())}><AccountGlyph mark={m()} size={14} /></span>}</Show>
-      <Show when={s().parent?.state === "live"}><SupervisedMark session={s()} /></Show>
+      <Show when={!s().discovered && s().parent?.state === "live"}><SupervisedMark session={s()} /></Show>
       <span class="sc-title ell" style={titleReserve(sessionTitle(s()), 60)} title={described.title()} onPointerEnter={described.enter} onPointerLeave={described.leave}>{sessionTitle(s())}</span>
       <FavoriteMark session={s()} />
       <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
@@ -781,7 +784,7 @@ export function CompactCard(props: { session: Session; agentTeamRole?: string; a
         <Show when={props.agentTeamRole}>{(role) => <span class="sc-team-role">{role()}</span>}</Show>
       <SessionStatus kind={badgeKind(s())} session={s()} />
       <OptionalQuestionsChip session={s()} />
-      <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} compact live={s().parent?.state === "live"} onOpen={props.onOpenParent} />}</Show>
+      <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} compact live={!s().discovered && s().parent?.state === "live"} onOpen={props.onOpenParent} />}</Show>
       <RequestRefusal session={s()} onOpenActivity={props.onOpenActivity} />
       <RowDensityButton expanded={false} onToggle={props.onExpand} description={compactDescription(s())} />
       </div>

@@ -543,6 +543,7 @@ pub(crate) fn render(details: &PaneDetails, fields: &[PaneField]) -> String {
             PaneField::InMode => flag(details.in_mode).into(),
             PaneField::CurrentCommand => details.current_command.clone(),
             PaneField::Dead => flag(details.dead).into(),
+            PaneField::ManagedTerminal => "1".into(),
             PaneField::RunMarker => details.run_marker.clone(),
             PaneField::BracketedPaste => flag(details.bracketed_paste).into(),
             PaneField::Tty => details.tty.clone(),
@@ -578,6 +579,7 @@ pub(crate) fn listing(listed: Listed) -> Listing {
             .sessions
             .into_iter()
             .map(|session| SessionRow {
+                discovery: None,
                 launch_id: listed_launch_id(&session.launch_id),
                 name: session.name,
                 id: session.id,

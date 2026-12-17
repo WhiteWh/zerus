@@ -47,7 +47,15 @@ export interface NativeReadiness {
   stop?: boolean;
 }
 
+export interface TerminalObservation {
+  /** tmux server PID, session number and creation time, scoped to this machine. */
+  id: string;
+  program: string;
+  launcher?: string | null;
+}
+
 export interface ViewRow {
+  discovered_terminal?: TerminalObservation;
   conversation_state?: string;
   /** This device's retained pre-cutover queue, not host acknowledgement. */
   local_read_reply?: boolean;

@@ -9616,11 +9616,32 @@ and non-POSIX peer paths are unsupported. The quoted image path uses the same
 literal-paste framing as POSIX file drops. Existing text paste, native Ctrl+V
 keys and the text-only application Paste menu are unchanged.
 
-On Unix, **Terminate** can close an untracked Shell row after confirmation. The
+The desktop lists discovered tmux sessions as individual rows with a **tmux**
+badge. A single pane with a recognized foreground program shows its icon.
+Multiple panes or windows and unknown programs show a question mark. The name
+does not identify the program. Selecting the row opens Terminal. A program
+change updates the icon in place without turning the terminal into a managed
+agent.
+
+An explicit project assignment takes precedence. A shell launched via
+`hgs sh` from an identified local agent can also report its creator for display.
+Without a known creator the closest unambiguous project folder on that machine
+determines the initial project, falling back to Inbox (or the configured default).
+A plain external tmux launch often carries no creator identity. Use **Set parent…**
+or **Detach** to change the grouping on this device. These links never forward
+messages or permissions, and ending the parent leaves the terminal running.
+**Hide from list** leaves it running too. Use **Show hidden terminals** in the
+Sessions actions menu to bring hidden rows back. The last 256 terminal choices
+are stored on this device by machine, tmux server, session number and creation
+time.
+
+On Unix, **Terminate** can close an untracked shell or a discovered program
+after confirmation. The
 confirmation captures the tmux socket and server, session ID and creation time,
 and the sole pane's ID, PID and process birth identity. The owning CLI rechecks
 those facts under its state lock and closes only that terminal, then verifies the
-original shell process exited. Tracked agent rows keep their separate verified
+original pane process exited. A change of foreground program invalidates
+the confirmation. Tracked agent rows keep their separate verified
 termination path. An untracked shell creates no archive and never offers worktree
 or cache removal; its working folder stays, and detached jobs may continue. If
 the terminal changed or cannot be verified (including multiple panes, grouped

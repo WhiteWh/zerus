@@ -85,6 +85,7 @@ impl backend::TerminalBackend for Terminal {
         Ok(backend::Listing {
             clients: vec![],
             sessions: vec![backend::SessionRow {
+                discovery: None,
                 name: terminal_name(&self.record).into(),
                 id: "$1".into(),
                 attached: 0,

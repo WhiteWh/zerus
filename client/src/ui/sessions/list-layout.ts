@@ -14,6 +14,7 @@ export function rowHeight(row: Row, strip = false): number {
   // A compact parent takes a second line with its child sessions' summary.
   const extra = row.agentTeamSummary && !strip ? 28 : 0;
   if (row.compactRow && !strip) return (row.team ? ROW_HEIGHT.collapsedTeam : ROW_HEIGHT.collapsedRow) + extra;
+  if (row.session.discovered && !strip && !row.team && !row.fromParent) return 62 + extra;
   return ROW_HEIGHT.card + extra;
 }
 

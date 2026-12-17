@@ -208,14 +208,14 @@ createRoot(() => {
     const followed = followedFor(s.key);
     const details = detailsFor(s, !computerOffline(s.computer), followed);
     if (isRetiredAgy(s, followed.value ?? details)) return undefined;
-    return JSON.stringify([s.key, s.name, s.runId, s.terminalConversationId ?? s.conversationId, s.cmd, s.state, s.terminalSupported, s.terminalReported, s.terminalAttachSupported,
+    return JSON.stringify([s.key, s.name, s.discovered?.id, s.runId, s.terminalConversationId ?? s.conversationId, s.cmd, s.state, s.terminalSupported, s.terminalReported, s.terminalAttachSupported,
       s.terminalAttachReported, !computerOffline(s.computer), followed.value ?? details ?? null]);
   });
   // A new row or known OpenCode binding withdraws old input before status I/O.
   createEffect(on(() => {
     const s = selected();
     return JSON.stringify(s?.cmd === "opencode"
-      ? [s.key, s.runId, s.terminalConversationId ?? s.conversationId] : [s?.key]);
+      ? [s.key, s.runId, s.terminalConversationId ?? s.conversationId] : [s?.key, s?.discovered?.id]);
   }, () => { terminal.leaveSession(); }, { defer: true }));
   let terminalStatusRequest = 0;
   createEffect(on(inputs, (input) => {
@@ -265,8 +265,8 @@ const tabs = () => {
   const retired = isRetiredAgy(s, s ? followedFor(s.key).value : undefined);
   const all = [
     { id: "activity" as const, label: tr("Activity"), show: true },
-    { id: "terminal" as const, label: tr("Terminal"), show: !retired && !!terminalTexts()?.supported && !subagentOpen() },
-    { id: "native" as const, label: tr("Native UI"), show: s?.agent === "deepseek" && !subagentOpen() },
+    { id: "terminal" as const, label: tr("Terminal"), show: !retired && (s?.discovered ? s.terminalSupported : !!terminalTexts()?.supported) && !subagentOpen() },
+    { id: "native" as const, label: tr("Native UI"), show: !s?.discovered && s?.agent === "deepseek" && !subagentOpen() },
     processesTab(flag("processes/enabled"), count),
     { id: "taskview" as const, label: tr("Task View"), show: detailTab() === "taskview" && !!selectedTask() },
     teamTab(),

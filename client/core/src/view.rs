@@ -132,6 +132,9 @@ pub struct ViewRow {
     pub turn_started: Option<f64>,
     /// The creation that launched this session (HgsClient.cpp:184).
     pub launch_id: Option<String>,
+    /// Display metadata for a live terminal. Never a run or permission identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_terminal: Option<crate::untracked_shell::Observation>,
     pub run_id: Option<String>,
     pub conversation_id: Option<String>,
     /// The durable session ID the listing reports, when canonical
@@ -1359,11 +1362,23 @@ pub fn row(value: &Value) -> ViewRow {
             _ => None,
         })
         .flatten();
+    let discovered_terminal =
+        crate::untracked_shell::Observation::from_listing(value).filter(|_| {
+            !session.tracked
+                && text(value, "run_id").is_empty()
+                && text(value, "conversation_id").is_empty()
+                && text(value, "session_id").is_empty()
+                && text(value, "launch_id").is_empty()
+                && matches!(text(value, "state"), "" | "running")
+        });
+    let discovered = discovered_terminal.is_some();
     let agent = match text(value, "agent") {
+        _ if discovered => "tmux",
         "" => text(value, "cmd"),
         agent => agent,
     };
     let cmd = match text(value, "cmd") {
+        _ if discovered => "tmux",
         "" => agent,
         cmd => cmd,
     };
@@ -1373,7 +1388,11 @@ pub fn row(value: &Value) -> ViewRow {
     ViewRow {
         catalog_source: None,
         name: session.name.to_owned(),
-        title: session.title(),
+        title: if discovered {
+            session.name.to_owned()
+        } else {
+            session.title()
+        },
         display_title: session.display_title(),
         agent: if agent == "dsh" { "deepseek" } else { agent }.to_owned(),
         backend: if retired {
@@ -1381,13 +1400,21 @@ pub fn row(value: &Value) -> ViewRow {
         } else {
             String::new()
         },
-        account_provider: cmd.to_owned(),
+        account_provider: if discovered {
+            String::new()
+        } else {
+            cmd.to_owned()
+        },
         account_id: text(value, "account_id").to_owned(),
         account_home: text(value, "account_home").to_owned(),
         account_binding_reported: value.get("account_id").is_some_and(Value::is_string)
             || value.get("account_home").is_some_and(Value::is_string),
         status: status.to_owned(),
-        caption,
+        caption: if discovered {
+            "tmux".to_owned()
+        } else {
+            caption
+        },
         phase: some(session.phase),
         provider_refusal: if session.phase == "error" && session.error_kind() == "provider_policy" {
             Some("current".into())
@@ -1426,7 +1453,11 @@ pub fn row(value: &Value) -> ViewRow {
         ),
         child_attention: session.current_activity() && session.child_needs_input(),
         acknowledged_status: acknowledged_status.to_owned(),
-        acknowledged_caption,
+        acknowledged_caption: if discovered {
+            "tmux".to_owned()
+        } else {
+            acknowledged_caption
+        },
         unread_candidate: session.state != "archived"
             && !session.conversation_id.is_empty()
             && !text(value, "reply_id").is_empty()
@@ -1437,7 +1468,11 @@ pub fn row(value: &Value) -> ViewRow {
         branch: session.branch(),
         model: some(text(value, "model")),
         effort: some(text(value, "effort")),
-        summary: simplified(&session.summary()),
+        summary: if discovered {
+            String::new()
+        } else {
+            simplified(&session.summary())
+        },
         updated_at: number(value, "last_event_at").filter(|at| *at > 0.0),
         advisor_binding_id: some(text(value, "advisor_binding_id")),
         advisor_session_id: some(text(value, "advisor_session_id"))
@@ -1454,6 +1489,7 @@ pub fn row(value: &Value) -> ViewRow {
         archived_at: number(value, "archived_at"),
         turn_started: session.turn_started(),
         launch_id: some(text(value, "launch_id")),
+        discovered_terminal,
         run_id: some(session.run_id),
         conversation_id: some(session.conversation_id),
         session_id: some(text(value, "session_id"))
@@ -1547,7 +1583,8 @@ pub fn row(value: &Value) -> ViewRow {
         terminal_attach_supported: !retired && flag("terminal_attach_supported").unwrap_or(false),
         terminal_attach_reported: flag("terminal_attach_supported").is_some(),
         notify,
-        bulk_lifecycle_supported: !retired
+        bulk_lifecycle_supported: !discovered
+            && !retired
             && flag("bulk_lifecycle_supported").unwrap_or(cmd != "opencode"),
     }
 }
@@ -2286,6 +2323,25 @@ mod tests {
             assert!(value.get(field).is_some(), "{field}");
         }
         assert_eq!(value["updated_at"], 2.5);
+    }
+
+    #[test]
+    fn discovered_terminal_has_no_agent_authority_even_with_an_agent_name() {
+        let mut raw = json!({"name":"opencode", "cmd":"opencode", "created":101,
+            "activity_summary":"Status unavailable",
+            "discovered_terminal":{"id":"234:1:101","program":"codex"}});
+        let view = row(&raw);
+        assert_eq!(view.discovered_terminal.unwrap().program, "codex");
+        assert_eq!(view.agent, "tmux");
+        assert_eq!(view.caption, "tmux");
+        assert!(view.summary.is_empty());
+        assert!(view.terminal_supported);
+        assert!(!view.bulk_lifecycle_supported);
+        raw["created"] = json!(102);
+        assert!(row(&raw).discovered_terminal.is_none());
+        raw["created"] = json!(101);
+        raw["run_id"] = json!("real-run");
+        assert!(row(&raw).discovered_terminal.is_none());
     }
 
     #[test]
