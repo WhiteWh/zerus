@@ -41,7 +41,7 @@ pub(in crate::state) fn codex_public_frame(record: &Value, screen: &str) -> bool
     else {
         return false;
     };
-    codex_draft(record, &lines.join("\n"), y)
+    codex_draft(record, &lines.join("\n"), y, CodexRead::Listing)
         .is_some_and(|draft| draft.is_empty() || draft == "Ask Codex to do anything")
 }
 
@@ -64,7 +64,7 @@ pub(crate) fn read(record: &Value, screen: &str, cursor_x: usize, cursor_y: usiz
                 .collect::<Vec<_>>()
                 .join("\n");
             codex_blank_draft(record, &plain, cursor_y)
-                .or_else(|| codex_bordered_text(record, screen, Some(cursor_x), cursor_y))
+                .or_else(|| codex_bordered_text(record, screen, CodexRead::Interactive(cursor_x), cursor_y))
         }
         "qwen" => qwen_draft(screen, cursor_y),
         "hermes" => hermes_draft(screen, cursor_y),
@@ -78,12 +78,15 @@ pub(crate) fn read(record: &Value, screen: &str, cursor_x: usize, cursor_y: usiz
 
 // Codex 0.174 encloses its unshaded composer in matching rules. Every
 // continuation stays indented. A rule-shaped continuation is still text.
-pub(super) fn codex_bordered_text(record: &Value, screen: &str, x: Option<usize>, y: usize) -> Option<String> {
+pub(super) fn codex_bordered_text(record: &Value, screen: &str, mode: CodexRead, y: usize) -> Option<String> {
     use unicode_width::UnicodeWidthStr;
     let rows: Vec<_> = screen.lines().collect();
     let plain = |row: &str| styled_row(row).iter().map(|(ch, _)| ch).collect::<String>();
+    // Codex can show "~" alone for the home folder. Only the explanation
+    // after Stop may use that footer, never Clear or the listing precheck.
+    let allow_home = matches!(mode, CodexRead::AfterStop);
     let footer = (rows.len().saturating_sub(2)..rows.len())
-        .find(|&i| codex_status_row(&plain(rows[i]), codex_footer_model(record)))?;
+        .find(|&i| codex_draft_status(&plain(rows[i]), codex_footer_model(record), allow_home))?;
     if rows.get(footer + 1).is_some_and(|row| {
         let label = plain(row);
         !codex_warning_footer(row) && !codex_shortcuts_footer(&label) && label.trim() != "tab to queue message"
@@ -114,7 +117,7 @@ pub(super) fn codex_bordered_text(record: &Value, screen: &str, x: Option<usize>
         let line: String = cells.iter().map(|(ch, _)| ch).collect();
         lines.push(if line.is_empty() { line } else { line.strip_prefix("  ")?.to_owned() });
     }
-    if x.is_some_and(|column| column < 2 || column > lines[y - start].width() + 2) {
+    if matches!(mode, CodexRead::Interactive(column) if column < 2 || column > lines[y - start].width() + 2) {
         return None;
     }
     Some(lines.join("\n").trim_end().to_owned())
@@ -257,6 +260,7 @@ mod tests {
         for bad in [
             frame.replacen('─', " ", 1),
             frame.replace("GPT-6.1-Sol", "unknown"),
+            frame.replace("/fixture", "~"),
             frame.replace("⚠ 1 warning · f2 to view", "unrecognized menu"),
             frame.replace("[Pasted", "\x1b[2m[Pasted"),
             frame.replace("›", "› hidden\n  continuation"),
@@ -285,7 +289,7 @@ mod tests {
             assert_eq!(read(&codex, frame, 23, 31), Composer::Text("user draft while busy".into()));
         }
         let expected = "first pasted line 4172\nsecond pasted line 4173";
-        assert_eq!(codex_draft(&codex, &plain(two), 20).as_deref(), Some(expected));
+        assert_eq!(codex_draft(&codex, &plain(two), 20, CodexRead::AfterStop).as_deref(), Some(expected));
         assert!(!codex_public_frame(&codex, &plain(two)));
         for (x, y) in [(2, 19), (24, 19), (2, 20), (25, 20)] {
             assert_eq!(read(&codex, two, x, y), Composer::Text(expected.into()));

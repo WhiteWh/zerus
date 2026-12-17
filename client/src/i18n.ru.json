@@ -5476,6 +5476,7 @@
   "The question or your answers changed. Your draft was kept; review it before submitting again.": "Вопрос или ваши ответы изменились. Черновик сохранён; проверьте его перед повторной отправкой.",
   "The queue changed. Review the current messages before trying again.": "Очередь изменилась. Проверьте текущие сообщения и повторите попытку.",
   "The queue is empty.": "Очередь пуста.",
+  "The queued follow-ups are back in Codex's input as an unsent draft. Submit or clear them in Terminal.": "Codex вернул сообщения из очереди в черновик. Отправьте их или очистите поле ввода в терминале.",
   "The queued message changed. Check Activity before removing it.": "Сообщение в очереди изменилось. Проверьте «Активность», прежде чем удалять его.",
   "The recorded earlier drafts are unavailable, so the historical drafts report was not sent.": "Записанные ранее черновики недоступны, поэтому исторический отчёт о черновиках не отправлен.",
   "The refresh result is unconfirmed. Check the original result before taking another action.": "Результат обновления не подтверждён. Проверьте исходный результат, прежде чем выполнять другое действие.",

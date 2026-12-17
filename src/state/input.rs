@@ -1367,10 +1367,15 @@ fn codex_model_footer(footer: &str, model: Option<&str>) -> bool {
 /// Codex's one-line model/folder status: this session's exact model or a GPT
 /// label, then a folder.
 fn codex_status_row(plain: &str, model: Option<&str>) -> bool {
+    codex_draft_status(plain, model, false)
+}
+
+fn codex_draft_status(plain: &str, model: Option<&str>, allow_home: bool) -> bool {
     let footer = plain.to_ascii_lowercase();
     (codex_model_footer(plain, model) || footer.trim_start().starts_with("gpt-"))
         && footer.split_once(" · ").is_some_and(|(_, path)| {
-            shown_path::status_folder(path, crate::platform::home().as_deref())
+            (allow_home && path.split(" · ").next() == Some("~"))
+                || shown_path::status_folder(path, crate::platform::home().as_deref())
         })
 }
 
@@ -2151,11 +2156,17 @@ pub(crate) const DRAFT: &str = "terminal has a draft, dialog, or unrecognized pr
 const RETURNED_FOLLOW_UPS: &str =
     "The queued follow-ups are back in Codex's input as an unsent draft. Submit or clear them in Terminal.";
 
+pub(super) enum CodexRead {
+    Listing,
+    AfterStop,
+    Interactive(usize),
+}
+
 /// Plain captures used for listing and recognizing follow-ups returned by Stop.
 /// The interactive reader separately checks the original terminal styles.
-pub(super) fn codex_draft(record: &Value, screen: &str, cursor_y: usize) -> Option<String> {
+pub(super) fn codex_draft(record: &Value, screen: &str, cursor_y: usize, mode: CodexRead) -> Option<String> {
     codex_blank_draft(record, screen, cursor_y)
-        .or_else(|| composer::codex_bordered_text(record, screen, None, cursor_y))
+        .or_else(|| composer::codex_bordered_text(record, screen, mode, cursor_y))
 }
 
 /// The whole draft in Codex's input: its composer and indented continuation rows,
@@ -4705,7 +4716,7 @@ and then stop"));
         assert!(!composer_empty("codex", &screen.replace("? for shortcuts", "Approve command?"), 2, 0));
         assert!(!composer_empty("claude", screen, 2, 0));
         let record = json!({"model":"gpt-6.1-sol"});
-        assert_eq!(codex_draft(&record, "» retained draft\n\n  GPT-6.1-Sol ultra · /fixture\n  ? for shortcuts", 0).as_deref(), Some("retained draft"));
+        assert_eq!(codex_draft(&record, "» retained draft\n\n  GPT-6.1-Sol ultra · /fixture\n  ? for shortcuts", 0, CodexRead::AfterStop).as_deref(), Some("retained draft"));
     }
     #[test]
     fn codex_unshaded_single_line_model_footer() {
