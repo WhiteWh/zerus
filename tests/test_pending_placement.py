@@ -128,10 +128,19 @@ class PendingPlacement(child.Placement, child.Base):
         self.until(lambda: not pending.exists(), 'the completed intent was not drained', within=12)
         self.check_unrelated()
 
+    def exit_observed(self, name, *, require_retired=False):
+        # The supervisor can unlink the old record between the directory
+        # scan and open. Require a fresh scan before claiming it is gone.
+        try:
+            row = self.binding(name)
+        except FileNotFoundError:
+            return False
+        return not row or (not require_retired and row.get('completion_source') == 'supervisor')
+
     def end(self, name):
         self.t('send-keys', '-t', '=' + name + ':', '-l', 'exit')
         self.t('send-keys', '-t', '=' + name + ':', 'Enter')
-        self.until(lambda: not self.binding(name) or self.binding(name).get('completion_source') == 'supervisor',
+        self.until(lambda: self.exit_observed(name),
                    'the fixture supervisor did not confirm exit')
 
     def test_a_person_tombstone_while_pending_wins_over_folder_inference(self):
@@ -177,7 +186,7 @@ class PendingPlacement(child.Placement, child.Base):
         pending = self.pending(name)
         old = self.binding(name)
         self.end(name)
-        self.until(lambda: not self.binding(name), 'the old supervisor did not retire')
+        self.until(lambda: self.exit_observed(name, require_retired=True), 'the old supervisor did not retire')
         # Record retirement precedes the shell/tmux teardown. A new-only
         # launch checks BOTH, so wait for this exact private terminal too.
         def terminal_gone():
