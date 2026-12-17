@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -112,6 +113,31 @@ class IntegrationScheduling(unittest.TestCase):
         command = run.call_args.args[0]
         self.assertEqual(Path(command[1]).name, 'worktree-tests.py')
         self.assertEqual(command[2:], ['test_worktree_program_execution.ProgramExecution'])
+
+    def test_linux_deepseek_removal_owns_a_host_and_preserves_every_other_case(self):
+        module = 'test_dsh_native'
+        harness = module + '.NativeHarness'
+        removal = harness + '.test_managed_worktree_removal_preserves_native_archive_restore'
+        with patch.object(driver.sys, 'platform', 'linux'):
+            jobs = dict(driver.jobs_for(module))
+            self.assertEqual(jobs[removal], [removal])
+            discovered = subprocess.check_output(
+                [driver.sys.executable, '-c', driver.LIST_CLASSES, module],
+                cwd=ROOT, env=driver.environment(), text=True)
+            methods = next(c['tests'] for c in json.loads(discovered) if c['name'] == 'NativeHarness')
+            self.assertCountEqual(jobs[harness] + jobs[removal], [harness + '.' + m for m in methods])
+            completed = subprocess.CompletedProcess([], 0, '', '')
+            with patch.object(driver.subprocess, 'run', return_value=completed) as run:
+                driver.run((removal, jobs[removal]))
+                command = run.call_args.args[0]
+                self.assertEqual(Path(command[1]).name, 'worktree-tests.py')
+                self.assertEqual(command[2:], [removal])
+                driver.run((harness, jobs[harness]))
+                self.assertEqual(run.call_args.args[0][1:], ['-c', driver.TIMED_TESTS, *jobs[harness]])
+        with patch.object(driver.sys, 'platform', 'darwin'):
+            jobs = dict(driver.jobs_for(module))
+            self.assertEqual(jobs[harness], [harness])
+            self.assertNotIn(removal, jobs)
 
     def test_mac_process_scope_keeps_all_three_whole_modules(self):
         with patch.object(driver.sys, 'platform', 'darwin'), patch.object(driver.subprocess, 'run') as run:

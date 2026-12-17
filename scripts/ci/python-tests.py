@@ -29,6 +29,8 @@ TIMEOUT = 600
 CHUNK = 12
 WORKTREE_MODULES = frozenset({"test_worktrees", "test_worktree_lifecycle", "test_worktree_maintenance"})
 LINUX_WORKTREE_MODULES = WORKTREE_MODULES | {"test_worktree_program_execution"}
+DSH_HARNESS = "test_dsh_native.NativeHarness"
+DSH_REMOVAL = DSH_HARNESS + ".test_managed_worktree_removal_preserves_native_archive_restore"
 
 # The classes unittest discovery would load from the module, by their names in
 # it, with their tests and whether they share a class fixture.
@@ -80,6 +82,16 @@ def jobs_for(module):
     jobs = []
     for case in classes:
         name, tests = f"{module}.{case['name']}", case["tests"]
+        if sys.platform == "linux" and name == DSH_HARNESS:
+            # Give this positive removal its own complete host and process
+            # inventory. The other tests need ordinary host caller identity.
+            methods = [f"{name}.{test}" for test in tests]
+            if DSH_REMOVAL in methods:
+                methods.remove(DSH_REMOVAL)
+                jobs.append((DSH_REMOVAL, [DSH_REMOVAL]))
+                if methods:
+                    jobs.append((name, methods))
+                continue
         parts = 1 if case["shared"] else -(-len(tests) // CHUNK)
         if parts == 1:
             jobs.append((name, [name]))
@@ -94,7 +106,7 @@ def run(job):
     command = [sys.executable, "-c", TIMED_TESTS, *names]
     # A host's other jobs can deliberately hide process metadata. Cleanup must
     # then retain checkouts; positive deletion fixtures need their own inventory.
-    if sys.platform == "linux" and job.split(".")[0] in LINUX_WORKTREE_MODULES:
+    if sys.platform == "linux" and (job.split(".")[0] in LINUX_WORKTREE_MODULES or job == DSH_REMOVAL):
         command = [sys.executable, str(Path(__file__).with_name("worktree-tests.py")), *names]
     if sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true" and job in WORKTREE_MODULES:
         command = [sys.executable, str(Path(__file__).with_name("macos-worktree-tests.py")),

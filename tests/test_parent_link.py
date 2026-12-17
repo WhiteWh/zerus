@@ -35,7 +35,7 @@ class ParentLink(unittest.TestCase):
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home), TMUX_TMPDIR=str(sockets),
                         HGS_CONFIG_DIR=str(self.root / 'config'), HGS_STATE_DIR=str(self.state),
                         HGS_SELF='fixture', HGS_PEERS='')
-        self.run_listing = helper_custody.fixture_runner(self, HGS)
+        self.run_fixture = helper_custody.fixture_runner(self, HGS)
         (self.state / 'local-sessions').touch()
         start = subprocess.check_output(['ps', '-p', str(os.getpid()), '-o', 'lstart='],
                                         env=dict(self.env, LC_ALL='C', TZ='UTC'), text=True).strip()
@@ -49,8 +49,10 @@ class ParentLink(unittest.TestCase):
         self.write(self.lead)
         self.write(self.worker)
         # The shared catalog holds this computer's identity; links only read it.
-        result = subprocess.run([str(HGS), 'reference', self.lead['name'], '--json'], env=self.env,
-                                capture_output=True, text=True, timeout=10)
+        # Reference can start a detached receipt indexer even in a dry-run
+        # test. Wait for it before removing this private state directory.
+        result = self.run_fixture([str(HGS), 'reference', self.lead['name'], '--json'], env=self.env,
+                                  capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def write(self, record):
@@ -247,7 +249,7 @@ class ParentLink(unittest.TestCase):
         return result.stderr
 
     def listed(self):
-        result = self.run_listing([str(HGS), 'ls', '--json', '--local'], env=self.env,
+        result = self.run_fixture([str(HGS), 'ls', '--json', '--local'], env=self.env,
                                   capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = json.loads(result.stdout)
