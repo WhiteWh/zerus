@@ -23,6 +23,13 @@ import test_input
 import test_pause
 
 
+def completed_rollout_events(path):
+    # A live write can stop mid-string or mid-UTF-8 sequence. The last
+    # split part is either empty or pending. Decode every complete row.
+    snapshot = Path(path).read_bytes()
+    return [json.loads(row) for row in snapshot.split(b'\n')[:-1]]
+
+
 def title_request(body):
     schema = body.get('text', {}).get('format', {}).get('schema', {})
     return schema.get('required') == ['title'] and 'title' in schema.get('properties', {})
@@ -446,8 +453,8 @@ class NativeCodexInput(unittest.TestCase):
         if earlier:
             self.assertNotIn(receipt['submitted_text'], calls[1])
             def queued_inputs():
-                return [p['message'] for line in Path(self.record['transcript']).read_bytes().splitlines()
-                        if (p:=json.loads(line).get('payload',{})).get('type')=='user_message']
+                return [p['message'] for row in completed_rollout_events(self.record['transcript'])
+                        if (p := row.get('payload', {})).get('type') == 'user_message']
             expected = [first['submitted_text'], receipt['submitted_text'], last['submitted_text']]
             self.wait_for(lambda: queued_inputs()[-3:] == expected)
             self.wait_for(lambda: any(req['texts'][-1:] == expected[-1:] for req in self.server.requests))
@@ -644,7 +651,7 @@ class NativeCodexInput(unittest.TestCase):
         self.assertEqual(self.server.requests, [])
         self.server.release.set()
         def native_texts():
-            events = [json.loads(line) for line in Path(self.record['transcript']).read_bytes().splitlines()]
+            events = completed_rollout_events(self.record['transcript'])
             return [e['payload'].get('message') for e in events if e.get('type') == 'event_msg'
                     and e.get('payload', {}).get('type') == 'user_message']
         expected = [r['submitted_text'] for r in receipts]
@@ -791,8 +798,8 @@ class NativeCodexInput(unittest.TestCase):
         phrase = 'A distinct native turn with repeated text.'
 
         def native_inputs():
-            return [row['payload']['message'] for line in Path(self.record['transcript']).read_bytes().splitlines()
-                    if (row := json.loads(line)).get('payload', {}).get('type') == 'user_message']
+            return [row['payload']['message'] for row in completed_rollout_events(self.record['transcript'])
+                    if row.get('payload', {}).get('type') == 'user_message']
 
         def done(count):
             record = json.loads(self.record_path.read_bytes())
@@ -850,8 +857,8 @@ class NativeCodexInput(unittest.TestCase):
         self.assertEqual((receipt['transport'], receipt['status']), ('terminal', 'submitted'))
 
         def payloads(kind):
-            return [payload for line in Path(self.record['transcript']).read_bytes().splitlines(keepends=True)
-                    if line.endswith(b'\n') and (payload := json.loads(line).get('payload', {})).get('type') == kind]
+            return [payload for row in completed_rollout_events(self.record['transcript'])
+                    if (payload := row.get('payload', {})).get('type') == kind]
 
         def stopped_after_original():
             record = json.loads(self.record_path.read_bytes())
