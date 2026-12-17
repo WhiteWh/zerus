@@ -156,10 +156,12 @@ async function run() {
   await visitRows("first-wheel", shortReplies);
   const firstScroll = scroller();
   const viewportRows = activityReadingRows(firstScroll);
-  const wheel = -31;
   let maxDrift = 0;
   const sampleDrift: unknown[] = [];
-  for (let step = 0; step < 32; step++) {
+  // Larger ticks mount multiple rows above the viewport in one observer
+  // delivery. Check the text on every frame, including when reversing course.
+  for (let step = 0; step < 80; step++) {
+    const wheel = step < 32 ? -31 : step < 64 ? -153 : 153;
     const anchor = viewportRows.visible()[0];
     if (!anchor) throw Error("The first scroll lost all visible rows");
     const top = firstScroll.scrollTop;
@@ -172,7 +174,7 @@ async function run() {
         const drift = Math.abs(after - anchor.offset + wheel);
         maxDrift = Math.max(maxDrift, drift);
         if (drift > 1.5 && sampleDrift.length < 8) sampleDrift.push({
-          step, frame, top, landed: firstScroll.scrollTop, anchor, after,
+          step, wheel, frame, top, landed: firstScroll.scrollTop, anchor, after,
           first: firstScroll.querySelector<HTMLElement>(".act-virtual-row")?.dataset.index,
         });
       }

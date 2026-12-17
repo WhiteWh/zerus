@@ -29,6 +29,34 @@ it("uses separate width estimates without retaining DOM or clearing other loaded
   expect(heights.get("a", 801)).toBe(1200); // bucket values are estimates; DOM measurement remains exact
 });
 
+it("keeps all previous estimates until a resize batch has been consumed", async () => {
+  const heights = new ActivityHeights();
+  heights.set("a", 800, 140);
+  heights.observe("a", 800, 65);
+  heights.observe("b", 800, 390);
+  expect(heights.get("a", 800)).toBe(140);
+  expect(heights.get("b", 800)).toBeUndefined();
+  await Promise.resolve();
+  expect(heights.get("a", 800)).toBe(65);
+  expect(heights.get("b", 800)).toBe(390);
+});
+
+it("does not revive pending measurements after a newer size, disclosure, trim or session switch", async () => {
+  const heights = new ActivityHeights();
+  for (const id of ["newer", "open", "removed"]) heights.observe(id, 800, 70);
+  heights.set("newer", 800, 250);
+  heights.invalidate("open");
+  heights.retain(new Set(["newer", "open"]));
+  await Promise.resolve();
+  expect(heights.get("newer", 800)).toBe(250);
+  expect(heights.get("open", 800)).toBeUndefined();
+  expect(heights.get("removed", 800)).toBeUndefined();
+  heights.observe("same-id", 800, 600);
+  heights.clear();
+  await Promise.resolve();
+  expect(heights.get("same-id", 800)).toBeUndefined();
+});
+
 it("evicts the least recently measured width after six buckets", () => {
   const heights = new ActivityHeights();
   for (let i = 0; i < 6; i++) heights.set("row", 400 + i * 64, i + 1);

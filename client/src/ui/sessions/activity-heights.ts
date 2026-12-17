@@ -24,20 +24,39 @@ export function activityOpeningWindow(count: number, viewportHeight: number, anc
  * retain DOM nodes, Markdown bodies or a second copy of transcript content. */
 export class ActivityHeights {
   private widths = new Map<number, Map<string, number>>();
+  private pending?: Map<string, { width: number; height: number }>;
   private bucket(width: number) { return Math.round(width / 32); }
   get(key: string, width: number): number | undefined { return this.widths.get(this.bucket(width))?.get(key); }
+  /** TanStack can rebuild estimates between entries of one ResizeObserver batch.
+   * Publishing a measured height before resizeItem compares it to its estimate
+   * loses that row's scroll correction. Publish only after the whole batch. */
+  observe(key: string, width: number, height: number) {
+    if (!this.pending) {
+      const batch = this.pending = new Map<string, { width: number; height: number }>();
+      queueMicrotask(() => {
+        this.pending = undefined;
+        for (const [id, size] of batch) this.set(id, size.width, size.height);
+      });
+    }
+    this.pending.set(key, { width, height });
+  }
   set(key: string, width: number, height: number) {
     if (!(width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height))) return;
+    this.pending?.delete(key);
     const bucket = this.bucket(width), values = this.widths.get(bucket) ?? new Map<string, number>();
     this.widths.delete(bucket); this.widths.set(bucket, values);
     values.set(key, height);
     if (this.widths.size > 6) this.widths.delete(this.widths.keys().next().value!);
   }
-  invalidate(key: string) { for (const values of this.widths.values()) values.delete(key); }
+  invalidate(key: string) {
+    this.pending?.delete(key);
+    for (const values of this.widths.values()) values.delete(key);
+  }
   retain(keys: ReadonlySet<string>) {
+    if (this.pending) for (const key of this.pending.keys()) if (!keys.has(key)) this.pending.delete(key);
     for (const values of this.widths.values()) for (const key of values.keys()) if (!keys.has(key)) values.delete(key);
   }
-  clear() { this.widths.clear(); }
+  clear() { this.pending?.clear(); this.widths.clear(); }
 }
 
 /** Per transcript update, changed rows keep their last measurement as an
