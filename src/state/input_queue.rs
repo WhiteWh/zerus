@@ -244,6 +244,32 @@ mod tests {
     // Panel captured from the pinned Codex 0.160.1 and 0.162.0 (110x35).
     const ORDINARY:&str="• Working (1s • esc to interrupt)\n\n• Queued follow-up inputs\n  ↳ Queued follow-up one\n  ↳ Queued follow-up two\n    shift+← edit last queued message\n\n\n› Ask Codex to do anything\n";
     #[test]
+    fn returned_draft_allows_a_wrapped_thread_title_only_after_stop() {
+        let record = json!({"agent":"codex","cwd":"/tmp/abcdefgh/hgs-input-12345678"});
+        let rule = "─".repeat(95);
+        let draft = format!("{rule}\n› First queued fixture message.\n  Second queued fixture message.\n{rule}");
+        let title = "  GPT-6.1-Sol default · /tmp/abcdefgh/hgs-input-12345678 · Start the private busy queue\n  fixture.";
+        let screen = format!("{draft}\n{title}\n  ⚠ 2 warnings · f2 to view");
+        let noted = digest("Firstqueuedfixturemessage.Secondqueuedfixturemessage.");
+        for frame in [&screen, &format!("{draft}\n{title}")] {
+            assert_eq!(returned_draft(&record, frame, 2).as_ref(), Some(&noted));
+            for mode in [input::CodexRead::Listing, input::CodexRead::Interactive(32)] {
+                assert_eq!(input::codex_draft(&record, frame, 2, mode), None);
+            }
+        }
+        assert_ne!(returned_draft(&record, &screen.replace("Second", "Edited"), 2), Some(noted));
+        for other in [
+            screen.replace("abcdefgh", "elsewhere"),
+            screen.replace("private busy queue", "short"),
+            screen.replace("  fixture.", "fixture."),
+            screen.replace("  fixture.", "  fixture.\n  another row"),
+            screen.replace("⚠ 2 warnings · f2 to view", "Unknown dialog"),
+        ] {
+            assert_eq!(returned_draft(&record, &other, 2), None, "{other}");
+        }
+    }
+
+    #[test]
     fn codex_bordered_follow_ups_end_at_the_edit_hint_and_return_as_one_draft() {
         let panel = ORDINARY.split_once("\n›").unwrap().0;
         let rule = "─".repeat(110);
