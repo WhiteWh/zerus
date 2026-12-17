@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# CI helper: select the newest installed Xcode (hosted macOS runners keep several
-# side by side) and require Xcode 26 or later, which the iOS client needs.
+# The simulator check and the signed archive use the same stable toolchain.
+# A numerically newer Xcode alias on the runner can point at a release candidate.
 set -euo pipefail
-xcode=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sed -n 's#^/Applications/Xcode_\([0-9][0-9.]*\)\.app$#\1 &#p' |
-    sort -V | tail -n 1 | cut -d' ' -f2)
-if [ -n "$xcode" ]; then sudo xcode-select -s "$xcode"; fi
-xcodebuild -version
-major=$(xcodebuild -version | sed -n 's/^Xcode \([0-9]*\).*/\1/p')
-if [ "${major:-0}" -lt 26 ]; then
-    echo "::error::The iOS client needs Xcode 26 or later."
+
+export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
+version=$(xcodebuild -version)
+sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+printf '%s\niOS SDK %s\n' "$version" "$sdk"
+if [[ "$version" != $'Xcode 27.2\nBuild version 27B52' || "$sdk" != 27.2 ]]; then
+    echo "::error::Expected Xcode 27.2 (27B52) with the iOS 27.2 SDK."
     exit 1
 fi
+printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"

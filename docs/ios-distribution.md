@@ -21,16 +21,24 @@ keeping the version avoids an unnecessary reset, not all beta review.
 
 ## How uploads work
 
-`.github/workflows/ios-testflight.yml` archives the exact main revision with the
-newest Xcode 26 or later and uploads it with `xcodebuild -exportArchive`
-(`method app-store-connect`, `destination upload`). Signing is automatic: the
-archive is signed with an Apple Development identity, and the upload re-signs it
-with a cloud-managed distribution certificate through an App Store Connect API
-key. `mobile/ios/scripts/testflight-upload.sh` does the work and checks the
-archived bundle ID, versions and channel before uploading. Before any signing
-secret is in the environment, a step of its own builds the project task replica
-(`mobile/ios/scripts/build-replica.sh`, Rust 1.100.1 with the Apple targets),
-since cargo runs its dependencies' build scripts.
+`.github/workflows/ios-testflight.yml` archives the exact main revision with
+Xcode 27.2 and uploads it with `xcodebuild -exportArchive`
+(`method app-store-connect`, `destination upload`). Xcode signs the archive with
+an Apple Development identity. During upload it re-signs the app with a
+cloud-managed distribution certificate through an App Store Connect API key.
+`mobile/ios/scripts/testflight-upload.sh` checks the archived bundle ID,
+versions, channel and device SDK before uploading. A separate step builds the
+project task replica with `mobile/ios/scripts/build-replica.sh` and Rust 1.100.1
+for the Apple targets. It runs before any signing secret enters the environment
+because Cargo runs its dependencies' build scripts.
+
+The simulator and upload jobs use the standard GitHub `xcode-27` runner.
+`mobile/ios/scripts/select-xcode.sh` pins the stable Xcode build and verifies
+the device SDK before either job builds the replica. Update the path, build
+number and SDK together when changing that pin. The archive must record
+`iphoneos27.0` or newer in `DTSDKName` to meet [Apple's April 2027 submission
+requirement](https://developer.apple.com/app-store/submitting/). The app
+continues to support devices running iOS 18 and later.
 
 A runner starts without a development identity, and automatic signing would then
 create a new development certificate on every run until the team reaches Apple's

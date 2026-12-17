@@ -154,8 +154,9 @@ and keeps no cookies or cached responses.
 
 ## Build and test
 
-Requires Xcode 26 or later, and Rust 1.100.1 with the Apple targets for the
-project task replica, which ZerusKit links:
+Local builds require Xcode 26 or later. CI and TestFlight use Xcode 27.2.
+ZerusKit links the project task replica. Build it with Rust 1.100.1 and the
+Apple targets below.
 
 ```sh
 rustup toolchain install 1.100.1 --profile minimal \

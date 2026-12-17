@@ -1093,7 +1093,9 @@ class WorkflowSecurityTests(unittest.TestCase):
     def test_ios_job_is_a_selected_credential_free_macos_suite(self):
         checks = (ROOT / ".github/workflows/checks.yml").read_text()
         ios = job(checks, "ios")
-        self.assertEqual(field(ios, "runs-on"), "macos-15")
+        self.assertEqual(field(ios, "runs-on"), "xcode-27")
+        self.assertLess(ios.index("bash mobile/ios/scripts/select-xcode.sh"),
+                        ios.index("bash mobile/ios/scripts/build-replica.sh"))
         self.assertEqual(field(ios, "needs"), "[source, fast]")
         self.assertEqual(field(ios, "if"), "!cancelled() && needs.source.result == 'success' && needs.source.outputs.run_ios == 'true'")
         self.assertRegex(field(ios, "timeout-minutes"), r"^\d+$")
@@ -1690,7 +1692,7 @@ class WorkflowSecurityTests(unittest.TestCase):
 
     def test_actions_are_pinned_and_runners_are_standard(self):
         # Standard runners are free for this public repository; larger ones are not.
-        labels = {"ubuntu-24.04", "macos-15", "windows-2025"}
+        labels = {"ubuntu-24.04", "macos-15", "xcode-27", "windows-2025"}
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             text = path.read_text()
             with self.subTest(workflow=path.name):
@@ -1700,7 +1702,7 @@ class WorkflowSecurityTests(unittest.TestCase):
                 for runner in re.findall(r"(?m)^\s*runs-on: (.+)$", text):
                     if runner != "${{ matrix.os }}":
                         self.assertIn(runner, labels)
-                for runner in re.findall(r'"((?:ubuntu|macos|windows)-[^"]+)"', text):
+                for runner in re.findall(r'"((?:ubuntu|macos|xcode|windows)-[^"]+)"', text):
                     self.assertIn(runner, labels)
 
     def test_dev_candidates_require_arch_mac_android_builds(self):
@@ -1924,7 +1926,9 @@ class WorkflowSecurityTests(unittest.TestCase):
         self.assertNotRegex(text, r"actions/cache[@/]")
         upload = job(text, "upload")
         self.assertRegex(upload, r"(?m)^    environment: ios-testflight$")
-        self.assertEqual(field(upload, "runs-on"), "macos-15")
+        self.assertEqual(field(upload, "runs-on"), "xcode-27")
+        self.assertLess(upload.index("bash mobile/ios/scripts/select-xcode.sh"),
+                        upload.index("bash mobile/ios/scripts/build-replica.sh"))
         self.assertRegex(field(upload, "timeout-minutes"), r"^\d+$")
         self.assertIn('test "$WORKFLOW_REF" = refs/heads/main', upload)
         self.assertIn('test "$WORKFLOW_REPOSITORY" = ufna/zerus', upload)
@@ -2183,6 +2187,36 @@ done
 """
 
 
+class IosToolchain(unittest.TestCase):
+    def test_only_the_pinned_release_and_device_sdk_reach_later_steps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / 'github-env'
+            developer = '/Applications/Xcode_27.2.app/Contents/Developer'
+            for command, body in (
+                ('xcodebuild', 'test "$*" = "-version"\necho "Xcode $VERSION"\necho "Build version $BUILD"'),
+                ('xcrun', 'test "$*" = "--sdk iphoneos --show-sdk-version"\necho "$SDK"'),
+            ):
+                path = root / command
+                path.write_text(f'#!/bin/bash -e\ntest "$DEVELOPER_DIR" = "{developer}"\n{body}\n')
+                path.chmod(0o755)
+            for version, build, sdk, accepted in (
+                ('26.3', '17C529', '26.2', False),
+                ('27.2', '27B52', '26.2', False),
+                ('27.2', '27B52', '', False),
+                ('27.2', '27B51', '27.2', False),
+                ('27.3', '27C47', '27.3', False),
+                ('27.2', '27B52', '27.2', True),
+            ):
+                with self.subTest(version=version, build=build, sdk=sdk):
+                    out.write_text('')
+                    result = subprocess.run(['/bin/bash', ROOT / 'mobile/ios/scripts/select-xcode.sh'],
+                                            env=dict(PATH=folder, VERSION=version, BUILD=build, SDK=sdk,
+                                                     GITHUB_ENV=str(out)), capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                    self.assertEqual(out.read_text(), f'DEVELOPER_DIR={developer}\n' if accepted else '')
+
+
 class TestflightUploadSigningTests(unittest.TestCase):
     """The upload script with stand-ins for security, xcodebuild and codesign."""
 
@@ -2204,6 +2238,7 @@ class TestflightUploadSigningTests(unittest.TestCase):
         info = self.temp / "Info.plist"
         info.write_bytes(plistlib.dumps({
             "CFBundleIdentifier": "app.zerus.mobile", "CFBundleShortVersionString": version,
+            "DTSDKName": "iphoneos27.2",
             "CFBundleVersion": "948", "ZerusBuildChannel": "dev", "ZerusApnsEnvironment": "production"}))
         self.work = self.temp / "runner/app-store-connect"
         self.log = self.temp / "calls.log"
@@ -2299,6 +2334,23 @@ class TestflightUploadSigningTests(unittest.TestCase):
                 result, calls = self.run_upload(**changes)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertNotIn("archive", calls)
+                self.assert_cleaned(calls)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Archive metadata checks use PlistBuddy")
+    def test_wrong_device_sdk_prevents_export_and_cleans_up(self):
+        info = Path(self.env["FAKE_INFO_PLIST"])
+        original = plistlib.loads(info.read_bytes())
+        for sdk in ("iphoneos26.2", "iphonesimulator27.2", "iphoneos27.bad", None):
+            with self.subTest(sdk=sdk):
+                self.log.unlink(missing_ok=True)
+                metadata = dict(original, DTSDKName=sdk)
+                if sdk is None:
+                    del metadata["DTSDKName"]
+                info.write_bytes(plistlib.dumps(metadata))
+                result, calls = self.run_upload()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("archive", calls)
+                self.assertNotIn("export", calls)
                 self.assert_cleaned(calls)
 
     def test_archive_signed_by_the_imported_identity_continues_to_the_upload(self):

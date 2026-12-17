@@ -168,6 +168,13 @@ test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = "$BUILD
 test "$(/usr/libexec/PlistBuddy -c 'Print :ZerusBuildChannel' "$plist")" = "$CHANNEL"
 test "$(/usr/libexec/PlistBuddy -c 'Print :ZerusApnsEnvironment' "$plist")" = production
 
+# ITMS-90725 applies to the SDK used to build the archived device app.
+sdk=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$plist")
+if ! [[ "$sdk" =~ ^iphoneos([1-9][0-9]*)\.[0-9]+(\.[0-9]+)?$ ]] || (( BASH_REMATCH[1] < 27 )); then
+    echo "The archive requires iOS SDK 27 or later. Found $sdk." >&2
+    exit 1
+fi
+echo "Archived with $sdk."
 echo "Uploading to App Store Connect…"
 xcodebuild -exportArchive -archivePath "$work/Zerus.xcarchive" -exportOptionsPlist "$work/ExportOptions.plist" \
     -exportPath "$work/export" "${auth[@]}"
