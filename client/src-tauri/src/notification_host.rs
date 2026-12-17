@@ -2,7 +2,6 @@
 //! Native ownership precedes Hello and all notification APIs. No Tauri context,
 //! instance socket, GUI writer, path discovery or durable intent store exists.
 use objc2::{rc::autoreleasepool, MainThreadMarker};
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::{NSDate, NSRunLoop};
 use std::{
     fs::File,
@@ -284,17 +283,16 @@ fn drive(
         _ => return Err("notification_hello_unavailable"),
     };
     let mut host = Host::new(session.clone()).ok_or("notification_session")?;
-    let mtm = MainThreadMarker::new().ok_or("notification_main_thread")?;
-    let (_app, center, mut delegate) = native_turn(|| {
-        let app = NSApplication::sharedApplication(mtm);
-        if !app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited) {
-            return Err("notification_headless_policy");
-        }
+    MainThreadMarker::new().ok_or("notification_main_thread")?;
+    // The host outlives the window and runs from the very same bundle. Even
+    // a prohibited AppKit application becomes a LaunchServices reopen target,
+    // swallowing Finder launches after Quit. UserNotifications only needs the
+    // delegate and the Foundation run loop serviced by turn().
+    let (center, mut delegate) = native_turn(|| {
         let center = center::HostCenter::new(owner.clone());
         let delegate = Some(delegate::Installed::new(host.native_resources(), owner));
-        app.finishLaunching();
-        Ok((app, center, delegate))
-    })?;
+        (center, delegate)
+    });
     let mut stopping = false;
     let mut pending = None;
     loop {

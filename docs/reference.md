@@ -9888,7 +9888,12 @@ No reverse connection is created by default. Explicit peer setup uses
 | `--selftest` | Headless hgs connectivity check |
 | `--sessions` | Open the workspace; on Windows also the default |
 | `--desktop-target JSON` | Zerus Next on Linux and Windows: open the exact `computer`, `run` and `conversation`; implies `--sessions`. Navigation data only, with no notification or writer authority |
-| `--background` | Start in the tray only; the default on Linux and macOS. Not together with `--sessions` |
+| `--background` | Start in the tray only, the default on Linux. Mutually exclusive with `--sessions` |
+
+On macOS, opening Zerus from Finder or running the application without
+arguments opens the workspace. The login LaunchAgent passes `--hgs` and
+continues to start in the menu bar. Add `--sessions` to an explicit `--hgs`
+launch to open a window.
 
 A single-instance socket forwards repeated launches to the running GUI: one that
 would open the workspace opens it there.

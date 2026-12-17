@@ -373,6 +373,17 @@ brew reinstall --cask ufna/zerus/zerus &&
 Keep the quarantine attribute. If verification fails or reports other changes,
 leave the app closed and report the verification output and cask version.
 
+If the signature is valid but Zerus will only open once after setup, an older
+notification process may still receive launches after Command-Q. Ask macOS
+to start the GUI explicitly. Zerus will show the existing workspace if it
+is already running.
+
+```sh
+open -n /Applications/Zerus.app --args --sessions
+```
+
+This leaves the background service and agent sessions running.
+
 If the session list stays on **Background service unavailable** after switching
 Homebrew channels, choose **Restore service** when offered. You can also run
 `zerus-setup` again from Terminal as the same user, without sudo. Zerus checks
