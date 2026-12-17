@@ -62,6 +62,7 @@ const DYNAMIC_FILES: Record<string, string> = {
   "./store/backgroundTasks.ts": "its own activity table",
   "./store/composer.ts": "its own error constants, the draft store refused-save constant and send-error native refusal",
   "./ui/sessions/send-error.ts": "its own native refusal and earlier input status constants",
+  "./ui/sessions/question-text.ts": "only the fixed Codex update messages in its own trNoop table",
   "./ui/sessions/QueuePanel.tsx": "its own native queue hint tables",
   "./ui/sessions/ComposerDialogs.tsx": "the earlier input hold status constants",
   "./store/contentSearch.ts": "its own notice constant",
