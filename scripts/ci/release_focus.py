@@ -17,6 +17,7 @@ TARGETS = {
     'arch-cli': ['--release', '--bin', 'hgs'],
     'arch-tauri': ['--release', '--manifest-path', 'client/src-tauri/Cargo.toml', '--features', 'video', '--lib'],
     'core': ['--manifest-path', 'client/core/Cargo.toml', '--lib'],
+    'core-test': ['--manifest-path', 'client/core/Cargo.toml', '--test'],
     'tauri': ['--manifest-path', 'client/src-tauri/Cargo.toml', '--lib'],
 }
 MAX_SELECTIONS = 128
@@ -37,7 +38,7 @@ def selection(data):
         valid = ((kind in TARGETS and RUST.fullmatch(name)) or
                  (kind == 'python' and PYTHON.fullmatch(name)) or
                  (kind == 'module' and re.fullmatch(r'test_\w+', name)))
-        if not valid or name in groups[kind]:
+        if not valid or (kind == 'core-test' and '::' not in name) or name in groups[kind]:
             raise ValueError('Invalid or duplicate test selector')
         groups[kind].append(name)
     return groups
@@ -59,7 +60,23 @@ def output(command):
 
 
 def rust(kind, names, related):
-    command = [*CARGO, 'test', '--locked', *TARGETS[kind], '--']
+    if kind == 'core-test':
+        # Integration targets have their own libtest namespaces. Keep the
+        # target name in the receipt even for identically named methods.
+        targets = defaultdict(list)
+        for name in names:
+            target, _, case = name.partition('::')
+            targets[target].append(case)
+        matched = []
+        for target, cases in targets.items():
+            passed = rust_cases(kind, cases, related, [*TARGETS[kind], target])
+            matched.extend(target + '::' + case for case in passed)
+        return matched
+    return rust_cases(kind, names, related, TARGETS[kind])
+
+
+def rust_cases(kind, names, related, flags):
+    command = [*CARGO, 'test', '--locked', *flags, '--']
     if kind == 'tauri' and sys.platform == 'linux':
         command = ['env', '-u', 'DISPLAY', 'WAYLAND_DISPLAY=zerus-none', 'GDK_BACKEND=x11',
                    'WEBKIT_DISABLE_DMABUF_RENDERER=1', 'ZERUS_CLIENT_HEADLESS=1',
@@ -105,7 +122,7 @@ def python(names, modules, related, reverse):
             raise ValueError('Process inventory tests require the dedicated worktree job')
         mode = 'all' if module in modules else 'class' if related else 'exact'
         try:
-            text = output([sys.executable, '-B', 'scripts/ci/release_focus.py', 'unittest', module,
+            text = output([sys.executable, '-B', str(Path(__file__).resolve()), 'unittest', module,
                            mode, *selected, *(['--reverse'] if reverse else [])])
             passed = json.loads(text.splitlines()[-1])
             if (not isinstance(passed, list) or not passed or
@@ -156,19 +173,35 @@ def run_unittest(module, mode, names):
     print(json.dumps([test.id() for test in selected if test.id() not in skipped]))
 
 
+# Only reviewed controller suites are independent of CLI fixtures. Unknown
+# modules and mixed selections retain the integration prerequisites.
+PYTHON_ONLY = frozenset({
+    'test_ci_health', 'test_ci_local', 'test_ci_local_macos', 'test_ci_local_windows',
+    'test_ci_local_matrix', 'test_release_control',
+})
+
+
+def debug_prerequisites(groups):
+    modules = {name.partition('.')[0] for kind in ('python', 'module')
+               for name in groups.get(kind, ())}
+    if not modules - PYTHON_ONLY and 'tauri' not in groups:
+        return []
+    build = [*CARGO, 'build', '--locked', '--bin', 'hgs']
+    if modules - PYTHON_ONLY:
+        build += ['--example', 'fake_agent']
+        if 'test_task_exchange' in modules:
+            build += ['--example', 'task_phone_cache']
+    return build
+
+
 def execute(data):
     groups = selection(data)
     failed = []
     if 'arch-tauri' in groups:
         output([*CARGO, 'build', '--locked', '--release', '--bin', 'hgs'])
     os.environ['CARGO_TERM_COLOR'] = 'never'
-    if any(k in groups for k in ('python', 'module', 'tauri')):
-        build = [*CARGO, 'build', '--locked', '--bin', 'hgs']
-        if 'python' in groups or 'module' in groups:
-            build += ['--example', 'fake_agent']
-            if any(name.split('.')[0] == 'test_task_exchange'
-                   for name in groups.get('python', []) + groups.get('module', [])):
-                build += ['--example', 'task_phone_cache']
+    build = debug_prerequisites(groups)
+    if build:
         output(build)
         cli = Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'debug' / (
             'hgs.exe' if os.name == 'nt' else 'hgs')

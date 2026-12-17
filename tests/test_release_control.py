@@ -118,6 +118,32 @@ class Focus(unittest.TestCase):
         with patch.object(focus, 'output', return_value=success):
             self.assertEqual(focus.rust('cli', [RUST], False), [RUST])
 
+    def test_core_integration_cases_preserve_the_target_in_receipts(self):
+        names = ['source_legacy::example', 'another::example']
+        data = dict(cases=['core-test:' + name for name in names], repeat=1, related=False)
+        self.assertEqual(focus.selection(data)['core-test'], names)
+        success = 'test example ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;'
+        with patch.object(focus, 'output', return_value=success) as call:
+            self.assertEqual(focus.rust('core-test', names, False), names)
+            self.assertEqual([item.args[0][-5:] for item in call.call_args_list], [
+                ['--test', target, '--', '--exact', 'example'] for target in ['source_legacy', 'another']])
+        for bad in ['core-test:target', 'core-test:../bad::name', 'core-test:--all::test']:
+            with self.assertRaises(ValueError):
+                focus.selection(dict(data, cases=[bad]))
+
+    def test_controller_cases_avoid_cli_builds_but_mixed_cases_keep_dependencies(self):
+        pure = 'test_ci_local_windows.WorkflowBodies.test_private_python_decodes_utf8_cli_error_output'
+        with contextlib.chdir(ROOT), patch.object(focus, 'output', return_value=json.dumps([pure])) as call:
+            self.assertEqual(focus.execute(dict(cases=['python:' + pure], repeat=1, related=False)), 0)
+        self.assertEqual(call.call_count, 1)
+        self.assertIn('unittest', call.call_args.args[0])
+        self.assertFalse(focus.debug_prerequisites({'module': ['test_ci_local_windows']}))
+        unknown = focus.debug_prerequisites({'python': [pure], 'module': ['test_new_integration']})
+        self.assertIn('hgs', unknown)
+        self.assertIn('fake_agent', unknown)
+        self.assertIn('task_phone_cache', focus.debug_prerequisites({'module': ['test_task_exchange']}))
+        self.assertIn('hgs', focus.debug_prerequisites({'tauri': ['a'], 'python': [pure]}))
+
     def test_related_rust_module_uses_exact_names_and_keeps_mandatory_case(self):
         neighbor = 'worker::tests::ready'
         listing = f'{neighbor}: test\nother::tests::ready: test\n'
