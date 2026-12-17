@@ -3103,11 +3103,15 @@ pub(crate) struct IndexedListing {
 
 pub(crate) fn local_indexed_listing(
     config: &Config,
+    initial: bool,
     mut save: impl FnMut(&mut Value, Box<serde_json::value::RawValue>) -> anyhow::Result<()>,
 ) -> anyhow::Result<IndexedListing> {
     const MAX_PAGES: usize = 4096;
     let root = state::watch_source::state_root();
-    let walk = state::WatchWalk::start(&root)?;
+    // The first page cannot open until the worker has published a cut.
+    // Request it once on this listing thread, before the admission wait.
+    state::repair_listing_watch(&root);
+    let walk = state::WatchWalk::start(&root, initial)?;
     let launches = state::launches::Evidence::read();
     let terminal_listing = terminal().listing().map_err(|error| Error::new(1, error))?;
     let mut cursor = None;

@@ -465,15 +465,16 @@ enum Observation {
 fn current_route(
     store: &Store,
     key: &Key,
-    record: &Value,
+    name: &Value,
+    shadow: bool,
     stats: &mut Stats,
 ) -> anyhow::Result<bool> {
-    if key.0.contains("/") && !key.0.starts_with("bindings/") || record["rename_shadow"] == true {
+    if key.0.contains("/") && !key.0.starts_with("bindings/") || shadow {
         return Ok(true);
     }
     let path = store.root.path.join("name_routes").join(format!(
         "{}.json",
-        storage::label_key(string(record, "name"))
+        storage::label_key(name.as_str().unwrap_or_default())
     ));
     let mut file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(path) {
         Ok(file) => file,
@@ -494,7 +495,7 @@ fn current_route(
     result?;
     let route: Value = serde_json::from_slice(&raw)?;
     anyhow::ensure!(
-        route["version"] == 1 && route["name"] == record["name"],
+        route["version"] == 1 && route["name"] == *name,
         "Legacy display route identity changed"
     );
     anyhow::bail!("Legacy alias requires canonical reconciliation before display");
@@ -540,7 +541,7 @@ fn observe(
     store: &Store,
     key: &Key,
     stats: &mut Stats,
-    census: Option<(&WriterSeeds, &mut decode::Pool)>,
+    mut census: Option<(&WriterSeeds, &mut decode::Pool)>,
 ) -> anyhow::Result<Observation> {
     key.validate()?;
     let mut parent = checked(Directory::open_listing(&store.root.path))?;
@@ -587,7 +588,9 @@ fn observe(
     {
         if projected.get("damaged").is_some() {
             damage::legacy_route_absent(&store.root, key)?;
-        } else if !current_route(store, key, &projected["record"], stats)? {
+        } else if !current_route(
+            store, key, &projected["record"]["name"], projected["record"]["rename_shadow"] == true, stats,
+        )? {
             return Ok(Observation::Later);
         }
         checked(parent.verify_listing())?;
@@ -605,7 +608,10 @@ fn observe(
     if length as usize > STEP_BYTES - stats.bytes {
         return Ok(Observation::Later);
     }
-    let mut bytes = Vec::with_capacity(length as usize);
+    let mut bytes = match census.as_mut() {
+        Some((_, pool)) => pool.buffer(length as usize),
+        None => Vec::with_capacity(length as usize),
+    };
     let read = Read::by_ref(&mut file).take(length).read_to_end(&mut bytes);
     stats.bytes += bytes.len();
     read?;
@@ -620,14 +626,14 @@ fn observe(
         "Display source route changed during bounded read"
     );
     let bytes = if let Some((_, pool)) = census {
-        match pool.submit(bytes) {
+        match pool.submit(key, bytes) {
             Ok(result) => return Ok(Observation::Pending(result, stamp)),
             Err(bytes) => bytes,
         }
     } else {
         bytes
     };
-    decoded(store, key, stats, stamp, serde_json::from_slice(&bytes))
+    decoded(store, key, stats, stamp, decode::prepare(key, &bytes))
 }
 
 fn decoded(
@@ -635,7 +641,7 @@ fn decoded(
     key: &Key,
     stats: &mut Stats,
     stamp: String,
-    result: serde_json::Result<Value>,
+    result: serde_json::Result<decode::Prepared>,
 ) -> anyhow::Result<Observation> {
     let value = match result {
         Ok(value) => value,
@@ -645,14 +651,13 @@ fn decoded(
         }
         Err(error) => return Err(error.into()),
     };
-    if !current_route(store, key, &value, stats)? {
+    if !current_route(store, key, &value.name, value.shadow, stats)? {
         return Ok(Observation::Later);
     }
-    let seed = Seed::encode(key, &value)?;
     Ok(Observation::Known {
-        seed: Some(seed),
+        seed: Some(value.seed?),
         stamp: Some(stamp),
-        shadow: value["rename_shadow"] == true,
+        shadow: value.shadow,
     })
 }
 fn project(
@@ -662,13 +667,7 @@ fn project(
     stats: &mut Stats,
     item: anyhow::Result<Observation>,
 ) -> anyhow::Result<bool> {
-    let observed = match item {
-        Ok(Observation::Pending(result, stamp)) => {
-            decoded(store, key, stats, stamp, result.recv().context("Catalog decoder stopped")?)
-        }
-        other => other,
-    };
-    match observed {
+    match item {
         Ok(Observation::Pending(..)) => unreachable!("a completed decode cannot be pending"),
         Ok(Observation::Later) => return Ok(false),
         Ok(Observation::Known { seed, stamp, shadow }) => {
@@ -740,6 +739,13 @@ fn project_queue(
         }
         let Some((key, item)) = pending.pop_front() else {
             return Ok(true);
+        };
+        let item = match item {
+            Ok(Observation::Pending(result, stamp)) => {
+                let parsed = pool.receive(result).context("Catalog decoder stopped")?;
+                decoded(store, &key, stats, stamp, parsed)
+            }
+            other => other,
         };
         if !project(store, s, &key, stats, item)? {
             return Ok(false);

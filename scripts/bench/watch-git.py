@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Compare a fixed visible Git workload across private Linux Watch catalogs."""
+"""Time private Watch catalogs at startup or with a fixed visible Git workload."""
 import argparse
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -19,7 +20,54 @@ scale = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scale)
 
 
-def measure(hgs, root, size, visible):
+@contextmanager
+def auto_worker(hgs, env, root):
+    """Let Watch start the production worker and wait for its lease on exit."""
+    try:
+        yield
+    finally:
+        scale.disable_worker(hgs, env, root)
+
+
+def startup(hgs, env, root, size, run):
+    """Time one new Watch process against a disposable catalog."""
+    watch = scale.Watch(hgs, env, root, 240, private_log=True)
+    try:
+        catalog = watch.first_catalog()
+        if (catalog["unique_keys"] != size or catalog["rows"] != size
+                or len(catalog["cursors"]) != 1 or catalog["listing_failures"]):
+            raise RuntimeError("Incomplete or inconsistent first catalog")
+        peak = scale.sample(watch.process)["peak_rss_bytes"]
+        watch.close()
+        starts = []
+        with watch.stderr.open() as log:
+            for line in log:
+                if not line.startswith("ZERUS_WATCH_WALK="):
+                    continue
+                event = json.loads(line.partition("=")[2])
+                if event["stage"] == "start":
+                    starts.append(event)
+                elif event["stage"] == "finish" and event["outcome"] == "validated":
+                    break
+            else:
+                raise RuntimeError("Missing validation of the first catalog")
+        if not starts or starts[-1]["outcome"] != "admitted":
+            raise RuntimeError("Missing admission of the first catalog")
+        admitted = starts[-1]
+        print(json.dumps(dict(
+            run=run, rows=size, mode="warm" if run else "cold",
+            attempts=len(starts), opens=sum(1 + s["start_wait_count"] for s in starts),
+            admission_ms=admitted["finish_ms"], certificate_age_ms=admitted["certificate"]["age_ms"],
+            assembly_ms=event["start_ms"] - admitted["finish_ms"],
+            verification_ms=event["finish_ms"] - event["start_ms"],
+            first_page_seconds=catalog["first_page_seconds"], catalog_seconds=catalog["seconds"],
+            pages=catalog["pages"], output_bytes=catalog["output_bytes"], watch_peak_bytes=peak,
+        )), flush=True)
+    finally:
+        watch.stop()
+
+
+def measure(hgs, root, size, visible, startup_runs, foreground):
     generator = scale.generator(ROOT)
     generator.generate(root, size, 0)
     env = {k: v for k, v in generator.environment(root).items() if not k.startswith("GIT_")}
@@ -45,7 +93,13 @@ def measure(hgs, root, size, visible):
     wrapper.chmod(0o700)
     env["PATH"] = str(wrapper.parent) + os.pathsep + env["PATH"]
 
-    with scale.counted_worker(hgs, env, root, 240):
+    worker = (auto_worker(hgs, env, root) if startup_runs and not foreground
+              else scale.counted_worker(hgs, env, root, 240))
+    with worker:
+        if startup_runs:
+            for run in range(startup_runs):
+                startup(hgs, env, root, size, run)
+            return
         watch = scale.Watch(hgs, env, root, 240, private_log=True)
         try:
             baseline = watch.first_catalog()
@@ -97,15 +151,25 @@ def main():
     parser.add_argument("--scratch-parent", type=Path, required=True)
     parser.add_argument("--rows", type=int, nargs="+", default=[100, 10_000])
     parser.add_argument("--visible", type=int, default=48)
+    parser.add_argument("--startup-runs", type=int, default=0,
+                        help="Only measure the first catalog, with one cold run and N-1 warm restarts")
+    parser.add_argument("--foreground-worker", action="store_true",
+                        help="Start the publisher before Watch for startup measurements")
     args = parser.parse_args()
-    if not sys.platform.startswith("linux") or not 1 <= args.visible <= 48:
-        parser.error("Linux and 1 to 48 visible checkouts required")
+    if not 0 <= args.startup_runs <= 20:
+        parser.error("Use at most 20 startup runs")
+    if not sys.platform.startswith("linux") and not (sys.platform == "darwin" and args.startup_runs):
+        parser.error("Linux required for Git workloads, Linux or macOS for startup")
+    if not 1 <= args.visible <= 48:
+        parser.error("1 to 48 visible checkouts required")
     os.umask(0o077)
     for size in args.rows:
         if not args.visible <= size <= 100_000 or shutil.disk_usage(args.scratch_parent).free < size * 350_000 + (256 << 20):
             parser.error("Invalid catalog size or insufficient scratch space")
         with tempfile.TemporaryDirectory(dir=args.scratch_parent) as tmp:
-            measure(args.hgs.resolve(strict=True), Path(tmp).resolve(), size, args.visible)
+            scale.compile_darwin_metrics(Path(tmp))
+            measure(args.hgs.resolve(strict=True), Path(tmp).resolve(), size, args.visible,
+                    args.startup_runs, args.foreground_worker)
 
 
 if __name__ == "__main__":

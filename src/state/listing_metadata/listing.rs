@@ -639,15 +639,28 @@ pub(crate) const WATCH_SAVED_SOURCE: &str = "_watch_saved_source";
 
 fn saved_row(record: &Value, shared: &Shared<'_>, counts: bool) -> Value {
     let name = string(record, "name");
-    let parts: Vec<_> = name.splitn(3, '/').collect();
-    let mut row = json!({"name":name,"cmd":record["agent"],"project":parts.get(1),"tag":parts.get(2),"attached":0,"clients":[],"created":record["created"],"state":if record["paused"]==true {"paused"}else{"stopped"},"resumable":true});
-    let summary = if counts {
+    let mut parts = name.splitn(3, '/').skip(1);
+    let mut row = if counts {
         journal::normalized_activity(record, false)
     } else {
         journal::listing_summary(record, false, None, shared.replies)
     };
-    let Value::Object(fields) = summary else { unreachable!("listing summary is an object") };
-    row.as_object_mut().unwrap().extend(fields);
+    // Keep the large summary map in place. As before, its fields take
+    // precedence over the saved session defaults.
+    let fields = row.as_object_mut().expect("listing summary is an object");
+    let project = parts.next();
+    let tag = parts.next();
+    fields.entry("name").or_insert_with(|| json!(name));
+    fields.entry("cmd").or_insert_with(|| record["agent"].clone());
+    fields.entry("project").or_insert_with(|| json!(project));
+    fields.entry("tag").or_insert_with(|| json!(tag));
+    fields.entry("attached").or_insert_with(|| json!(0));
+    fields.entry("clients").or_insert_with(|| json!([]));
+    fields.entry("created").or_insert_with(|| record["created"].clone());
+    fields.entry("state").or_insert_with(|| {
+        json!(if record["paused"] == true { "paused" } else { "stopped" })
+    });
+    fields.entry("resumable").or_insert(Value::Bool(true));
     if !counts {
         read_marks::enrich_listing(
             &mut row,
@@ -752,7 +765,7 @@ pub(in crate::state) fn merge(
         // Hold the one canonical-writer guard through the live-sessions read.
         // A rename that triggered this listing holds the same .lock until the
         // listing finishes, so a second acquisition would time out.
-        if indexed {
+        if indexed && query.watch.is_none() {
             worker::request(&root);
         }
         let owned_reader = match query.watch {

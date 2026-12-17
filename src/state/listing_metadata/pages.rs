@@ -114,10 +114,10 @@ impl Store {
                 Instant::now() < until,
                 "Display page verification timed out"
             );
-            let source: String = row.get(0)?;
-            let (seed, stamp): (String, String) = match previous.as_ref().and_then(|versions| versions.iter().find(|v| v.source == source)) {
-                Some(previous) => (previous.seed.clone(), previous.stamp.clone()),
-                _ => (row.get(1)?, row.get(2)?),
+            let source = row.get_ref(0)?.as_str()?;
+            let (seed, stamp) = match previous.as_ref().and_then(|versions| versions.iter().find(|v| v.source == source)) {
+                Some(previous) => (previous.seed.as_str(), previous.stamp.as_str()),
+                _ => (row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?),
             };
             anyhow::ensure!(
                 source.len() <= 256 && seed.len() <= model::SEED_BYTES && stamp.len() <= 1024,
@@ -127,16 +127,16 @@ impl Store {
                 break;
             }
             bytes += source.len() + seed.len() + stamp.len();
-            let key = Key(source.clone());
-            let mut value = model::display_decode(&key, &seed)?;
+            let key = Key(source.to_owned());
+            let mut value = model::display_decode(&key, seed)?;
             if value.get("damaged").is_some() {
                 damage::legacy_route_absent(&self.root, &key)?;
             }
             value["native_stamp"] = json!(stamp);
             if check_live {
-                fresh &= self.source_stamp(&key).ok().flatten().as_deref() == Some(stamp.as_str());
+                fresh &= self.source_stamp(&key).ok().flatten().as_deref() == Some(stamp);
             }
-            rows.push((source, value));
+            rows.push((key.0, value));
         }
         anyhow::ensure!(
             rows.len() <= limit && bytes <= BYTES,

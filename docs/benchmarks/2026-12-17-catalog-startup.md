@@ -111,3 +111,5 @@ about 29.3 MB. The CLI benchmarks now report first_page_seconds separately.
 The saved-write regression asserts one validated finish with one corrected
 row. It makes no claim of faster unchanged cold walks. End-to-end startup
 on physical displays, including remote links and macOS, remains unmeasured.
+The [cold Watch follow-up](2026-12-17-watch-cold.md) measures worker launch,
+publication, assembly and validation up to receipt of the catalog by a CLI reader.

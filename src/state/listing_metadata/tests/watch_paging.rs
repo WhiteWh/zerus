@@ -486,7 +486,7 @@ fn watch_waits_for_a_matching_certificate_before_opening_a_walk() {
     let state = fixture.state.clone();
     let started = Instant::now();
     let mut current_revision = None;
-    let walk = WatchWalk::start_with_retry(&state, || {
+    let walk = WatchWalk::start_with_retry(&state, true, || {
         // The rejected read has closed its SQLite transaction. Complete the
         // writer before reopening so they cannot race to recover the WAL.
         assert!(started.elapsed() >= Duration::from_millis(20));
@@ -508,7 +508,7 @@ fn watch_waits_for_a_matching_certificate_before_opening_a_walk() {
 
 #[test]
 fn watch_refuses_an_unresolved_gap_or_intent_after_the_admission_wait() {
-    for gap_lost in [true, false] {
+    for (gap_lost, initial) in [(true, true), (false, true), (true, false)] {
         let mut fixture = Fixture::new(1);
         fixture.publish(0);
         if gap_lost {
@@ -518,12 +518,19 @@ fn watch_refuses_an_unresolved_gap_or_intent_after_the_admission_wait() {
             Store::open(&fixture.state).unwrap().reserve(&key, None).unwrap();
         }
         let started = Instant::now();
-        let error = match WatchWalk::start(&fixture.state) {
+        let mut retries = 0;
+        let error = match WatchWalk::start_with_retry(&fixture.state, initial, || retries += 1) {
             Ok(_) => panic!("Watch opened a walk without current coverage"),
             Err(error) => error,
         };
         assert!(publication_pending(&error), "{error}");
         let elapsed = started.elapsed();
+        let slept = WatchWalk::admission_sleep(&error);
+        assert_eq!(slept > Duration::ZERO, initial);
+        assert!(slept <= elapsed);
+        if initial {
+            assert!(retries <= 6, "too many cold retries: {retries}");
+        }
         eprintln!("Watch admission timed out after {elapsed:?}");
         assert!(elapsed >= Duration::from_millis(350), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");

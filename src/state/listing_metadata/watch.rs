@@ -3,6 +3,17 @@ use super::*;
 
 const START_RETRY_BUDGET: Duration = Duration::from_millis(400);
 
+// Only an admission timeout can carry this marker. Once a walk opens,
+// a later failure must pay the normal backoff for all the work it did.
+#[derive(Debug)]
+struct AdmissionSleep(Duration);
+
+impl std::fmt::Display for AdmissionSleep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for the initial catalog publication")
+    }
+}
+
 fn profile_time(at: Instant) -> u128 {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     at.saturating_duration_since(*ORIGIN.get_or_init(|| at)).as_millis()
@@ -25,9 +36,14 @@ pub(crate) struct WatchWalk {
 }
 
 impl WatchWalk {
-    pub(crate) fn start(root: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn admission_sleep(error: &anyhow::Error) -> Duration {
+        error.downcast_ref::<AdmissionSleep>().map_or(Duration::ZERO, |s| s.0)
+    }
+
+    pub(crate) fn start(root: &Path, initial: bool) -> anyhow::Result<Self> {
         Self::start_with_retry(
             root,
+            initial,
             #[cfg(all(test, target_os = "linux"))]
             || {},
         )
@@ -35,6 +51,7 @@ impl WatchWalk {
 
     pub(super) fn start_with_retry(
         root: &Path,
+        initial: bool,
         #[cfg(all(test, target_os = "linux"))] mut before_reopen: impl FnMut(),
     ) -> anyhow::Result<Self> {
         let started = Instant::now();
@@ -43,11 +60,27 @@ impl WatchWalk {
         let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
         let mut certificate = profile.then(coverage::CertificateObservation::default);
         let mut retries = 0;
+        let mut slept = Duration::ZERO;
+        let mut delay = Duration::from_millis(20);
         let mut waiting_since = None;
         let mut result = Self::start_once(root, certificate.as_mut());
         while result.as_ref().is_err_and(publication_pending) {
             waiting_since.get_or_insert_with(Instant::now);
-            if !wait_for_publication(until) {
+            // Give short publications a quick retry, then space out opens
+            // while a cold publisher is scanning thousands of records.
+            if initial {
+                let before = Instant::now();
+                let left = until.saturating_duration_since(before);
+                if left <= Duration::from_millis(20) {
+                    break;
+                }
+                std::thread::sleep(delay.min(left - Duration::from_millis(10)));
+                slept += before.elapsed();
+                delay = (delay * 2).min(Duration::from_millis(100));
+                if Instant::now() >= until {
+                    break;
+                }
+            } else if !wait_for_publication(until) {
                 break;
             }
             #[cfg(all(test, target_os = "linux"))]
@@ -75,12 +108,16 @@ impl WatchWalk {
                 "start_ms": profile_time(started),
                 "finish_ms": profile_time(finished),
                 "start_wait_count": retries,
+                "initial_sleep_ms": slept.as_millis(),
                 "start_wait_ms": waiting_since.map_or(0, |since| finished.duration_since(since).as_millis()),
                 "outcome": outcome,
                 "certificate": certificate,
             }));
         }
-        result
+        match result {
+            Err(error) if initial && publication_pending(&error) => Err(error.context(AdmissionSleep(slept))),
+            other => other,
+        }
     }
 
     fn start_once(
@@ -456,7 +493,7 @@ impl WatchCut {
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn observe(root: &Path) -> anyhow::Result<Self> {
-        Ok(WatchWalk::start(root)?.original)
+        Ok(WatchWalk::start(root, false)?.original)
     }
 
     pub(crate) fn revision(&self) -> i64 {
