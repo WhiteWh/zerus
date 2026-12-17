@@ -449,6 +449,36 @@ async function details(host: HTMLElement) {
   cases.push({ name: "Details while Advisor settings are delayed" });
 }
 
+/** Delayed foreground detection must leave both card bounds and the next row unchanged. */
+async function terminalGeometry() {
+  const key = "name:terminal";
+  const observed = (program: string) => ({ computer: "", key, row: {
+    name: "terminal", machine: "workstation", agent: "tmux", created: now, tracked: false, state: "running",
+    discovered_terminal: { id: `42:1:${now}`, program },
+  } as ViewRow });
+  applyBatch(batchOf({ upserts: [observed("unknown"), rows("done")[1]] }));
+  await frame(); await frame();
+  const id = "\n" + key, next = "\nrun:run-1";
+  const before = snapshot(), original = before.get(id);
+  const height = before.get("\nrun:run-0")?.node.getBoundingClientRect().height;
+  if (!original || !height || !before.has(next)) throw Error("terminal fixture did not render");
+  original.node.querySelector<HTMLElement>(".rowhit")?.click();
+  check(selectedKey() === id, "terminal click did not select its row");
+  for (const program of ["sh", "codex", "unknown"]) {
+    await frame();
+    applyBatch(batchOf({ upserts: [observed(program)] }));
+    await frame();
+    const after = snapshot(), current = after.get(id);
+    check(current?.node === original.node && current.node.getBoundingClientRect().height === height,
+      `terminal card changed size or identity while detecting ${program}`);
+    check(after.get(next)?.top === before.get(next)?.top, `the next row moved while detecting ${program}`);
+  }
+  cases.push({ name: "discovered terminal selection and detection", height });
+  setSelectedKey("\nrun:run-0");
+  applyBatch(batchOf({ removes: [key, "run:run-1"].map(key => ({ computer: "", key, reason: null })) }));
+  await frame(); await frame();
+}
+
 async function run() {
   await document.fonts.ready;
   applySkin(skins[0]);
@@ -529,6 +559,7 @@ async function run() {
   applyBatch(batchOf({ upserts: rows("done").slice(0, 1) }));
   await frame(); await frame();
   check(document.querySelector(".sp-scroll") === scroller && snapshot().has("\nrun:run-0"), "the first new row replaced the scroller or did not render");
+  await terminalGeometry();
   await groupedLaunch();
 
   const report = { failures, cases, userAgent: navigator.userAgent };

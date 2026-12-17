@@ -26,6 +26,6 @@ describe("Activity pending states (zerus-soudn)", () => {
   it("draw in the loading overlay, above the hidden column and its scroller, and take clicks", () => {
     const overlay = source.slice(source.indexOf("<Show when={!placed()"), source.indexOf("<LocalDeleteDialog />"));
     expect(overlay).toContain('"pointer-events": "none", "z-index": "1"');
-    expect(overlay).toContain('<div style={{ "pointer-events": "auto" }}><ActivityPending source={source()} session={s()} /></div>');
+    expect(overlay).toContain('style={{ "pointer-events": "auto" }}><ActivityPending source={source()} session={s()} /></div>');
   });
 });
