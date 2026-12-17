@@ -352,6 +352,27 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.hgdev.hgs-swarm.pl
 
 Use `com.hgdev.hgs-recovery` the same way.
 
+If macOS reports that **Zerus is damaged** after setup, check the installed app
+with `codesign --verify --deep --strict --verbose=2 /Applications/Zerus.app`.
+On affected builds including Stable 0.49.0 and Dev 0.49.1-dev.5899, Python
+can add `.pyc` files under `Contents/Resources/setup/__pycache__`. This breaks
+the app signature even on a clean installation.
+
+If those added files are the only changes reported, quit Zerus and reinstall
+your current cask. For Dev, replace `ufna/zerus/zerus` with
+`ufna/zerus/zerus@dev`. These commands keep Gatekeeper enabled and prevent
+Python from writing bytecode during setup.
+
+```sh
+brew reinstall --cask ufna/zerus/zerus &&
+  codesign --verify --deep --strict /Applications/Zerus.app &&
+  spctl --assess --type execute /Applications/Zerus.app &&
+  PYTHONDONTWRITEBYTECODE=1 zerus-setup
+```
+
+Keep the quarantine attribute. If verification fails or reports other changes,
+leave the app closed and report the verification output and cask version.
+
 If the session list stays on **Background service unavailable** after switching
 Homebrew channels, choose **Restore service** when offered. You can also run
 `zerus-setup` again from Terminal as the same user, without sudo. Zerus checks

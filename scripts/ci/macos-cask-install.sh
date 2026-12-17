@@ -70,10 +70,13 @@ python3 scripts/check-macos-bundle.py "$app" --gui tauri --version "$version" --
 fixture_home="${RUNNER_TEMP:?}/zerus-home"
 mkdir -p "$fixture_home"
 HOME="$fixture_home" "$(brew --prefix)/bin/zerus-setup"
+# An installer import can invalidate the app after the initial Gatekeeper check.
+codesign --verify --deep --strict "$app"
 test "$(readlink "$fixture_home/.local/bin/hgs")" = "$app/Contents/MacOS/hgs"
 HOME="$fixture_home" "$fixture_home/.local/bin/hgs" --version
 HOME="$fixture_home" "$fixture_home/.local/bin/hgs" ls --json --local > /dev/null
 HOME="$fixture_home" "$(brew --prefix)/bin/zerus-setup" --remove
+codesign --verify --deep --strict "$app"
 test ! -e "$fixture_home/.local/bin/hgs"
 brew uninstall --cask "$cask"
 test ! -e "$app"

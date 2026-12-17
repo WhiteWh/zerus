@@ -111,11 +111,16 @@ def install_tray(app, hgs, setup):
           f"launchctl bootstrap gui/{os.getuid()} '{path}'")
 
 
+def run_installer(script, *arguments):
+    # Homebrew Python otherwise adds __pycache__ to the signed Resources tree.
+    return subprocess.run([sys.executable, "-B", str(script), *arguments])
+
+
 def remove(app, links):
     desktop = Path.home() / "Library/LaunchAgents/com.hgdev.hgs-desktop.plist"
     if os.path.lexists(desktop):
-        result = subprocess.run([sys.executable, str(app / "Contents/Resources/setup/install-macos-desktop-service.py"),
-                                 str(app / "Contents/MacOS/hgs"), "--remove"])
+        result = run_installer(app / "Contents/Resources/setup/install-macos-desktop-service.py",
+                               str(app / "Contents/MacOS/hgs"), "--remove")
         if result.returncode:
             print("Kept desktop service: its owned registration could not be removed safely.", file=sys.stderr)
             return 1
@@ -166,8 +171,8 @@ def main():
     if not (hgs.is_file() and os.access(hgs, os.X_OK)):
         parser.error(f"not a Zerus application: {app}")
     if args.mobile_connector:
-        return subprocess.run([sys.executable, str(setup / "install-mobile-connector-service.py"), "install",
-                               "--binary", str(app / "Contents/MacOS/zerus-mobile-connector")]).returncode
+        return run_installer(setup / "install-mobile-connector-service.py", "install",
+                             "--binary", str(app / "Contents/MacOS/zerus-mobile-connector")).returncode
     directory = Path.home() / ".local/bin"
     links = [(directory / "hgs", hgs), (directory / "hgs_state.py", setup / "hgs_state.py")]
     if args.remove:
@@ -193,7 +198,7 @@ def main():
         return 2
 
     desktop_installer = setup / "install-macos-desktop-service.py"
-    result = subprocess.run([sys.executable, str(desktop_installer), str(hgs), "--check-only"])
+    result = run_installer(desktop_installer, str(hgs), "--check-only")
     if result.returncode:
         print("zerus-setup: desktop service preflight refused. Nothing was changed.", file=sys.stderr)
         return 2
@@ -207,11 +212,11 @@ def main():
             install_tray(app, hgs, setup)
             continue
         # The installers leave an unchanged running service alone; --restart is never passed.
-        result = subprocess.run([sys.executable, str(setup / INSTALLERS[kind]), str(hgs)])
+        result = run_installer(setup / INSTALLERS[kind], str(hgs))
         if result.returncode:
             print(f"zerus-setup: {INSTALLERS[kind]} failed; links already created were kept.", file=sys.stderr)
             return 1
-    result = subprocess.run([sys.executable, str(desktop_installer), str(hgs)])
+    result = run_installer(desktop_installer, str(hgs))
     if result.returncode:
         print("zerus-setup: desktop IPC is not ready; inspect hgs desktop status --json.", file=sys.stderr)
         return 1
