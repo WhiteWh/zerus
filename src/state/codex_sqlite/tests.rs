@@ -1143,6 +1143,74 @@ fn large_wal_progress_deadline() {
 }
 
 #[test]
+fn queued_client_pins_the_file_from_the_first_byte_read() {
+    isolated("queue_changed_during_first_read");
+}
+
+#[test]
+#[ignore = "process-isolated private state fixture"]
+fn queue_changed_during_first_read() {
+    if std::env::var("ZERUS_CODEX_SQLITE_FIXTURE").as_deref() != Ok("1") {
+        return;
+    }
+    const CLIENT: &str = "44444444-4444-4444-8444-444444444444";
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    let path = home.join("queue_1.sqlite");
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE queued_items(id TEXT PRIMARY KEY,thread_id TEXT,payload_json TEXT)",
+        )
+        .unwrap();
+    drop(writer);
+    let empty = fs::read(&path).unwrap();
+    let writer = Connection::open(&path).unwrap();
+    let payload = json!({"UserInput": {"client_id": CLIENT}}).to_string();
+    writer
+        .execute(
+            "INSERT INTO queued_items VALUES(?1,?2,?3)",
+            [OTHER_ID, CHILD_ID, &payload],
+        )
+        .unwrap();
+    drop(writer);
+    let queued = fs::read(&path).unwrap();
+    let read = || queued_clients(home, CHILD_ID, &[OTHER_ID.into()], until());
+
+    // Even a byte-identical replacement after the first read is a new object.
+    let copy = home.join("copy.sqlite");
+    fs::copy(&path, &copy).unwrap();
+    let target = path.clone();
+    AFTER_SOURCE_BYTES.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || fs::rename(&copy, &target).unwrap()));
+    });
+    let replaced = read();
+
+    // A checkpoint into the original file should use the existing retry budget.
+    fs::write(&path, empty).unwrap();
+    AFTER_SOURCE_BYTES.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            fs::write(&path, &queued).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(12345))
+                .unwrap();
+        }));
+    });
+    let updated = read();
+    assert_eq!(
+        (replaced, updated),
+        (
+            Err("Codex catalog was replaced during its read".into()),
+            Ok([(OTHER_ID.to_owned(), CLIENT.to_owned())].into()),
+        )
+    );
+}
+
+#[test]
 fn manual_send_distinguishes_empty_pending_and_unreadable_queue_state() {
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path();
