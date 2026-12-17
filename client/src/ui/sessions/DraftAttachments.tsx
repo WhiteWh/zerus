@@ -24,6 +24,7 @@ const image = (a: AttachmentView) => a.mime.startsWith("image/");
 
 /** Shared presentation only. Each editor owns its own files and mutation guards. */
 export function DraftAttachments(props: {
+  owner?: number;
   items: readonly AttachmentView[];
   canPick: boolean;
   locked: boolean;
@@ -32,6 +33,7 @@ export function DraftAttachments(props: {
   pickTitle: string;
   pick: () => void;
   openFile: (index: number) => void;
+  mention?: (reference: string) => void;
   remove: (index: number) => void;
   removed?: string | null;
   undo?: () => void;
@@ -70,6 +72,8 @@ export function DraftAttachments(props: {
     onCleanup(() => { removeEventListener("resize", place); removeEventListener("scroll", scroll, true); });
   });
   const close = (returnFocus = false) => { setOpen(false); setPreview(undefined); refocus = undefined; if (returnFocus) chip.focus({ preventScroll: true }); };
+  // Another draft can reuse the very same reference for a different file.
+  createEffect(on(createMemo(() => props.owner), () => close(), { defer: true }));
   const pick = () => {
     if (!props.canPick || pickDisabled()) return;
     close(true);
@@ -78,6 +82,11 @@ export function DraftAttachments(props: {
   const rows = () => [...(list?.querySelectorAll<HTMLElement>(".att-row") ?? [])];
   /** Qt closes the popover, then opens the file (MessageComposer::openAttachment). */
   const openFile = (index: number) => { close(); props.openFile(index); };
+  const mention = (reference: string) => {
+    if (!open() || props.locked || !props.canPick || !props.mention || !references().includes(reference)) return;
+    close();
+    props.mention(reference);
+  };
   const remove = (index: number) => {
     if (props.locked) return;
     setPreview(undefined);
@@ -101,7 +110,7 @@ export function DraftAttachments(props: {
   });
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); return; }
-    const r = rows(), i = r.indexOf(document.activeElement as HTMLElement);
+    const r = rows(), i = r.findIndex(row => row.contains(document.activeElement));
     if ((e.key === "ArrowDown" || e.key === "ArrowUp") && r.length) {
       e.preventDefault();
       arrowed = true;
@@ -144,6 +153,7 @@ export function DraftAttachments(props: {
                 onClick={(e) => { if (e.button === 0) openFile(i()); }}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget) return;
+                  if (e.key === "@" && props.mention) { e.preventDefault(); mention(reference); }
                   if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); remove(i()); }
                   if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openFile(i()); }
                 }}>
@@ -151,6 +161,11 @@ export function DraftAttachments(props: {
                   <DraftImage url={src(a())} />
                 </Show>
                 <span class="att-text"><span class="ell"><span class="att-ref">{reference}</span> {a().name}</span><span class="dim tabular">{kib(a().bytes)}</span></span>
+                <Show when={props.canPick && props.mention && reference}>
+                  <button type="button" class="icon-btn small att-mention" disabled={props.locked}
+                    aria-label={tr("Mention %1 in message", reference)} title={tr("Mention %1 in message", reference)}
+                    onClick={(e) => { e.stopPropagation(); mention(reference); }}>@</button>
+                </Show>
                 <button type="button" class="icon-btn small att-remove" aria-label={tr("Remove attachment %1", a().name)} title={tr("Remove")} disabled={props.locked}
                   onClick={(e) => { e.stopPropagation(); remove(i()); }}><Icon name="x" size={13} /></button>
               </div>

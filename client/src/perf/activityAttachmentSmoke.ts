@@ -64,6 +64,17 @@ export async function checkAttachments(projections: () => number) {
     find(".att-row").dispatchEvent(new MouseEvent("mouseenter"));
     await sleep(100);
     if (!find(".att-preview")) throw Error("No preview");
+    find(".att-mention").click();
+    await sleep(70);
+    if (find(".att-pop") || editor().value !== file.reference + " " + file.reference + " "
+      || composer.text() !== editor().value || document.activeElement !== editor()
+      || editor().selectionStart !== editor().value.length || composer.view()?.attachments.length !== 1)
+      throw Error("Mention lost the reference, caret, focus or attachment");
+    document.execCommand("undo");
+    await sleep(70);
+    if (editor().value !== file.reference || composer.text() !== file.reference) throw Error("Mention was not one undo step");
+    find(".cmp-attachments").click();
+    await sleep(70);
     find(".att-remove").click();
     await sleep(140);
     if (editor().value || document.activeElement !== find(".att-undo")) throw Error("Remove lost Undo or left the reference");

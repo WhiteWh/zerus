@@ -2591,10 +2591,12 @@ The direct command declines hosted calls and calls with unverified host ancestry
 
 Enter sends, Shift-Enter inserts a line and Escape releases focus while keeping
 the draft, unless a turn is working. Paste images, drag local files or use the
-attachment button. Attachments collect in one chip in the fixed-height toolbar
-above the message field, next to session notices (cache, account limit,
-recovery) and the context counter; its popover previews, opens and removes them. Labels such as `[Image #1]` and `[File #2]` preserve
-attachment placement within the text; removing one does not renumber the rest. Text, cursor/selection and attachment
+attachment button. Open the paperclip in the composer toolbar to preview,
+open or remove files. Click **@** beside a file or press **@** on its focused
+row to insert its label, such as `[Image #1]` or `[File #2]`, at the cursor
+or over the selection. You can mention the same file several times. It counts
+once toward the eight-file limit. Removing a file clears its mentions and
+keeps the other labels unchanged. Text, cursor/selection and attachment
 bytes are saved locally as they change, separately for each machine, session and
 subagent. They survive GUI crashes, restarts, unavailable machines and ended
 sessions, even if the original attachment file is gone. Storage is a private

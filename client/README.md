@@ -1715,8 +1715,9 @@ timer and composer controls, or `?stress&tools` for code and command output.
 Run `scripts/activity-conversation-preview.html?attachments` through
 `scripts/menu-smoke.py` with `--title "Zerus Activity conversation preview"`
 and `--paint-column 510` (use `160` with `&narrow`). The fixture pastes a
-synthetic image, opens its preview, removes it and exercises Undo with a
-message already queued. It checks the painted card, reading position, focus
+synthetic image, opens its preview, mentions it again with the row's @ button,
+undoes the text edit, then removes and restores the file with a message
+already queued. It checks the painted card, reading position, focus
 and transcript rebuild count. A fixed-height slot reserves the editor's space
 while a draft change replaces the textarea to reset native undo. Without the
 slot, WebKit can expand the viewport and clamp the scroll position for one

@@ -2748,6 +2748,7 @@
   "Members besides the lead": "Участники, кроме лида",
   "Memory": "Память",
   "Memory unavailable": "Память недоступна",
+  "Mention %1 in message": "Упомянуть %1 в сообщении",
   "Merge accepted work": "Сливать принятую работу",
   "Merge conflict recorded": "Записан конфликт слияния",
   "Merge into the integration branch": "Сливать в ветку интеграции",
