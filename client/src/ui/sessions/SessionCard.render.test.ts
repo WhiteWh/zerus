@@ -13,7 +13,8 @@ const stores = "\0session-card-stores";
 const translations = "\0session-card-i18n";
 const marks = "\0session-card-marks";
 let server: ViteDevServer | undefined;
-let render: (compact: boolean, session: Session, online?: boolean, team?: { total: number; working: number; collapsed: boolean; needsYou?: number; asking?: number; errors?: number }, language?: "en" | "ru") => string;
+let render: (compact: boolean, session: Session, online?: boolean, team?: { total: number; working: number; collapsed: boolean; needsYou?: number; asking?: number; errors?: number }, language?: "en" | "ru",
+  options?: { fromParent?: { name: string }; showMarks?: boolean }) => string;
 let renderChild: (parent: Session, child: Subagent) => string;
 
 beforeAll(async () => {
@@ -35,7 +36,8 @@ beforeAll(async () => {
         if (id === stores) return `export const state = {online: true};
           export const computerConnected = () => state.online, computerFresh = () => state.online, computerOffline = () => !state.online;
           export const now = () => 0, settings = {};`;
-        if (id === marks) return `export const sessionMark = (s) => s.accountId === "claude-a1"
+        if (id === marks) return `export const marksShown = (settings) => settings["sessions/showAccountMarks"] !== false;
+          export const sessionMark = (s) => s.accountId === "claude-a1"
           ? {key: "work", label: "Work", letter: "W", emoji: "", glyph: "W", isEmoji: false, color: "#2b97ff", ink: "#10151b", provider: "claude", machine: "arch"}
           : undefined;`;
         if (id === translations) return `export const locale = {language: "en"};
@@ -46,14 +48,15 @@ beforeAll(async () => {
         if (id === entry) return `import {createComponent} from 'solid-js';
           import {renderToString} from 'solid-js/web';
           import {SessionCard, CompactCard, ChildCard} from '/src/ui/sessions/SessionCard.tsx';
-          import {state} from '${stores}';
+          import {state, settings} from '${stores}';
           import {locale} from '${translations}';
-          export const render = (compact, session, online = true, team = undefined, language = 'en') => {
+          export const render = (compact, session, online = true, team = undefined, language = 'en', options = {}) => {
             state.online = online;
+            settings["sessions/showAccountMarks"] = options.showMarks;
             locale.language = language;
             try {
               return renderToString(() => createComponent(compact ? CompactCard : SessionCard,
-                {session, selected: false, expandable: false, expanded: false, onToggleChildren() {}, onExpand() {}, onCompact() {}, onOpenActivity() {}, team}));
+                {session, selected: false, expandable: false, expanded: false, onToggleChildren() {}, onExpand() {}, onCompact() {}, onOpenActivity() {}, team, fromParent: options.fromParent}));
             } finally { locale.language = 'en'; }
           };
           export const renderChild = (parent, child) => renderToString(() => createComponent(ChildCard,
@@ -90,14 +93,30 @@ describe("the compact row's tooltip (Qt SessionCardDelegate.h:125-138, SessionLi
     expect(attribute(html, "cc-expand", "title")).toBe("Expand session row\nreviewer\ncodex/project/reviewer\nWorking\nCodex");
     expect(attribute(html, "cc-expand", "aria-description")).toBe("reviewer\ncodex/project/reviewer\nWorking\nCodex");
   });
-  it("labels discovered terminals without a guessed provider or placeholder", () => {
+  it("marks unavailable terminal fields only on expanded cards without guessing a provider", () => {
     const s = row({ title: "build", name: "build", cmd: "tmux", agent: "unknown", caption: "tmux", status: "ready",
       summary: "Status unavailable", cwd: "", branch: undefined, discovered: { id: "22:3:100", program: "unknown", machine: "host" } });
     for (const compact of [false, true]) {
       const html = render(compact, s);
       expect(html).toContain("tmux");
       expect(html).not.toMatch(/Status unavailable|Not tracked|Claude/);
+      expect(html.includes("sc-missing-status")).toBe(!compact);
+      expect(html.includes('aria-label="Model not reported"')).toBe(!compact);
+      expect(html.includes('aria-label="Account not reported"')).toBe(!compact);
     }
+    const ru = render(false, s, true, undefined, "ru");
+    expect(text(ru)).toContain("—");
+    expect(ru).toContain(russian["Model not reported"]);
+    expect(ru).toContain(russian["Account not reported"]);
+    const linked = render(false, s, true, undefined, "en", { fromParent: { name: "builder" }, showMarks: false });
+    expect(text(linked)).toContain("from builder");
+    expect(linked).not.toMatch(/sc-missing-status|Account not reported/);
+    expect(linked).toContain("Model not reported");
+    const known = render(false, { ...s, model: "example-model", accountId: "claude-a1" });
+    expect(text(known)).toContain("example-model");
+    expect(text(known)).toContain("Work");
+    expect(known).not.toContain("not reported");
+    expect(render(false, row())).not.toContain("sc-missing");
   });
   it("gives a name once when the title is the name", () => {
     const html = render(true, row({ title: "codex/project/reviewer", caption: "Ready" }));

@@ -15,7 +15,7 @@ import { optionalQuestionCount, optionalQuestionCountText } from "./optional-que
 import { now } from "../../store/ui";
 import { settings } from "../../store/settings";
 import { machineAppearance } from "../../store/machineAppearance";
-import { sessionMark, type AccountMark } from "../../store/accountMarks";
+import { marksShown, sessionMark, type AccountMark } from "../../store/accountMarks";
 import type { AgentKind, Session, Status, Subagent } from "./types";
 import type { Container, Team } from "./group-rows";
 import type { LogoPath } from "../lib/agent-logos";
@@ -369,11 +369,24 @@ export function AccountGlyph(props: { mark: AccountMark; size?: number }) {
 const markTooltip = (s: Session, mark: AccountMark) =>
   [tr("Account: %1", mark.label), mark.machine ? tr("%1 on %2", AGENT_LABEL[s.agent], mark.machine) : AGENT_LABEL[s.agent]].join("\n");
 
+function MissingField(props: { label: string; description: string }) {
+  return (
+    <span class="sc-missing" role="img" aria-label={props.description} title={props.description}>
+      <Icon name="question" size={14} />
+      <span class="ell">{props.label}</span>
+    </span>
+  );
+}
+
 /** The expanded card's account mark and label. */
 export function AccountChip(props: { session: Session }) {
   const mark = () => sessionMark(props.session);
   return (
-    <Show when={mark()}>{(m) => (
+    <Show when={mark()} fallback={
+      <Show when={props.session.discovered && !props.session.accountId && !props.session.accountHome && marksShown(settings)}>
+        <MissingField label={tr("Account")} description={tr("Account not reported")} />
+      </Show>
+    }>{(m) => (
       <span class="acct-chip" title={markTooltip(props.session, m())}>
         <AccountGlyph mark={m()} />
         <span class="acct-chip-label ell" aria-hidden="true">{m().label}</span>
@@ -588,10 +601,17 @@ export function SessionCard(props: {
         <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} live={!s().discovered && s().parent?.state === "live"} onOpen={props.onOpenParent} />}</Show>
         <Show when={s().reviewLater}><Icon name="attention" size={14} class="sc-review" /></Show>
         <RequestRefusal session={s()} onOpenActivity={props.onOpenActivity} />
-        <Show when={s().providerRefusal !== "current" || !refusalCaption(s())}><span class="ell">{detailText(s())}</span></Show>
+        <Show when={s().providerRefusal !== "current" || !refusalCaption(s())}>
+          <Show when={s().discovered && !props.fromParent && !props.agentTeamName && !props.agentTeamRole}
+            fallback={<span class="ell">{detailText(s())}</span>}>
+            <span class="sc-missing-status" title={tr("Status unknown")}>—</span>
+          </Show>
+        </Show>
       </div>
       <div class="sc-foot">
-        <span class="sc-model ell">{s().model}</span>
+        <Show when={s().discovered && !s().model} fallback={<span class="sc-model ell">{s().model}</span>}>
+          <MissingField label={tr("Model")} description={tr("Model not reported")} />
+        </Show>
         <Show when={s().effort}><span class="sc-effort">{s().effort}</span></Show>
         <AccountChip session={s()} />
         <span class="grow" />

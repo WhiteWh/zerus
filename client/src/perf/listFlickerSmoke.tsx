@@ -471,6 +471,9 @@ async function terminalGeometry() {
     const after = snapshot(), current = after.get(id);
     check(current?.node === original.node && current.node.getBoundingClientRect().height === height,
       `terminal card changed size or identity while detecting ${program}`);
+    check(current?.node.querySelector(".sc-l3")?.textContent?.trim() === "—"
+      && current.node.querySelectorAll(".sc-foot .sc-missing svg").length === 2,
+      `terminal fields disappeared while detecting ${program}`);
     check(after.get(next)?.top === before.get(next)?.top, `the next row moved while detecting ${program}`);
   }
   cases.push({ name: "discovered terminal selection and detection", height });
