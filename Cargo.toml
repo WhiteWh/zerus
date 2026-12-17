@@ -1,6 +1,6 @@
 [package]
 name = "hgs"
-version = "1.58.0"
+version = "1.59.0"
 edition = "2021"
 rust-version = "1.100"
 description = "Persistent local and remote agent sessions for Zerus"
