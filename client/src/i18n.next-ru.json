@@ -2893,6 +2893,7 @@
   "Sign-in": "Вход",
   "Sign-in needed": "Нужен вход",
   "Sign-in unusable": "Вход нельзя использовать",
+  "Signed in. Usage is unavailable. Check your subscription in the CLI in Terminal.": "Вход выполнен. Данные о расходе недоступны. Проверьте подписку через CLI в терминале.",
   "Signed out": "Вход не выполнен",
   "Size: %1": "Размер: %1",
   "Skin": "Оформление",
