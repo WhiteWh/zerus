@@ -465,7 +465,10 @@ python scripts/ci/local-windows.py --sha FULL_COMMIT --repo PRIVATE_SOURCE `
 
 The MSVC environment comes from the existing Visual Studio tools, with owner
 user PATH entries removed and the actual MSVC linker selected ahead of Git's
-unrelated `link.exe`. Four workers and a 10 GiB free-space floor bound each run.
+unrelated `link.exe`. The adapter resolves the build volume before it sets
+`CARGO_TARGET_DIR`. Starting a worker through the cache junction can trigger
+the product's reparse-point refusal even when the binary is current. Keep
+that refusal enabled. Four workers and a 10 GiB free-space floor bound each run.
 `PRIVATE_ROOT/STOP` pauses before the next command and stops only the current
 original private job. Each gated worker joins a non-breakaway kill-on-close job
 before release. An assignment refusal closes the unreleased gate and settles

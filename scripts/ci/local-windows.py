@@ -223,7 +223,10 @@ class Runner:
         self.args, self.report = args, report
         self.root, self.output = args.root.resolve(), args.output.resolve()
         self.created_output = False
-        self.target = self.root / 'target'
+        # A lab may mount its build volume through a directory junction.
+        # Windows worker custody verifies every ancestor of the image. Pass
+        # Cargo the physical path so the executable has no reparse ancestor.
+        self.target = (self.root / 'target').resolve()
         self.python = self.root / 'tools/python-nuget/tools/python.exe'
         self.node = self.root / 'tools/node' / args.node_directory
         self.cargo = self.root / 'cargo'

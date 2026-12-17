@@ -172,6 +172,23 @@ class WorkflowBodies(unittest.TestCase):
                 if process.poll() is None:
                     process.kill(); process.wait(timeout=5)
 
+    def test_worker_image_uses_the_physical_build_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            physical = root/'build-volume'
+            physical.mkdir()
+            if sys.platform == 'win32':
+                subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J',
+                                str(root/'target'), str(physical)], check=True)
+            else:
+                (root/'target').symlink_to(physical, target_is_directory=True)
+            args = SimpleNamespace(root=root, output=root/'output', repo=root/'repo',
+                                   node_directory='node', until='2030-01-01T00:00:00Z')
+            runner = WINDOWS.Runner(args, {})
+            runner.sdk = {'VCTOOLSINSTALLDIR': str(root/'tools')}
+            self.assertEqual(runner.target, physical.resolve())
+            self.assertEqual(runner.environment(root/'home')['CARGO_TARGET_DIR'], str(physical.resolve()))
+
     def test_successful_wrong_node_major_refuses_before_source_or_checks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
