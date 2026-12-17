@@ -22,7 +22,7 @@ import { createImageHandoff } from "./attachment-image";
 import { ImageFrame } from "./ImageFrame";
 import { attachmentFetch, attachmentMedia, attachmentOpen, attachmentPin, attachmentUnpin, inTauri } from "../../bridge";
 import { posterUrl, visiblePoster } from "./video-poster";
-import { createVirtualizer, elementScroll, type Range } from "@tanstack/solid-virtual";
+import { createVirtualizer, elementScroll, observeElementOffset, type Range } from "@tanstack/solid-virtual";
 import { notify } from "../../store/actions";
 import { previews, type PreviewGeneration } from "../../store/attachments";
 import { mediaPlayback, retainedMediaId, setRetainedMediaId } from "../../store/mediaPlayback";
@@ -1129,12 +1129,42 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
     const keys = view.items.map((item) => item.id);
     return (index: number) => keys[index] ?? index;
   });
+  // An instant scrollTo during a native wheel step cancels the rest of that
+  // step in WebKit. Take above-viewport size corrections out of the leading
+  // space instead. TanStack sees the logical offset throughout the gesture.
+  const [wheelShift, setWheelShift] = createSignal(0);
+  let wheeling = false;
+  const resetWheel = () => { wheeling = false; setWheelShift(0); };
+  const settleWheel = (reportingScroll = false) => {
+    const shift = untrack(wheelShift);
+    if (!shift) { wheeling = false; return; }
+    const top = scroller.scrollTop + shift;
+    resetWheel();
+    scroller.scrollTo({ top, behavior: "instant" });
+    // Let the observer report real movement. Pre-setting its new offset
+    // would let TanStack dismiss a jump to the first row as a duplicate.
+    if (!reportingScroll) virtualizer.scrollOffset = scroller.scrollTop;
+  };
   const virtualizer = createVirtualizer({
+    observeElementOffset: (instance, report) => observeElementOffset(instance, (top, scrolling) => {
+      const shift = untrack(wheelShift);
+      // Restore real coordinates before either the native or virtual top
+      // reaches the earlier-page control. Never leave a gap above row zero.
+      if (shift && Math.min(top, top + shift) <= scroller.clientHeight) {
+        settleWheel(true);
+        report(scroller.scrollTop, scrolling);
+      } else report(top + shift, scrolling);
+    }),
     get count() { return view.items.length; },
     onChange: () => settleReading(),
     scrollToFn: (offset, options, instance) => {
+      const delta = options.adjustments ?? 0, top = offset + delta;
+      if (wheeling && delta && Math.min(scroller.scrollTop, top) > scroller.clientHeight) {
+        setWheelShift(shift => shift + delta);
+        return;
+      }
+      if (untrack(wheelShift)) resetWheel();
       const write = () => elementScroll(offset, { ...options, behavior: options.behavior ?? "instant" }, instance);
-      const top = offset + (options.adjustments ?? 0);
       const element = instance.scrollElement;
       if (!element || top <= element.scrollHeight - element.clientHeight) { write(); return; }
       // Solid commits the new sizer after _willUpdate; defer a write it would clamp.
@@ -1233,6 +1263,7 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
     return activityVirtualOffset(scroller, virtual, start);
   };
   const motion = createActivityScroll(() => scroller.scrollTop, (flush) => {
+    settleWheel();
     const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 1;
     const pinned = end.active();
     const keepToolAnchor = toolOpenedDuringGesture;
@@ -1277,8 +1308,10 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
     heights.invalidate(item.id);
     setExpanded(item.id, open);
   };
-  const scrollIntent = () => {
+  const scrollIntent = (event?: Event) => {
     if (!placed()) return; // Initial placement owns the hidden loading layout.
+    if (event?.type === "wheel") wheeling = true;
+    else if (wheeling) settleWheel();
     setLayoutHeld(true); ownNavigation.cancelQueued(); setOwnReveal(undefined); motion.intent(); latestAfterScroll = false;
     end.release(); setFollowing(false); reading.remember();
   };
@@ -1492,7 +1525,7 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
     // first new projection, so a held range cannot defer a cached first page.
     if (selectionInside()) document.getSelection()?.removeAllRanges();
     sendIds = undefined; setPlaced(false);
-    motion.reset(); setLayoutHeld(false); latestAfterScroll = false; toolOpenedDuringGesture = false;
+    motion.reset(); resetWheel(); setLayoutHeld(false); latestAfterScroll = false; toolOpenedDuringGesture = false;
     activityAll.delete(scroller);
     setExpanded(reconcile({}));
     setMore(reconcile({}));
@@ -1574,7 +1607,7 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
     if (match) {
       setRestoring(undefined);
       setPlaced(true);
-      motion.reset(); setLayoutHeld(false); toolOpenedDuringGesture = false; end.release(); reading.reset(); setFollowing(false);
+      motion.reset(); resetWheel(); setLayoutHeld(false); toolOpenedDuringGesture = false; end.release(); reading.reset(); setFollowing(false);
       requestAnimationFrame(() => { if (!motion.active() && !selectionInside()) scroller.querySelector(".search-preview mark")?.scrollIntoView({ block: "center" }); });
     } else if (!restoring()) { setFollowing(true); end.pin(); }
   }));
@@ -1724,7 +1757,7 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
                     it, a synchronous layout between removing rows and updating
                     spacers makes WebKit clamp scrollTop even during a gesture.
                     A minimum still lets late, unmeasured content grow naturally. */}
-                <div class="act-virtual" style={{ "min-height": `${virtualizer.getTotalSize()}px` }}>
+                <div class="act-virtual" style={{ "min-height": `${virtualizer.getTotalSize()}px`, "margin-top": `${-wheelShift()}px` }}>
                   <div class="act-virtual-spacer" style={{ height: `${flow().padding}px` }} />
                   <div class="act-virtual-flow">
                   <For each={virtualKeys()}>{(id) => {

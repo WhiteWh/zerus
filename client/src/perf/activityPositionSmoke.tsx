@@ -156,7 +156,7 @@ async function run() {
   await visitRows("first-wheel", shortReplies);
   const firstScroll = scroller();
   const viewportRows = activityReadingRows(firstScroll);
-  let maxDrift = 0;
+  let maxDrift = 0, maxWheelCorrection = 0;
   const sampleDrift: unknown[] = [];
   // Larger ticks mount multiple rows above the viewport in one observer
   // delivery. Check the text on every frame, including when reversing course.
@@ -169,6 +169,9 @@ async function run() {
     firstScroll.scrollBy({ top: wheel, behavior: "instant" });
     for (let frame = 0; frame < 3; frame++) {
       await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+      // Rewriting the native offset can stop a WebKit wheel step early even
+      // if the row under the pointer appears anchored in this frame.
+      maxWheelCorrection = Math.max(maxWheelCorrection, Math.abs(firstScroll.scrollTop - top - wheel));
       const after = viewportRows.offset(anchor.key);
       if (after !== undefined) {
         const drift = Math.abs(after - anchor.offset + wheel);
@@ -180,8 +183,15 @@ async function run() {
       }
     }
   }
-  cases.push({ label: "first scroll after reopening", maxDrift, sampleDrift });
+  cases.push({ label: "first scroll after reopening", maxDrift, maxWheelCorrection, sampleDrift });
   check(maxDrift <= 1.5, `First scroll shifted visible rows by up to ${maxDrift}px beyond wheel movement`);
+  check(maxWheelCorrection <= 1, `A measurement changed the native wheel step by ${maxWheelCorrection}px`);
+  const stopped = viewportRows.visible()[0];
+  if (!stopped) throw Error("No visible row after wheel movement");
+  await sleep(500);
+  verify("wheel settling", stopped);
+  const sizer = firstScroll.querySelector<HTMLElement>(".act-virtual");
+  check(sizer && getComputedStyle(sizer).marginTop === "0px", "Wheel correction remained after settling");
   dispose();
   return { failures, cases, reads, switches };
 }
