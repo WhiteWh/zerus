@@ -1652,6 +1652,7 @@
   "Members": "Участники",
   "Members (%1)": "Участники (%1)",
   "Members besides the lead": "Участники, кроме лида",
+  "Mention %1 in message": "Упомянуть %1 в сообщении",
   "Merge accepted work": "Сливать принятую работу",
   "Merge conflict recorded": "Записан конфликт слияния",
   "Merge into the integration branch": "Сливать в ветку интеграции",

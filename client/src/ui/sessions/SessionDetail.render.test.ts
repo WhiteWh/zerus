@@ -1222,6 +1222,81 @@ it("keeps full cache and context controls independent and draft files outside th
   expect(host.querySelector(".cmp-actions .cmp-send")?.textContent).toBe("Send");
 });
 
+it("mentions the chosen draft file at a backwards selection and again by keyboard at the attachment limit", async () => {
+  const row = fixtureRow("Mention attached files");
+  const attachments = Array.from({ length: 8 }, (_, i) => ({
+    name: i === 7 ? "notes.txt" : "pasted-image.png", mime: i === 7 ? "text/plain" : "image/png",
+    path: `/example/${i}`, reference: i === 7 ? "[File #9]" : `[Image #${i + 1}]`, bytes: 42, excerpt: null,
+  }));
+  const text = "[Image #6] 👋replace!";
+  const view = { ...sessionComposer(row), handle: 806, available: true, unavailable_reason: "", attachments_available: true,
+    can_send: true, attachments, text, anchor: text.length, position: text.length };
+  vi.mocked(bridge.composerOpen).mockResolvedValue(view);
+  const calls: string[] = [], edits: Array<Record<string, unknown> | undefined> = [];
+  transport.composer = (name, args) => {
+    calls.push(name);
+    if (name === "composer_edit") edits.push(args);
+  };
+  await open(row);
+  const editor = host.querySelector<HTMLTextAreaElement>(".cmp-editor")!;
+  const chip = host.querySelector<HTMLButtonElement>(".cmp-attachments")!;
+  editor.focus();
+  editor.setSelectionRange(text.indexOf("replace"), text.length - 1, "backward");
+  editor.dispatchEvent(new Event("select", { bubbles: true }));
+  chip.click();
+  await flush();
+  const button = host.querySelector<HTMLButtonElement>('[aria-label="Mention [Image #6] in message"]')!;
+  button.focus();
+  button.click();
+  expect(host.querySelector(".att-pop")).toBeNull();
+  expect(editor.value).toBe("[Image #6] 👋 [Image #6] !");
+  expect(document.activeElement).toBe(editor);
+  expect([editor.selectionStart, editor.selectionEnd]).toEqual([editor.value.length - 1, editor.value.length - 1]);
+  editor.setSelectionRange(editor.value.length, editor.value.length);
+  editor.dispatchEvent(new Event("select", { bubbles: true }));
+  chip.click();
+  await flush();
+  const last = host.querySelectorAll<HTMLElement>(".att-row")[7];
+  last.focus();
+  last.dispatchEvent(new KeyboardEvent("keydown", { key: "@", bubbles: true, cancelable: true }));
+  expect(editor.value).toBe("[Image #6] 👋 [Image #6] ! [File #9] ");
+  expect(document.activeElement).toBe(editor);
+  expect(chip.textContent).toBe("8");
+  expect(composer.view()?.attachments).toEqual(attachments);
+  expect(composer.text()).toBe(editor.value);
+  await composer.flush();
+  expect(edits.at(-1)).toMatchObject({ handle: view.handle, text: editor.value, position: editor.value.length, anchor: editor.value.length });
+  expect(calls.some(name => /attach|remove|pick|send_message/.test(name))).toBe(false);
+});
+
+it("refuses a mention past the byte limit, while sending or after switching drafts", async () => {
+  const row = fixtureRow("Mention guards");
+  const text = "я".repeat(32768);
+  const view = { ...sessionComposer(row), handle: 807, available: true, unavailable_reason: "", attachments_available: true,
+    can_send: true, text, attachments: [
+      { mime: "text/plain", name: "example.txt", path: "/example/file", reference: "[File #1]", bytes: 42, excerpt: "Example text" },
+    ] };
+  vi.mocked(bridge.composerOpen).mockResolvedValue(view);
+  await open(row);
+  const chip = host.querySelector<HTMLButtonElement>(".cmp-attachments")!;
+  const button = () => host.querySelector<HTMLButtonElement>(".att-mention")!;
+  chip.click();
+  await flush();
+  expect(host.querySelector(".att-pop")).not.toBeNull();
+  button().click();
+  await flush();
+  expect(host.querySelector(".att-pop")).toBeNull();
+  expect(composer.text()).toBe(text);
+  chip.click();
+  await flush();
+  expect(host.querySelector(".att-pop")).not.toBeNull();
+  receive({ ...emptyBatch(), composer: { ...view, rev: 2, sending: true } });
+  expect(button().disabled).toBe(true);
+  composer.apply({ ...view, rev: 3, handle: view.handle + 1, text: "Other draft" });
+  expect(host.querySelector(".att-pop")).toBeNull();
+  expect(composer.text()).toBe("Other draft");
+});
+
 it.each(["en", "ru"] as const)("opens ordered OpenCode compaction reports in %s", async (lang) => {
   transport.language = lang;
   await setSetting("workspace/activityDetailedOutput", true, { persist: false });

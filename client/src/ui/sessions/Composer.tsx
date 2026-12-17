@@ -13,7 +13,7 @@ import { activity } from "../../store/session";
 import { suggestions, suggestedInput } from "../../store/suggestions";
 import { contentScale, selected } from "../../store/ui";
 import { computerOffline } from "../../store/catalog";
-import { detailsFor, followedFor } from "../../store/actions";
+import { detailsFor, followedFor, notify } from "../../store/actions";
 import { onCommand, platform } from "../../store/shortcuts";
 import { clipboardFiles, clipboardImage } from "../../bridge";
 import { pasteClipboardImage, pasteNative, pasteRoute, samePaste, type PasteBinding } from "./paste-files";
@@ -222,6 +222,20 @@ export function Composer() {
     ? { anchor: editor.selectionEnd, position: editor.selectionStart }
     : { anchor: editor.selectionStart, position: editor.selectionEnd };
   const remember = () => { const c = caret(); composer.select(c.anchor, c.position); };
+  const mentionAttachment = (reference: string) => {
+    if (!input() || composer.locked() || !editor.isConnected || textComposing(editor)
+      || !v()?.attachments.some(a => a.reference === reference)) return;
+    const text = composer.text(), { start, end } = composer.selection();
+    const from = Math.min(start, end), to = Math.max(start, end);
+    const placed = withReference(text, from, to, to === text.length ? reference + " " : reference);
+    editor.focus({ preventScroll: true });
+    if (!placed) { notify("info", tr("Message exceeds 64 KiB.")); return; }
+    // Keep this a single native undo step, including the replaced selection.
+    editor.setSelectionRange(from, to);
+    document.execCommand?.("insertText", false, placed.text.slice(from, placed.cursor));
+    if (composer.text() !== placed.text) composer.input(placed.text, placed.cursor, placed.cursor);
+    editor.setSelectionRange(placed.cursor, placed.cursor);
+  };
   // WebKit can leave the caret offscreen after insertText, notably for
   // multiline edits. Follow only a collapsed caret at the end of this edit.
   let revealFrame: number | undefined;
@@ -464,7 +478,7 @@ export function Composer() {
       )}</Show>
       <div class="cmp-toolbar">
         <div class="cmp-toolbar-tools">
-          <AttachmentsChip canPick={input()} />
+          <AttachmentsChip canPick={input()} mention={mentionAttachment} />
           <span class="cmp-files" hidden={!input()}>
             <button type="button" class="icon-btn cmp-attach cmp-reference" disabled={!v() || composer.locked()} aria-label={tr("Reference an existing file")}
               title={tr("Reference an existing file")} onClick={openReference}><Icon name="file-text" size={16} /></button>

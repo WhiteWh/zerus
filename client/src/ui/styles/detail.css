@@ -580,7 +580,10 @@
   .att-pop .att-row .att-thumb img { object-fit: contain; }
   .att-text { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 11px; line-height: 1.35; color: var(--z-color-text); }
   .att-ref { color: var(--z-color-muted); }
-  .att-remove { flex: none; width: 24px; height: 24px; color: var(--z-color-muted); }
+  .att-mention, .att-remove { flex: none; width: 24px; height: 24px; color: var(--z-color-muted); }
+  .att-mention { font-size: 15px; line-height: 1; margin-right: -4px; }
+  .att-mention:hover:not(:disabled),
+  :where(:root:not([data-pointer-focus])) .att-mention:focus-visible { color: var(--z-color-accent); background: var(--z-color-hover); }
   .att-remove:hover,
   :where(:root:not([data-pointer-focus])) .att-remove:focus-visible { color: var(--z-color-danger); background: var(--z-color-danger-bg); }
   .att-removed { display: flex; align-items: center; gap: 8px; padding: 4px 4px 2px 6px; font-size: var(--fs-xs); color: var(--z-color-muted); }
