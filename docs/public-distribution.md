@@ -211,12 +211,25 @@ existing Android notification permission. Desktop keeps its explicit automatic
 check opt-out and one fresh verified notice per build. Stable desktop retains its
 24-hour throttle; stable Android retains its six-hour throttle.
 
-The publisher retains three recent dev builds per platform. Older builds are
-marked retired only after they leave the protected current catalog and receive
-a further 72-hour download grace. Collection is restricted to validated dev-owned
-directories, preserves stable/nightly content and fails closed on symlinks or
-missing ownership evidence. The shared 20 GiB disk budget can stop new publication
-while grace-period assets are still retained. Actions candidates expire after
+### Dev retention
+
+The mirror protects the three newest Dev builds per platform and the build in
+each current catalog. Other Dev builds get a 12-hour download grace period from
+their first retirement marker. A Dev-enabled timer collects its expired builds
+under the mirror lock before the release download and budget check, even during
+a GitHub outage. Collection validates the current catalog, ownership markers,
+file lists and hashes before removing any expired directories. Stable, Nightly
+and legacy v1 downloads are outside this policy.
+
+Preview eligible build IDs and bytes without network access as the mirror user:
+
+```sh
+python3 /opt/zerus-updates/publish-dev-feed.py --root /var/lib/zerus-updates \
+  --platform desktop --platform android --collect-only
+```
+
+Add `--execute` to apply the policy. The shared 28 GiB disk budget can still
+stop new publication during the grace period. Actions candidates expire after
 three days. No existing GitHub Release or tag is deleted by this workflow.
 The unchanged current catalog is revalidated against its retained seal/bytes
 without downloading Actions again, so it remains served after its CI artifact
@@ -549,10 +562,11 @@ creating the mirror root or publishing files. Repeat independently for
 `desktop/nightly` and `android/dev`. A dedicated unprivileged writer should own
 the root, with nginx having read-only access. Deny dotfiles in the web server.
 The job uses a nonblocking root lock, bounded assets/metadata/redirects and a
-20 GiB retained disk budget (`--max-mirror-bytes` can override it). A service
+28 GiB retained disk budget. Timers and the CI receiver use the same default
+from `update_feed.py`. Keep `--max-mirror-bytes` for isolated overrides. A service
 runtime deadline should bound the entire job; each network socket has a 30-second
-timeout. A fifteen-minute timer leaves additional anonymous API headroom. Failed jobs retain the old catalog;
-there is no automatic deletion of immutable historical assets.
+timeout. A fifteen-minute timer leaves additional anonymous API headroom.
+Failed jobs retain the old catalog. Only retired Dev assets are collected.
 
 `publish-update-feed.py`, `publish-dev-feed.py` and `receive-dev-token.py`
 refuse Python older than 3.11 and, once their arguments parse, report every
@@ -572,11 +586,11 @@ needed on the website.
 Stable releases and nightly prereleases from candidate schema 2 also carry the
 notarized `zerus-<version>-macos-arm64.zip` of the `zerus` or `zerus@nightly`
 Homebrew cask. New candidates also declare `macos.dmg` with the separately
-notarized `zerus-<version>-macos-arm64.dmg` and its notarization ID; older ZIP-only
+notarized `zerus-<version>-macos-arm64.dmg` and its notarization ID. Older ZIP-only
 schema-2 releases remain valid. Like the Windows ZIP, both macOS formats stay on
-GitHub: the mirror checks their sealed names and GitHub digests but neither
-stores it (it never deletes and has a fixed disk budget) nor lists it in catalog
-artifacts, which existing desktop clients would reject as an unknown kind.
+GitHub. The mirror checks their sealed names and GitHub digests. The catalog
+lists the macOS downloads separately because existing desktop clients reject
+unknown kinds in the artifacts array.
 **Deploy the current `update_feed.py` to the mirror before setting
 `MACOS_CASKS_ENABLED`, and deploy the DMG-aware version before the first DMG
 release**; an older mirror rejects such a release and keeps the

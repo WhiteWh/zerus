@@ -38,7 +38,7 @@ def identity(run, *, workflow=WORKFLOW, event='push'):
     return run
 
 
-def validate(info, root, run):
+def validate(info, root, run, *, retired=False):
     require(isinstance(info, dict) and info.get('schemaVersion') == 2
             and type(info['schemaVersion']) is int and info.get('product') == 'zerus'
             and info.get('channel') == 'dev' and info.get('platform') in PLATFORMS,
@@ -112,7 +112,10 @@ def validate(info, root, run):
     if platform == 'android':
         require(type(info.get('versionCode')) is int and 0 < info['versionCode'] <= 2_100_000_000,
                 'Invalid Android version code')
-    require({p.name for p in root.iterdir()} == names | {'dev-info.json'},
+    expected = names | {'dev-info.json'}
+    if retired:
+        expected.add('.retired.json')
+    require({p.name for p in root.iterdir()} == expected,
             'Candidate has unexpected files')
     return info
 
@@ -349,16 +352,16 @@ def publish(root, info, staging):
     atomic_json(feed, info)
 
 
-def collect(root, *, platforms=PLATFORMS, keep=3, grace_seconds=72*3600, now=None):
-    """Retire only dev-owned directories; grace starts after they leave the feed."""
+def collect(root, *, platforms=PLATFORMS, keep=3, grace_seconds=12*3600, now=None, execute=True):
+    """Inspect the full selection under the mirror lock before changing any build."""
     require(keep >= 1 and grace_seconds >= 0, 'Invalid dev retention')
     now = now or dt.datetime.now(dt.timezone.utc)
     downloads = scoped_path(root, 'downloads')
     require(not downloads.exists() or downloads.is_dir(), 'Unsafe dev downloads directory')
-    for platform in sorted(platforms):
+    reports, protect, mark, expired = [], [], [], []
+    for platform in sorted(set(platforms)):
         require(platform in PLATFORMS, 'Invalid retention platform')
         feed = scoped_path(root, 'updates', 'v2', platform, 'dev.json')
-        protected = json.loads(feed.read_text())['buildId'] if feed.exists() else None
         entries = []
         for path in downloads.glob(f'dev-{platform}-*'):
             require(not path.is_symlink() and path.is_dir(), 'Unsafe dev retention directory')
@@ -366,23 +369,50 @@ def collect(root, *, platforms=PLATFORMS, keep=3, grace_seconds=72*3600, now=Non
             require(marker.is_file() and not marker.is_symlink() and marker.stat().st_size <= 256*1024,
                     'Missing dev ownership marker')
             info = json.loads(marker.read_text())
-            require(info.get('platform') == platform and info.get('channel') == 'dev'
-                    and info.get('schemaVersion') == 2 and type(info.get('buildNumber')) is int
-                    and type(info.get('buildId')) is int
+            require(isinstance(info, dict) and info.get('product') == 'zerus'
+                    and info.get('platform') == platform and info.get('channel') == 'dev'
+                    and info.get('schemaVersion') == 2
+                    and type(info.get('buildNumber')) is int and info['buildNumber'] > 0
+                    and type(info.get('buildId')) is int and info['buildId'] > 0
                     and path.name == f'dev-{platform}-{info["buildId"]}', 'Invalid dev retention identity')
             require(not any(p.is_symlink() or not p.is_file() for p in path.iterdir()),
                     'Unsafe retained dev content')
-            entries.append((info['buildNumber'], info['buildId'], path))
+            entries.append((info['buildNumber'], info['buildId'], path, info))
+        if not entries:
+            continue
+        require(feed.is_file() and feed.stat().st_size <= 256*1024, 'Missing or invalid Dev catalog')
+        current = json.loads(feed.read_text())
+        require(any(info == current for _, _, _, info in entries), 'Dev catalog does not match a retained build')
+        protected = current['buildId']
+        report = dict(platform=platform, current=protected, builds=len(entries), expire=[], bytes=0,
+                      mode='collected' if execute else 'dry-run')
+        reports.append(report)
         entries.sort(reverse=True)
-        for index, (_, build_id, path) in enumerate(entries):
+        for index, (number, build_id, path, info) in enumerate(entries):
             retired = path / '.retired.json'
             if index < keep or build_id == protected:
-                retired.unlink(missing_ok=True)
-                continue
-            if not retired.exists():
-                atomic_json(retired, {'retiredAt': now.isoformat()})
+                if retired.exists():
+                    protect.append(retired)
+            elif not retired.exists():
+                mark.append(retired)
             else:
                 require(retired.stat().st_size <= 1024, 'Invalid retirement marker')
                 since = timestamp(json.loads(retired.read_text())['retiredAt'])
                 if (now - since).total_seconds() >= grace_seconds:
-                    shutil.rmtree(path)
+                    # Check the exact file set and every digest. A directory name
+                    # or a marker alone never authorizes removal of other files.
+                    validate(info, path, dict(id=build_id, run_number=number,
+                                              head_sha=info['sourceCommit']), retired=True)
+                    expired.append(path)
+                    report['expire'].append(build_id)
+                    report['bytes'] += sum(p.stat().st_size for p in path.iterdir())
+    if execute:
+        for marker in protect:
+            marker.unlink()
+        for marker in mark:
+            atomic_json(marker, {'retiredAt': now.isoformat()})
+        for path in expired:
+            shutil.rmtree(path)
+        if expired:
+            fsync_directory(downloads)
+    return reports

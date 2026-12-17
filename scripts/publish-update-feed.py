@@ -12,7 +12,7 @@ if sys.version_info < (3, 11):
     # Checked before the mirror modules load: no incidental traceback.
     print('Mirror requires Python 3.11 or newer; previous catalogs retained',file=sys.stderr);raise SystemExit(1)
 
-from update_feed import (MIRROR_FAILURES, ChannelMismatch, GitHub, candidates, check_android_sequence,
+from update_feed import (MIRROR_BUDGET, MIRROR_FAILURES, ChannelMismatch, GitHub, candidates, check_android_sequence,
                          check_previous, mirror_lock, publish, require, validate_and_fetch)
 
 CHANNELS={'android/dev','android/stable','android/nightly','desktop/stable','desktop/nightly'}
@@ -38,7 +38,7 @@ def mirror_bytes(root):
     return total
 
 
-def synchronize(client,root,channels,execute=False,max_bytes=20*1024**3):
+def synchronize(client,root,channels,execute=False,max_bytes=MIRROR_BUDGET):
     rows=client.releases();reports=[]
     for selector in channels:
         platform,channel=selector.split('/')
@@ -73,6 +73,11 @@ def load_dev_publisher():
 
 
 def synchronize_channels(root, channels, dev_platforms, execute, max_bytes, credential):
+    # The v1 download and budget check can fail before the Dev publisher runs.
+    # Run local retention first, even when GitHub is unavailable.
+    if execute and dev_platforms:
+        from dev_updates import collect
+        collect(root, platforms=dev_platforms)
     reports = synchronize(GitHub(credential), root, channels, execute, max_bytes)
     if dev_platforms:
         from dev_updates import DevGitHub
@@ -88,7 +93,7 @@ def main():
     parser.add_argument('--dev-platform', action='append', choices=['desktop', 'android'], default=[],
                         help='Also synchronize the tagged CI Dev channel using the same root and lock')
     parser.add_argument('--execute',action='store_true',help='Publish immutable assets and atomic catalogs')
-    parser.add_argument('--max-mirror-bytes',type=int,default=20*1024**3,help='Retained disk budget; no automatic deletion')
+    parser.add_argument('--max-mirror-bytes',type=int,default=MIRROR_BUDGET,help='Shared retained disk budget in bytes')
     args=parser.parse_args()
     try:
         require(args.root.is_absolute() and not args.root.is_symlink(),'Dedicated absolute mirror root required')

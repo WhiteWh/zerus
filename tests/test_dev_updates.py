@@ -391,11 +391,108 @@ class DevUpdateTests(unittest.TestCase):
             dev.publish(self.root, info, path)
         dev.collect(self.root, now=NOW)
         self.assertEqual(len(list((self.root/'downloads').glob('dev-desktop-*'))), 5)
-        dev.collect(self.root, now=NOW + dt.timedelta(hours=71))
+        dev.collect(self.root, now=NOW + dt.timedelta(hours=12, seconds=-1))
         self.assertEqual(len(list((self.root/'downloads').glob('dev-desktop-*'))), 5)
-        dev.collect(self.root, now=NOW + dt.timedelta(hours=72))
+        dev.collect(self.root, now=NOW + dt.timedelta(hours=12))
         self.assertEqual(len(list((self.root/'downloads').glob('dev-desktop-*'))), 3)
         self.assertTrue((self.root/'downloads/dev-desktop-115').is_dir())
+
+    def populate_history(self, platform='desktop'):
+        self.root.mkdir(exist_ok=True)
+        for number in range(11, 16):
+            info, path = candidate(self.base, platform, number)
+            dev.publish(self.root, info, path)
+        return self.root / 'downloads' / f'dev-{platform}-111'
+
+    def test_retention_preview_and_current_older_than_the_last_three(self):
+        first = self.populate_history()
+        current = self.root / 'updates/v2/desktop/dev.json'
+        current.write_bytes((first / 'dev-info.json').read_bytes())
+        second = first.with_name('dev-desktop-112')
+        dev.collect(self.root, now=NOW, execute=False)
+        self.assertFalse((second / '.retired.json').exists())
+        dev.collect(self.root, now=NOW)
+        deadline = NOW + dt.timedelta(hours=12)
+        preview = dev.collect(self.root, now=deadline, execute=False)
+        self.assertEqual(preview[0]['expire'], [112])
+        self.assertEqual(preview[0]['bytes'], sum(f.stat().st_size for f in second.iterdir()))
+        self.assertTrue(second.is_dir())
+        dev.collect(self.root, now=deadline)
+        self.assertFalse(second.exists())
+        self.assertTrue(first.is_dir())
+        self.assertFalse((first / '.retired.json').exists())
+
+    def test_timer_collects_before_release_budget_or_network_failure(self):
+        first = self.populate_history()
+        android = self.populate_history('android')
+        dev.collect(self.root, now=dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=13))
+        mirror = publisher.mirror
+        with patch.object(mirror, 'synchronize', side_effect=OSError('offline')):
+            for execute in (False, True):
+                with self.assertRaises(OSError):
+                    mirror.synchronize_channels(self.root, ['desktop/stable'], ['desktop'], execute, 1, None)
+                self.assertEqual(first.exists(), not execute)
+                self.assertTrue(android.is_dir())
+
+    def test_retention_rejects_unexpected_or_changed_files_before_deleting_any_batch(self):
+        first = self.populate_history()
+        other = self.populate_history('android')
+        dev.collect(self.root, now=NOW)
+        deadline = NOW + dt.timedelta(hours=13)
+        extra = first / 'unknown'
+        extra.write_bytes(b'local')
+        with self.assertRaises(ValueError):
+            dev.collect(self.root, now=deadline)
+        self.assertTrue(other.is_dir())
+        self.assertTrue(extra.exists())
+        extra.unlink()
+        next(first.glob('*.tar.gz')).write_bytes(b'bad')
+        with self.assertRaises(ValueError):
+            dev.collect(self.root, now=deadline)
+        self.assertTrue(first.is_dir())
+        self.assertTrue(other.is_dir())
+
+    def test_retention_requires_current_seal_and_refuses_unsafe_retirement_state(self):
+        first = self.populate_history()
+        dev.collect(self.root, now=NOW)
+        catalog = self.root / 'updates/v2/desktop/dev.json'
+        saved = catalog.read_bytes()
+        for invalid in (None, b'{"buildId":115}', b'{"buildId":true}'):
+            if invalid is None:
+                catalog.unlink()
+            else:
+                catalog.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                dev.collect(self.root, now=NOW + dt.timedelta(days=1))
+            self.assertTrue(first.is_dir())
+        catalog.write_bytes(saved)
+        (first / '.retired.json').unlink()
+        (first / '.retired.json').symlink_to(catalog)
+        with self.assertRaises(ValueError):
+            dev.collect(self.root, now=NOW + dt.timedelta(days=1))
+        self.assertEqual(catalog.read_bytes(), saved)
+
+    def test_collect_only_is_offline_and_uses_the_mirror_lock(self):
+        first = self.populate_history()
+        dev.collect(self.root, now=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1))
+        argv = ['publisher', '--root', str(self.root), '--platform', 'desktop', '--collect-only']
+        with publisher.mirror_lock(self.root, True), patch.object(sys, 'argv', argv + ['--execute']), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(publisher.main(), 1)
+            self.assertTrue(first.is_dir())
+        with patch.object(publisher, 'DevGitHub', side_effect=AssertionError('unexpected network')):
+            for execute in (False, True):
+                output = io.StringIO()
+                with patch.object(sys, 'argv', argv + (['--execute'] if execute else [])), contextlib.redirect_stdout(output):
+                    self.assertEqual(publisher.main(), 0)
+                self.assertEqual(sorted(json.loads(output.getvalue())['results'][0]['expire']), [111, 112])
+                self.assertEqual(first.exists(), not execute)
+
+    def test_all_entry_points_share_the_mirror_budget(self):
+        import inspect
+        for fn in (publisher.mirror.synchronize, publisher.synchronize, receiver.receive):
+            self.assertEqual(inspect.signature(fn).parameters['max_bytes'].default, 28 * 1024**3)
+
     def test_retention_does_not_delete_stable_or_unmarked_or_symlinked_content(self):
         self.root.mkdir()
         downloads = self.root / 'downloads'

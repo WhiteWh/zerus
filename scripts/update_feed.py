@@ -18,6 +18,8 @@ import zlib
 
 REPOSITORY = 'ufna/zerus'
 ORIGIN = 'https://zerus.dev'
+# Release timers and the CI receiver share one retained tree and one lock.
+MIRROR_BUDGET = 28 * 1024**3
 PACKAGES = {'zerus','zerus-git','zerus-ade-bin','zerus-ade-nightly-bin'}
 SAFE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,179}\Z')
 HEX40 = re.compile(r'[a-f0-9]{40}\Z')

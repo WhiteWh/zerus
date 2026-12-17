@@ -373,8 +373,9 @@ Dev assembly adds the signed ZIP and DMG through `prepare-dev-update.py --macos`
 to the existing desktop candidate. Its optional top-level `macos` object contains
 the signing provenance plus exact `downloads` entries (`name`, `url`, `size`,
 `sha256`); the source/Arch `artifacts` array stays compatible with older clients.
-The mirror retains these bytes under the same three-build/72-hour grace/20 GiB
-policy as other Dev files. Deploy `macos_release.py`, `dev_updates.py` and
+The mirror protects three recent builds and the current catalog, with a 12-hour
+grace period and a shared 28 GiB budget for Dev and release downloads.
+Deploy `macos_release.py`, `dev_updates.py` and
 `update_feed.py` together before the first Mac Dev candidate arrives.
 
 After the mirror job succeeds, `publish-dev.yml` runs `publish-dev-cask.py` in
