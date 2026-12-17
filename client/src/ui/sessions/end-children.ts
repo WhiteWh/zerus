@@ -26,7 +26,7 @@ export const CHILD_DEPTH = 8;
 export function liveDescendants(parent: Pick<Session, "key" | "computer">, rows: Iterable<Session>, parentKey: (s: Session) => string | undefined): Session[] {
   const children = new Map<string, Session[]>();
   for (const s of rows) {
-    if (s.computer !== parent.computer || s.state === "archived" || s.parent?.state === "missing") continue;
+    if (s.discovered || s.computer !== parent.computer || s.state === "archived" || s.parent?.state === "missing") continue;
     const up = parentKey(s);
     if (!up || up === s.key) continue;
     const list = children.get(up);

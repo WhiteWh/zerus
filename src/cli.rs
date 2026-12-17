@@ -4938,6 +4938,17 @@ fn launch(
     let parent = if tracked {
         state::parent_link::launcher_value().map_err(|e| Error::new(1, e))?
     } else { String::new() };
+    // A shell has no conversation record. Preserve a proven local launcher
+    // for display only, independently of native parent or routing authority.
+    #[cfg(unix)]
+    if !tracked && command_name == "sh" && options.launch_id.is_none() {
+        if let Some(caller) = state::session_graph::caller_record() {
+            let uuid = |key: &str| caller[key].as_str().filter(|s| zerus_client_core::creation::canonical_uuid(s));
+            if let (Some(id), Some(run)) = (uuid("session_id"), uuid("run_id")) {
+                spec.env.push(format!("HGS_DISPLAY_PARENT={id}:{run}"));
+            }
+        }
+    }
     if tracked {
         spec.env.extend([
             format!("HGS_SESSION={session}"),

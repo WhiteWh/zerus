@@ -14,7 +14,7 @@ export type ActionRow = Pick<Session,
   | "key" | "computer" | "name" | "machine" | "cmd" | "backend" | "state" | "tracked" | "resumable" | "activity" | "processState"
   | "archiveId" | "attention" | "unread" | "sharedRead" | "allowed" | "archiveReason" | "terminateReason" | "forgetReason" | "restoreReason" | "phase"
   | "restorePending" | "startupRetryAvailable" | "nativeReadiness"
-  | "launchId" | "runId" | "conversationId" | "replyId" | "attentionSignature" | "created" | "fingerprint" | "sessionId"
+  | "discovered" | "launchId" | "runId" | "conversationId" | "replyId" | "attentionSignature" | "created" | "fingerprint" | "sessionId"
   | "cwdPath" | "terminalSupported" | "terminalReported" | "terminalAttachSupported" | "terminalAttachReported"
   | "muted" | "sharedNotifications" | "notificationRevision" | "notificationConflict" | "gitWorktree" | "gitMetadataState"> & Partial<Pick<Session, "gitRoot">>;
 
@@ -27,7 +27,7 @@ export function snapshotOf(s: ActionRow): ActionRow {
     restoreReason: s.restoreReason, restorePending: s.restorePending, startupRetryAvailable: s.startupRetryAvailable,
     nativeReadiness: s.nativeReadiness && { ...s.nativeReadiness },
     phase: s.phase, launchId: s.launchId, runId: s.runId, conversationId: s.conversationId, replyId: s.replyId, attentionSignature: s.attentionSignature,
-    created: s.created, fingerprint: s.fingerprint, sessionId: s.sessionId,
+    discovered: s.discovered && { ...s.discovered }, created: s.created, fingerprint: s.fingerprint, sessionId: s.sessionId,
     cwdPath: s.cwdPath, terminalSupported: s.terminalSupported, terminalReported: s.terminalReported,
     terminalAttachSupported: s.terminalAttachSupported, terminalAttachReported: s.terminalAttachReported,
     muted: s.muted, sharedNotifications: s.sharedNotifications, notificationRevision: s.notificationRevision,

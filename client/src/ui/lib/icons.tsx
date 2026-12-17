@@ -21,6 +21,7 @@ const AGENT_GLYPHS: Record<AgentKind, string> = {
   opencode: `<path d="M8 5L3 12L8 19M16 5L21 12L16 19M14 5L10 19"/>`,
   deepseek: `<path d="M3 10C5 5 15 4 18 10L23 7L22 13L18 13C15 22 3 19 3 10Z"/><circle cx="8" cy="10" r=".6" fill="currentColor"/>`,
   agy: `<path d="M3 18l6-9a3.6 3.6 0 0 1 6 0l6 9"/>`,
+  unknown: `<path d="M7 8a5 5 0 1 1 8 4c-2 1-3 2-3 4M12 20h.01"/>`,
   sh: QT_ICONS.terminal.body,
 };
 
@@ -34,6 +35,7 @@ export const AGENT_LABEL: Record<AgentKind, string> = {
   deepseek: "DeepSeek",
   opencode: "OpenCode",
   agy: "Google Antigravity",
+  unknown: "Unknown",
   sh: "Shell",
 };
 

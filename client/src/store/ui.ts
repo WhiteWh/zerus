@@ -55,6 +55,8 @@ export function setSelectedKey(value?: string | ((previous: string | undefined) 
     const next = setSelectedKeyRaw((current) => typeof value === "function" ? value(current) : value);
     if (next !== previous) forgetListReveal();
     if (next !== previous && untrack(detailTab) === "taskview") setDetailTab("activity");
+    if (previous && next !== previous && untrack(detailTab) === "terminal" &&
+        untrack(() => catalog.rows[previous]?.discovered && !(next && catalog.rows[next]?.discovered))) setDetailTab("activity");
     return next;
   });
 }

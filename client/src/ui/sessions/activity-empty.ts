@@ -16,6 +16,6 @@ export function emptyActivity(summary: Record<string, unknown> | undefined, trac
   }
   return {
     title: tr("Activity will appear here"),
-    text: tracked ? tr("Messages and approvals will appear as your agent works.") : tr("This session has no recorded activity. Open its terminal to see the agent."),
+    text: tracked ? tr("Messages and approvals will appear as your agent works.") : tr("This session has no recorded activity. Open the terminal to see what’s running."),
   };
 }

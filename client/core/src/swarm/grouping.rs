@@ -133,6 +133,13 @@ struct ArchivePage {
 type At = (ComputerId, String);
 
 #[derive(Debug)]
+struct Discovered {
+    id: String,
+    folder: String,
+    launcher: Option<At>,
+}
+
+#[derive(Debug)]
 pub struct Grouping {
     pub(crate) layout: Layout,
     runs: Runs,
@@ -144,6 +151,8 @@ pub struct Grouping {
     default: String,
     membership: Arc<BTreeMap<String, String>>,
     rows: HashMap<At, Slot>,
+    discovered: HashMap<At, Discovered>,
+    folder_projects: HashMap<String, HashMap<String, Option<String>>>,
     /// Only the last produced page's identities, at most 50 per configured computer.
     archives: BTreeMap<ComputerId, ArchivePage>,
     archive_reset_through: u64,
@@ -186,6 +195,8 @@ impl Grouping {
             default: INBOX.into(),
             membership: Arc::default(),
             rows: HashMap::new(),
+            discovered: HashMap::new(),
+            folder_projects: HashMap::new(),
             archives: BTreeMap::new(),
             archive_reset_through: 0,
             dirty: BTreeSet::new(),
@@ -207,6 +218,31 @@ impl Grouping {
             .unwrap_or_else(|| self.default.clone())
     }
 
+    // Never write a guess into the shared organization. Explicit membership
+    // wins even for Inbox. A shared folder with several owners is ambiguous.
+    fn inferred_project(&self, at: &At, member: &str) -> Option<String> {
+        let terminal = self.discovered.get(at)?;
+        if self.membership.contains_key(member) {
+            return None;
+        }
+        let (machine, _) = member.split_once('\n')?;
+        if let Some(parent) = terminal.launcher.as_ref().and_then(|at| self.rows.get(at)) {
+            if parent.member.split_once('\n')?.0 == machine {
+                return Some(self.group_for(&parent.member));
+            }
+        }
+        let folders = self.folder_projects.get(machine)?;
+        let mut path = terminal.folder.as_str();
+        // tmux paths are Unix paths even when the viewer runs on Windows.
+        while !path.is_empty() {
+            if let Some(project) = folders.get(path) {
+                return project.clone();
+            }
+            path = path.rsplit_once('/')?.0;
+        }
+        None
+    }
+
     fn place(
         &mut self,
         at: At,
@@ -215,7 +251,9 @@ impl Grouping {
         title: String,
         seq: u64,
     ) -> bool {
-        let group = self.group_for(&member);
+        let group = self
+            .inferred_project(&at, &member)
+            .unwrap_or_else(|| self.group_for(&member));
         // Qt's run_groups is distinct from the rename token map. Unchanged
         // observations do not refresh the written age (SessionOrganization.cpp:239-243).
         let mut run_changed = false;
@@ -260,6 +298,34 @@ impl Grouping {
             .as_ref()
             .filter(|run| !run.is_empty() && row.state != "archived" && row.archive_id.is_none())
             .cloned();
+        if let Some(d) = &row.discovered_terminal {
+            let at = (computer.clone(), key.to_owned());
+            // Do not move an existing terminal when its shell changes directory.
+            if self
+                .discovered
+                .get(&at)
+                .is_none_or(|old| old.id != d.id || old.folder.is_empty())
+            {
+                let folder = [&row.cwd_canonical, &row.cwd, &row.git_root]
+                    .into_iter()
+                    .find(|path| path.starts_with('/') && path.len() <= 4096)
+                    .cloned()
+                    .unwrap_or_default();
+                self.discovered.insert(
+                    at,
+                    Discovered {
+                        id: d.id.clone(),
+                        folder,
+                        launcher: d
+                            .launcher_run
+                            .as_ref()
+                            .map(|run| (computer.clone(), format!("run:{run}"))),
+                    },
+                );
+            }
+        } else if !self.discovered.is_empty() {
+            self.discovered.remove(&(computer.clone(), key.to_owned()));
+        }
         self.upsert_with_run(computer, key, &row.machine, &row.name, &row.title, run);
     }
 
@@ -414,6 +480,7 @@ impl Grouping {
             Change::Remove { computer, key, .. } => {
                 let at = (computer.clone(), key.clone());
                 self.rows.remove(&at);
+                self.discovered.remove(&at);
                 self.dirty.remove(&at);
             }
             Change::Replace { computer, rows } => {
@@ -422,8 +489,18 @@ impl Grouping {
                     .retain(|(owner, key), _| owner != computer || keep.contains(key.as_str()));
                 self.dirty
                     .retain(|(owner, key)| owner != computer || keep.contains(key.as_str()));
+                self.discovered
+                    .retain(|(owner, key), _| owner != computer || keep.contains(key.as_str()));
+                // Resolve launchers regardless of tmux listing order.
                 for (key, row) in rows {
-                    self.upsert(computer, key, row);
+                    if row.discovered_terminal.is_none() {
+                        self.upsert(computer, key, row);
+                    }
+                }
+                for (key, row) in rows {
+                    if row.discovered_terminal.is_some() {
+                        self.upsert(computer, key, row);
+                    }
                 }
             }
             Change::Computer {
@@ -664,7 +741,26 @@ impl Grouping {
                 }
             }
         }
+        self.folder_projects.clear();
         for project in &listed_projects {
+            if project["accessible"] != false {
+                let id = project_id(project);
+                for folder in super::folders(project) {
+                    if !folder.path.starts_with('/') {
+                        continue;
+                    }
+                    self.folder_projects
+                        .entry(folder.machine)
+                        .or_default()
+                        .entry(folder.path.trim_end_matches('/').to_owned())
+                        .and_modify(|owner| {
+                            if owner.as_deref() != Some(id) {
+                                *owner = None;
+                            }
+                        })
+                        .or_insert_with(|| Some(id.to_owned()));
+                }
+            }
             for member in sessions(project) {
                 if self.membership.contains_key(member) {
                     self.layout.rank(project_id(project), member);
@@ -983,6 +1079,56 @@ mod tests {
 
     fn present(grouping: &mut Grouping, org: &Value, revision: u64) {
         grouping.present(org, Arc::new(members(org)), revision);
+    }
+
+    #[test]
+    fn discovered_terminals_use_only_unambiguous_local_evidence() {
+        let mut grouping = Grouping::default();
+        let mut org = organization(&["host\ncreator"], &[]);
+        org["projects"][0]["folders"] = json!([{"machine":"host","path":"/repo/"}]);
+        org["projects"][1]["accessible"] = json!(true);
+        org["projects"][1]["folders"] = json!([{"machine":"host","path":"/repo/other"}]);
+        present(&mut grouping, &org, 1);
+        let host = ComputerId::local();
+        let at = (host.clone(), "name:terminal".to_owned());
+        let mut terminal = row("host", "terminal");
+        terminal.cwd = "/repo/src".into();
+        terminal.discovered_terminal = Some(crate::untracked_shell::Observation {
+            id: "22:3:100".into(),
+            program: "unknown".into(),
+            launcher: None,
+            launcher_run: None,
+        });
+        grouping.upsert(&host, &at.1, &terminal);
+        assert_eq!(grouping.rows[&at].group, "alpha");
+        terminal.cwd = "/repo/other".into();
+        grouping.upsert(&host, &at.1, &terminal);
+        assert_eq!(grouping.rows[&at].group, "alpha");
+        terminal.discovered_terminal.as_mut().unwrap().id = "22:4:101".into();
+        grouping.upsert(&host, &at.1, &terminal);
+        assert_eq!(grouping.rows[&at].group, "beta");
+        org["projects"][0]["folders"] = json!([{"machine":"host","path":"/repo/other"}]);
+        present(&mut grouping, &org, 2);
+        assert_eq!(grouping.rows[&at].group, "ungrouped");
+        let d = terminal.discovered_terminal.as_mut().unwrap();
+        d.id = "22:5:102".into();
+        d.launcher_run = Some("parent".into());
+        grouping.observe(&Change::Replace {
+            computer: host.clone(),
+            rows: vec![
+                (at.1.clone(), terminal),
+                ("run:parent".into(), row("host", "creator")),
+            ],
+        });
+        assert_eq!(grouping.rows[&at].group, "alpha");
+        org["projects"][1]["sessions"] = json!(["host\nterminal"]);
+        present(&mut grouping, &org, 3);
+        assert_eq!(grouping.rows[&at].group, "beta");
+        grouping.observe(&Change::Replace {
+            computer: host,
+            rows: vec![],
+        });
+        assert!(grouping.discovered.is_empty());
     }
 
     #[test]

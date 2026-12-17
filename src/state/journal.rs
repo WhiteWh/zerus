@@ -1476,12 +1476,12 @@ pub(super) fn inspection_with(
             .unwrap()
             .extend(telemetry::unavailable().as_object().unwrap().clone());
         workspace::enrich(std::slice::from_mut(&mut value), &cwds);
-        match untracked_shell::capture(name) {
-            Ok(identity) => value["untracked_terminal"] = json!(identity),
-            Err(_) => {
-                value["untracked_terminal_reason"] =
-                    json!(zerus_client_core::untracked_shell::UNVERIFIED)
-            }
+        if let Ok(identity) = untracked_shell::capture(name) {
+            value[identity.field()] = json!(identity);
+        }
+        // Older desktops only accept the original shell proof.
+        if value.get("untracked_terminal").is_none() {
+            value["untracked_terminal_reason"] = json!(zerus_client_core::untracked_shell::UNVERIFIED);
         }
         value
     };

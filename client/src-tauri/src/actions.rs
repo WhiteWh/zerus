@@ -1222,9 +1222,22 @@ pub async fn untracked_shell_identity(
         if value["tracked"] != false || value["name"].as_str() != Some(&target.name) {
             return Err(UNVERIFIED.into());
         }
-        let identity: Identity =
-            serde_json::from_value(value["untracked_terminal"].clone()).map_err(|_| UNVERIFIED)?;
-        if !identity.valid() {
+        let proof = value
+            .get("untracked_terminal")
+            .or_else(|| {
+                row.discovered_terminal
+                    .as_ref()
+                    .and_then(|_| value.get("discovered_program"))
+            })
+            .ok_or(UNVERIFIED)?;
+        let identity: Identity = serde_json::from_value(proof.clone()).map_err(|_| UNVERIFIED)?;
+        if !identity.valid()
+            || value.get(identity.field()) != Some(proof)
+            || row
+                .discovered_terminal
+                .as_ref()
+                .is_some_and(|d| d.id != identity.observation_id())
+        {
             return Err(UNVERIFIED.into());
         }
         Ok(identity)

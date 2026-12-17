@@ -1096,7 +1096,11 @@ pub(crate) fn listed_rows(listing: &backend::Listing) -> Vec<Value> {
         let mut parts = name.splitn(3, '/'); let cmd = parts.next().unwrap_or("");
         let project = parts.next().filter(|s| !s.is_empty()); let tag = parts.next().filter(|s| !s.is_empty());
         let ttys: Vec<&str> = listing.clients.iter().filter_map(|client| if client.session == name { Some(client.terminal.as_str()) } else { None }).collect();
-        json!({"name":name,"cmd":cmd,"project":project,"tag":tag,"attached":row.attached,"clients":ttys,"created":row.created,"launch_id":row.launch_id})
+        let mut value = json!({"name":name,"cmd":cmd,"project":project,"tag":tag,"attached":row.attached,"clients":ttys,"created":row.created,"launch_id":row.launch_id});
+        if let Some(discovery) = &row.discovery {
+            value["discovered_terminal"] = discovery.clone();
+        }
+        value
     }).collect()
 }
 

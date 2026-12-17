@@ -235,6 +235,7 @@ export function groupRows(input: ListInput): Row[] {
   const fromParent = (s: Session, nestedUnder?: string) => {
     if (!s.parent) return {};
     const key = input.parentKey?.(s);
+    if (s.discovered && !key && !s.parent.name) return {};
     const project = input.projectOf?.(s.key);
     const parentProject = key ? input.projectOf?.(key) : undefined;
     return !nestedUnder || (project && parentProject && project !== parentProject)
