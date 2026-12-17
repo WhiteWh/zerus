@@ -2689,7 +2689,7 @@ existing unprivileged mirror. There is no stored personal token or second public
 host. The original three mirror timers and legacy v1 catalogs remain in use;
 GitHub latest remains `v0.42.0`. A fresh isolated desktop controller discovered the
 real public Dev feed, emitted one verified notice, persisted its channel choice
-and suppressed a duplicate check. Retention keeps three Dev builds per platform,
-a 72-hour retirement grace and the shared 20 GiB limit. Desktop installation stays
+and suppressed a duplicate check. See [Dev retention](public-distribution.md#dev-retention)
+for the current mirror policy. Desktop installation stays
 explicit. Mac Dev now uses the same candidate/mirror with signed ZIP and DMG
 assets and `zerus@dev`; see [Mac publication](macos-distribution.md#publication).
