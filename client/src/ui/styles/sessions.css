@@ -144,6 +144,10 @@
   .sc-review { flex: none; margin-right: 4px; color: var(--z-list-tone-attention); }
   .muted .sc-review { color: var(--z-list-badge-muted); }
   .sc-model { flex: 0 1 auto; }
+  .sc-missing-status { color: var(--z-list-muted); }
+  .sc-missing { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+  .sc-missing:not(:first-child) { margin-left: 8px; }
+  .sc-missing svg { flex: none; }
   /* Keep the same slot in compact rows, expanded cards and the editor. */
   .acct-mark {
     --mark-size: 16px;
