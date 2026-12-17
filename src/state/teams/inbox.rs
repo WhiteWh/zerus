@@ -1832,7 +1832,7 @@ pub(crate) fn all_items(team: &Team) -> Vec<Item> {
 /// A historical refusal concerns one member, even while another phase runs.
 /// Include first hand-outs (which have no attempt yet) and pipeline work.
 pub(super) fn has_handout_work(team: &Team, member: &str) -> bool {
-    team.tasks.iter().any(|task| !task.status.finished()
+    team.tasks.iter().any(|task| task.status != TaskStatus::Draft && !task.status.finished()
         && (task.assignee == member || task.open_attempt().is_some_and(|a| a.member == member)))
         || !super::stages::queue(team, member).is_empty()
 }

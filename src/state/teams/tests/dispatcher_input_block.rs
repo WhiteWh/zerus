@@ -245,3 +245,53 @@ fn idle_block_can_be_acknowledged_while_another_member_works_and_rearms_on_refus
     assert!(!fresh.inbox.knows(key, now()));
     assert!(inbox::items(&fresh).iter().any(|i| i.key == key && !inbox::closable(i)));
 }
+
+#[test]
+fn five_decided_proposals_and_a_historical_refusal_never_ring_twice() {
+    use crate::state::teams::ops::{self, Actor};
+    let mut t = team();
+    t.status = TeamStatus::Running;
+    for task in &mut t.tasks { task.status = TaskStatus::Accepted; }
+    // Even a draft for the affected member has no hand-out yet.
+    t.task_mut(1).unwrap().status = TaskStatus::Draft;
+    let dev = t.members.iter_mut().find(|m| m.id == "dev").unwrap();
+    dev.input_block = Some(InputBlock {
+        raised: true, since: 1.0, at: 2.0, count: 4, reason: REFUSED.into(), ..Default::default()
+    });
+    dev.seen = Some(MemberSeen { at: 1.0, live: true });
+    dev.seen_event_at = Some(3.0);
+    dev.seen_activity = "idle".into();
+    dev.seen_phase = "idle".into();
+    let keys: Vec<_> = (1..=5).map(|n| {
+        t.proposals.push(json!({"id":format!("p{n}"),"kind":"add-member",
+            "state":"accepted","at":1.0,"decided_at":100.0 + f64::from(n)}));
+        format!("proposal:p{n}")
+    }).collect();
+    let at = now();
+    let seen = free_sessions();
+    let items = inbox::items(&t);
+    assert_eq!(items.len(), 6, "{items:?}");
+    assert!(steps(&t, &seen, at).contains(&Step::Inbox));
+    t.inbox.told = items.iter().map(|item| item.key.clone()).collect();
+    t.inbox.told_at = at - 7200.0;
+    assert!(!steps(&t, &seen, at).contains(&Step::InboxReminder));
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_at(&dir.path().join("teams.sqlite3"), true).unwrap();
+    stored(&mut store, &t);
+    let calls = fake_terminal(0, false);
+    remind_lead_inbox(&mut store, &t).unwrap();
+    set_fake_hgs(None);
+    assert!(calls.borrow().is_empty());
+    assert!(!event_kinds(&store, &t.id).iter().any(|kind| kind == "inbox_reminded"));
+    let answer = ops::apply(&mut t, "seen", &json!({"items":keys}), &Actor::Member("lead".into()),
+        &BTreeSet::new(), &mut Vec::new()).unwrap();
+    assert_eq!(answer["seen"], json!(keys));
+    let left = inbox::items(&t);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].value()["notice"], true);
+    assert!(left[0].value()["seen"].is_string());
+    assert!(!steps(&t, &seen, at).contains(&Step::InboxReminder));
+    t.task_mut(1).unwrap().status = TaskStatus::Pending;
+    assert!(steps(&t, &seen, at).contains(&Step::InboxReminder));
+    assert!(!inbox::closable(&inbox::items(&t).into_iter().find(|i| i.kind == "input_blocked").unwrap()));
+}

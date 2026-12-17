@@ -4513,9 +4513,12 @@ asking on its screen, is not reminded, and one tick still sends the lead at
 most one message.
 
 Previously announced terminal input blocks count toward periodic reminders
-only while the affected member has unfinished assigned work, an open attempt
-or a pipeline stage in its queue. Other members' work does not keep the
-reminder active. A new block or a changed refusal reason still alerts the lead.
+only while the affected member has unfinished assigned work beyond the draft
+stage, an open attempt or a pipeline stage in its queue. Drafts and other
+members' work do not keep the reminder active. Decided proposals and notices
+explicitly marked as requiring no action still appear in the initial digest
+and inbox. They do not count toward periodic reminders or raise their urgency.
+A new block or a changed refusal reason still alerts the lead.
 
 If the dispatcher later observes that member live and idle with a newer
 session event and no such work, the old refusal becomes an informational

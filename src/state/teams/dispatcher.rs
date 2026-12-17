@@ -10435,8 +10435,14 @@ fn tell_lead_inbox(store: &mut Store, team: &Team, ring: bool) -> anyhow::Result
 /// Recheck the blocked member at selection and delivery, including when
 /// unrelated members are still working. New refusals use the normal inbox.
 fn reminder_items<'a>(team: &'a Team, items: &'a [inbox::Item]) -> impl Iterator<Item = &'a inbox::Item> {
-    items.iter().filter(move |item| item.kind != "input_blocked"
-        || item.key.strip_prefix("input_blocked:").is_none_or(|id| inbox::has_handout_work(team, id)))
+    // Decided proposals and explicit no-action notices still get their first
+    // delivery. Keeping them visible does not create another decision.
+    items.iter().filter(move |item| match item.kind {
+        "proposal_decided" => false,
+        "input_blocked" => item.key.strip_prefix("input_blocked:")
+            .is_none_or(|id| inbox::has_handout_work(team, id)),
+        _ => !inbox::informational(item),
+    })
 }
 
 /// Owner, 2026-11-17: remind the free lead that its told items still wait.
