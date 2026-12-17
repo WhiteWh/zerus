@@ -85,18 +85,37 @@ pub(super) fn codex_bordered_text(record: &Value, screen: &str, mode: CodexRead,
     // Codex can show "~" alone for the home folder. Only the explanation
     // after Stop may use that footer, never Clear or the listing precheck.
     let allow_home = matches!(mode, CodexRead::AfterStop);
-    let footer = (rows.len().saturating_sub(2)..rows.len())
+    let footer = (rows.len().saturating_sub(if allow_home { 3 } else { 2 })..rows.len())
         .find(|&i| codex_draft_status(&plain(rows[i]), codex_footer_model(record), allow_home))?;
-    if rows.get(footer + 1).is_some_and(|row| {
-        let label = plain(row);
-        !codex_warning_footer(row) && !codex_shortcuts_footer(&label) && label.trim() != "tab to queue message"
-    }) {
-        return None;
-    }
     let bottom = footer.checked_sub(1)?;
     let width = codex_rule_width(rows[bottom])?;
     if width < 12 || y >= bottom {
         return None;
+    }
+    let mut tail = &rows[footer + 1..];
+    if let Some((last, rest)) = tail.split_last() {
+        let label = plain(last);
+        if codex_warning_footer(last) || codex_shortcuts_footer(&label) || label.trim() == "tab to queue message" {
+            tail = rest;
+        }
+    }
+    // At 95 columns Codex can wrap the thread title above its warnings.
+    // Only the read-only Stop explanation accepts a necessary word wrap
+    // after this session's full folder. Never treat it as permission to type.
+    if !tail.is_empty() {
+        let [next] = tail else { return None };
+        let cwd = string(record, "cwd");
+        if !allow_home || cwd.is_empty() {
+            return None;
+        }
+        let first = plain(rows[footer]);
+        let next = plain(next);
+        let home = crate::platform::home().and_then(|home| shown_path::home_alias(cwd, &home));
+        if !std::iter::once(cwd).chain(home.as_deref()).any(|folder| {
+            wrapped_title::matches(folder, &first, &next, width, shown_path::drive(cwd))
+        }) {
+            return None;
+        }
     }
     let start = (0..=y).rev().find(|&i| codex_prompt(&plain(rows[i])).is_some())?;
     if codex_rule_width(rows[start.checked_sub(1)?])? != width {
