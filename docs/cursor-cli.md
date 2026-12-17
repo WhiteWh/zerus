@@ -38,6 +38,28 @@ chosen one, it prefers an installed Cursor CLI, then Grok Build. Use
 Resume and archive restore keep the original program and conversation ID.
 They require the CLI's ACP load capability and the original native session.
 
+## Check subscription usage
+
+Refresh **Accounts** or inspect the installed profile in Terminal.
+
+```sh
+hgs account inspect native-grok --refresh
+hgs account inspect native-cursor --refresh
+```
+
+Inspection reads the sign-in verdict and available email from the selected
+CLI's `whoami --format json`. When the executable reports unified Grok Build,
+including under the name `cursor-agent`, Zerus reads `usage --json` for the
+signed-in account. Accounts shows the reported plan, percentage used and
+local reset time when available. It keeps both launchers separate even
+when they use the same email.
+
+The usage service can be unavailable while sign-in still works. Zerus
+checks the email again before showing usage and omits the meter if it
+cannot confirm the same login. Classic Cursor CLI has no verified usage
+command here. Check the subscription in the native CLI in Terminal if
+limits are missing. Account listing alone runs neither probe.
+
 ## Activity and controls
 
 - Send text, read streamed replies and tool results, stop an active turn,
@@ -56,10 +78,9 @@ They require the CLI's ACP load capability and the original native session.
   terminal session with `hgs cursor . --new -n tui -- --zerus-terminal`.
   Zerus also selects Terminal when it cannot verify the CLI's ACP command.
   Terminal mode has no Activity messaging or question controls.
-- Credentials and subscription limits stay with the native CLI. Zerus
-  reads the CLI's sign-in verdict, never imports token files and does
-  not pass Cursor, xAI or Grok API keys from the environment. Sign-in
-  is explicit. A signed-out ACP session reports how to sign in.
+- The native CLI owns credentials. Zerus never imports token files or
+  passes Cursor, xAI or Grok API keys from the environment. Sign-in is
+  explicit. A signed-out ACP session reports how to sign in.
 
 ## Verification
 

@@ -1046,6 +1046,10 @@ fn identity_key(p: &Profile, with_account: bool) -> String {
     if signed_out(&p.usage) || (email.is_empty() && account.is_empty()) {
         return format!("profile:{}", p.key);
     }
+    // Both programs can report the same email, but select different executables.
+    if p.provider == "cursor" {
+        return format!("account:cursor\nemail:{email}\n{}", p.id);
+    }
     let who = if account.is_empty() {
         format!("email:{email}")
     } else {
@@ -1680,6 +1684,54 @@ mod tests {
                "window_minutes": null, "resets_at": null}], "balances": []}),
         );
         state
+    }
+
+    #[test]
+    fn cursor_profiles_keep_separate_launchers_and_the_current_native_login() {
+        let host = entry("", "live", 0);
+        let mut state = AccountsState::default();
+        let row = |id: &str| json!({"provider":"cursor","id":id,"native":true,"installed":true});
+        let grok = row("native-grok");
+        let cursor = row("native-cursor");
+        let reply = |id: &str, email: &str| {
+            json!({
+                "id":id, "provider":"cursor", "auth_status":"signed_in",
+                "identity":{"email":email}, "status":"unavailable", "windows":[]
+            })
+        };
+        for raw in [&grok, &cursor] {
+            let r = usage_ref(&host.computer, raw);
+            state.ensure_usage(&r, true, 0, true);
+            state.finish_usage(&r, Some(reply(&r.id, "first@example.com")));
+        }
+        let profiles = [
+            profile(&host, &grok, &state),
+            profile(&host, &cursor, &state),
+        ];
+        assert!(profiles
+            .iter()
+            .all(|p| p.signed_in && p.usage.identity.email == "first@example.com"));
+        assert_eq!(group(&profiles).len(), 2);
+
+        let r = usage_ref(&host.computer, &grok);
+        let mut ok = reply(&r.id, "first@example.com");
+        ok["status"] = json!("ok");
+        ok["identity"]["plan"] = json!("Example Pro");
+        ok["windows"] = json!([{"id":"grok","used_percent":37.25,"resets_at":1893456000}]);
+        state.finish_usage(&r, Some(ok));
+        let loaded = profile(&host, &grok, &state);
+        assert_eq!(loaded.usage.identity.plan, "Example Pro");
+        assert_eq!(loaded.usage.windows[0].used, 37.25);
+        assert_eq!(loaded.usage.windows[0].resets_at, Some(1893456000.0));
+
+        state.finish_usage(&r, Some(reply(&r.id, "second@example.com")));
+        let current = profile(&host, &grok, &state);
+        assert_eq!(current.usage.identity.email, "second@example.com");
+        assert!(
+            current.signed_in
+                && current.usage.identity.plan.is_empty()
+                && current.usage.windows.is_empty()
+        );
     }
 
     // Review Focus 2.
