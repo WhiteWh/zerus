@@ -63,7 +63,7 @@ jobs:
       !cancelled() && ((inputs.channel == 'dev' && needs.verify.result == 'skipped') ||
       (inputs.channel == 'stable' && needs.verify.result == 'success'))
     name: iOS archive and App Store Connect upload
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 60
     environment: ios-testflight
     steps:
@@ -79,7 +79,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Select Xcode 26 or later
+      - name: Select release Xcode and verify the iOS SDK
         run: bash mobile/ios/scripts/select-xcode.sh
       # Before any secret is in the environment: no dependency's build script runs beside them.
       - name: Rust for the project task replica

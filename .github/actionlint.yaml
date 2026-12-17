@@ -1,0 +1,5 @@
+# actionlint 1.7.12 predates the standard GitHub-hosted Xcode 27 image.
+# This is actionlint's setting for extra labels. GitHub selects the runner
+# from runs-on in the workflow.
+self-hosted-runner:
+  labels: [xcode-27]

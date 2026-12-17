@@ -890,7 +890,7 @@ jobs:
     needs: [source, fast]
     if: >-
       !cancelled() && needs.source.result == 'success' && needs.source.outputs.run_ios == 'true'
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 60
     env:
       SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
@@ -899,7 +899,7 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
-      - name: Select Xcode 26 or later
+      - name: Select release Xcode and verify the iOS SDK
         run: bash mobile/ios/scripts/select-xcode.sh
       - name: Rust for the project task replica
         run: rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
