@@ -168,6 +168,39 @@ class NativeBusyCodex(codex.NativeCodexInput):
         finally:
             release.touch()
 
+    def test_stop_names_the_ordinary_follow_ups_returned_to_codex_input(self):
+        from test_session_actions import SessionActions, RETURNED_FOLLOW_UPS, DRAFT
+
+        transport = codex.test_input.InputTransport
+        try:
+            terminal_send(self, PROMPT)
+            self.wait_for((self.root / 'tool-started').exists)
+            SessionActions.working(self, 'codex')
+            # Tab queues ordinary follow-ups. Enter would request a steer.
+            for text in (FIRST, SECOND):
+                self.tmux('send-keys', '-t', self.pane, '-l', text)
+                self.wait_for(lambda: '› ' + text in self.screen())
+                self.tmux('send-keys', '-t', self.pane, 'Tab')
+                self.wait_for(lambda: '↳ ' + text in self.screen())
+            queue = transport.inspect(self)['input_queue']
+            self.assertFalse(queue['can_send_now'])
+            self.assertTrue(queue['text'].endswith('shift+← edit last queued message'))
+            receipt = SessionActions.request(self, 'interrupt', dict(
+                SessionActions.identity(self), expected_turn_started=self.record['turn_started']))
+            self.assertEqual(receipt['status'], 'submitted')
+            self.wait_for(lambda: f'› {FIRST}\n  {SECOND}' in self.screen())
+            # As in the scripted PTY test, deliver the hook to the private record
+            # only after the actual native terminal has returned both messages.
+            transport.interrupted_turn(self)
+            info = transport.inspect(self)
+            self.assertIsNone(info.get('input_queue'))
+            self.assertFalse(info['interrupted_message_can_send'])
+            self.assertEqual(info['interrupted_message_reason'], RETURNED_FOLLOW_UPS)
+            self.tmux('send-keys', '-t', self.pane, '-l', ' edited')
+            self.wait_for(lambda: SECOND + ' edited' in self.screen())
+            self.assertEqual(transport.inspect(self)['interrupted_message_reason'], DRAFT)
+        finally:
+            (self.root / 'tool-release').touch()
 
     def test_busy_attachment_send_is_queued_and_delivered_once(self):
         # zerus-iitw8: Codex shows a pasted image path or a long paste at once

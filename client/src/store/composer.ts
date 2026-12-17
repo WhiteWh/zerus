@@ -48,8 +48,10 @@ const QUEUE_SAVE_REFUSED = trNoop("The draft could not be queued. Its text is st
 const QUEUE_FULL = trNoop("The local message queue is full. The draft is still in the editor.");
 const RESTORE_EDIT_FAILED = trNoop("The latest draft edit could not be saved. Restore was refused and the original is still queued.");
 const QUEUE_EDIT_FAILED = trNoop("The latest draft edit could not be saved. The queue was left unchanged.");
+const RETURNED_FOLLOW_UPS = trNoop("The queued follow-ups are back in Codex's input as an unsent draft. Submit or clear them in Terminal.");
 const COMPOSER_STATUS_SOURCES: readonly string[] = [
   DRAFTS_NOT_RECORDED,
+  RETURNED_FOLLOW_UPS,
   trNoop("The compaction result is still unknown. Check Terminal."),
   QUEUE_SAVE_REFUSED,
   QUEUE_FULL,
@@ -175,7 +177,8 @@ export function statusLine(v: ComposerView | undefined, own: string | undefined,
   }
   // Rust's length check may still see older text: the next item then.
   const text = v.status === TOO_LONG ? v.session_status || v.unavailable_reason : v.status;
-  return { text, error: text !== "" && text === v.session_status && v.session_status_error };
+  return { text: text === RETURNED_FOLLOW_UPS ? tr(text) : text,
+    error: text !== "" && text === v.session_status && v.session_status_error };
 }
 
 /**

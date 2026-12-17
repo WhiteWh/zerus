@@ -32,3 +32,11 @@ it("shows the native Codex queue acknowledgement in Russian", () => {
   const accepted = { ...view("Queued in Codex"), status_error: false };
   expect(statusLine(accepted, undefined, false)).toEqual({ text: "В очереди Codex", error: false });
 });
+
+it("translates the exact reason for the draft returned by Stop, including the disabled Send hint", () => {
+  const reason = "The queued follow-ups are back in Codex's input as an unsent draft. Submit or clear them in Terminal.";
+  const blocked = { ...view(reason), unavailable_reason: reason, status_error: false };
+  const expected = "Codex вернул сообщения из очереди в черновик. Отправьте их или очистите поле ввода в терминале.";
+  expect(statusLine(blocked, undefined, false)).toEqual({ text: expected, error: false });
+  expect(statusLine({ ...blocked, ordinary_send_block: reason, text: "next" }, undefined, false).text).toBe(expected);
+});
