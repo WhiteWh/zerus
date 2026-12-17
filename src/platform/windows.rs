@@ -1354,6 +1354,7 @@ fn wait_interactive_from(command: &mut Command, input: Option<fs::File>) -> Resu
 pub use self::process::*;
 #[path = "windows_repair.rs"]
 mod repair;
+pub(crate) use repair::ownership::Review as FolderOwnership;
 pub use repair::repair_private;
 /// Process, file and control primitives for `state`.
 mod process {

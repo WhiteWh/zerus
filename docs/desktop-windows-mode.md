@@ -58,6 +58,32 @@ controls. To host local sessions, first enable **Local sessions** in Machines.
    Zerus. Grant background access and choose **Use background mode…** separately
    in Settings when offered. Setup never grants, rearms or changes service mode.
 
+### Recover folders from older installations
+
+If setup reports `desktop folders must be private directories`, open
+**Windows integration** and choose **Check registration**. Some older
+installations created folders owned by the Windows Administrators group.
+**Repair folder ownership…** lists the affected paths. Review them and
+confirm in the native window. Zerus checks registration again afterwards.
+Setting up the service, connecting at startup and granting background work
+remain separate choices.
+
+The read-only command `hgs desktop folder-ownership status --json` inspects
+only the default Windows profile. The eligible folders under that profile are
+`.local\state\hgs\sessions`, its `desktop` child and `.local\share\hgs\host`.
+An empty list means no ownership change is proposed. An inspection error is
+not permission to reset a folder. Keep the original data for review.
+
+The bundled CLI requires the original installed frontend for each change.
+It checks the account, configuration, folder identities and access rules
+against the review, pins the path and changes only the owner on each verified
+directory handle. The account must already have full control. Links, unsafe
+ancestors, unknown grants, other owners and custom locations are refused.
+No child file, permission rule, service task or background consent is
+changed. Files still need to pass their own private-state checks. If the
+operation stops partway through, use **Check registration** to inspect what
+remains. Each further repair requires a fresh confirmation.
+
 ## Connected service with a warning
 
 Open **Settings > Background service** to see which components are still

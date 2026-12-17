@@ -1,11 +1,11 @@
-import { Show, createSignal, onMount } from "solid-js";
+import { For, Show, createSignal, onMount } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri, updatesRestart } from "../../../bridge";
 import { tr, trNoop } from "../../../i18n";
 import { platform } from "../../../store/shortcuts";
 import { Actions, Group, Row, Status } from "./ui";
 
-type Setup = {
+type Registration = {
   configuration: string;
   task: boolean;
   notifications: boolean;
@@ -13,7 +13,9 @@ type Setup = {
   selected: boolean;
   connected_source: boolean;
 };
-type Action = "install" | "connect" | "forget";
+type Recovery = { schema: 1; configuration: string; folders: string[]; review: string };
+type Setup = Registration | Recovery;
+type Action = "install" | "connect" | "forget" | "repair";
 
 /** A read never submits an action. Each write requires a fresh native dialog. */
 export function WindowsServiceSetup() {
@@ -41,10 +43,25 @@ export function WindowsServiceSetup() {
     catch { setBusy(false); setFailed(true); setView(undefined); }
   };
   onMount(() => { if (platform === "windows" && inTauri()) void check(); });
-  const missing = () => !view()?.task || !view()?.notifications;
+  const registration = () => {
+    const current = view();
+    return current && "task" in current ? current : undefined;
+  };
+  const recovery = () => {
+    const current = view();
+    return current && "folders" in current ? current : undefined;
+  };
+  const missing = () => !registration()?.task || !registration()?.notifications;
   return <Show when={view() || busy() || failed()}>
     <Group title={trNoop("Windows integration")} anchor="windows-integration">
-      <Show when={view()}>{state => <>
+      <Show when={recovery()}>{review => <>
+        <Status kind="warn">{tr("Windows assigned these Zerus folders to Administrators. They need to belong to your Windows account.")}</Status>
+        <For each={review().folders}>{path => <p class="set-group-hint" style={{ "overflow-wrap": "anywhere" }}>{path}</p>}</For>
+        <Actions>
+          <button type="button" class="btn primary" disabled={busy()} onClick={() => void check("repair")}>{tr("Repair folder ownership…")}</button>
+        </Actions>
+      </>}</Show>
+      <Show when={registration()}>{state => <>
         <Row label={trNoop("Service at sign-in")}>
           <Status kind={state().task ? "ok" : "warn"}>{state().task ? tr("Registered") : tr("Not registered")}</Status>
         </Row>

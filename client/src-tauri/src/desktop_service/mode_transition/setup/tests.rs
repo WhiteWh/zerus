@@ -158,3 +158,48 @@ fn startup_requires_the_selected_configuration_and_an_owned_task() {
 fn installed_cli_registration_status_uses_the_real_pinned_transport() {
     native::probe_fixture(PathBuf::from(std::env::var_os("HGS_TEST_BIN").unwrap()));
 }
+
+#[test]
+fn legacy_ownership_only_offers_repair_and_checks_the_exact_receipt() {
+    let value = json!({"schema":1,"configuration":"a".repeat(64),"review":"b".repeat(64),
+        "folders":[r"C:\Users\example\.local\state\hgs\sessions"]});
+    let review = Recovery::read(value.clone()).unwrap();
+    let panel = Panel::Recovery(review.clone());
+    assert_eq!(panel.configuration(), view(false, false).configuration);
+    assert!(panel.permits(Action::Repair));
+    for action in [Action::Install, Action::Connect, Action::Forget] {
+        assert!(!panel.permits(action));
+    }
+    assert!(!Panel::Registration(view(false, false)).permits(Action::Repair));
+    let mut receipt =
+        json!({"schema":1,"configuration":review.configuration,"repaired":review.review});
+    assert_eq!(review.verify(&receipt), Ok(()));
+    for field in ["configuration", "repaired"] {
+        receipt[field] = "c".repeat(64).into();
+        assert!(review.verify(&receipt).is_err());
+        receipt[field] = if field == "configuration" {
+            review.configuration.clone()
+        } else {
+            review.review.clone()
+        }
+        .into();
+    }
+    for (field, invalid) in [
+        ("schema", json!(2)),
+        ("folders", json!([])),
+        ("folders", json!(["bad\npath"])),
+        ("review", json!("")),
+        ("task", json!(false)),
+    ] {
+        let mut bad = value.clone();
+        bad[field] = invalid;
+        assert!(Recovery::read(bad).is_err());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "read-only check against an explicitly selected legacy Windows profile and HGS_TEST_BIN"]
+fn legacy_profile_can_review_folders_through_the_pinned_transport() {
+    native::recovery_fixture(PathBuf::from(std::env::var_os("HGS_TEST_BIN").unwrap()));
+}

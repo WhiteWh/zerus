@@ -69,6 +69,9 @@ impl Location {
             match platform::verify_private(path, platform::Private::Directory) {
                 Ok(true) => (),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                #[cfg(windows)]
+                _ => anyhow::bail!("desktop folders must be private directories. Check Settings > Background service > Windows integration for folder ownership recovery."),
+                #[cfg(not(windows))]
                 _ => anyhow::bail!("desktop folders must be private directories"),
             }
         }

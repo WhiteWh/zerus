@@ -77,3 +77,24 @@ it("does not offer Windows setup on other platforms", () => {
   expect(mount().textContent).toBe("");
   expect(api.invoke).not.toHaveBeenCalled();
 });
+
+it("shows only the reviewed folders, preserves cancellation and never auto-installs after repair", async () => {
+  const review = { schema: 1, configuration: initial.configuration, folders: [String.raw`C:\Users\example\.local\state\hgs\sessions`, String.raw`C:\Users\example\.local\share\hgs\host`], review: "b".repeat(64) };
+  api.invoke.mockResolvedValueOnce(review).mockResolvedValueOnce(review).mockResolvedValueOnce(initial);
+  const el = mount();
+  const repair = () => button("Repair folder ownership…");
+  await vi.waitFor(() => expect(repair()).toBeTruthy());
+  for (const path of review.folders) expect(el.textContent).toContain(path);
+  expect(button("Set up background service…")).toBeUndefined();
+  expect(el.textContent).not.toContain("Not registered");
+  expect(api.invoke.mock.calls).toEqual([["windows_service_setup_status"]]);
+  repair()!.click();
+  repair()!.click();
+  await vi.waitFor(() => expect(repair()?.disabled).toBe(false));
+  expect(api.invoke.mock.calls[1]).toEqual(["windows_service_setup", { action: "repair", display: review }]);
+  expect(api.invoke).toHaveBeenCalledTimes(2);
+  repair()!.click();
+  await vi.waitFor(() => expect(button("Set up background service…")).toBeTruthy());
+  expect(repair()).toBeUndefined();
+  expect(api.invoke).toHaveBeenCalledTimes(3);
+});

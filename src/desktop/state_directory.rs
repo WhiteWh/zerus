@@ -37,7 +37,7 @@ pub(super) fn prepare(config: &Config, location: &Location) -> Result<()> {
                     | crate::platform::PrivateRepair::Unverified(why),
                 ) => {
                     anyhow::bail!(
-                        "desktop folders must be private directories: {} ({why})",
+                        "desktop folders must be private directories: {} ({why}). Check Settings > Background service > Windows integration for folder ownership recovery.",
                         path.display()
                     )
                 }

@@ -482,7 +482,9 @@ Install and start:
    background consent. UI-only uninstall removes the separate UI login entry
    and preserves the staged CLI, service task and Toast identity.
    For a portable ZIP or an incomplete installation, open **Settings →
-   Background service → Windows integration**. Choose **Set up background
+   Background service → Windows integration**. If **Repair folder ownership…**
+   appears, [review the paths](desktop-windows-mode.md#recover-folders-from-older-installations)
+   before continuing. Choose **Set up background
    service…** to add missing registrations. Choose **Connect at startup…** to
    use the service when Zerus opens. If the task is new, save your work and
    sign out and back in to Windows. If the service is already running,

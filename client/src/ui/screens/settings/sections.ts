@@ -135,6 +135,7 @@ export const SECTIONS: readonly Section[] = [
     topic(trNoop("Migration report…"), "migration"),
     ...(platform === "windows" ? [
       topic(trNoop("Windows integration"), "windows-integration", trNoop("Windows notifications")),
+      topic(trNoop("Repair folder ownership…"), "windows-integration"),
       topic(trNoop("Connect at startup…"), "windows-integration"),
       topic(trNoop("Start Zerus at login"), undefined, trNoop("Startup")),
     ] : []),
