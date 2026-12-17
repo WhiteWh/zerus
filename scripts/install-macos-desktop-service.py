@@ -28,6 +28,12 @@ MARKER = "Zerus desktop registration v1"
 LIMIT = 128 * 1024
 
 
+# The GUI can run this helper directly from the signed app, including --help.
+# Keep both sibling imports from adding files to the sealed Resources tree.
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+
 _spec = importlib.util.spec_from_file_location("desktop_revoke_hold", Path(__file__).with_name("desktop-revoke-hold.py"))
 _hold = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_hold)
