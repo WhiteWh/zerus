@@ -39,6 +39,7 @@ enum Position {
     Baseline {
         cursor: catalog::Cursor,
         start: changes::Watermark,
+        promoted: std::collections::BTreeSet<i64>,
     },
     Changes(changes::Cursor),
 }
@@ -74,6 +75,8 @@ struct Request {
     generation: Option<u64>,
     projection: Option<String>,
     since_revision: Option<String>,
+    #[serde(default)]
+    preferred: Vec<String>,
 }
 impl Reader {
     pub fn status(&self) -> Value {
@@ -111,6 +114,12 @@ impl Reader {
         if !uuid::Uuid::parse_str(&request.request_id)
             .is_ok_and(|u| u.to_string() == request.request_id)
             || request.computer.len() > 255
+            || request.preferred.len() > catalog::VIEWPORT_KEYS
+            || (!request.preferred.is_empty() && request.op != "catalog_page")
+            || request
+                .preferred
+                .iter()
+                .any(|key| key.is_empty() || key.len() > 1024 || key.chars().any(char::is_control))
             || (!request.computer.is_empty()
                 && (request.computer.starts_with(['-', '@'])
                     || request
@@ -186,15 +195,19 @@ impl Reader {
         current.online &=
             current.scope.source.service_epoch == epoch && feed.available(&request.computer);
         current.complete &= current.online && feed.coverage(&request.computer);
-        let (cursor, start) = match old.as_ref().map(|w| &w.position) {
-            Some(Position::Baseline { cursor, start }) => {
+        let (cursor, start, mut promoted) = match old.as_ref().map(|w| &w.position) {
+            Some(Position::Baseline {
+                cursor,
+                start,
+                promoted,
+            }) => {
                 ensure!(
                     start.scope == current.scope
                         && start.online == current.online
                         && (!start.complete || current.complete),
                     "baseline source reset"
                 );
-                (Some(cursor), start.clone())
+                (Some(cursor), start.clone(), promoted.clone())
             }
             Some(_) => anyhow::bail!("wrong catalog cursor kind"),
             None => {
@@ -202,13 +215,20 @@ impl Reader {
                 if !start.complete {
                     start.revision = None;
                 }
-                (None, start)
+                (None, start, Default::default())
             }
         };
-        let page = catalog::page(&store.db, &request.computer, cursor)?;
+        let page = catalog::viewport_page(
+            &store.db,
+            &request.computer,
+            cursor,
+            &request.preferred,
+            &mut promoted,
+        )?;
         let position = page.next.map(|cursor| Position::Baseline {
             cursor,
             start: start.clone(),
+            promoted,
         });
         let rows = page
             .rows

@@ -3095,10 +3095,16 @@ pub(crate) fn local_status_counts(_config: &Config) -> Result<Value> {
 // This rank rides only the internal page rows. The complete catalog strips it.
 const WATCH_TERMINAL_RANK: &str = "_watch_terminal_rank";
 
+pub(crate) struct IndexedListing {
+    pub listing: Value,
+    pub cut: state::WatchCut,
+    pub changes: Vec<(String, Value)>,
+}
+
 pub(crate) fn local_indexed_listing(
     config: &Config,
     mut save: impl FnMut(&mut Value, Box<serde_json::value::RawValue>) -> anyhow::Result<()>,
-) -> anyhow::Result<(Value, state::WatchCut)> {
+) -> anyhow::Result<IndexedListing> {
     const MAX_PAGES: usize = 4096;
     let root = state::watch_source::state_root();
     let walk = state::WatchWalk::start(&root)?;
@@ -3206,7 +3212,7 @@ pub(crate) fn local_indexed_listing(
                 if sessions.iter().any(|row| row["parent"].is_object()) {
                     state::parent_link::decorate(&mut sessions);
                 }
-                let cut = walk.finish(&root)?;
+                let (cut, changes) = walk.finish(&root)?;
                 let ended = launches.ended(&sessions);
                 if !ended.is_empty() {
                     result["ended_launches"] = json!(ended);
@@ -3218,7 +3224,11 @@ pub(crate) fn local_indexed_listing(
                 if issues_truncated {
                     result["session_issues_truncated"] = Value::Bool(true);
                 }
-                return Ok((result, cut));
+                return Ok(IndexedListing {
+                    listing: result,
+                    cut,
+                    changes: changes.into_iter().map(|r| (r.source, r.row)).collect(),
+                });
             }
         }
     }

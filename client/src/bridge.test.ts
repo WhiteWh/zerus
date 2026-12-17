@@ -1,9 +1,36 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
+import { catalogBudget, decodeBatch } from "./bridge";
 import { attentionMarks, pendingReadMarks, pump, queueReadMarks, updateAttentionMarks, type PumpHost, type Source } from "./bridge";
 import { emptyBatch, type Batch } from "./types";
 import { createTasks } from "./store/tasks";
 import { createTeams } from "./store/teams";
+
+describe("catalog delivery", () => {
+  it("reproduces explicit false, null and omitted fields across both transports", async () => {
+    const batch = { ...emptyBatch(), upserts: [{ computer: "", key: "key", row: { favorite: false, parent: null, name: "会話" } }] };
+    const bytes = new TextEncoder().encode(JSON.stringify(batch));
+    const packed = gzipSync(bytes);
+    for (const payload of [batch, bytes.buffer, [...bytes], packed, [...packed]]) {
+      expect(await decodeBatch(payload)).toEqual(batch);
+    }
+  });
+  it("bounds feedback and ignores small or invalid samples", () => {
+    const budget = catalogBudget();
+    budget.sample(1, 120);
+    budget.sample(512, NaN);
+    expect(budget.rows()).toBe(128);
+    for (let i = 0; i < 10; i++) budget.sample(budget.rows(), 12);
+    expect(budget.rows()).toBe(256);
+    for (let i = 0; i < 10; i++) budget.sample(budget.rows(), 42);
+    expect(budget.rows()).toBe(128);
+    for (let i = 0; i < 32; i++) budget.sample(budget.rows(), 2);
+    expect(budget.rows()).toBe(1024);
+    budget.sample(128, 9);
+    expect(budget.rows()).toBe(1024);
+  });
+});
 
 /** A source whose `next` answers are resolved by the test. */
 function source() {

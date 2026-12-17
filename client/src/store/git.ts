@@ -1,11 +1,21 @@
 import type { Session } from "../ui/sessions/types";
 import type { GitOut } from "../types";
+import { identity, idOf, matchesIdentity, type GitHint } from "./catalogStart";
 
 export const GIT_ROWS = 48;
 export const gitPath = (s: Session) => s.state === "archived" || s.gitMetadataState === "not_repo"
   ? "" : s.gitRoot || s.cwdCanonical || s.cwdPath;
 const folderKey = (s: Session) => JSON.stringify([s.computer, gitPath(s)]);
 type Facts = { value: Record<string, unknown>; at: number; lastKnown?: boolean };
+
+/** Never persist a clean indicator, a capability or an unverified remote. */
+export function gitHint(row: Session): GitHint | undefined {
+  const id = identity(row), g = row.git;
+  if (!id || !g?.localFresh || !g.receivedAt || !row.branch || row.gitDetached || !row.gitRoot
+      || row.gitRoot !== g.root || !g.changedKnown || !(g.changed || (g.remoteVerified && (g.ahead || g.behind)))) return;
+  return { ...id, root: row.gitRoot, branch: row.branch, at: g.receivedAt, changed: g.changed,
+    ahead: g.remoteVerified && g.aheadKnown ? g.ahead : undefined, behind: g.remoteVerified && g.behindKnown ? g.behind : undefined };
+}
 
 /** Only the currently visible/selected rows retain Git display facts. */
 export function createGitProjection(port: {
@@ -16,6 +26,7 @@ export function createGitProjection(port: {
   let wanted = new Set<string>();
   const rowsByFolder = new Map<string, string[]>();
   const facts = new Map<string, Facts>();
+  const startup = new Map<string, GitHint>();
   const project = (s: Session): Session["git"] => {
     if (!wanted.has(s.key) || !port.online(s.computer)) return undefined;
     const fact = facts.get(folderKey(s));
@@ -44,6 +55,18 @@ export function createGitProjection(port: {
       const row = port.row(id);
       if (!row || !port.online(row.computer) || !gitPath(row)) continue;
       const key = folderKey(row);
+      const previous = startup.get(id);
+      if (previous) {
+        startup.delete(id);
+        const age = clock() - previous.at;
+        if (!facts.has(key) && age >= 0 && age < 15 * 60_000 && matchesIdentity(previous, row)
+            && previous.root === row.gitRoot && previous.branch === row.branch && !row.gitDetached) {
+          facts.set(key, { at: previous.at, lastKnown: true, value: {
+            state: "ok", root: previous.root, branch: previous.branch, changed_files: previous.changed,
+            ahead: previous.ahead, behind: previous.behind,
+          } });
+        }
+      }
       const ids = rowsByFolder.get(key);
       if (ids) ids.push(id);
       else rowsByFolder.set(key, [id]);
@@ -58,6 +81,10 @@ export function createGitProjection(port: {
   };
   return {
     project,
+    restore(hints: readonly GitHint[]) {
+      startup.clear();
+      for (const hint of hints.slice(0, GIT_ROWS)) startup.set(idOf(hint), hint);
+    },
     interests(ids: readonly string[]) {
       const next = new Set<string>();
       const interests = [];
@@ -85,7 +112,7 @@ export function createGitProjection(port: {
       let all = membershipChanged;
       for (const update of updates.slice(0, 129)) {
         if (update.key === "" && update.kind === "unavailable" && update.payload?.code === "git_batch_overflow") {
-          facts.clear(); all = true; continue;
+          startup.clear(); facts.clear(); all = true; continue;
         }
         const key = JSON.stringify([update.computer, update.key]);
         if (!rowsByFolder.has(key)) continue;

@@ -279,14 +279,17 @@ fn catalog_workers_skip_busy_sources_and_keep_one_pending_successor() {
         dirty.sources.insert(computer.into(), SourceVersion::default());
         dirty.pending.insert(computer.into());
     }
-    assert_eq!(dirty.take_next(None).unwrap().0, "a");
+    assert_eq!(dirty.take_next(None, Some("c")).unwrap().0, "c");
+    dirty.running.remove("c");
+    dirty.pending.insert("c".into());
+    assert_eq!(dirty.take_next(None, Some("missing")).unwrap().0, "a");
     dirty.pending.insert("a".into());
-    assert_eq!(dirty.take_next(None).unwrap().0, "b");
+    assert_eq!(dirty.take_next(None, Some("a")).unwrap().0, "b");
     dirty.running.remove("b");
-    assert_eq!(dirty.take_next(Some("b")).unwrap().0, "c");
-    assert!(dirty.take_next(None).is_none());
+    assert_eq!(dirty.take_next(Some("b"), None).unwrap().0, "c");
+    assert!(dirty.take_next(None, None).is_none());
     dirty.running.remove("a");
-    assert_eq!(dirty.take_next(Some("c")).unwrap().0, "a");
+    assert_eq!(dirty.take_next(Some("c"), None).unwrap().0, "a");
     assert!(dirty.pending.is_empty());
 }
 

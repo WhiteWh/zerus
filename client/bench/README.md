@@ -129,6 +129,11 @@ time. Set `VITE_BENCH_SCATTER=1` to cycle through the projects in
 round-robin order. `VITE_BENCH_PAGE_SIZE` selects the number of new
 sessions per page (default 1,000). `VITE_BENCH_LIVE=1` also alternates
 the first mounted card between working and idle on each subsequent page.
+Set `VITE_BENCH_ADAPTIVE=1` to use the renderer's feedback controller
+instead of a fixed page size. `samples.pageRows` counts newly admitted rows.
+With `VITE_BENCH_LOOKAHEAD=8192`, keep the first 128 scattered rows, then
+group successive windows of keys by project. This models the order of a
+resident replay and excludes native sorting, serialization and IPC.
 With `VITE_BENCH_GIT=1` the completed list receives 1,000 Git updates,
 one per animation callback. Every frame must show the expected file count
 and retain the original incoming-commits node and verified colors.

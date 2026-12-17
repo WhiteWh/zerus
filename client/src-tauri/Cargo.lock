@@ -5998,6 +5998,7 @@ dependencies = [
  "chrono",
  "dunce",
  "embed-resource",
+ "flate2",
  "gtk",
  "httparse",
  "libc",

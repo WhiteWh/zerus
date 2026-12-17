@@ -34,6 +34,8 @@ qrcodegen = { version = "1.8", optional = true }
 tauri = { version = "2", features = ["tray-icon", "unstable"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Already in the desktop lock. Only used for negotiated bulk display frames.
+flate2 = "1"
 # The clipboard is written from Rust only (copy_text): the webview loses the user activation navigator.clipboard needs while hgs runs.
 tauri-plugin-clipboard-manager = "2"
 # The clipboard's copied files for the composer's paste (`clipboard_files`):

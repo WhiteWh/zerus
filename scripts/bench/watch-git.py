@@ -81,6 +81,7 @@ def measure(hgs, root, size, visible):
             elapsed = time.monotonic() - start
             after = watch.listing_counters("end")["counts"]
             print(json.dumps(dict(rows=size, visible=visible, catalog_seconds=baseline["seconds"],
+                                  first_page_seconds=baseline["first_page_seconds"],
                                   initial_seconds=first, initial_status_calls=initial, one_edit_seconds=elapsed,
                                   extra_status_calls=len(calls.read_bytes().splitlines()) - initial,
                                   extra_walks=after["full_walks"] - before["full_walks"],

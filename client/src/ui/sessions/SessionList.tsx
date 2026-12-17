@@ -78,6 +78,7 @@ import { POINTER_DRAG, pointerDrag } from "../lib/pointerDrag";
 import { listReveal, setListReveal, listRevealPulse, setListRevealPulse, listRevealNotice, setListRevealNotice } from "../../store/listReveal";
 
 import { followGitRows } from "../../store/gitInterests";
+import { rememberViewport } from "../../store/restoreViewport";
 import { pageHidden } from "../../store/visibility";
 import { page } from "../../store/ui";
 import "../styles/content-search.css";
@@ -557,6 +558,13 @@ function useRows(strip: boolean) {
     return index === undefined ? 94 : layout().height(index);
   };
   const startOf = (id: string) => layout().start(indexOf(id) ?? 0);
+  if (!strip) rememberViewport(gitKeys, viewport.offset, startOf, heightOf, (id, offset) => {
+    const index = indexOf(id);
+    if (index === undefined || !viewport.element()?.clientHeight) return false;
+    const next = Math.max(0, layout().start(index) + offset);
+    viewport.scrollToOffset(next);
+    return Math.abs(viewport.offset() - next) < 1;
+  });
   const totalSize = () => layout().total;
   return { ref: viewport.ref, rows, scrollToIndex: viewport.scrollToIndex, byId, keys, gitKeys, startOf, layout, heightOf, indexOf, totalSize };
 }

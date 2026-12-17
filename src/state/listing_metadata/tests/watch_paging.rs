@@ -222,8 +222,13 @@ impl Fixture {
     }
 
     fn stream(&self, point: &str) -> Stream {
-        let mut child = self
-            .command("stream_fixture")
+        let mut command = self.command("stream_fixture");
+        if self.root.path().join("profile").exists() {
+            command
+                .env("ZERUS_WATCH_PROFILE", "1")
+                .stderr(fs::File::create(self.root.path().join("profile")).unwrap());
+        }
+        let mut child = command
             .env("ZERUS_WATCH_PAGING_PAUSE", point)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -498,7 +503,7 @@ fn watch_waits_for_a_matching_certificate_before_opening_a_walk() {
     assert_eq!(listed, fixture.names);
     let row = page.rows.iter().find(|(_, seed)| seed["record"]["name"] == name).unwrap();
     assert_eq!(row.1["record"]["prompt"], record["prompt"]);
-    assert_eq!(walk.finish(&state).unwrap().revision(), current_revision);
+    assert_eq!(walk.finish(&state).unwrap().0.revision(), current_revision);
 }
 
 #[test]
@@ -544,6 +549,38 @@ fn watch_keeps_the_certified_roster_after_a_same_identity_write_before_admission
     assert_eq!(rows.len(), fixture.names.len());
     let row = rows.iter().find(|item| item["row"]["name"] == name).unwrap();
     assert_eq!(row["row"]["prompt"], "New record before the walk");
+}
+
+#[test]
+fn a_certified_saved_write_at_the_first_publication_repairs_only_its_row() {
+    let mut fixture = Fixture::new(3);
+    fixture.publish(0);
+    let initial = fixture.reader().active_cut().unwrap().unwrap();
+    fixture.write_gate("profile", "");
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("final");
+    fixture.held("final", &mut stream);
+    let name = fixture.names.first().unwrap().clone();
+    fixture.replace_prompt(&name, "Changed before the first publication");
+    fixture.publish_point(&initial);
+    fixture.write_gate("final-release", "");
+    let frame = loop {
+        let next = stream.frame();
+        if next["t"] != "heartbeat" {
+            break next;
+        }
+    };
+    assert_eq!(frame["t"], "snapshot", "{frame}");
+    let rows = frame["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let changed = rows.iter().find(|r| r["row"]["name"] == name).unwrap();
+    assert_eq!(
+        changed["row"]["prompt"],
+        "Changed before the first publication"
+    );
+    let profile = fs::read_to_string(fixture.root.path().join("profile")).unwrap();
+    assert!(profile.contains("\"reprojected\":1"), "{profile}");
+    assert_eq!(profile.matches("\"stage\":\"finish\"").count(), 1);
 }
 
 #[test]

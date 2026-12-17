@@ -124,28 +124,70 @@ impl WatchWalk {
         Ok(())
     }
 
-    pub(crate) fn finish(self, root: &Path) -> anyhow::Result<WatchCut> {
+    pub(crate) fn finish(mut self, root: &Path) -> anyhow::Result<(WatchCut, Vec<SavedRow>)> {
         let started = Instant::now();
         let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
         let mut certificate = profile.then(coverage::CertificateObservation::default);
-        let result = self.verify_finish(root, certificate.as_mut());
+        let mut updates = Vec::new();
+        let result = self
+            .verify_finish(root, certificate.as_mut())
+            .or_else(|error| {
+                // A write behind the page cursor used to discard the entire
+                // walk. Only the exact retained predecessor can repair it.
+                if !matches!(
+                    error.downcast_ref::<PublicationPending>(),
+                    Some(PublicationPending::Listing(_))
+                ) {
+                    return Err(error);
+                }
+                // A retired predecessor is an ordinary reason for the original
+                // full retry. An optional repair cannot turn it into listing_failed.
+                let Ok(SavedChange::Replace(change)) = self.original.saved_change(root) else {
+                    return Err(error);
+                };
+                let stamps: std::collections::BTreeMap<_, _> = change
+                    .rows
+                    .iter()
+                    .map(|r| (r.source.as_str(), r.stamp.as_str()))
+                    .collect();
+                let extra: usize = change.rows.iter().map(|r| r.row.to_string().len()).sum();
+                if stamps.is_empty()
+                    || stamps.len() != change.rows.len()
+                    || self.row_bytes.get().saturating_add(extra) > 512 << 20
+                    || !self.witnesses.borrow_mut().advance(&stamps)
+                {
+                    return Err(error);
+                }
+                if change.verify(root).is_err() {
+                    return Err(error);
+                }
+                self.original = change.cut;
+                updates = change.rows;
+                // Repeat all source and membership checks. Never loop under
+                // a racing writer or substitute a changed membership.
+                self.verify_finish(root, certificate.as_mut())
+            });
         if profile {
             let outcome = match &result {
                 Ok(()) => "validated",
                 Err(error) if publication_pending(error) => "publication_pending",
                 Err(_) => "refused",
             };
-            eprintln!("ZERUS_WATCH_WALK={}", json!({
-                "stage": "finish",
-                "start_ms": profile_time(started),
-                "finish_ms": profile_time(Instant::now()),
-                "outcome": outcome,
-                "admitted_generation": self.original.cut.generation,
-                "admitted_revision": self.original.cut.high_water,
-                "certificate": certificate,
-            }));
+            eprintln!(
+                "ZERUS_WATCH_WALK={}",
+                json!({
+                    "stage": "finish",
+                    "start_ms": profile_time(started),
+                    "finish_ms": profile_time(Instant::now()),
+                    "outcome": outcome,
+                    "reprojected": updates.len(),
+                    "admitted_generation": self.original.cut.generation,
+                    "admitted_revision": self.original.cut.high_water,
+                    "certificate": certificate,
+                })
+            );
         }
-        result.map(|()| self.original)
+        result.map(|()| (self.original, updates))
     }
 
     fn verify_finish(
@@ -294,6 +336,10 @@ pub(super) fn require_bound_store<T>(result: anyhow::Result<T>) -> anyhow::Resul
 }
 
 impl WatchCut {
+    pub(crate) fn retry_listing() -> anyhow::Error {
+        pending()
+    }
+
     /// During sustained writes the next complete walk can be superseded
     /// indefinitely. Use the retained journal only to find candidates. Read
     /// their values from the certified snapshot, even after a history gap.
@@ -378,7 +424,7 @@ impl WatchCut {
             return Ok(SavedChange::Rebuild);
         }
         let old = point::predecessor(&store, &cut.cut.epoch, cut.cut.generation, self.revision(), cut.revision())?;
-        let mut rows = Vec::with_capacity(old.len());
+        let mut candidates = Vec::with_capacity(old.len());
         for (index, old) in old.into_iter().enumerate() {
             let key = Key(old.source);
             key.validate()?;
@@ -396,9 +442,14 @@ impl WatchCut {
                 return Err(pending());
             }
             let record = Seed::decode(&key, &seed)?;
-            let row = listing::project_saved_point(&record["record"])?;
-            rows.push(SavedRow { source: key.0, row, stamp });
+            candidates.push((key.0, stamp, record));
         }
+        // All members of the proof share one bounded observation of marks,
+        // routing and notification preferences.
+        let values = listing::project_saved_points(candidates.iter().map(|(_, _, seed)| &seed["record"]))?;
+        let rows = candidates.into_iter().zip(values).map(|((source, stamp, _), row)| {
+            SavedRow { source, stamp, row }
+        }).collect();
         store.verify()?;
         Ok(SavedChange::Replace(SavedReplacement { cut, rows }))
     }

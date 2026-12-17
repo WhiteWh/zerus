@@ -274,6 +274,8 @@ class Watch:
                 continue
             if frame.get("t") != "snapshot" or frame.get("topic") != "catalog":
                 continue
+            if not pages:
+                first_page_seconds = time.monotonic() - self.started
             pages += 1
             cursors.add(frame["cursor"])
             items = frame.get("items") or []
@@ -282,6 +284,7 @@ class Watch:
             if frame.get("last"):
                 return {
                     "seconds": time.monotonic() - self.started,
+                    "first_page_seconds": first_page_seconds,
                     "pages": pages,
                     "rows": rows,
                     "unique_keys": len(keys),
