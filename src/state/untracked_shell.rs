@@ -178,7 +178,7 @@ pub(super) fn terminate(
                     format!("#{{&&:#{{==:#{{{key}}},{value}}},{rest}}}")
                 });
             let condition = if expected.version == 2 {
-                format!("#{{?HGS_LAUNCH_ID,0,#{{?HGS_CLIENT,0,{condition}}}}}")
+                format!("#{{?HGS_LAUNCH_ID,0,#{{?HGS_SESSION,0,{condition}}}}}")
             } else {
                 condition
             };
