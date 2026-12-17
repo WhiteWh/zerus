@@ -88,7 +88,10 @@ fn ordinary_follow_ups(screen: &str) -> Option<String> {
     let queue = parse("codex", screen).filter(|queue| queue.keys.is_empty())?;
     let rows: Vec<&str> = queue.text.lines().map(str::trim_end).collect();
     let [header, items @ .., hint] = &rows[..] else { return None };
-    if *header != "• Queued follow-up inputs" || *hint != "    shift+← edit last queued message"
+    // The Mac TUI labels Shift with a glyph. Both terminal layouts can be
+    // inspected remotely, independent of the desktop's operating system.
+    if *header != "• Queued follow-up inputs"
+        || !matches!(*hint, "    shift+← edit last queued message" | "    ⇧← edit last queued message")
         || !items.first()?.starts_with("  ↳ ") { return None; }
     let mut text = String::new();
     for row in items {
@@ -251,6 +254,9 @@ mod tests {
         assert_eq!(queue.text, parse("codex", ORDINARY).unwrap().text);
         let noted = ordinary_follow_ups(&screen).unwrap();
         assert_eq!(noted, "Queuedfollow-uponeQueuedfollow-uptwo");
+        let mac = screen.replace("shift+←", "⇧←");
+        assert_eq!(ordinary_follow_ups(&mac).as_ref(), Some(&noted));
+        assert_eq!(ordinary_follow_ups(&mac.replace("⇧←", "⇧→")), None);
         let stopped = format!("{rule}\n› Queued follow-up one\n  Queued follow-up two\n{rule}\n{status}");
         for y in [1, 2] {
             assert_eq!(returned_draft(&json!({}), &stopped, y), Some(digest(&noted)));
