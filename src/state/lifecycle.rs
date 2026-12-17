@@ -819,6 +819,10 @@ fn run_agent<C: supervisor::ChildStatus>(
         };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     drop(policy_activity);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if spawned.record.get("codex_update_restart").is_some() {
+        return codex_update::after_exit(spawned.record, status, &base);
+    }
     supervisor::finish(&name, &token, child_id, status)?;
     Ok(ExitInfo::of(status).exit_code())
 }

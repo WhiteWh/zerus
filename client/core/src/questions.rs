@@ -1872,6 +1872,11 @@ pub fn answered_follow_up(
     let hash_matches = question.hash == text(receipt, "question_hash");
     let hooks = question.id.starts_with("codex-hooks-trust:");
     let update = question.id.starts_with("codex-update:");
+    // A restart-aware supervisor keeps Activity live across installer exit.
+    // Older hosts still need Terminal and its native diagnostic output.
+    if update && hash_matches && text(&question.raw, "tool_call_id") == "codex_update_supervised" {
+        return FollowUp::default();
+    }
     let open_terminal = (hooks || update)
         && hash_matches
         && open_run.is_some_and(|run| run == text(receipt, "run_id"))
@@ -1879,10 +1884,10 @@ pub fn answered_follow_up(
     let notice = (update && hash_matches)
         .then(|| match text(receipt, "codex_update") {
             "installing" => Some(format!(
-                "Codex in {target} is installing its update in Terminal. Resume the session after Codex exits."
+                "Codex in {target} is installing its update. Check Activity for the result."
             )),
             "exited" => Some(format!(
-                "Codex in {target} exited after its update. Check the result in Terminal, then resume the session."
+                "Codex in {target} finished running the installer. Check Activity for the result."
             )),
             _ => None,
         })

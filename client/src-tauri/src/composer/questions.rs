@@ -2927,7 +2927,7 @@ pub(crate) mod tests {
                     key: crate::composer::tests::KEY.into()
                 },
                 ComposerEvent::Notice {
-                    text: "Codex in claude/sample-project/review (studio) is installing its update in Terminal. Resume the session after Codex exits.".into(),
+                    text: "Codex in claude/sample-project/review (studio) is installing its update. Check Activity for the result.".into(),
                     error: false,
                     transient: false
                 },

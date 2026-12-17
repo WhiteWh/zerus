@@ -1752,7 +1752,17 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
                 </div>
               </Show>
             </Show>
-            <Show when={states().attention}>
+            <Show when={states().working && s()?.caption === "Updating Codex"}>
+              <div class="notice" role="status"><Icon name="refresh-cw" size={14} /><b>{tr("Updating Codex")}</b></div>
+            </Show>
+            <Show when={states().attention && s()?.caption === "Unlock project"}>
+              <div class="notice warn">
+                <Icon name="lock" size={14} />
+                <div>{tr("The project launcher is waiting for Bitwarden in Terminal.")}</div>
+                <button type="button" class="btn small" onClick={() => { terminal.opened(); setDetailTab("terminal"); }}>{tr("Open Terminal")}</button>
+              </div>
+            </Show>
+            <Show when={states().attention && s()?.caption !== "Unlock project"}>
               <div class="notice warn"><Icon name="circle-alert" size={14} /><div><b>{captionText(s()?.caption ?? "")}.</b> {tr("Check Terminal for details.")}</div></div>
             </Show>
             <Show when={states().error}>

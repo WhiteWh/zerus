@@ -727,9 +727,15 @@ impl<'a> Session<'a> {
             return attention("Needs approval");
         }
         if self.phase == "input" {
+            if self.row["codex_project_unlock"] == true {
+                return attention("Unlock project");
+            }
             let sign_in = text(self.row, "cmd") == "dsh"
                 && text(self.row, "activity_summary") == "Sign in required";
             return attention(if sign_in { "Sign in" } else { "Needs input" });
+        }
+        if self.phase == "working" && self.row["codex_updating"] == true {
+            return caption("working", "Updating Codex");
         }
         let kind = self.error_kind();
         if self.phase == "error" && (kind == "quota" || kind == "provider_policy") {
@@ -2489,6 +2495,10 @@ mod tests {
             }
             row(&value)
         };
+        let update = ack(json!({"phase": "working", "codex_updating": true}));
+        assert_eq!(update.status, "working");
+        assert_eq!(update.caption, "Updating Codex");
+        assert_eq!(update.acknowledged_caption, update.caption);
         let approval = ack(json!({"phase": "approval"}));
         assert_eq!(
             (approval.status.as_str(), approval.caption.as_str()),

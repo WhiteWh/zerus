@@ -46,6 +46,7 @@ AGENTS = {
                  'two terminal sizes, animation modes, manual rate-limit model choices and the session-start task instructions',
         timeout=420,
         suites=['test_clear_context_native.NativeCodexClear', 'test_codex_update.NativeCodexUpdate',
+                'test_codex_update.SupervisedUpdate.test_native_supervised_restart_in_same_pane',
                 'test_codex_rate_limit.NativeCodexRateLimit',
                 'test_external_agents_native.NativeExternalAgents', 'test_codex_async_questions_native',
                 'test_codex_input_native', 'test_child_startup.NativeChildStartup', 'test_codex_child_policy_native.NativeCodexChildPolicy',

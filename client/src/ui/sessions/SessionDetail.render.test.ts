@@ -142,6 +142,22 @@ async function open(row: ViewRow, tab: "activity" | "processes" | "terminal" = "
   return key;
 }
 
+it("keeps the Codex installer visible in Activity only while the same session is updating", async () => {
+  const row: ViewRow = { ...fixtureRow(), status: "working", caption: "Updating Codex", phase: "working", conversation_id: "" };
+  await open(row);
+  expect(host.querySelector(".act-scroll [role=status]")?.textContent).toContain("Updating Codex");
+  put({ ...row, status: "ready", caption: "Ready", phase: "idle" });
+  await flush();
+  expect(host.querySelector(".act-scroll")?.textContent).not.toContain("Updating Codex");
+  expect(detailTab()).toBe("activity");
+  put({ ...row, status: "attention", caption: "Unlock project", phase: "input" });
+  await flush();
+  expect(host.querySelector(".act-scroll .notice")?.textContent).toContain("Bitwarden");
+  host.querySelector<HTMLButtonElement>(".act-scroll .notice button")!.click();
+  await flush();
+  expect(detailTab()).toBe("terminal");
+});
+
 it("waits for fresh Claude loop state after reconnect before handing off to Terminal", async () => {
   const row: ViewRow = { ...fixtureRow(), name: "claude/example/loops", agent: "claude", status: "scheduled",
     caption: "Scheduled", terminal_supported: true };
