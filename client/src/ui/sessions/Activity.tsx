@@ -1145,7 +1145,7 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
     estimateSize: (index) => heights.get(view.items[index]?.id, measurementWidth) ?? ACTIVITY_ESTIMATED_ROW_HEIGHT,
     measureElement: (element) => {
       const rect = element.getBoundingClientRect(), item = view.items[Number(element.getAttribute("data-index"))];
-      if (item) heights.set(item.id, rect.width, rect.height);
+      if (item) heights.observe(item.id, rect.width, rect.height);
       return rect.height;
     },
     get getItemKey() { return itemKey(); },
@@ -1214,8 +1214,8 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
       const indexes = new Set(pending);
       measureActivityRows([...scroller.querySelectorAll<HTMLElement>(".act-virtual-row")].filter(row => indexes.has(Number(row.dataset.index))), (index, height, width) => {
         const item = view.items[index];
-        if (item) heights.set(item.id, width, height);
         virtualizer.resizeItem(index, height);
+        if (item) heights.set(item.id, width, height);
       });
       setMeasuring([]);
       settleLayout();
