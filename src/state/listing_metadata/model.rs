@@ -372,10 +372,19 @@ impl Seed {
         journal::repair_kimi_main(&mut public);
         journal::repair_claude_internal(&mut public);
         let encode = |public: &Value| -> anyhow::Result<String> {
-            let digest = storage::label_key(&serde_json::to_string(public)?);
-            Ok(serde_json::to_string(
-                &json!({"version":SEED_VERSION,"record":public,"digest":digest}),
-            )?)
+            // Reuse the exact bytes covered by the digest in the stored seed.
+            #[derive(Serialize)]
+            struct Envelope {
+                digest: String,
+                record: Box<serde_json::value::RawValue>,
+                version: u64,
+            }
+            let record = serde_json::value::to_raw_value(public)?;
+            Ok(serde_json::to_string(&Envelope {
+                digest: storage::label_key(record.get()),
+                record,
+                version: SEED_VERSION,
+            })?)
         };
         #[cfg(target_os = "linux")]
         if public["_listing"]["live_public"] == true {

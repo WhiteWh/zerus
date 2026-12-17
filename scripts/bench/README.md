@@ -81,6 +81,12 @@ reports disk bytes read and peak physical footprint; logical reads, read-call
 counts and a thread split are unavailable and remain null. Darwin reports
 `canonical-files-first-pass` without eviction. The point-upsert checks require
 the qualified Linux worker and its logical read counters.
+
+Use `watch-git.py --startup-runs 2` on Linux or macOS to measure a fresh
+catalog and one restart. The first Watch process starts its own index worker.
+Use `--foreground-worker` to move worker launch outside the measured interval.
+The [startup report](../../docs/benchmarks/2026-12-17-watch-cold.md) describes
+the fixture, phase timings and limits.
 Build the exact comparison source first, then run
 it with `--scratch-parent`, `--hgs`, `--source` and `--output`; `--small` checks
 the driver at 64/128 records. Each run needs the shared heavy lease. The

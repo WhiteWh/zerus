@@ -510,12 +510,12 @@ struct Listing {
 }
 
 impl Listing {
-    fn read(config: &Config, indexed: bool) -> anyhow::Result<Self> {
+    fn read(config: &Config, indexed: bool, initial: bool) -> anyhow::Result<Self> {
         let structure = source::structure_now().ok();
         let mut saved = BTreeMap::new();
         let (listing, cut, changes) = if indexed {
             let crate::cli::IndexedListing { listing, cut, changes } =
-                crate::cli::local_indexed_listing(config, |row, wire| {
+                crate::cli::local_indexed_listing(config, initial, |row, wire| {
                     let marker = crate::state::WATCH_SAVED_SOURCE;
                     let Some(source) = row[marker].as_str().map(str::to_owned) else {
                         return Ok(());
@@ -960,10 +960,11 @@ impl<'a> Watch<'a> {
         self.catalog_job = Some(CatalogJob::List);
         let config = self.config.clone();
         let indexed = self.indexed;
+        let initial = !self.listed;
         let sender = self.git_results.clone();
         if let Err(error) = std::thread::Builder::new().name("hgs-watch-list".into()).spawn(move || {
             crate::state::watch_source::enter_listing_worker();
-            let result = std::panic::catch_unwind(|| Listing::read(&config, indexed))
+            let result = std::panic::catch_unwind(|| Listing::read(&config, indexed, initial))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Listing worker stopped")));
             let _ = sender.send(Input::Listed(Box::new(result)));
         }) {
@@ -1031,7 +1032,11 @@ impl<'a> Watch<'a> {
                 if let Some(counters) = &mut self.listing_counters {
                     counters.publication_retries = counters.publication_retries.saturating_add(1);
                 }
-                self.listing_pace.cost = now.elapsed();
+                // Before the first catalog, charge actual work and retain the
+                // minimum interval. Sleeping for publication is not work that
+                // should multiply the delay before the next admission.
+                let idle = crate::state::WatchWalk::admission_sleep(&error);
+                self.listing_pace.cost = now.elapsed().saturating_sub(idle);
                 #[cfg(target_os = "linux")]
                 let retry_only = self.listing_due.is_none() && self.indexed;
                 self.schedule(now + DEBOUNCE, "publication_pending");

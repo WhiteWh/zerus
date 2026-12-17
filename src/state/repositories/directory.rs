@@ -358,14 +358,29 @@ impl Directory {
     }
 
     /// Listing scans pin and recheck the parent of the bindings they read.
-    /// Let Linux walk the entire absolute path without following *any*
+    /// Let the kernel walk the entire absolute path without following *any*
     /// symlink in one syscall. Keep the original component walk for other
     /// platforms, unsupported kernels and any unsuccessful fast lookup.
     pub(in crate::state) fn open_listing(path: &Path) -> Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let absolute = path.is_absolute() && path.components().all(|part| {
+            matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_))
+        });
+        #[cfg(target_os = "macos")]
+        if absolute {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Darwin rejects combining O_NOFOLLOW_ANY with O_NOFOLLOW.
+            // The former covers every component, including the last one.
+            if let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC)
+                .open(path)
+            {
+                return Ok(Self { path: path.into(), file });
+            }
+        }
         #[cfg(target_os = "linux")]
-        if path.is_absolute() && path.components().all(|part|
-            matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_)))
-        {
+        if absolute {
             use std::os::fd::FromRawFd;
             let name = c_name(path.as_os_str())?;
             // SAFETY: open_how is plain integer data, including its zero mode.
@@ -1104,6 +1119,7 @@ mod tests {
         let held = Directory::open_listing(&path).unwrap();
         held.verify_listing().unwrap();
         std::os::unix::fs::symlink(root.join("original"), root.join("alias")).unwrap();
+        assert!(Directory::open_listing(&root.join("alias")).is_err());
         assert!(Directory::open_listing(&root.join("alias/child")).is_err());
         assert!(Directory::open_listing(&path.join("..")).is_err());
         std::fs::rename(root.join("original"), root.join("old")).unwrap();
