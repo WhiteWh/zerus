@@ -26,8 +26,29 @@ if args == ["agent", "--help"]:
     assert not cursor
     print("agent --no-leader stdio")
     sys.exit()
-if args == ["whoami", "--format", "json"]:
-    print(json.dumps(dict(isAuthenticated=True)))
+if args in (["whoami", "--format", "json"], ["usage", "--json"]):
+    scenario = os.environ.get("CURSOR_FIXTURE_ACCOUNT")
+    calls = Path(os.environ["CURSOR_FIXTURE_LOG"]).with_name("account-calls")
+    with calls.open("a") as stream:
+        print(args[0], file=stream)
+    if args[0] == "whoami":
+        after_usage = "usage" in calls.read_text().splitlines()
+        switched = scenario in ("switch", "switch-offline") and after_usage
+        address = "second@example.com" if switched else "first@example.com"
+        signed_out = scenario == "out" or (scenario == "logout" and after_usage)
+        user = 987654321 if scenario == "changed-id" and after_usage else 123456789
+        print(json.dumps(dict(isAuthenticated=not signed_out,
+                              userInfo=dict(email=address, userId=user, extra="fixture-private"))))
+        sys.exit()
+    assert not cursor
+    if scenario in ("offline", "switch-offline"):
+        sys.exit("fixture-private service error")
+    if scenario == "malformed":
+        print("fixture-private invalid JSON")
+        sys.exit()
+    print(json.dumps(dict(status="ok", plan="Example Pro", period="monthly", usedPercent=37.25,
+                          resetsAt="2030-01-01T03:00:00+03:00", payAsYouGo=dict(mode="fixture-private"),
+                          partialFailure="fixture-private" if scenario == "partial" else None)))
     sys.exit()
 if args == ["login"]:
     print("Native fixture login; no credentials written")

@@ -121,7 +121,7 @@ function UsagePanel(props: { a: Account } | { s: Subscription }) {
       <Show when={subscription()} fallback={<>
         <Show when={u().offline}><Status>{tr("Machine is offline. Showing the last available account data.")}</Status></Show>
         <Show when={u().refreshing}><Status kind="busy">{tr("Updating… Previous values remain visible.")}</Status></Show>
-        <Show when={!u().refreshing && u().refresh_error}><Status kind="warn">{tr("Update failed. Showing the last available values.")}</Status></Show>
+        <Show when={!u().refreshing && u().refresh_error && (u().provider !== "cursor" || u().windows.length > 0)}><Status kind="warn">{tr("Update failed. Showing the last available values.")}</Status></Show>
         <Show when={rateLimitNotice(u(), now())}><Status kind="warn">{rateLimitNotice(u(), now())}</Status></Show>
         <Show when={!u().windows.length && !u().balances.length && !u().offline}><p>{stateText(u())}</p></Show>
       </>}>

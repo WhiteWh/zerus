@@ -125,12 +125,53 @@ class CursorNative(unittest.TestCase):
         usage = json.loads(self.call("account", "inspect", "native-cursor").stdout)
         self.assertEqual(usage["auth_status"], "signed_in")
         self.assertEqual(usage["windows"], [])
+        self.assertEqual((self.root / "account-calls").read_text().splitlines(), ["whoami"])
         models = json.loads(self.call("account", "model-settings", "native-cursor").stdout)
         self.assertEqual(models["models"], [])
         self.assertTrue(models["catalog_unavailable"])
         self.assertFalse(models["effort_supported"])
         self.assertFalse((self.home / ".grok").exists())
         self.assertFalse((self.home / ".cursor").exists())
+
+    def test_unified_usage_follows_the_program_dialect_and_exposes_only_display_fields(self):
+        self.env["CURSOR_FIXTURE_DIALECT"] = "grok"
+        self.script("grok", (self.bin / "cursor-agent").read_text())
+        listing = self.call("account", "ls", "--provider", "cursor")
+        self.assertFalse((self.root / "account-calls").exists())
+        self.assertNotIn("first@example.com", listing.stdout)
+        for profile in ("native-cursor", "native-grok"):
+            result = self.call("account", "inspect", profile, "--refresh")
+            data = json.loads(result.stdout)
+            self.assertEqual((data["id"], data["provider"], data["status"], data["auth_status"]),
+                             (profile, "cursor", "ok", "signed_in"))
+            self.assertEqual(data["identity"], {"email": "first@example.com", "plan": "Example Pro"})
+            self.assertEqual(data["windows"], [dict(id="grok", label="Monthly", used_percent=37.25,
+                                                     resets_at=1893456000, window_minutes=None)])
+            for private in ("userId", "123456789", "payAsYouGo", "fixture-private"):
+                self.assertNotIn(private, result.stdout + result.stderr)
+        self.assertFalse(self.log.exists(), "inspection must not start ACP")
+
+    def test_grok_usage_requires_a_stable_sign_in_and_survives_service_failures(self):
+        self.env["CURSOR_FIXTURE_DIALECT"] = "grok"
+        calls = self.root / "account-calls"
+        for scenario in ("out", "offline", "malformed", "partial", "switch", "switch-offline", "logout", "changed-id"):
+            with self.subTest(scenario=scenario):
+                calls.unlink(missing_ok=True)
+                self.env["CURSOR_FIXTURE_ACCOUNT"] = scenario
+                result = self.call("account", "inspect", "native-cursor", "--refresh")
+                data = json.loads(result.stdout)
+                self.assertEqual(data["windows"], [])
+                for private in ("userId", "123456789", "987654321", "fixture-private"):
+                    self.assertNotIn(private, result.stdout + result.stderr)
+                expected = ["whoami"] if scenario == "out" else ["whoami", "usage", "whoami"]
+                self.assertEqual(calls.read_text().splitlines(), expected)
+                if scenario in ("out", "logout"):
+                    self.assertEqual(data["identity"], {})
+                    self.assertEqual((data["status"], data["auth_status"]), ("signed_out", "signed_out"))
+                else:
+                    address = "second@example.com" if scenario in ("switch", "switch-offline") else "first@example.com"
+                    self.assertEqual(data["identity"], {"email": address})
+                    self.assertEqual((data["status"], data["auth_status"]), ("unavailable", "signed_in"))
 
     def test_launch_followup_activity_permissions_questions_and_stop(self):
         row = self.launch()
@@ -183,6 +224,9 @@ class CursorNative(unittest.TestCase):
         self.call("account", "default", "native-grok")
         self.call("cursor", str(self.project), "--new", "-n", "fixture", "-d", "--", "--model", "fixture-model")
         row = self.until(lambda r: r.get("cursor_transport") == "cursor_acp")
+        usage = json.loads(self.call("account", "inspect", "--session", self.name, "--refresh").stdout)
+        self.assertEqual((usage["id"], usage["run_id"]), ("native-grok", row["run_id"]))
+        self.assertEqual(usage["windows"][0]["used_percent"], 37.25)
         for text, option, other in [("question", "opt_0_0", ""), ("other", [], "Purple")]:
             self.send(text, row)
             pending = self.until(lambda r: bool(r.get("pending_questions")))

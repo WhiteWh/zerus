@@ -272,8 +272,7 @@ impl AccountsState {
 
     /// Files an inspect's reply; None is a failed read (AccountUsageStore::finish).
     /// A failure keeps the previous data and stores nothing when there was none,
-    /// unless the reply reports another account, or another plan, than the
-    /// retained data.
+    /// except for a fresh Cursor login verdict or a changed account or plan.
     pub fn finish_usage(&mut self, r: &UsageRef, reply: Option<Value>) {
         self.running = self.running.saturating_sub(1);
         // The profile or subscription left the catalog meanwhile: nothing to file.
@@ -302,15 +301,11 @@ impl AccountsState {
                 .as_ref()
                 .is_some_and(|data| text(data, "status") == "unavailable");
         slot.failed = failed;
-        let changed = matches
+        let replace = matches
             && reply
                 .as_ref()
-                .zip(slot.data.as_ref())
-                .is_some_and(|(next, old)| {
-                    super::usage::changed_claude_account(old, next)
-                        || super::usage::replaces_plan(old, next)
-                });
-        if !failed || changed {
+                .is_some_and(|next| super::usage::replace_on_failure(slot.data.as_ref(), next));
+        if !failed || replace {
             slot.data = reply;
         }
     }

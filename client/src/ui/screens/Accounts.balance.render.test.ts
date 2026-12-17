@@ -5,6 +5,7 @@ import { render } from "solid-js/web";
 import * as accounts from "../../store/accounts";
 import { usageOf } from "../../store/testing";
 import { emptyAccounts, type Account, type Profile, type Usage } from "../../types";
+import { dayTime } from "../lib/usage";
 import { AccountsScreen } from "./Accounts";
 
 vi.mock("../../store/latest", async (original) => ({
@@ -46,6 +47,43 @@ function showAccount(account: Account) {
   dispose = render(() => createComponent(AccountsScreen, {}), host);
   return host;
 }
+
+describe("Grok Build subscription on Accounts", () => {
+  function showGrok(extra: Partial<Usage>) {
+    const usage = usageOf({ provider: "cursor", label: "Grok Build", auth_status: "signed_in",
+      identity: { ...usageOf().identity, email: "member@example.com" }, ...extra });
+    const member: Profile = {
+      key: "local\u001fnative-grok", host: "local", machine: "Desk", id: "native-grok", label: usage.label, provider: "cursor",
+      native: true, installed: true, is_default: true, home: "", auth_revision: "", online: true,
+      state: "ready", detail: { source: "Ready" }, signed_in: true, permission: "unknown", permission_label: { source: "Unverified" },
+      permission_hint: { source: "" }, model_supported: false, model_text: { source: "" }, usage, opencode: null,
+    };
+    return showAccount({ key: "grok", label: member.label, provider: "cursor", installed: true, machines: ["Desk"],
+      members: [member], usage, permission: member.permission_label, identity_lines: [], identity_note: null });
+  }
+
+  it("shows the native identity, plan, used percentage and local reset without inventing a monthly pace", () => {
+    const reset = 1_794_000_000;
+    const host = showGrok({ identity: { ...usageOf().identity, email: "member@example.com", plan: "Example Pro" },
+      windows: [{ id: "grok", label: "Monthly", used: 37.25, minutes: null, resets_at: reset }] });
+    const card = host.querySelector(".acct-identity");
+    expect(card?.textContent).toContain("member@example.com");
+    expect(card?.textContent).toContain("Example Pro");
+    const meter = host.querySelector(".acct-window");
+    expect(meter?.textContent).toContain("Monthly");
+    expect(meter?.textContent).toContain("37% used");
+    expect(meter?.textContent).toContain(`Resets ${dayTime(reset)}`);
+    expect(meter?.querySelector(".elapsed")).toBeNull();
+  });
+
+  it("keeps sign-in visible in Russian when usage is unavailable", () => {
+    locale.language = "ru";
+    const host = showGrok({ status: "unavailable", refresh_error: true });
+    expect(host.querySelector(".acct-identity")?.textContent).toContain("member@example.com");
+    expect(host.querySelector(".acct-usage")?.textContent).toContain("Вход выполнен. Данные о расходе недоступны.");
+    expect(host.querySelector(".acct-window")).toBeNull();
+  });
+});
 
 describe("DeepSeek API-key balance on Accounts", () => {
   it("shows the total balance in place of limit meters and every part in the usage panel", () => {

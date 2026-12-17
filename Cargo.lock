@@ -1212,7 +1212,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hgs"
-version = "1.59.0"
+version = "1.60.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
