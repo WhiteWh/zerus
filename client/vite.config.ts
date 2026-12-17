@@ -26,6 +26,17 @@ export default defineConfig({
     target: "safari16",
     outDir: "dist",
     emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        // Solid must initialize before the stores that create signals at import time.
+        strictExecutionOrder: true,
+        // Split shared startup code without pulling lazy screens into the entry.
+        // Rolldown measures the limit before minification.
+        codeSplitting: {
+          groups: [{ name: "shared", tags: ["$initial"], minShareCount: 2, maxSize: 800_000 }],
+        },
+      },
+    },
   },
   test: {
     environment: "node",
