@@ -36,6 +36,18 @@ pub(crate) struct WatchWalk {
 }
 
 impl WatchWalk {
+    /// Recheck only the first bounded page, without advancing this walk or
+    /// admitting a newer publication. The full walk must still finish.
+    pub(crate) fn verify_first_page(&self, root: &Path) -> anyhow::Result<()> {
+        let until = Instant::now() + Duration::from_millis(150);
+        let scope = storage::listing_scope::Scope::enter(until);
+        self.witnesses.borrow().verify(root, &self.reader, until, false)?;
+        self.original.reopen(root)?;
+        scope.verify().map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(Instant::now() < until, "Startup page timed out");
+        Ok(())
+    }
+
     pub(crate) fn admission_sleep(error: &anyhow::Error) -> Duration {
         error.downcast_ref::<AdmissionSleep>().map_or(Duration::ZERO, |s| s.0)
     }

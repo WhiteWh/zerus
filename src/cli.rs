@@ -3104,6 +3104,8 @@ pub(crate) struct IndexedListing {
 pub(crate) fn local_indexed_listing(
     config: &Config,
     initial: bool,
+    startup: &crate::watch::Startup,
+    mut send_preview: impl FnMut(String),
     mut save: impl FnMut(&mut Value, Box<serde_json::value::RawValue>) -> anyhow::Result<()>,
 ) -> anyhow::Result<IndexedListing> {
     const MAX_PAGES: usize = 4096;
@@ -3111,7 +3113,11 @@ pub(crate) fn local_indexed_listing(
     // The first page cannot open until the worker has published a cut.
     // Request it once on this listing thread, before the admission wait.
     state::repair_listing_watch(&root);
-    let walk = state::WatchWalk::start(&root, initial)?;
+    let walk = state::WatchWalk::start(&root, initial).inspect_err(|error| {
+        if initial && state::listing_publication_pending(error) {
+            startup.publish(startup.sample(&root), &mut send_preview);
+        }
+    })?;
     let launches = state::launches::Evidence::read();
     let terminal_listing = terminal().listing().map_err(|error| Error::new(1, error))?;
     let mut cursor = None;
@@ -3156,11 +3162,25 @@ pub(crate) fn local_indexed_listing(
         // for catalog assembly in memory while fetching subsequent pages.
         let wires = walk.take_wires();
         anyhow::ensure!(wires.len() == rows.len(), "Mismatched indexed page bodies");
-        for (row, wire) in rows.iter_mut().zip(wires) {
-            if row.get(state::WATCH_SAVED_SOURCE).is_some()
+        let saved = |row: &Value| {
+            row.get(state::WATCH_SAVED_SOURCE).is_some()
                 && row.get(WATCH_TERMINAL_RANK).is_none()
                 && row.get(state::watch_source::UNCLAIMED_TERMINAL).is_none()
-            {
+        };
+        if initial && cursor.is_none() && next.is_some() && startup.pending() {
+            let sample = rows
+                .iter()
+                .zip(&wires)
+                .filter(|(row, _)| saved(row))
+                .filter_map(|(_, wire)| serde_json::from_str(wire.as_ref()?.get()).ok())
+                .take(zerus_watch_protocol::PREVIEW_ROWS)
+                .collect::<Vec<_>>();
+            if !sample.is_empty() && walk.verify_first_page(&root).is_ok() {
+                startup.publish(sample, &mut send_preview);
+            }
+        }
+        for (row, wire) in rows.iter_mut().zip(wires) {
+            if saved(row) {
                 save(row, wire.ok_or_else(|| anyhow::anyhow!("Missing indexed row body"))?)?;
             }
         }

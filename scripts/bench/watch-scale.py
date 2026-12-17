@@ -262,15 +262,28 @@ class Watch:
             raise RuntimeError(f"watch error: {frame}")
         return frame
 
-    def first_catalog(self):
+    def first_catalog(self, preview=False):
         deadline = time.monotonic() + self.timeout
         pages = 0
         rows = 0
         keys = set()
         cursors = set()
+        sample = {}
+        preview_seconds = None
+        if preview:
+            self.process.stdin.write(json.dumps({"op": "subscribe", "topic": "catalog.preview"}) + "\n")
+            self.process.stdin.flush()
         while True:
             frame = self.next(deadline)
             if frame is None:
+                continue
+            if frame.get("topic") == "catalog.preview":
+                if not preview or sample or pages or not frame["last"] or frame["page"] or frame["cursor"]:
+                    raise RuntimeError("Unexpected startup sample")
+                preview_seconds = time.monotonic() - self.started
+                sample = {i["key"]: i["row"]["name"] for i in frame["items"]}
+                if not 0 < len(sample) <= 48 or len(sample) != len(frame["items"]):
+                    raise RuntimeError("Invalid preview identities")
                 continue
             if frame.get("t") != "snapshot" or frame.get("topic") != "catalog":
                 continue
@@ -281,8 +294,13 @@ class Watch:
             items = frame.get("items") or []
             rows += len(items)
             keys.update(item["key"] for item in items)
+            if sample and any(i["key"] in sample and sample[i["key"]] != i["row"]["name"] for i in items):
+                raise RuntimeError("Preview name mismatch on static fixture")
             if frame.get("last"):
+                if not sample.keys() <= keys:
+                    raise RuntimeError("Preview key missing from static fixture")
                 return {
+                    **({"preview_seconds": preview_seconds, "preview_rows": len(sample)} if preview else {}),
                     "seconds": time.monotonic() - self.started,
                     "first_page_seconds": first_page_seconds,
                     "pages": pages,

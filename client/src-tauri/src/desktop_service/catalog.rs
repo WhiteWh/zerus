@@ -486,6 +486,12 @@ async fn walk(
                     return Err("catalog_scope_changed");
                 }
                 if let Some(head) = page.revision { shared.catalog_head(computer, &source, head); }
+                if !refresh && page.identity.projection.is_none() {
+                    let sample = page.preview.into_iter().map(|item| {
+                        (item.key, project(shared, computer, &source, &item.row))
+                    }).collect();
+                    deliver(shared, computer, &source, epoch, &stop, CatalogValue::Preview(sample)).await?;
+                }
                 for item in page.items {
                     baseline.as_mut().expect("baseline owns membership").insert(&item.key, page.revision)?;
                     row(shared, computer, &source, epoch, &stop, Change::Upsert { computer: ComputerId::from(computer),

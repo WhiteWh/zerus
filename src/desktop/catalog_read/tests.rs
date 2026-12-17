@@ -606,3 +606,99 @@ fn change_items_carry_only_known_native_removal_reasons() {
     ];
     assert_eq!(items, &expected.to_vec());
 }
+
+#[test]
+fn startup_sample_is_ephemeral_and_yields_to_the_first_real_view() {
+    use zerus_watch_protocol::{topic, Body, Frame, Hello, Limits, Snapshot};
+    for gap in [false, true] {
+        let mut f = Fixture::new(0);
+        let mut reader = Reader::default();
+        let packet = |seq, body| feed::Packet::Watch {
+            computer: "fresh".into(),
+            generation: 1,
+            frame: Box::new(Frame { v: 1, seq, body }),
+        };
+        let hello = packet(
+            1,
+            Body::Hello(Hello {
+                machine_id: Some("example".into()),
+                host: "fresh".into(),
+                hgs_version: "1.56.0".into(),
+                stream: "fixture".into(),
+                heartbeat_ms: 1000,
+                max_frame_bytes: zerus_watch_protocol::MAX_FRAME_BYTES,
+                topics: vec![topic::CATALOG.into(), topic::CATALOG_PREVIEW.into()],
+                limits: Limits::default(),
+            }),
+        );
+        let mark = f.feed.apply(&mut f.store, &f.producer, &hello).unwrap().unwrap();
+        assert!(f.feed.subscribe_startup(&hello, &mark).is_some());
+        let snapshot = |seq, topic: &str, page, last, items: Vec<usize>| {
+            packet(
+                seq,
+                Body::Snapshot(Snapshot {
+                    topic: topic.into(),
+                    page,
+                    last,
+                    cursor: 0,
+                    key: None,
+                    value: None,
+                    items: Some(
+                        items
+                            .into_iter()
+                            .map(|n| {
+                                let mut i = item(n);
+                                i.row["state"] = json!("stopped");
+                                i.row["cwd_source"] = json!("saved");
+                                json!(i)
+                            })
+                            .collect(),
+                    ),
+                }),
+            )
+        };
+        let mut request = query("catalog_page", "fresh", None);
+        request["preferred"] = json!(["run:run-2"]);
+        let read = |f: &Fixture, r: &mut Reader| r.at(&f.store, &f.feed, &f.epoch, &request, Instant::now());
+        f.apply(snapshot(2, topic::CATALOG_PREVIEW, 0, true, vec![1, 1]));
+        assert!(read(&f, &mut reader).get("preview").is_none());
+        let preview = snapshot(3, topic::CATALOG_PREVIEW, 0, true, vec![1, 2]);
+        let hint = f
+            .feed
+            .apply(&mut f.store, &f.producer, &preview)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hint["reset_required"], true);
+        let page = read(&f, &mut reader);
+        assert_eq!(page["preview"][0]["key"], "run:run-2", "{page}");
+        assert_eq!(page["items"], json!([]));
+        assert!(page["projection"].is_null() && page["revision"].is_null());
+        assert_eq!(page["last_known"], true);
+        assert_eq!(page["complete"], false);
+        assert!(!f.feed.coverage("fresh"));
+        let staging = snapshot(4, topic::CATALOG, 0, false, vec![2]);
+        assert!(f
+            .feed
+            .apply(&mut f.store, &f.producer, &staging)
+            .unwrap()
+            .is_none());
+        assert_eq!(read(&f, &mut reader)["preview"], page["preview"]);
+        if gap {
+            f.apply(packet(
+                6,
+                Body::Gap(zerus_watch_protocol::Gap {
+                    topic: topic::CATALOG.into(),
+                    key: None,
+                    reason: "overflow".into(),
+                }),
+            ));
+        } else {
+            f.apply(snapshot(5, topic::CATALOG, 1, true, vec![3]));
+        }
+        let after = read(&f, &mut reader);
+        assert!(after.get("preview").is_none());
+        assert_eq!(after["complete"], !gap);
+        assert_eq!(after["items"].as_array().unwrap().len(), if gap { 0 } else { 2 });
+        assert!(!after.to_string().contains("run:run-1"));
+    }
+}

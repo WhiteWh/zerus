@@ -240,13 +240,26 @@ impl Reader {
             })
             .collect::<Result<Vec<_>>>()?;
         let stale = start.revision != current.revision;
-        let value = json!({"request_id":request.request_id,"accepted":true,"durable":false,"abi":ABI,
+        let mut value = json!({"request_id":request.request_id,"accepted":true,"durable":false,"abi":ABI,
             "changes_abi":CHANGES_ABI,"epoch":epoch,"computer":request.computer,
             "incarnation":current.scope.source.incarnation,"generation":current.scope.source.generation,
             "projection":current.scope.projection,"start_revision":start.revision.map(|r|r.to_string()),
             "revision":current.revision.map(|r|r.to_string()),"stale":stale,"online":current.online,
             "last_known":!current.complete,"display_only":true,"authority":false,
             "complete":page.complete && current.complete && !stale,"items":rows});
+        // An older UI ignores the additive field. No provisional identity
+        // ever enters items, pagination, membership or a change cursor.
+        if cursor.is_none()
+            && position.is_none()
+            && current.online
+            && !current.complete
+            && current.scope.projection.is_none()
+            && rows.is_empty()
+        {
+            if let Some(sample) = feed.startup(&request.computer, &request.preferred) {
+                value["preview"] = Value::Array(sample);
+            }
+        }
         self.finish(epoch, value, position, old.as_ref(), now)
     }
     fn changes(

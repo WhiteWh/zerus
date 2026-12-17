@@ -308,6 +308,35 @@ fn catalog_pages_bind_the_request_and_epoch_without_inventing_completeness() {
     }
 }
 #[test]
+fn startup_sample_requires_an_empty_unpublished_online_view() {
+    let mut value = page();
+    value["online"] = json!(true);
+    value["revision"] = Value::Null;
+    value["projection"] = Value::Null;
+    value["items"] = json!([]);
+    let item = json!({"key":"run:example","row":{"name":"claude/example/session",
+        "state":"stopped","cwd_source":"saved","run_id":"example"}});
+    value["preview"] = json!([item]);
+    let checked = |v| CatalogPage::checked(v, REQUEST, EPOCH, "peer");
+    assert_eq!(checked(value.clone()).unwrap().preview.len(), 1);
+    for (field, invalid) in [
+        ("online", json!(false)),
+        ("complete", json!(true)),
+        ("revision", json!("1")),
+        ("projection", page()["projection"].clone()),
+        ("items", json!([item])),
+        ("next_cursor", json!(REQUEST)),
+        ("preview", json!([item, item])),
+    ] {
+        let mut bad = value.clone();
+        bad[field] = invalid;
+        assert!(checked(bad).is_err(), "{field}");
+    }
+    value["preview"][0]["row"]["state"] = json!("running");
+    assert!(checked(value).is_err());
+}
+
+#[test]
 fn oversized_or_authoritative_catalog_pages_are_refused() {
     let mut value = page();
     value["items"] = json!(vec![json!({"key":"example","row":{}}); CATALOG_ROWS + 1]);

@@ -241,6 +241,14 @@ impl Runtime {
                         seq,
                     );
                     if let Some(change) = change {
+                        if let Some(control) = broker.subscribe_startup(&event.packet, &change) {
+                            if let feed::Packet::Watch {
+                                computer, generation, ..
+                            } = &event.packet
+                            {
+                                fleet.controls(computer, *generation, &[control]);
+                            }
+                        }
                         changes.push(change);
                     }
                 }

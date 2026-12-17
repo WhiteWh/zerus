@@ -14,6 +14,8 @@ mod dashboard;
 mod git;
 mod processes;
 mod stamps;
+mod startup;
+pub(crate) use startup::Startup;
 mod organization;
 mod tasks;
 mod writer;
@@ -79,6 +81,7 @@ const ERROR_REPEAT: Duration = Duration::from_secs(60);
 const PAGE_LIMIT: usize = protocol::PAGE_BYTES - 4096;
 
 enum Input {
+    Startup(String),
     Metrics(Option<Value>),
     Listed(Box<anyhow::Result<Listing>>),
     Scanned(Box<anyhow::Result<LegacyScan>>),
@@ -202,6 +205,11 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
                 }
             }
             Ok(Input::Scanned(result)) => watch.finish_scan(*result),
+            Ok(Input::Startup(body)) => {
+                if !watch.listed && watch.indexed && watch.startup.requested() {
+                    let _ = watch.out.writer.offer(Item { body, coalesce: None });
+                }
+            }
             Ok(Input::Listed(result)) => watch.finish_listing(*result),
             Ok(Input::Refreshed(result)) => watch.finish_refresh(result),
             Ok(Input::Metrics(result)) => watch.finish_metrics(result),
@@ -510,12 +518,21 @@ struct Listing {
 }
 
 impl Listing {
-    fn read(config: &Config, indexed: bool, initial: bool) -> anyhow::Result<Self> {
+    fn read(
+        config: &Config,
+        indexed: bool,
+        initial: bool,
+        startup: &Startup,
+        sender: &mpsc::Sender<Input>,
+    ) -> anyhow::Result<Self> {
         let structure = source::structure_now().ok();
         let mut saved = BTreeMap::new();
         let (listing, cut, changes) = if indexed {
+            let send_preview = |body| {
+                let _ = sender.send(Input::Startup(body));
+            };
             let crate::cli::IndexedListing { listing, cut, changes } =
-                crate::cli::local_indexed_listing(config, initial, |row, wire| {
+                crate::cli::local_indexed_listing(config, initial, startup, send_preview, |row, wire| {
                     let marker = crate::state::WATCH_SAVED_SOURCE;
                     let Some(source) = row[marker].as_str().map(str::to_owned) else {
                         return Ok(());
@@ -745,6 +762,7 @@ struct Watch<'a> {
     git: git::Git,
     /// Started with the first check; its results return as `Input::Git`.
     git_pool: Option<git::Pool>,
+    startup: Startup,
     git_results: mpsc::Sender<Input>,
     processes: processes::Processes,
     processes_pool: Option<processes::Pool>,
@@ -837,6 +855,7 @@ impl<'a> Watch<'a> {
             inspect_cursor: 0,
             git: git::Git::new(),
             git_pool: None,
+            startup: Startup::default(),
             git_results,
             processes: processes::Processes::new(),
             processes_pool: None,
@@ -890,7 +909,7 @@ impl<'a> Watch<'a> {
             stream: uuid::Uuid::new_v4().to_string(),
             heartbeat_ms: protocol::HEARTBEAT_MS,
             max_frame_bytes: protocol::MAX_FRAME_BYTES,
-            topics: [topic::CATALOG, topic::CATALOG_META, topic::ACTIVITY, topic::GIT, topic::PROCESSES, topic::TASKS, topic::ORGANIZATION, topic::DRIVE_FOLDERS]
+            topics: [topic::CATALOG, topic::CATALOG_PREVIEW, topic::CATALOG_META, topic::ACTIVITY, topic::GIT, topic::PROCESSES, topic::TASKS, topic::ORGANIZATION, topic::DRIVE_FOLDERS]
                 .map(str::to_owned)
                 .to_vec(),
             limits: protocol::Limits::default(),
@@ -961,10 +980,11 @@ impl<'a> Watch<'a> {
         let config = self.config.clone();
         let indexed = self.indexed;
         let initial = !self.listed;
+        let startup = self.startup.clone();
         let sender = self.git_results.clone();
         if let Err(error) = std::thread::Builder::new().name("hgs-watch-list".into()).spawn(move || {
             crate::state::watch_source::enter_listing_worker();
-            let result = std::panic::catch_unwind(|| Listing::read(&config, indexed, initial))
+            let result = std::panic::catch_unwind(|| Listing::read(&config, indexed, initial, &startup, &sender))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Listing worker stopped")));
             let _ = sender.send(Input::Listed(Box::new(result)));
         }) {
@@ -2665,7 +2685,11 @@ impl<'a> Watch<'a> {
             }
             Control::Subscribe(subscription) => self.subscribe(subscription),
             Control::Unsubscribe(subscription) => {
-                if subscription.topic == topic::CATALOG_META && subscription.interval_ms == Some(protocol::DASHBOARD_INTERVAL_MS) {
+                if subscription.topic == topic::CATALOG_PREVIEW {
+                    self.startup.subscribe(false);
+                } else if subscription.topic == topic::CATALOG_META
+                    && subscription.interval_ms == Some(protocol::DASHBOARD_INTERVAL_MS)
+                {
                     self.dashboard.release();
                 } else if subscription.topic == topic::GIT {
                     if let Some(path) = &subscription.path {
@@ -2698,6 +2722,7 @@ impl<'a> Watch<'a> {
                 }
                 return;
             }
+            topic::CATALOG_PREVIEW => return self.startup.subscribe(!self.listed && self.indexed),
             topic::CATALOG | topic::CATALOG_META => return,
             topic::GIT => return self.subscribe_git(request.path.as_deref()),
             topic::PROCESSES => return self.subscribe_processes(request.session, request.interval_ms, request.refresh == Some(true)),
@@ -2990,7 +3015,11 @@ mod tests {
                 Input::Inspected(done) => format!("<inspected {}>", done.key),
                 #[cfg(target_os = "linux")]
                 Input::Progress(_) => unreachable!(),
-                Input::Listed(_) | Input::Scanned(_) | Input::Refreshed(_) | Input::Metrics(_) => unreachable!(),
+                Input::Startup(_)
+                | Input::Listed(_)
+                | Input::Scanned(_)
+                | Input::Refreshed(_)
+                | Input::Metrics(_) => unreachable!(),
                 Input::End => "<end>".into(),
             })
             .collect()

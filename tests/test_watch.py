@@ -178,7 +178,7 @@ class WatchStream(unittest.TestCase):
         self.assertEqual((hello['v'], hello['t'], hello['seq']), (1, 'hello', 1))
         self.assertEqual(hello['host'], 'test')
         self.assertEqual((hello['heartbeat_ms'], hello['max_frame_bytes']), (10000, 1048576))
-        self.assertEqual(hello['topics'], ['catalog', 'catalog.meta', 'activity', 'git', 'processes', 'tasks', 'organization', 'organization.drive_folders'])
+        self.assertEqual(hello['topics'], ['catalog', 'catalog.preview', 'catalog.meta', 'activity', 'git', 'processes', 'tasks', 'organization', 'organization.drive_folders'])
         self.assertEqual(hello['limits']['activity_subscriptions'], 16)
         self.assertEqual(hello['limits']['git_subscriptions'], 64)
         self.assertEqual(hello['limits']['processes_subscriptions'], 16)
@@ -754,6 +754,15 @@ class WatchStream(unittest.TestCase):
         # A cursor beyond the journal belongs to a replaced journal.
         stream.send(op='subscribe', topic='activity', session=self.session(), after=rows[-1] + 1000)
         self.assertEqual(stream.next(lambda f: f['t'] == 'gap')['reason'], 'reset')
+        self.assertEqual(stream.close(), 0)
+
+    def test_late_startup_subscription_never_replaces_a_complete_catalog(self):
+        stream, *_ = self.start()
+        stream.send(op='subscribe', topic='catalog.preview')
+        stream.send(op='unsubscribe', topic='catalog.preview')
+        stream.send(op='ping', id='done')
+        stream.next(lambda f: f['t'] == 'pong' and f['id'] == 'done')
+        self.assertFalse(any(f['t'] == 'error' or f.get('topic') == 'catalog.preview' for f in stream.seen))
         self.assertEqual(stream.close(), 0)
 
     def test_subscription_limit_unknown_topics_and_bad_requests_are_errors(self):

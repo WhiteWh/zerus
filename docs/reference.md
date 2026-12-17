@@ -11323,6 +11323,24 @@ array when no launch has ended; its newest-first, 32-entry shape is the same as
 an older peer as a reason to retain its bounded `ls --json` binding poll, and an
 explicit empty array as supported with no results.
 
+When `hello.topics` advertises `catalog.preview`, a client may send
+`{"op":"subscribe","topic":"catalog.preview"}` before the initial catalog.
+An indexed source can emit one optional single-page snapshot on that topic
+with `page: 0`, `last: true`, `cursor: 0` and up to 48 saved stopped or paused
+rows keyed by run. The item budget is 192 KiB. This snapshot consumes a
+normal stream sequence number. It establishes no revision, membership,
+freshness, count, notification or action authority. Never wait for it.
+The regular `catalog` snapshot still starts at page zero.
+
+The desktop service requests a preview only when the computer has no
+retained projection. An online, incomplete `catalog_page` may then carry
+a separate `preview` array with empty `items`, no cursor, projection or
+revision, and `last_known: true`. Preferred keys already present in the
+sample come first. The desktop keeps those rows out of its action lookups.
+Real upserts supersede them individually. Source invalidation or a completed
+baseline and catch-up discard any remainder. The sample never enters the
+desktop database or change journal.
+
 On the existing watch stream, `{"op":"subscribe","topic":"catalog.meta","interval_ms":2000}`
 requests fast machine readings for 30 seconds. Overview renews every ten
 seconds. The matching `unsubscribe` releases the request immediately.
