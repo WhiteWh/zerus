@@ -1,3 +1,4 @@
+import { priorities } from "./catalogStart";
 import { desktopService } from "./desktopService";
 import { batch, createEffect, createMemo, createRoot, createSignal, on, onCleanup, untrack } from "solid-js";
 import { activityPort, composerTab, inspectSubagentActivity, processesFollow, processesShown, windowVisibility } from "../bridge";
@@ -83,6 +84,7 @@ function receiveDrafts(b: Batch) {
 
 /** Applies one batch from the bridge: its rows and their grouping are one reactive update. */
 export function receive(b: Batch) {
+  priorities.apply(b);
   batch(() => {
     if (b.desktop_service) desktopService.apply(b.desktop_service);
     applyBatch(b);

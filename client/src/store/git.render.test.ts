@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createComponent } from "solid-js";
 import { render } from "solid-js/web";
 import { createCatalog } from "./catalog";
-import { createGitProjection, GIT_ROWS } from "./git";
+import { createGitProjection, gitHint, GIT_ROWS } from "./git";
 import { emptyBatch, isEmptyBatch, type Batch, type GitOut, type RowOut } from "../types";
 import { normalize } from "../bridge";
 import { SessionCard, gitMarks, gitTooltip } from "../ui/sessions/SessionCard";
@@ -21,6 +21,31 @@ let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); dispose = undefined; document.body.replaceChildren(); });
 
 describe("visible Git watch projection", () => {
+  it("only restores matching, recent counts and never certifies cached publication", () => {
+    const seed = createCatalog(), id = "\nrun:a";
+    const start = batch({ upserts: [row("run:a")], computers: [{ computer: "", status: "live", attempt: 0 }] });
+    seed.applyBatch(start);
+    seed.gitInterests([id]);
+    seed.applyBatch(batch({ git: [update()] }));
+    const hint = gitHint(seed.catalog.rows[id])!;
+    expect(hint.changed).toBe(4);
+    for (const change of [{ run: "other" }, { root: "/other" }, { branch: "other" }, { at: Date.now() - 900_001 }]) {
+      const stale = createCatalog();
+      stale.restoreGit([{ ...hint, ...change }]);
+      stale.applyBatch(start);
+      stale.gitInterests([id]);
+      expect(stale.catalog.rows[id].git).toBeUndefined();
+    }
+    const fresh = createCatalog();
+    fresh.restoreGit([hint]);
+    fresh.applyBatch(start);
+    fresh.gitInterests([id]);
+    expect(fresh.catalog.rows[id].git).toMatchObject({ state: "unknown", localFresh: false, remoteVerified: false, changed: 4 });
+    expect(gitHint(fresh.catalog.rows[id])).toBeUndefined();
+    fresh.applyBatch(batch({ git: [update("", undefined, { changed_files: 0, ahead: 0, behind: 0 })] }));
+    expect(fresh.catalog.rows[id].git).toMatchObject({ changed: 0, state: "synced", localFresh: true });
+    expect(gitHint(fresh.catalog.rows[id])).toBeUndefined();
+  });
   it("does not flash unknown between a new observation and the next UI tick", () => {
     const c = createCatalog(), id = "\nrun:a";
     c.applyBatch(batch({ upserts: [row("run:a")], computers: [{ computer: "", status: "live", attempt: 0 }] }));

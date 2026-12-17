@@ -86,6 +86,32 @@ fn token(value: &Value) -> String {
 }
 
 #[test]
+fn viewport_hints_are_bounded_and_do_not_advance_the_normal_cursor() {
+    let f = Fixture::new(360);
+    let mut reader = Reader::default();
+    let now = Instant::now();
+    let mut request = query("catalog_page", "peer", None);
+    request["preferred"] = json!(vec!["run:run-350"; 49]);
+    let invalid = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    assert_eq!(invalid["code"], "invalid_catalog_request");
+    request["preferred"] = json!(["run:run-350", "run:run-350", "run:absent"]);
+    let mut page = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    assert_eq!(page["items"][0]["key"], "run:run-350");
+    let mut keys = std::collections::BTreeSet::new();
+    loop {
+        assert_eq!(page["authority"], false);
+        for item in page["items"].as_array().unwrap() {
+            assert!(keys.insert(item["key"].as_str().unwrap().to_owned()));
+        }
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        page = f.read(&mut reader, Some(&token(&page)), now);
+    }
+    assert_eq!(keys.len(), 360);
+}
+
+#[test]
 fn many_pages_keep_one_cursor_and_preserve_raw_rows_without_writes() {
     let f = Fixture::new(10_000);
     let mut reader = Reader::default();

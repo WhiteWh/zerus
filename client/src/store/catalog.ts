@@ -755,11 +755,11 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
     return true;
   }
 
-  return { catalog, setTerminalParent, orderChange, lookupParent: parents.lookup, sectionDensity, taskTargets, activityTarget, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, sessionRowId, gitInterests: git.interests };
+  return { catalog, setTerminalParent, orderChange, lookupParent: parents.lookup, sectionDensity, taskTargets, activityTarget, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, sessionRowId, gitInterests: git.interests, restoreGit: git.restore };
 }
 
 /** The app's catalog. Tests build their own with `createCatalog`. */
-export const { catalog, setTerminalParent, orderChange, lookupParent, sectionDensity, taskTargets, activityTarget, revision, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, sessionRowId, gitInterests } = createCatalog(appMarks, applyMachines);
+export const { catalog, setTerminalParent, orderChange, lookupParent, sectionDensity, taskTargets, activityTarget, revision, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, sessionRowId, gitInterests, restoreGit } = createCatalog(appMarks, applyMachines);
 
 // Membership changes replace order. Existing rows reconcile in place, so
 // consumers still get reactive rows without a signal per array slot and id.

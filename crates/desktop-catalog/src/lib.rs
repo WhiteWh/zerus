@@ -536,6 +536,24 @@ fn check_budget(db: &Connection) -> Result<()> {
 /// Captures a generation and insertion watermark. Replacement invalidates the
 /// cursor; updates/removals may change rows, but inserts cannot extend a walk.
 pub fn page(db: &Connection, computer: &str, cursor: Option<&Cursor>) -> Result<Page> {
+    viewport_page(db, computer, cursor, &[], &mut Default::default())
+}
+
+/// One small set of indexed lookups can move rows forward in a display walk.
+/// Only the actor retains the skipped insertion ids, for this cursor's lifetime.
+/// Never advance the sequential cursor past a row just because a hint found it.
+pub const VIEWPORT_KEYS: usize = 48;
+pub fn viewport_page(
+    db: &Connection,
+    computer: &str,
+    cursor: Option<&Cursor>,
+    preferred: &[String],
+    promoted: &mut std::collections::BTreeSet<i64>,
+) -> Result<Page> {
+    ensure!(
+        preferred.len() <= VIEWPORT_KEYS && promoted.len() <= VIEWPORT_KEYS,
+        "too many viewport keys"
+    );
     let old = state(db, computer)?.context("unknown catalog source")?;
     let Some(generation) = old.visible else {
         ensure!(cursor.is_none(), "stale catalog cursor");
@@ -567,17 +585,50 @@ pub fn page(db: &Connection, computer: &str, cursor: Option<&Cursor>) -> Result<
             )?,
         },
     };
+    let mut rows = Vec::new();
+    let mut bytes = 0usize;
+    if !preferred.is_empty() {
+        let mut lookup = db.prepare("SELECT id,key,json,bytes FROM desktop_catalog_rows WHERE generation=?1 AND key=?2 AND id>?3 AND id<=?4")?;
+        for key in preferred {
+            if promoted.len() >= VIEWPORT_KEYS {
+                break;
+            }
+            let mut query = lookup.query(params![generation, key, cursor.after, cursor.through])?;
+            let Some(row) = query.next()? else { continue };
+            let id = row.get(0)?;
+            let charge: i64 = row.get(3)?;
+            ensure!(
+                charge > 0 && charge as usize <= PAGE_BYTES,
+                "invalid stored catalog row"
+            );
+            if bytes + charge as usize > PAGE_BYTES {
+                break;
+            }
+            if promoted.insert(id) {
+                bytes += charge as usize;
+                rows.push(Row {
+                    id,
+                    key: row.get(1)?,
+                    json: row.get(2)?,
+                });
+            }
+        }
+    }
     let mut statement = db.prepare("SELECT id,key,json,bytes FROM desktop_catalog_rows WHERE generation=?1 AND id>?2 AND id<=?3 ORDER BY id LIMIT ?4")?;
     let mut query = statement.query(params![
         generation,
         cursor.after,
         cursor.through,
-        (PAGE_ROWS + 1) as i64
+        (PAGE_ROWS + promoted.len() + 1) as i64
     ])?;
-    let mut rows = Vec::new();
-    let mut bytes = 0;
+    let mut after = cursor.after;
     let mut more = false;
     while let Some(row) = query.next()? {
+        let id = row.get(0)?;
+        if promoted.contains(&id) {
+            after = id;
+            continue;
+        }
         let charge: i64 = row.get(3)?;
         ensure!(
             charge > 0 && charge as usize <= PAGE_BYTES,
@@ -588,17 +639,15 @@ pub fn page(db: &Connection, computer: &str, cursor: Option<&Cursor>) -> Result<
             break;
         }
         bytes += charge as usize;
+        after = id;
         rows.push(Row {
-            id: row.get(0)?,
+            id,
             key: row.get(1)?,
             json: row.get(2)?,
         });
     }
     let next = if more {
-        Some(Cursor {
-            after: rows.last().context("catalog page cannot make progress")?.id,
-            ..cursor
-        })
+        Some(Cursor { after, ..cursor })
     } else {
         None
     };

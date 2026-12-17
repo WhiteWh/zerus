@@ -24,6 +24,7 @@ impl Dirty {
     pub(super) fn take_next(
         &mut self,
         last: Option<&str>,
+        preferred: Option<&str>,
     ) -> Option<(String, SourceVersion, Option<Revision>)> {
         let Dirty {
             sources,
@@ -36,12 +37,13 @@ impl Dirty {
         failures.retain(|computer, _| sources.contains_key(computer));
         pending.retain(|computer| sources.contains_key(computer));
         let eligible = |id: &&String| !running.contains(*id);
-        let computer = last
+        let first = preferred.and_then(|id| pending.get(id)).filter(eligible);
+        let computer = first.or_else(|| last
             .and_then(|id| {
                 pending
                     .range::<str, _>((std::ops::Bound::Excluded(id), std::ops::Bound::Unbounded))
                     .find(eligible)
-            })
+            }))
             .or_else(|| pending.iter().find(eligible))?
             .clone();
         pending.remove(&computer);
@@ -73,7 +75,10 @@ async fn catalog_worker(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let work = admission(&shared.dirty).take_next(last.as_deref());
+        // Only bias admission once, before normal round-robin scheduling.
+        // Never nest the pump and source locks.
+        let preferred = if last.is_none() { shared.pump.preferred_host() } else { None };
+        let work = admission(&shared.dirty).take_next(last.as_deref(), preferred.as_deref());
         if let Some((computer, source, since)) = work {
             let _slot = WalkSlot(shared, &computer);
             last = Some(computer.clone());
@@ -449,10 +454,28 @@ async fn walk(
         let mut staging = false;
         if since.is_none() {
             let mut first = true;
+            let mut hints = true;
             loop {
                 if stop.load(Ordering::Acquire) || !shared.current(computer, &source, epoch) { return Ok(()); }
                 let id = uuid::Uuid::new_v4().to_string();
-                let value = relay.request(shared, configuration, json!({"op":"catalog_page","request_id":id,"computer":computer,"cursor":cursor}), &stop).await?;
+                let mut request = json!({"op":"catalog_page","request_id":id,"computer":computer,"cursor":cursor});
+                if hints {
+                    let keys = shared.pump.preferred_keys(computer);
+                    if !keys.is_empty() {
+                        hints = false;
+                        request["preferred"] = json!(keys);
+                        if request.to_string().len() + 1 > zerus_watch_protocol::CONTROL_LINE_BYTES {
+                            request.as_object_mut().unwrap().remove("preferred");
+                        }
+                    }
+                }
+                let mut value = relay.request(shared, configuration, request.clone(), &stop).await?;
+                // Older actors reject unknown fields before consuming the
+                // cursor. Only that explicit refusal permits a plain read.
+                if request.get("preferred").is_some() && value["accepted"] == false && value["code"] == "invalid_catalog_request" {
+                    request.as_object_mut().unwrap().remove("preferred");
+                    value = relay.request(shared, configuration, request, &stop).await?;
+                }
                 let page = CatalogPage::checked(value, &id, epoch, computer)?;
                 cursor = page.next_cursor.clone();
                 if !shared.current(computer, &source, epoch) { return Ok(()); }

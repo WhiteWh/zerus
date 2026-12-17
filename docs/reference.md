@@ -1849,6 +1849,17 @@ for compatibility. Windows, notifications, the tray, `--version` and the Linux l
 show Zerus. On macOS, a localized display name shows Zerus in the Dock, Finder,
 Spotlight and System Settings for the unchanged `hgs-tray.app` bundle.
 
+On an ordinary desktop start, Sessions remembers its filters, scroll anchor
+and selected session on this device. A link or user input takes precedence.
+Restoring selection waits for a current computer and a matching session,
+run and conversation. Search text, archive queries, messages and drafts
+are excluded from the navigation preference. The local preference is
+limited to 32 KiB and at most 48 priority keys. Recent Git counts can appear
+muted while the same checkout and branch are being checked. Only a fresh
+observation can show verified sync. The desktop service supplies the rows
+from its existing catalog. Its initial counts can grow as pages arrive.
+See the [catalog startup measurements](benchmarks/2026-12-17-catalog-startup.md).
+
 Settings → Mobile connection also lists and pairs [phones](#machines-and-accounts). Settings → Mobile connection → Phone notifications sets when the phone notifies: immediately, as soon as you are away from every Zerus computer, or after 5, 10, 15 or 30 minutes away. The choice is shared through the swarm catalog; computers this one synchronizes with directly whose hgs is too old to receive it are named there.
 
 The tray has two counters: **active** sessions (the session list's Active filter:

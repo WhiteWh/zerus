@@ -3,6 +3,8 @@
 import { batch } from "solid-js";
 import { render } from "solid-js/web";
 import { applyBatch } from "../store/catalog";
+import { catalogBudget } from "../bridge";
+import { priorities } from "../store/catalogStart";
 import { observeMarks } from "../store/marks";
 import { applyGrouping } from "../store/organization";
 import { projectListFixture } from "../store/projectListFixture";
@@ -25,6 +27,7 @@ const settle = async () => { await frame(); await frame(); };
 
 function apply(part: Partial<Batch>) {
   const update = { ...emptyBatch(), ...part };
+  priorities.apply(update);
   batch(() => { applyBatch(update); applyGrouping(update); });
   observeMarks(update);
 }
@@ -53,28 +56,38 @@ async function run() {
     if (![2_000, 10_000, 50_000, 100_000].includes(paged)) throw new Error("Unsupported catalog size");
     const { initial, rows, row } = projectListFixture(paged, projects, mixed);
     const pageSize = Number(import.meta.env.VITE_BENCH_PAGE_SIZE ?? 1000);
+    const adaptive = import.meta.env.VITE_BENCH_ADAPTIVE === "1" ? catalogBudget() : undefined;
     if (!Number.isInteger(pageSize) || pageSize < 10 || pageSize > paged) throw new Error("Unsupported page size");
     const live = import.meta.env.VITE_BENCH_LIVE === "1";
     const scattered = import.meta.env.VITE_BENCH_SCATTER === "1";
     const emptyHost = import.meta.env.VITE_BENCH_EMPTY_HOST === "1";
     if (emptyHost) initial.computers.push({ computer: "empty", status: "live", attempt: 0 });
     const order = rows.map((_, i) => i);
-    if (!scattered) order.sort((a, b) => a % projects - b % projects);
+    const lookahead = Number(import.meta.env.VITE_BENCH_LOOKAHEAD ?? 0);
+    if (lookahead) {
+      if (!Number.isInteger(lookahead) || lookahead < 128 || lookahead > 8192) throw new Error("Unsupported grouping window");
+      for (let from = 128; from < paged; from += lookahead) {
+        const sorted = order.slice(from, from + lookahead).sort((a, b) => a % projects - b % projects);
+        order.splice(from, sorted.length, ...sorted);
+      }
+    } else if (!scattered) order.sort((a, b) => a % projects - b % projects);
     const panel = document.querySelector<HTMLElement>(".sp-scroll")!;
     let viewport;
     const started = performance.now();
-    for (let from = 0; from < paged; from += pageSize) {
-      const ids = order.slice(from, from + pageSize);
+    for (let from = 0, pageNumber = 0; from < paged; pageNumber++) {
+      const ids = order.slice(from, from + (adaptive?.rows() ?? pageSize));
       const page = {
         ...(!from ? { grouping: initial.grouping, computers: initial.computers, machines: initial.machines } : {}),
         upserts: ids.map(i => rows[i]), groups: ids.map(i => initial.groups[i]),
       };
       // Include a status for the already mounted first card. Each page
       // must reach the actual badge before the next page is admitted.
-      const working = (from / pageSize) % 2 === 1;
+      const working = pageNumber % 2 === 1;
       if (live && from) page.upserts.push(row(0, working));
       const start = performance.now();
       measure("append", () => apply(page));
+      adaptive?.sample(page.upserts.length, performance.now() - start);
+      (samples.pageRows ??= []).push(ids.length);
       await frame();
       record("appendFirstFrame", start);
       if (live && from) {
@@ -85,7 +98,7 @@ async function run() {
       }
       if (!from) {
         await frame();
-        viewport = check(panel, pageSize);
+        viewport = check(panel, ids.length);
         record("firstPage", started);
       }
       if (filterCounts().all !== from + ids.length || shownSummary().shown !== from + ids.length) {
@@ -94,6 +107,7 @@ async function run() {
       if (emptyHost && !machineChoices().some(m => m.computer === "empty" && m.id === "empty" && !m.count)) {
         throw new Error("Missing empty computer or incorrect count");
       }
+      from += ids.length;
     }
     await frame();
     const shownMs = performance.now() - started;
@@ -132,7 +146,7 @@ async function run() {
     await settle();
     check(panel, paged);
     return { harness: "Mounted session list, synthetic upsert pages", platform: {}, size: paged, projects,
-      pageSize, scattered, live, emptyHost, viewport, mixed, shownMs, summary: shownSummary(), samples, starts };
+      pageSize: adaptive ? "adaptive" : pageSize, scattered, lookahead, live, emptyHost, viewport, mixed, shownMs, summary: shownSummary(), samples, starts };
   }
   const { initial, row } = projectListFixture(size, projects, mixed);
   if (mixed) {

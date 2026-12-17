@@ -109,26 +109,56 @@ export const openTaskAttachment = (path: string) => desktop<string | null>("task
 export const readTaskAttachment = (project: string, task: string, source: TaskFileSource) =>
   desktop<Fetched>("task_attachment_read", { project, task, entry: source.entry, file: source.file, meta: source.meta });
 
-/** `next_batch` answers with raw JSON bytes (`ipc::Response`), so large batches skip script evaluation. */
-function decodeBatch(reply: unknown): Batch {
-  if (reply instanceof ArrayBuffer) return JSON.parse(new TextDecoder().decode(reply)) as Batch;
-  if (ArrayBuffer.isView(reply)) return JSON.parse(new TextDecoder().decode(reply)) as Batch;
-  if (Array.isArray(reply)) return JSON.parse(new TextDecoder().decode(Uint8Array.from(reply as number[]))) as Batch;
-  return reply as Batch;
+/** Binary IPC avoids evaluating large responses as scripts. Compression
+ * is optional and never changes the logical batch or its null fields. */
+export async function decodeBatch(reply: unknown): Promise<Batch> {
+  const bytes = reply instanceof ArrayBuffer ? new Uint8Array(reply)
+    : ArrayBuffer.isView(reply) ? new Uint8Array(reply.buffer, reply.byteOffset, reply.byteLength)
+    : Array.isArray(reply) ? Uint8Array.from(reply as number[]) : undefined;
+  if (!bytes) return reply as Batch;
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    const body = new Response(bytes as Uint8Array<ArrayBuffer>).body!;
+    return new Response(body.pipeThrough(new DecompressionStream("gzip"))).json();
+  }
+  return JSON.parse(new TextDecoder().decode(bytes)) as Batch;
 }
 
+/** Feedback only affects future independent inserts. A hidden or slow
+ * window never owns a JS backlog and every received batch stays atomic. */
+export function catalogBudget() {
+  let rows = 128;
+  return {
+    rows: () => rows,
+    sample(count: number, ms: number) {
+      if (count < 128 || !Number.isFinite(ms)) return;
+      if (ms > 32 || (rows > 256 && ms > 16)) rows = Math.max(128, Math.min(rows, Math.floor(count / 2)));
+      else if (count >= rows && ms < 8) rows = Math.min(1024, rows + 64);
+      else if (count >= rows && ms < 20 && rows < 256) rows += 32;
+    },
+  };
+}
+const budget = catalogBudget();
+let gzip = false;
+// Exercise the actual response/stream path before negotiating it. Some
+// webviews expose only part of the streams API. The first pull needn't wait.
+function probeCompression() {
+  if (typeof DecompressionStream === "undefined" || typeof Response === "undefined") return;
+  const emptyObject = Uint8Array.of(31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 174, 5, 0, 67, 191, 166, 163, 2, 0, 0, 0);
+  void decodeBatch(emptyObject).then(result => { gzip = Object.keys(result).length === 0; }, () => {});
+}
 const tauriSource: Source = {
-  next: () => invoke<unknown>("next_batch").then(decodeBatch),
+  next: () => invoke<unknown>("next_batch", { rowLimit: budget.rows(), gzip }).then(decodeBatch),
   follow: (request: FollowRequest) => invoke<void>("follow", { ...request }),
   unfollow: (computer: ComputerId, key: string) => invoke<void>("unfollow", { computer, key }),
 };
 
 /** Starts the data source and the per-frame pump; resolves with the mode in use. */
-export async function startBridge(onBatch: (b: Batch) => void): Promise<BridgeMode> {
+export async function startBridge(onBatch: (b: Batch) => void, viewport: { computer: string; key: string }[] = []): Promise<BridgeMode> {
   let mode: BridgeMode = "replay";
   if (inTauri()) {
     try {
-      await invoke("start");
+      probeCompression();
+      await invoke("start", { viewport });
       source = tauriSource;
       mode = "tauri";
     } catch (error) {
@@ -214,7 +244,10 @@ export function pump(from: Source, onBatch: (b: Batch) => void, host: PumpHost =
       cancel();
       if (hidden()) { held = b; stopped = true; pumpStats.held++; return; }
       pumpStats.applied++;
+      const measure = from === tauriSource && b.upserts.length >= 128 && !b.replaces.length && !b.removes.length;
+      const started = measure ? performance.now() : 0;
       try { onBatch(b); } catch (error) { console.error("Zerus Next: applying a batch failed", error); }
+      if (measure) budget.sample(b.upserts.length, performance.now() - started);
       pull();
     };
     const cancel = host.later(apply, 250);

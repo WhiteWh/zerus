@@ -481,6 +481,21 @@ impl ListingPace {
     }
 }
 
+fn same_saved_row(old: &Value, next: &Value) -> bool {
+    let stable = [
+        "name",
+        "state",
+        "process_state",
+        "session_id",
+        "conversation_id",
+        "launch_id",
+        "parent",
+    ];
+    old["cwd_source"] == "saved"
+        && !old["parent"].is_object()
+        && stable.iter().all(|field| old[*field] == next[*field])
+}
+
 struct Listing {
     rows: Vec<(String, Value)>,
     packed: Vec<Option<Packed>>,
@@ -498,28 +513,53 @@ impl Listing {
     fn read(config: &Config, indexed: bool) -> anyhow::Result<Self> {
         let structure = source::structure_now().ok();
         let mut saved = BTreeMap::new();
-        let (listing, cut) = if indexed {
-            let (listing, cut) = crate::cli::local_indexed_listing(config, |row, wire| {
-                let marker = crate::state::WATCH_SAVED_SOURCE;
-                let Some(source) = row[marker].as_str().map(str::to_owned) else { return Ok(()) };
-                row.as_object_mut().unwrap().remove(marker);
-                let body = Packed::pack(row, Some(wire));
-                anyhow::ensure!(saved.insert(source.clone(), body).is_none(), "Repeated saved listing source");
-                row[marker] = Value::String(source);
-                Ok(())
-            })?;
-            (listing, Some(cut))
+        let (listing, cut, changes) = if indexed {
+            let crate::cli::IndexedListing { listing, cut, changes } =
+                crate::cli::local_indexed_listing(config, |row, wire| {
+                    let marker = crate::state::WATCH_SAVED_SOURCE;
+                    let Some(source) = row[marker].as_str().map(str::to_owned) else {
+                        return Ok(());
+                    };
+                    row.as_object_mut().unwrap().remove(marker);
+                    let body = Packed::pack(row, Some(wire));
+                    anyhow::ensure!(
+                        saved.insert(source.clone(), body).is_none(),
+                        "Repeated saved listing source"
+                    );
+                    row[marker] = Value::String(source);
+                    Ok(())
+                })?;
+            (listing, Some(cut), changes)
         } else {
-            (crate::cli::local_listing(config)?, None)
+            (crate::cli::local_listing(config)?, None, Vec::new())
         };
         let (mut rows, meta) = catalog::split(listing);
         // The builder sorts pages together. Bind bodies by source before
         // slots removes the private marker and disables duplicate keys.
-        let packed: Vec<_> = rows.iter().map(|(_, row)| {
-            row[crate::state::WATCH_SAVED_SOURCE].as_str().and_then(|key| saved.remove(key)).flatten()
-        }).collect();
+        let mut packed: Vec<_> = rows
+            .iter()
+            .map(|(_, row)| {
+                row[crate::state::WATCH_SAVED_SOURCE]
+                    .as_str()
+                    .and_then(|key| saved.remove(key))
+                    .flatten()
+            })
+            .collect();
         anyhow::ensure!(saved.is_empty(), "Missing saved listing source");
         let slots = catalog::slots(&mut rows);
+        for (source, mut row) in changes {
+            let Some(slot) = slots.get(&catalog::key(&row)) else {
+                return Err(crate::state::WatchCut::retry_listing());
+            };
+            if slot.saved_source.as_ref() != Some(&source)
+                || packed[slot.index].is_none()
+                || !same_saved_row(&rows[slot.index].1, &row)
+            {
+                return Err(crate::state::WatchCut::retry_listing());
+            }
+            packed[slot.index] = Packed::new(&mut row);
+            rows[slot.index].1 = row;
+        }
         let mut by_name = BTreeMap::<String, Vec<usize>>::new();
         for (index, (_, row)) in rows.iter().enumerate() {
             if let Some(name) = row["name"].as_str() {
@@ -1562,10 +1602,9 @@ impl<'a> Watch<'a> {
             let key = catalog::key(&change.row);
             let Some(slot) = self.slots.get(&key) else { return Ok(Some("point_slot")) };
             let old = &self.rows[slot.index].1;
-            let stable = ["name", "state", "process_state", "session_id", "conversation_id", "launch_id", "parent"];
-            if !indices.insert(slot.index) || slot.saved_source.as_deref() != Some(&change.source)
-                || old["cwd_source"] != "saved" || old["parent"].is_object()
-                || stable.iter().any(|field| old[*field] != change.row[*field])
+            if !indices.insert(slot.index)
+                || slot.saved_source.as_deref() != Some(&change.source)
+                || !same_saved_row(old, &change.row)
             {
                 return Ok(Some("point_slot"));
             }

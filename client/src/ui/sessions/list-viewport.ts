@@ -94,6 +94,6 @@ export function listViewport(layout: () => ListLayout) {
       : start < top ? start : end > top + size ? end - size : top;
     scrollToOffset(clamp(rows, target, size));
   }
-  return { ref, element: () => element, keys: (rows: ListLayout) => visibleKeys(rows, offset(), height(), overscan()),
+  return { ref, offset, element: () => element, keys: (rows: ListLayout) => visibleKeys(rows, offset(), height(), overscan()),
     resetBuffer: () => setOverscan(INITIAL_OVERSCAN), predict: setOffset, scrollToOffset, scrollToIndex };
 }

@@ -471,6 +471,27 @@ struct SourceWitness {
 }
 
 impl SourceWitnesses {
+    // A published prompt-only change can repair a public seed that was
+    // already projected. Never replace canonical or damaged witnesses.
+    pub(super) fn advance(&mut self, changed: &std::collections::BTreeMap<&str, &str>) -> bool {
+        let mut matched = 0;
+        for witness in &mut self.rows {
+            let Some(stamp) = changed.get(witness.source.as_str()) else {
+                continue;
+            };
+            if witness.identity.is_some() || witness.damaged {
+                return false;
+            }
+            self.bytes -= witness.stamp.len();
+            witness.bytes -= witness.stamp.len();
+            witness.stamp = (*stamp).to_owned();
+            witness.bytes += stamp.len();
+            self.bytes += stamp.len();
+            matched += 1;
+        }
+        matched == changed.len() && self.bytes <= BODY_BYTES
+    }
+
     fn push(
         &mut self,
         source: &str,
@@ -643,10 +664,6 @@ fn saved_row(record: &Value, shared: &Shared<'_>, counts: bool) -> Value {
         question_routing::enrich(&mut row, shared.question_routing);
     }
     row
-}
-
-pub(super) fn project_saved_point(record: &Value) -> anyhow::Result<Value> {
-    Ok(project_saved_points([record])?.pop().expect("one saved row"))
 }
 
 pub(super) fn project_saved_points<'a>(records: impl IntoIterator<Item = &'a Value>) -> anyhow::Result<Vec<Value>> {

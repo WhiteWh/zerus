@@ -21,6 +21,9 @@ use std::sync::Arc;
 /// members. The oldest go first.
 pub const MAX_RENAMES: usize = super::layout::MAX_MEMBERS;
 
+/// Bound the extra order index independently of the size of the catalog.
+pub const WINDOW_KEYS: usize = 8192;
+
 /// One row's place: its project and its rank inside it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GroupOut {
@@ -983,6 +986,63 @@ impl Grouping {
         }
     }
 
+    pub fn can_cluster(&self) -> bool {
+        self.loaded && self.projects.len() > 1
+    }
+
+    /// Keep a page local to a few projects. Only sort a bounded slice of
+    /// existing keys, retain no row payloads and never change actual ranks.
+    pub fn cluster<T>(
+        &self,
+        keys: &mut [T],
+        viewport: &[crate::git::RowInterest],
+        locate: impl Fn(&T) -> (ComputerId, String),
+    ) {
+        debug_assert!(keys.len() <= WINDOW_KEYS);
+        let preferred = viewport.iter().find_map(|r| {
+            self.rows
+                .get(&(ComputerId(r.computer.clone()), r.key.clone()))
+                .map(|s| s.group.as_str())
+        });
+        keys.sort_by_cached_key(|key| {
+            self.rows
+                .get(&locate(key))
+                .map_or((true, "", u64::MAX), |slot| {
+                    (
+                        Some(slot.group.as_str()) != preferred,
+                        slot.group.as_str(),
+                        slot.rank,
+                    )
+                })
+        });
+    }
+
+    /// A partial renderer pull only needs the placement of these rows.
+    /// Header and layout changes retain the complete atomic assignment set.
+    pub fn take_window(&mut self, rows: &[crate::RowOut]) -> (Vec<GroupOut>, Option<GroupingOut>) {
+        if self.headers_dirty {
+            return self.take();
+        }
+        let groups = rows
+            .iter()
+            .filter_map(|row| {
+                let at = (row.computer.clone(), row.key.clone());
+                if !self.dirty.remove(&at) {
+                    return None;
+                }
+                let slot = self.rows.get(&at)?;
+                Some(GroupOut {
+                    computer: at.0,
+                    key: at.1,
+                    group: slot.group.clone(),
+                    rank: slot.rank,
+                    archive_request: None,
+                })
+            })
+            .collect();
+        (groups, None)
+    }
+
     /// What changed since the last take.
     pub fn take(&mut self) -> (Vec<GroupOut>, Option<GroupingOut>) {
         let mut groups: Vec<_> = std::mem::take(&mut self.dirty)
@@ -1021,6 +1081,20 @@ impl Grouping {
             None
         };
         (groups, headers)
+    }
+
+    /// Empty renderer. Only mark placements as the corresponding rows
+    /// are replayed, never send a catalog of assignments ahead of them.
+    pub fn start_window(&mut self) -> impl Sized + use<> {
+        self.sent = None;
+        self.headers_dirty = true;
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn replay_row(&mut self, computer: &ComputerId, key: &str) {
+        if self.loaded {
+            self.dirty.insert((computer.clone(), key.to_owned()));
+        }
     }
 
     /// A reloaded webview: everything again.
@@ -1263,6 +1337,60 @@ mod tests {
             [("run:2", "ungrouped")],
             "a returning row is sent again"
         );
+    }
+
+    #[test]
+    fn clustered_backlog_prefers_the_active_project_without_losing_updates() {
+        let mut grouping = Grouping::default();
+        let mut pending = crate::Coalescer::new();
+        for i in 0..800 {
+            let change = upsert(
+                &format!("row{i:03}"),
+                "workstation",
+                &format!("claude/p/s{i}"),
+            );
+            grouping.observe(&change);
+            pending.push(change);
+        }
+        present(
+            &mut grouping,
+            &organization(
+                &["workstation\nclaude/p/s750", "workstation\nclaude/p/s740"],
+                &[],
+            ),
+            1,
+        );
+        assert!(grouping.can_cluster());
+        let (first, more) = pending.take_window(128, &[], &grouping);
+        assert!(more);
+        let selected = crate::git::RowInterest {
+            computer: String::new(),
+            key: "row750".into(),
+        };
+        let (second, more) = pending.take_window(128, &[selected], &grouping);
+        assert!(more);
+        assert_eq!(second.upserts[0].key, "row750");
+        assert_eq!(second.upserts[1].key, "row740");
+        pending.push(upsert("row780", "workstation", "claude/p/new"));
+        let mut seen: BTreeSet<_> = first
+            .upserts
+            .into_iter()
+            .chain(second.upserts)
+            .map(|r| r.key)
+            .collect();
+        loop {
+            let (batch, more) = pending.take_window(128, &[], &grouping);
+            for item in batch.upserts {
+                if item.key == "row780" {
+                    assert_eq!(item.row.name, "claude/p/new");
+                }
+                assert!(seen.insert(item.key));
+            }
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 800);
     }
 
     #[test]

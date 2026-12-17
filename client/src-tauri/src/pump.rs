@@ -1,5 +1,5 @@
 //! From the core's change sink to `next_batch`: one thread drains the sink
-//! into the coalescer, and `next_batch` takes everything pending, parking
+//! into the coalescer, and `next_batch` takes one window of changes, parking
 //! up to [`PARK`] while nothing is. A mirror of the last-known rows, statuses,
 //! and machine cards lets a reloaded webview start from the full catalog. The
 //! organization never reaches the webview: [`Grouping`] turns it into each
@@ -7,7 +7,7 @@
 //! as it arrives (the menu bar's desk).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -41,6 +41,10 @@ pub struct ApprovalCursor {
 #[derive(Default)]
 struct Inner {
     coalescer: Coalescer,
+    /// Ordering hints only. These never enter the mirror or identify a target.
+    viewport: Vec<zerus_client_core::git::RowInterest>,
+    startup: Vec<zerus_client_core::git::RowInterest>,
+    replay: VecDeque<String>,
     /// A change arrived since the last take.
     dirty: bool,
     mirror: Mirror,
@@ -86,6 +90,32 @@ pub(crate) struct GitScope {
 }
 
 impl Pump {
+    pub(crate) fn start_viewport(&self, rows: Vec<zerus_client_core::git::RowInterest>) {
+        let rows: Vec<_> = rows.into_iter().take(48).filter(|r| r.valid()).collect();
+        let mut inner = self.lock();
+        inner.startup = rows.clone();
+        inner.viewport = rows;
+    }
+
+    pub(crate) fn preferred_host(&self) -> Option<String> {
+        self.lock().startup.first().map(|r| r.computer.clone())
+    }
+
+    pub(crate) fn set_viewport(&self, rows: Vec<zerus_client_core::git::RowInterest>) {
+        if rows.len() <= 48 && rows.iter().all(|row| row.valid()) {
+            self.lock().viewport = rows;
+        }
+    }
+
+    pub(crate) fn preferred_keys(&self, computer: &str) -> Vec<String> {
+        self.lock()
+            .startup
+            .iter()
+            .filter(|row| row.computer == computer)
+            .map(|row| row.key.clone())
+            .collect()
+    }
+
     pub fn approval_candidates(
         &self,
         cursor: &mut ApprovalCursor,
@@ -310,6 +340,57 @@ impl Pump {
 }
 
 impl Inner {
+    /// Read current values, never a frozen copy. A delta delivered between
+    /// pulls therefore cannot be overwritten by an older replayed value.
+    fn fill_window(&mut self, mut budget: usize) {
+        while budget > 0 {
+            let Some(host) = self.replay.pop_front() else {
+                break;
+            };
+            let Some(rows) = self.mirror.computers.get_mut(&host) else {
+                continue;
+            };
+            let computer = ComputerId(host.clone());
+            // The very first page never waits for ordering. Afterwards
+            // cluster bounded runs of indices to avoid invalidating every
+            // project's list layout in every frame.
+            if rows.cluster.is_empty()
+                && rows.replay.start > 0
+                && rows.replay.len() > 256
+                && self.grouping.can_cluster()
+            {
+                rows.cluster.extend(
+                    rows.replay
+                        .by_ref()
+                        .take(zerus_client_core::swarm::grouping::WINDOW_KEYS),
+                );
+                self.grouping
+                    .cluster(rows.cluster.make_contiguous(), &self.viewport, |i| {
+                        (computer.clone(), rows.order[*i].clone())
+                    });
+            }
+            for _ in 0..budget.min(128) {
+                let Some(index) = rows.cluster.pop_front().or_else(|| rows.replay.next()) else {
+                    break;
+                };
+                let key = &rows.order[index];
+                if rows.promoted.remove(key) {
+                    continue;
+                }
+                self.grouping.replay_row(&computer, key);
+                self.coalescer.push(Change::Upsert {
+                    computer: computer.clone(),
+                    key: key.clone(),
+                    row: rows.rows[key].clone(),
+                });
+                budget -= 1;
+            }
+            if !rows.replay.is_empty() || !rows.cluster.is_empty() {
+                self.replay.push_back(host);
+            }
+        }
+    }
+
     fn set_local_service_status(&mut self, status: ComputerStatus) {
         self.local_service_status = Some(status);
         self.local_catalog_delayed = status == ComputerStatus::Live;
@@ -386,12 +467,22 @@ impl Pump {
         self.lock().tap = Some(tap);
     }
 
-    /// Everything pending, waiting up to `park` while nothing is.
+    #[cfg(test)]
     pub fn take(&self, park: Duration) -> Batch {
         self.take_with_clock(park, std::time::Instant::now)
     }
 
+    #[cfg(test)]
     fn take_with_clock(&self, park: Duration, now: impl FnOnce() -> std::time::Instant) -> Batch {
+        self.take_window(park, 512, now)
+    }
+
+    pub fn take_window(
+        &self,
+        park: Duration,
+        limit: usize,
+        now: impl FnOnce() -> std::time::Instant,
+    ) -> Batch {
         let inner = self.lock();
         #[cfg(test)]
         self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -400,12 +491,24 @@ impl Pump {
              .1
             .wait_timeout_while(inner, park, |inner| !inner.dirty)
             .unwrap_or_else(PoisonError::into_inner);
-        inner.dirty = false;
-        let mut batch = inner.coalescer.take();
+        let pending = inner.coalescer.pending_rows();
+        inner.fill_window(limit.clamp(128, 1024).saturating_sub(pending));
+        let Inner {
+            coalescer,
+            viewport,
+            grouping,
+            ..
+        } = &mut *inner;
+        let (mut batch, more) = coalescer.take_window(limit, viewport, grouping);
+        inner.dirty = more || !inner.replay.is_empty();
         // The organization stays in Rust; the webview gets each row's project
         // and the headers (zerus-5wmh.31), only when they changed.
         batch.organizations.clear();
-        let (groups, grouping) = inner.grouping.take();
+        let (groups, grouping) = if more {
+            inner.grouping.take_window(&batch.upserts)
+        } else {
+            inner.grouping.take()
+        };
         batch.groups = groups;
         batch.grouping = grouping;
         // Keep the walk's status in the native mirror for consumers that
@@ -430,12 +533,66 @@ impl Pump {
         batch
     }
 
-    /// Queues the full last-known catalog again (a reloaded webview starts empty).
+    /// Only a new, empty webview may consume a mirror as insertions.
+    pub fn replay_window(&self) {
+        let mut inner = self.lock();
+        let discarded = (inner.coalescer.detach_rows(), inner.grouping.start_window());
+        inner.service_changed = inner.service.is_some();
+        for change in inner.mirror.changes(false) {
+            inner.coalescer.push(change);
+        }
+        if let Some(status) = inner.local_service_status {
+            inner.coalescer.push(Change::Computer {
+                computer: ComputerId::local(),
+                status,
+            });
+        }
+        let Inner {
+            mirror,
+            coalescer,
+            grouping,
+            viewport,
+            replay,
+            ..
+        } = &mut *inner;
+        replay.clear();
+        for (host, rows) in &mut mirror.computers {
+            rows.replay = 0..rows.order.len();
+            rows.cluster.clear();
+            rows.promoted.clear();
+            if !rows.replay.is_empty() {
+                replay.push_back(host.clone());
+            }
+        }
+        for interest in viewport {
+            let Some(rows) = mirror.computers.get_mut(&interest.computer) else {
+                continue;
+            };
+            let Some(row) = rows.rows.get(&interest.key) else {
+                continue;
+            };
+            if !rows.promoted.insert(interest.key.clone()) {
+                continue;
+            }
+            let computer = ComputerId(interest.computer.clone());
+            grouping.replay_row(&computer, &interest.key);
+            coalescer.push(Change::Upsert {
+                computer,
+                key: interest.key.clone(),
+                row: row.clone(),
+            });
+        }
+        self.wake(inner);
+        drop(discarded);
+    }
+
+    /// Full replacement for existing consumers.
     pub fn resend(&self) {
         let mut inner = self.lock();
         inner.grouping.resend();
         inner.service_changed = inner.service.is_some();
-        let changes = inner.mirror.changes();
+        inner.replay.clear();
+        let changes = inner.mirror.changes(true);
         for change in changes {
             inner.coalescer.push(change);
         }
@@ -1164,6 +1321,9 @@ struct Rows {
     /// The latest card data; an `ended` status drops it.
     machine: Option<MachineMeta>,
     order: Vec<String>,
+    replay: std::ops::Range<usize>,
+    cluster: VecDeque<usize>,
+    promoted: BTreeSet<String>,
     rows: HashMap<String, ViewRow>,
     launches: HashMap<String, String>,
     notification_scope: Option<crate::desktop_service::NotificationScope>,
@@ -1310,7 +1470,25 @@ impl Rows {
             self.forget_launch(key, &row);
             self.forget_notifications(key, &row);
             self.forget_questions(key, &row);
-            self.order.retain(|known| known != key);
+            self.promoted.remove(key);
+            if let Some(at) = self.order.iter().position(|known| known == key) {
+                self.order.remove(at);
+                self.cluster.retain_mut(|i| {
+                    if *i == at {
+                        return false;
+                    }
+                    if *i > at {
+                        *i -= 1;
+                    }
+                    true
+                });
+                if at < self.replay.start {
+                    self.replay.start -= 1;
+                }
+                if at < self.replay.end {
+                    self.replay.end -= 1;
+                }
+            }
         }
     }
 }
@@ -1331,6 +1509,9 @@ impl Mirror {
             Change::Replace { computer, rows } => {
                 let entry = self.computers.entry(computer.0.clone()).or_default();
                 entry.order.clear();
+                entry.replay = 0..0;
+                entry.cluster.clear();
+                entry.promoted.clear();
                 entry.rows.clear();
                 entry.launches.clear();
                 entry.notification_rows.clear();
@@ -1368,7 +1549,7 @@ impl Mirror {
         }
     }
 
-    fn changes(&self) -> Vec<Change> {
+    fn changes(&self, include_rows: bool) -> Vec<Change> {
         let mut out = Vec::new();
         for (computer, rows) in &self.computers {
             if let Some(status) = &rows.status {
@@ -1388,6 +1569,9 @@ impl Mirror {
                     computer: ComputerId(computer.clone()),
                     machine: machine.clone(),
                 });
+            }
+            if !include_rows {
+                continue;
             }
             let list = rows
                 .order
@@ -1783,6 +1967,138 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "large synthetic warm catalog benchmark"]
+    fn measure_renderer_first_batch() {
+        let pump = Pump::default();
+        let mut start = 0;
+        for count in [10_000, 100_000] {
+            for i in start..count {
+                pump.push(upsert(
+                    &format!("r{i:06}"),
+                    &format!("codex/project/session-{i}"),
+                ));
+                if i % 512 == 511 {
+                    pump.take(Duration::ZERO);
+                }
+            }
+            pump.take(Duration::ZERO);
+            start = count;
+            let key = format!("r{:06}", count - 1);
+            pump.start_viewport(vec![zerus_client_core::git::RowInterest {
+                computer: String::new(),
+                key: key.clone(),
+            }]);
+            for pass in 0..3 {
+                let begin = std::time::Instant::now();
+                pump.replay_window();
+                let first = pump.take_window(Duration::ZERO, 128, std::time::Instant::now);
+                let elapsed = begin.elapsed();
+                assert_eq!(first.upserts.len(), 128);
+                assert!(first.upserts.iter().any(|r| r.key == key));
+                eprintln!("mirror={count} pass={pass} warm first 128={elapsed:?}");
+            }
+            let begin = std::time::Instant::now();
+            pump.resend();
+            let full = pump.take(Duration::ZERO);
+            let elapsed = begin.elapsed();
+            assert_eq!(full.replaces[0].rows.len(), count);
+            eprintln!("mirror={count} legacy full replacement={elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn removal_rebases_pending_project_indices() {
+        let mut rows = Rows::default();
+        for key in ["a", "b", "c", "d", "e"] {
+            rows.upsert(key, &row(key));
+        }
+        rows.replay = 4..5;
+        rows.cluster.extend([3, 1, 2]);
+        rows.remove("c");
+        rows.remove("a");
+        assert_eq!(rows.replay, 2..3);
+        assert_eq!(
+            rows.cluster
+                .iter()
+                .map(|&i| rows.order[i].as_str())
+                .collect::<Vec<_>>(),
+            ["d", "b"]
+        );
+        assert_eq!(rows.order[rows.replay.start], "e");
+    }
+
+    #[test]
+    fn renderer_replay_interleaves_hosts_and_survives_mutations() {
+        let pump = Pump::default();
+        for i in 0..10_000 {
+            pump.push(upsert(&format!("r{i:05}"), "old"));
+        }
+        let peer = ComputerId("peer".into());
+        pump.push(Change::Upsert {
+            computer: peer.clone(),
+            key: "remote".into(),
+            row: row("peer"),
+        });
+        pump.push(Change::Computer {
+            computer: ComputerId::local(),
+            status: ComputerStatus::Live,
+        });
+        pump.start_viewport(vec![zerus_client_core::git::RowInterest {
+            computer: String::new(),
+            key: "r09999".into(),
+        }]);
+        let begin = std::time::Instant::now();
+        pump.replay_window();
+        let first = pump.take(Duration::ZERO);
+        eprintln!(
+            "10k native replay to first batch with pending inserts: {:?}",
+            begin.elapsed()
+        );
+        assert_eq!(first.upserts.len(), 512);
+        assert!(first.replaces.is_empty());
+        assert_eq!(first.computers.len(), 1);
+        let mut keys: BTreeSet<_> = first.upserts.into_iter().map(|r| r.key).collect();
+        for key in ["r09999", "remote", "r00000"] {
+            assert!(keys.contains(key));
+        }
+        for key in ["r00001", "r08000"] {
+            pump.push(Change::Remove {
+                computer: ComputerId::local(),
+                key: key.into(),
+                reason: None,
+            });
+        }
+        pump.push(upsert("r08001", "new"));
+        pump.push(upsert("added", "added"));
+        for _ in 0..25 {
+            let batch = pump.take(Duration::ZERO);
+            if batch.is_empty() {
+                break;
+            }
+            assert!(batch.upserts.len() <= 512);
+            for r in batch.removes {
+                keys.remove(&r.key);
+            }
+            for r in batch.upserts {
+                if r.key == "r08001" {
+                    assert_eq!(r.row.name, "new");
+                }
+                assert!(keys.insert(r.key.clone()) || r.key == "r08001");
+            }
+        }
+        assert_eq!(keys.len(), 10_000);
+        assert!(!keys.contains("r00001") && !keys.contains("r08000"));
+        pump.replay_window();
+        pump.take(Duration::ZERO);
+        pump.push(Change::Replace {
+            computer: ComputerId::local(),
+            rows: vec![("new".into(), row("new"))],
+        });
+        assert_eq!(pump.take(Duration::ZERO).replaces[0].rows.len(), 1);
+        assert!(pump.take(Duration::ZERO).is_empty());
+    }
+
+    #[test]
     fn resend_queues_the_last_known_catalog() {
         let pump = Pump::default();
         pump.push(Change::Replace {
@@ -1954,7 +2270,7 @@ mod tests {
             .collect();
         assert_eq!(statuses, [("", "live"), ("studio", "ended")]);
         // The replayed changes put each card right after its status.
-        let replayed = Mirror::changes(&pump.lock().mirror);
+        let replayed = Mirror::changes(&pump.lock().mirror, true);
         let kinds: Vec<_> = replayed
             .iter()
             .map(|change| match change {
