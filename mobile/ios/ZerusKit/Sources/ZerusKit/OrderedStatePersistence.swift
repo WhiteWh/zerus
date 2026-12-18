@@ -224,6 +224,9 @@ final class CommandQueue<S: Sendable>: Sendable {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 let resumeNow = state.withLock { state -> Bool in
                     if !state.items.isEmpty { return true }
+                    // The timer may have fired before we took the lock and
+                    // found no waiter. Check again under the same lock as wake().
+                    if let deadline, ContinuousClock.now >= deadline { return true }
                     state.waiter = continuation
                     return false
                 }

@@ -23,8 +23,20 @@ from unittest import mock
 
 from aiohttp import ClientSession
 
-from connector_harness import (BlackBoxCase, JSON_DEPTH, JSON_VALUES, MIB, Journal, canonical,
+from connector_harness import (BlackBoxCase, JSON_DEPTH, JSON_VALUES, MIB, Journal, canonical, catalogued_raises,
                                foreign_connections, json_limits, recover_stopped_journal, remote_address)
+
+
+class ReceiptCatalogue(unittest.TestCase):
+    def test_only_the_reviewed_count_template_is_resolved(self):
+        template = {"module": "attachments", "function": "validate_send",
+                    "template": "f'at most {MAX_COUNT} attachments are allowed'"}
+        errors = {"raises": [{"message": "literal"}, template]}
+        operations = {"constants": {"attachments.LIMITS": {"max_count": 17}}}
+        self.assertEqual(catalogued_raises(errors, operations), {"literal", "at most 17 attachments are allowed"})
+        for key in ("module", "function", "template"):
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                catalogued_raises({"raises": [{**template, key: "unknown"}]}, operations)
 
 
 def reference_limits(raw: bytes) -> tuple[int, int]:
