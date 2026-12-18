@@ -613,8 +613,11 @@ pub fn loading_range(
 ) -> Result<Option<Cursor>> {
     let source = state(db, computer)?.context("unknown catalog source")?;
     let Some(generation) = source.staged.filter(|_| {
-        source.active && !source.complete && source.visible.is_none()
-            && !source.stream.is_empty() && source.next_page > 0
+        source.active
+            && !source.complete
+            && source.visible.is_none()
+            && !source.stream.is_empty()
+            && source.next_page > 0
     }) else {
         return Ok(None);
     };
@@ -644,7 +647,8 @@ pub fn loading_page(
     window: bool,
 ) -> Result<Page> {
     ensure!(
-        cursor.after >= 0 && cursor.through >= cursor.after
+        cursor.after >= 0
+            && cursor.through >= cursor.after
             && loading_range(db, &cursor.computer, Some(cursor))?.as_ref() == Some(cursor),
         "stale catalog loading range"
     );

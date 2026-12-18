@@ -1,10 +1,16 @@
 name: Nightly
-run-name: Nightly main (${{ github.run_number }})
+run-name: Nightly main (${{ github.run_number }})${{ inputs.ios_only_commit && ' [iOS only]' || '' }}
 
 on:
   schedule:
     - cron: '17 0 * * *'
   workflow_dispatch:
+    inputs:
+      ios_only_commit:
+        description: For TestFlight only, enter the full current main SHA. Leave blank for the regular Nightly.
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -22,6 +28,14 @@ jobs:
     outputs:
       installer: ${{ steps.version.outputs.installer }}
     steps:
+      - name: Require the selected main revision and enabled TestFlight for an iOS-only release
+        if: inputs.ios_only_commit != ''
+        env:
+          EXPECTED_COMMIT: ${{ inputs.ios_only_commit }}
+          TESTFLIGHT_ENABLED: ${{ vars.IOS_TESTFLIGHT_ENABLED }}
+        run: |
+          test "$GITHUB_SHA" = "$EXPECTED_COMMIT"
+          test "$TESTFLIGHT_ENABLED" = true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -120,7 +134,7 @@ jobs:
     # The zerus@nightly cask starts once the macos-signing environment is
     # provisioned; see docs/macos-distribution.md. A failed cask fails the nightly.
     if: >-
-      !cancelled() && needs.gate.result == 'success' && vars.MACOS_CASKS_ENABLED == 'true'
+      !cancelled() && !inputs.ios_only_commit && needs.gate.result == 'success' && vars.MACOS_CASKS_ENABLED == 'true'
     needs: gate
     uses: ./.github/workflows/macos-cask.yml
     with:
@@ -135,7 +149,7 @@ jobs:
     needs: [gate, macos]
     # A skipped cask is acceptable only while macOS casks are disabled.
     if: >-
-      !cancelled() && needs.gate.result == 'success' &&
+      !cancelled() && !inputs.ios_only_commit && needs.gate.result == 'success' &&
       (needs.macos.result == 'success' || (needs.macos.result == 'skipped' && vars.MACOS_CASKS_ENABLED != 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15

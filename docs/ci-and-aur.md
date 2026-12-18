@@ -1819,7 +1819,12 @@ and monotonically increasing Nightly run number. The application keeps its
 product/CLI versions. Rebuilding an unchanged commit creates a new package
 version, allowing daily Arch ABI/dependency refreshes without replacing assets.
 
-After a successful Nightly run, `publish-nightly.yml` automatically verifies the
+For a manual [iOS-only release](ios-distribution.md#how-uploads-work),
+`ios_only_commit` pins the requested main SHA. This mode retains every
+verification job and skips desktop signing, assembly and publication.
+Scheduled runs and manual runs with the input empty keep all channels.
+
+After a successful regular Nightly run, `publish-nightly.yml` automatically verifies the
 upstream repository, workflow path/event, main branch, completion status, exact
 source SHA, build number, GitHub artifact digest, sealed AUR recipes and checksums.
 Only then does it receive the dedicated AUR key from the `release` environment.
