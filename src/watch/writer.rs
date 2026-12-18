@@ -27,6 +27,7 @@ struct Shared {
     /// Signals producers that the queue has room.
     space: Condvar,
     capacity: usize,
+    compact_catalog: AtomicBool,
     stopped: AtomicBool,
     /// A frame taken from the queue is still being written.
     writing: AtomicBool,
@@ -56,6 +57,7 @@ impl Writer {
             ready: Condvar::new(),
             space: Condvar::new(),
             capacity,
+            compact_catalog: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             writing: AtomicBool::new(false),
         });
@@ -70,6 +72,10 @@ impl Writer {
             })
             .expect("start the watch writer thread");
         Self { shared }
+    }
+
+    pub(super) fn compact_catalog(&self, enable: bool) {
+        self.shared.compact_catalog.store(enable, Ordering::Relaxed);
     }
 
     /// Queues a body unless it would overflow the queue; an empty queue always
@@ -222,7 +228,12 @@ fn write_frames<W: Write>(shared: &Shared, mut out: W, heartbeat: Duration) {
             }
         };
         seq += 1;
-        let Ok(mut line) = protocol::envelope(seq, &body) else {
+        // Charge the ordinary page against the writer budget and compress
+        // only after dequeue, outside the queue lock and catalog controller.
+        let block = shared.compact_catalog.load(Ordering::Relaxed)
+            .then(|| zerus_client_core::stream::catalog_block::encode(&body))
+            .flatten();
+        let Ok(mut line) = protocol::envelope(seq, block.as_deref().unwrap_or(&body)) else {
             shared.writing.store(false, Ordering::SeqCst);
             continue;
         };
@@ -292,6 +303,33 @@ mod tests {
 
     fn item(text: &str, coalesce: Option<&str>) -> Item {
         Item { coalesce: coalesce.map(str::to_owned), body: body(text) }
+    }
+
+    #[test]
+    fn compact_pages_are_opt_in_and_keep_the_same_sequence_space() {
+        let sink = Sink::new(true);
+        let writer = Writer::spawn(sink.clone(), 1 << 20, Duration::from_secs(60), || {});
+        let row = serde_json::json!({"key":"run:test","row":{"name":"a".repeat(9000)}});
+        let page = protocol::encode_catalog_snapshot(&[row], 0, true, 1).unwrap();
+        let send = || {
+            assert!(writer.put(Item { coalesce: None, body: page.clone() }));
+            assert!(writer.drain(Duration::from_secs(5)));
+        };
+        send();
+        writer.compact_catalog(true);
+        assert!(writer.put(item("ping", None)));
+        send();
+        writer.compact_catalog(false);
+        send();
+        writer.halt();
+        let frames = sink.lines();
+        assert_eq!(frames.len(), 4);
+        for (i, kind) in ["snapshot", "pong", "catalog_lz4", "snapshot"].iter().enumerate() {
+            assert_eq!(frames[i]["seq"], i + 1);
+            assert_eq!(frames[i]["t"], *kind);
+        }
+        assert_eq!(frames[2]["bytes"], page.len());
+        assert_eq!(frames[0]["items"], frames[3]["items"]);
     }
 
     #[test]

@@ -54,6 +54,8 @@ pub mod topic {
     pub const CATALOG: &str = "catalog";
     /// Optional startup rows. Never a membership or revision boundary.
     pub const CATALOG_PREVIEW: &str = "catalog.preview";
+    /// Opt in to lossless LZ4 blocks for catalog snapshot pages.
+    pub const CATALOG_LZ4: &str = "catalog.lz4";
     /// The listing fields other than `sessions`.
     pub const CATALOG_META: &str = "catalog.meta";
     /// One session's Activity events and inspection summary.

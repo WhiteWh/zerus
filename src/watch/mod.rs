@@ -528,7 +528,7 @@ impl Listing {
         prefix: &mut Prefix,
     ) -> anyhow::Result<Self> {
         let structure = source::structure_now().ok();
-        let mut saved = BTreeMap::new();
+        let mut saved = catalog::Builder::default();
         let (listing, cut, changes) = if indexed {
             let crate::cli::IndexedListing { listing, cut, changes } =
                 crate::cli::local_indexed_listing(config, initial, startup, prefix, |row, wire| {
@@ -538,10 +538,7 @@ impl Listing {
                     };
                     row.as_object_mut().unwrap().remove(marker);
                     let body = Packed::pack(row, Some(wire));
-                    anyhow::ensure!(
-                        saved.insert(source.clone(), body).is_none(),
-                        "Repeated saved listing source"
-                    );
+                    saved.push(source.clone(), body)?;
                     row[marker] = Value::String(source);
                     Ok(())
                 })?;
@@ -550,6 +547,7 @@ impl Listing {
             (crate::cli::local_listing(config)?, None, Vec::new())
         };
         let (mut rows, meta) = catalog::split(listing);
+        let mut saved = saved.finish()?;
         // The builder sorts pages together. Bind bodies by source before
         // slots removes the private marker and disables duplicate keys.
         let mut packed: Vec<_> = rows
@@ -911,7 +909,7 @@ impl<'a> Watch<'a> {
             stream: uuid::Uuid::new_v4().to_string(),
             heartbeat_ms: protocol::HEARTBEAT_MS,
             max_frame_bytes: protocol::MAX_FRAME_BYTES,
-            topics: [topic::CATALOG, topic::CATALOG_PREVIEW, topic::CATALOG_META, topic::ACTIVITY, topic::GIT, topic::PROCESSES, topic::TASKS, topic::ORGANIZATION, topic::DRIVE_FOLDERS]
+            topics: [topic::CATALOG, topic::CATALOG_PREVIEW, topic::CATALOG_META, topic::ACTIVITY, topic::GIT, topic::PROCESSES, topic::TASKS, topic::ORGANIZATION, topic::DRIVE_FOLDERS, topic::CATALOG_LZ4]
                 .map(str::to_owned)
                 .to_vec(),
             limits: protocol::Limits::default(),
@@ -1350,9 +1348,10 @@ impl<'a> Watch<'a> {
         });
         let mut items = Vec::new();
         let mut bytes = 0;
+        let mut reader = catalog::Reader::default();
         while index < self.rows.len() {
             let (key, row) = &self.rows[index];
-            let Ok(item) = catalog::snapshot_item(key, row, self.packed[index].as_ref()) else {
+            let Ok(item) = reader.item(key, row, self.packed[index].as_ref()) else {
                 return false;
             };
             let size = item.get().len();
@@ -2720,7 +2719,9 @@ impl<'a> Watch<'a> {
             }
             Control::Subscribe(subscription) => self.subscribe(subscription),
             Control::Unsubscribe(subscription) => {
-                if subscription.topic == topic::CATALOG_PREVIEW {
+                if subscription.topic == topic::CATALOG_LZ4 {
+                    self.out.writer.compact_catalog(false);
+                } else if subscription.topic == topic::CATALOG_PREVIEW {
                     self.startup.subscribe(false);
                 } else if subscription.topic == topic::CATALOG_META
                     && subscription.interval_ms == Some(protocol::DASHBOARD_INTERVAL_MS)
@@ -2757,6 +2758,7 @@ impl<'a> Watch<'a> {
                 }
                 return;
             }
+            topic::CATALOG_LZ4 => return self.out.writer.compact_catalog(true),
             topic::CATALOG_PREVIEW => return self.startup.subscribe(!self.listed && self.indexed),
             topic::CATALOG | topic::CATALOG_META => return,
             topic::GIT => return self.subscribe_git(request.path.as_deref()),

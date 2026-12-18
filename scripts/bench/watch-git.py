@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Time private Watch catalogs at startup or with a fixed visible Git workload."""
 import argparse
+import base64
 from contextlib import contextmanager
+import ctypes
+import ctypes.util
 import hashlib
 import importlib.util
 import json
@@ -10,6 +13,7 @@ from pathlib import Path
 import shlex
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -34,12 +38,13 @@ def auto_worker(hgs, env, root):
 class Workspaces:
     """Check the fixture rows through their last workspace update."""
 
-    def __init__(self, paths, expected):
+    def __init__(self, paths, expected, probe_activity=False):
         self.paths = set(paths)
         self.seen = set()
         self.expected = expected
         self.rows = 0
         self.pending = {}
+        self.samples = [] if probe_activity else None
 
     def observe(self, items, *, delta=False):
         for item in items:
@@ -53,6 +58,9 @@ class Workspaces:
                 if self.pending.pop(item["key"], None) != identity:
                     raise RuntimeError("Unexpected workspace update or changed session")
             else:
+                if self.samples is not None and len(self.samples) < 40 and self.rows % 4 == 0:
+                    session = {k: row.get(k) for k in ("name", "run_id", "conversation_id")}
+                    self.samples.append((item["key"], session))
                 self.rows += 1
             self.seen.add(path)
             if not delta and row.get("git_metadata_state") == "unavailable":
@@ -77,18 +85,69 @@ class Workspaces:
             self.observe(frame["upsert"], delta=True)
         return dict(deferred_rows=count, git_ready_seconds=time.monotonic() - watch.started)
 
+    def activity(self, watch):
+        """Time the first matching state on successive real subscriptions."""
+        def send(op, session):
+            watch.process.stdin.write(json.dumps(dict(op=op, topic="activity", session=session)) + "\n")
+            watch.process.stdin.flush()
 
-def startup(hgs, env, root, size, run, preview, label, paths, expected):
+        timings = []
+        for key, session in self.samples:
+            start = time.monotonic()
+            send("subscribe", session)
+            while True:
+                frame = watch.next(start + 8)
+                if frame and frame.get("topic") == "activity" and frame["t"] == "state":
+                    if frame["key"] != key or frame["value"]["name"] != session["name"]:
+                        raise RuntimeError("Activity selection changed identity")
+                    break
+            timings.append((time.monotonic() - start) * 1000)
+            send("unsubscribe", session)
+        return dict(activity_samples=len(timings), activity_median_ms=statistics.median(timings),
+                    activity_p95_ms=sorted(timings)[(95 * len(timings) - 1) // 100])
+
+
+def catalog_decoder():
+    """Use an independent LZ4 implementation for the optional transport check."""
+    path = ctypes.util.find_library("lz4")
+    if not path and sys.platform == "darwin" and Path("/opt/homebrew/opt/lz4/lib/liblz4.dylib").is_file():
+        path = "/opt/homebrew/opt/lz4/lib/liblz4.dylib"
+    if not path:
+        raise RuntimeError("--compact requires liblz4")
+    decompress = ctypes.CDLL(path).LZ4_decompress_safe
+    decompress.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    decompress.restype = ctypes.c_int
+
+    def decode(frame):
+        size = frame["bytes"]
+        if not 8192 <= size <= 512 * 1024 or len(frame["data"]) >= size:
+            raise RuntimeError("Invalid catalog block length")
+        data = base64.b64decode(frame["data"], validate=True)
+        out = ctypes.create_string_buffer(size)
+        if decompress(data, out, len(data), size) != size:
+            raise RuntimeError("Invalid catalog block")
+        body = json.loads(out.raw)
+        if body.get("t") != "snapshot" or body.get("topic") != "catalog":
+            raise RuntimeError("Invalid catalog page")
+        return dict(body, v=frame["v"], seq=frame["seq"])
+
+    return decode
+
+
+def startup(hgs, env, root, size, run, preview, label, paths, expected,
+            decode_block=None, probe_activity=False, reader_mib=0):
     """Time one new Watch process against a disposable catalog."""
-    watch = scale.Watch(hgs, env, root, 240, private_log=True)
+    watch = scale.Watch(hgs, env, root, 240, private_log=True, reader_mib=reader_mib)
     try:
-        workspaces = Workspaces(paths, expected)
-        catalog = watch.first_catalog(preview, fingerprint=True, workspaces=workspaces)
+        workspaces = Workspaces(paths, expected, probe_activity)
+        catalog = watch.first_catalog(preview, fingerprint=True, workspaces=workspaces, decode_block=decode_block)
         if (catalog["unique_keys"] != size or catalog["rows"] != size
                 or len(catalog["cursors"]) != 1 or catalog["listing_failures"]):
             raise RuntimeError("Incomplete or inconsistent first catalog")
         resolved = workspaces.settle(watch, catalog)
         peak = scale.sample(watch.process)["peak_rss_bytes"]
+        if probe_activity:
+            resolved.update(workspaces.activity(watch))
         watch.close()
         starts = []
         with watch.stderr.open() as log:
@@ -107,6 +166,7 @@ def startup(hgs, env, root, size, run, preview, label, paths, expected):
         admitted = starts[-1]
         print(json.dumps(dict(
             **label, **resolved,
+            **({"reader_mib": reader_mib} if reader_mib else {}),
             **({k: catalog[k] for k in ("preview_seconds", "preview_rows")} if preview else {}),
             run=run, rows=size, mode="warm" if run else "cold",
             attempts=len(starts), opens=sum(1 + s["start_wait_count"] for s in starts),
@@ -115,7 +175,8 @@ def startup(hgs, env, root, size, run, preview, label, paths, expected):
             verification_ms=event["finish_ms"] - event["start_ms"],
             first_page_seconds=catalog["first_page_seconds"], first_page_rows=catalog["first_page_rows"],
             first_2048_seconds=catalog["first_2048_seconds"], catalog_seconds=catalog["seconds"],
-            pages=catalog["pages"], output_bytes=catalog["output_bytes"], watch_peak_bytes=peak,
+            pages=catalog["pages"], compact_pages=catalog["compact_pages"],
+            output_bytes=catalog["output_bytes"], watch_peak_bytes=peak,
         )), flush=True)
         return catalog["row_digest"]
     finally:
@@ -177,7 +238,7 @@ def publisher(hgs, env, root, size, jobs, label):
 
 
 def measure(hgs, root, size, visible, startup_runs, foreground, preview, publisher_only,
-            with_jobs, reference, shared):
+            with_jobs, reference, shared, compact=False, probe_activity=False, reader_mib=0):
     generator = scale.generator(ROOT)
     folders = [root / f"checkout-{i}" for i in range(visible)] if shared else []
     fixture = generator.generate(root, size, 0, with_jobs=with_jobs, folders=folders)
@@ -214,6 +275,7 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview, publish
     env["PATH"] = str(wrapper.parent) + os.pathsep + env["PATH"]
 
     if startup_runs:
+        decode_block = catalog_decoder() if compact else None
         expected = None
         for binary, label in trials(root, hgs, reference):
             worker = (scale.counted_worker(binary, env, root, 240) if foreground
@@ -221,7 +283,7 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview, publish
             with worker:
                 for run in range(startup_runs):
                     digest = startup(binary, env, root, size, run, preview, label, paths,
-                                     size if shared else visible)
+                                     size if shared else visible, decode_block, probe_activity, reader_mib)
                     if expected is not None and digest != expected:
                         raise RuntimeError("Catalog identity, order or status changed on a static fixture")
                     expected = digest
@@ -283,6 +345,10 @@ def main():
     parser.add_argument("--startup-runs", type=int, default=0,
                         help="Only measure the first catalog, with one cold run and N-1 warm restarts")
     parser.add_argument("--preview", action="store_true", help="Request a display-only startup sample")
+    parser.add_argument("--compact", action="store_true", help="Negotiate catalog blocks if advertised")
+    parser.add_argument("--probe-activity", action="store_true", help="Time up to 40 selections after Git settles")
+    parser.add_argument("--reader-mib", type=int, default=0,
+                        help="Add a delay per stdout line at this many MiB/s (0 disables pacing)")
     parser.add_argument("--foreground-worker", action="store_true",
                         help="Start the publisher before Watch for startup measurements")
     parser.add_argument("--publisher-only", action="store_true",
@@ -294,8 +360,10 @@ def main():
     parser.add_argument("--compare-hgs", type=Path,
                         help="Run startup on the same records in reference, candidate, candidate, reference order")
     args = parser.parse_args()
-    if args.shared_checkouts and not args.startup_runs:
-        parser.error("--shared-checkouts requires --startup-runs")
+    if args.reader_mib < 0:
+        parser.error("--reader-mib must be nonnegative")
+    if (args.shared_checkouts or args.compact or args.probe_activity or args.reader_mib) and not args.startup_runs:
+        parser.error("--shared-checkouts, --compact, --probe-activity and --reader-mib require --startup-runs")
     if args.compare_hgs and not (args.startup_runs or args.publisher_only):
         parser.error("--compare-hgs requires --startup-runs or --publisher-only")
     if args.publisher_only and (args.startup_runs or args.preview or args.foreground_worker):
@@ -315,7 +383,7 @@ def main():
             measure(args.hgs.resolve(strict=True), Path(tmp).resolve(), size, args.visible,
                     args.startup_runs, args.foreground_worker, args.preview, args.publisher_only,
                     not args.without_jobs, args.compare_hgs.resolve(strict=True) if args.compare_hgs else None,
-                    args.shared_checkouts)
+                    args.shared_checkouts, args.compact, args.probe_activity, args.reader_mib)
 
 
 if __name__ == "__main__":

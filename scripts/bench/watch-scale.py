@@ -214,12 +214,13 @@ def counted_worker(hgs, env, root, timeout, *, prepared=False):
 
 
 class Watch:
-    def __init__(self, hgs, env, root, timeout, *, private_log=False, max_frames=0):
+    def __init__(self, hgs, env, root, timeout, *, private_log=False, max_frames=0, reader_mib=0):
         self.process = None
         self.root = root
         self.timeout = timeout
         self.frames = queue.Queue(maxsize=max_frames)
         self.output_bytes = 0
+        self.reader_mib = reader_mib
         self.listing_failures = 0
         profile_log = None if private_log else os.environ.get("ZERUS_WATCH_PROFILE_LOG")
         self.stderr = Path(profile_log) if profile_log else root / "watch-stderr"
@@ -239,7 +240,10 @@ class Watch:
 
     def read(self):
         for line in self.process.stdout:
-            self.output_bytes += len(line.encode())
+            size = len(line.encode())
+            if self.reader_mib:
+                time.sleep(size / (self.reader_mib << 20))
+            self.output_bytes += size
             self.frames.put(json.loads(line))
         self.frames.put(None)
 
@@ -262,7 +266,7 @@ class Watch:
             raise RuntimeError(f"watch error: {frame}")
         return frame
 
-    def first_catalog(self, preview=False, *, fingerprint=False, workspaces=None):
+    def first_catalog(self, preview=False, *, fingerprint=False, workspaces=None, decode_block=None):
         deadline = time.monotonic() + self.timeout
         digest = hashlib.sha256() if fingerprint else None
         pages = 0
@@ -272,6 +276,8 @@ class Watch:
         sample = {}
         preview_seconds = None
         prefix_seconds = None
+        compact = False
+        blocks = 0
         if preview:
             self.process.stdin.write(json.dumps({"op": "subscribe", "topic": "catalog.preview"}) + "\n")
             self.process.stdin.flush()
@@ -279,6 +285,15 @@ class Watch:
             frame = self.next(deadline)
             if frame is None:
                 continue
+            if frame.get("t") == "hello" and decode_block and "catalog.lz4" in frame["topics"]:
+                self.process.stdin.write('{"op":"subscribe","topic":"catalog.lz4"}\n')
+                self.process.stdin.flush()
+                compact = True
+            if frame.get("t") == "catalog_lz4":
+                if not compact:
+                    raise RuntimeError("Unexpected compressed snapshot")
+                frame = decode_block(frame)
+                blocks += 1
             if frame.get("topic") == "catalog.preview":
                 if not preview or sample or pages or not frame["last"] or frame["page"] or frame["cursor"]:
                     raise RuntimeError("Unexpected startup sample")
@@ -331,6 +346,7 @@ class Watch:
                     "first_page_seconds": first_page_seconds,
                     "first_page_rows": first_page_rows,
                     "first_2048_seconds": prefix_seconds,
+                    "compact_pages": blocks,
                     "pages": pages,
                     "rows": rows,
                     "unique_keys": len(keys),
