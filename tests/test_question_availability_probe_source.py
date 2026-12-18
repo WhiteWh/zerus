@@ -222,6 +222,10 @@ CHAT_SYNC_UPDATES_SHA = "7d4e00b2fa663ffe0bbc0da71287cad89e53acc065909c42f42d9e6
 # Only the error text for the existing file count guard changed in #3280.
 ATTACHMENT_LIMIT = ROOT / "tests/fixtures/question-availability-attachment-limit.patch"
 ATTACHMENT_LIMIT_SHA = "d6c2ae92d79847613dd7b939288032ffe4a61df51b5c214c6b2c3d693cecd624"
+# Reverse the per-gateway message file limit only. Question eligibility,
+# answer submission and verification writes remain unchanged.
+MESSAGE_ATTACHMENTS = ROOT / "tests/fixtures/question-availability-message-attachments.patch"
+MESSAGE_ATTACHMENTS_SHA = "d7cbe93cb283274bbae7d32741a5dab0b375e01f545c23d98f7c87a7ca311e5d"
 WORKSPACE_BASE_SHA = {
     "ZerusViewModel.kt": "5932d92ca74ccf37da9595a580bcb1457c93c83951976606c8defa8d1ee83326",
     "MainActivity.kt": "f68902349d1e0ac939582e9e139548663f5763c430a3c566f8823d9f045645f0",
@@ -230,6 +234,7 @@ BOTH_FILES = ("ZerusViewModel.kt", "MainActivity.kt")
 # Every reviewed update, newest first: reverse_reviewed_updates reverses them in
 # this order, and each fixture's duplicated-hunk check reverses the newer ones.
 REVIEWED_CHAIN = (
+    (MESSAGE_ATTACHMENTS, MESSAGE_ATTACHMENTS_SHA, BOTH_FILES),
     (ATTACHMENT_LIMIT, ATTACHMENT_LIMIT_SHA, ("ZerusViewModel.kt",)),
     (CHAT_SYNC_UPDATES, CHAT_SYNC_UPDATES_SHA, BOTH_FILES),
     (ATTACHMENT_PREPARATION, ATTACHMENT_PREPARATION_SHA, ("ZerusViewModel.kt",)),
@@ -708,15 +713,28 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
                     self.assertFalse(original_source(name, source.replace(addition, replacement, 1), REVIEWED_CHAIN[at:]))
             self.assert_refuses_duplicated_hunk(name, SYNC_STATUS_UPDATES, addition.splitlines(keepends=True)[-1])
 
+    def test_message_file_limit_preserves_the_reviewed_question_checks(self):
+        for name, line in (
+            ("MainActivity.kt", "    val fileReason = model.attachmentReason(target, draft.attachments.size)\n"),
+            ("ZerusViewModel.kt", "        val fileReason = attachmentReason(target, original.attachments.size)\n"),
+        ):
+            source = (MAIN / name).read_text()
+            self.assertTrue(original_source(name, source))
+            self.assertEqual(source.count(line), 1)
+            for replacement in ("", line + line, line.replace("size", "size + 1")):
+                self.assertFalse(original_source(name, source.replace(line, replacement, 1)))
+            self.assert_refuses_duplicated_hunk(name, MESSAGE_ATTACHMENTS, line)
+
     def test_attachment_limit_review_preserves_the_count_guard(self):
         name = "ZerusViewModel.kt"
-        source = (MAIN / name).read_text()
+        source = source_before_reviewed(name, ATTACHMENT_LIMIT)
+        at = [entry[0] for entry in REVIEWED_CHAIN].index(ATTACHMENT_LIMIT)
         line = ("                require(origin.attachments.size + uris.size <= AttachmentPolicy.MAX_FILES) "
                 "{ AttachmentPolicy.FILE_LIMIT_MESSAGE }\n")
-        self.assertTrue(original_source(name, source))
+        self.assertTrue(original_source(name, source, REVIEWED_CHAIN[at:]))
         self.assertEqual(source.count(line), 1)
         for replacement in ("", line + line, line.replace("<=", ">"), line.replace("MAX_FILES", "99")):
-            self.assertFalse(original_source(name, source.replace(line, replacement, 1)))
+            self.assertFalse(original_source(name, source.replace(line, replacement, 1), REVIEWED_CHAIN[at:]))
         self.assert_refuses_duplicated_hunk(name, ATTACHMENT_LIMIT, line)
 
     def test_chat_sync_review_rejects_edits_and_duplicate_hunks(self):

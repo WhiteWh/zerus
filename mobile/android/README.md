@@ -284,7 +284,10 @@ the draft or its existing files. Pending selection can also be canceled from
 Updates, Saved drafts, or any open conversation; a late canceled result cannot
 attach to a newer selection. Active imports continue to block installation.
 The supported gateway limits are 32 files, 10 MiB per file, 20 MiB total,
-and 64 KiB of message text. The picker remains bound to its original composition
+and 64 KiB of message text. Selection and sending also respect each gateway's
+advertised file count. Until the gateway reports a valid limit, the app uses
+eight files per message. Larger saved drafts remain editable and keep every
+file. The picker remains bound to its original composition
 if navigation or typing changes. Files remain recoverable with unsent and
 uncertain messages.
 
