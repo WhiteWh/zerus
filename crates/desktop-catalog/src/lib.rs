@@ -600,6 +600,70 @@ pub fn display_page(
             )?,
         },
     };
+    read_rows(db, cursor, preferred, promoted, window, old.complete)
+}
+
+/// A display-only range of the first Watch snapshot. The actor obtains a
+/// fresh upper fence per read. A prior range cannot cross a generation,
+/// enter a retained replacement, or follow a legacy spool.
+pub fn loading_range(
+    db: &Connection,
+    computer: &str,
+    prior: Option<&Cursor>,
+) -> Result<Option<Cursor>> {
+    let source = state(db, computer)?.context("unknown catalog source")?;
+    let Some(generation) = source.staged.filter(|_| {
+        source.active && !source.complete && source.visible.is_none()
+            && !source.stream.is_empty() && source.next_page > 0
+    }) else {
+        return Ok(None);
+    };
+    if prior.is_some_and(|c| c.computer != computer || c.generation != generation) {
+        return Ok(None);
+    }
+    let through = db.query_row(
+        "SELECT coalesce(max(id),0) FROM desktop_catalog_rows WHERE generation=?1",
+        [generation],
+        |r| r.get(0),
+    )?;
+    Ok(Some(Cursor {
+        computer: computer.into(),
+        generation,
+        after: prior.map_or(0, |c| c.after),
+        through,
+    }))
+}
+
+/// The same bounded ranking and skip rules as a published page, but
+/// explicitly restricted to an active first snapshot without coverage.
+pub fn loading_page(
+    db: &Connection,
+    cursor: &Cursor,
+    preferred: &[String],
+    promoted: &mut std::collections::BTreeSet<i64>,
+    window: bool,
+) -> Result<Page> {
+    ensure!(
+        cursor.after >= 0 && cursor.through >= cursor.after
+            && loading_range(db, &cursor.computer, Some(cursor))?.as_ref() == Some(cursor),
+        "stale catalog loading range"
+    );
+    read_rows(db, cursor.clone(), preferred, promoted, window, false)
+}
+
+fn read_rows(
+    db: &Connection,
+    cursor: Cursor,
+    preferred: &[String],
+    promoted: &mut std::collections::BTreeSet<i64>,
+    window: bool,
+    complete: bool,
+) -> Result<Page> {
+    ensure!(
+        preferred.len() <= VIEWPORT_KEYS && promoted.len() <= WINDOW_IDS,
+        "too many viewport keys"
+    );
+    let generation = cursor.generation;
     let mut rows = Vec::new();
     let mut bytes = 0usize;
     if !preferred.is_empty() {
@@ -633,7 +697,7 @@ pub fn display_page(
         return Ok(Page {
             rows,
             next: Some(cursor),
-            complete: old.complete,
+            complete,
         });
     }
     let mut statement = db.prepare("SELECT id,key,json,bytes FROM desktop_catalog_rows WHERE generation=?1 AND id>?2 AND id<=?3 ORDER BY id LIMIT ?4")?;
@@ -676,7 +740,7 @@ pub fn display_page(
     Ok(Page {
         rows,
         next,
-        complete: old.complete,
+        complete,
     })
 }
 

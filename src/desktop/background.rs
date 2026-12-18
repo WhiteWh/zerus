@@ -180,6 +180,7 @@ impl Runtime {
         store: &mut Store,
         broker: &mut feed::Broker,
         seq: &mut u64,
+        mut request_waiting: impl FnMut() -> bool,
     ) -> (Vec<Value>, bool) {
         self.input_acknowledgment.poll();
         if self.stopping {
@@ -196,6 +197,7 @@ impl Runtime {
         );
         let mut changes = Vec::new();
         let mut consumed = 0;
+        let mut yielded = false;
         for _ in 0..POLL_EVENTS {
             let Some(event) = self.fleet.poll() else {
                 break;
@@ -282,6 +284,13 @@ impl Runtime {
                     self.fleet.reject(&event, super::feed::capacity_error(&error));
                 }
             }
+            // A full batch can spend hundreds of milliseconds indexing a
+            // snapshot. Let a queued request run between committed pages,
+            // keeping the normal batch size when the inbox is empty.
+            if event.packet.catalog_page().is_some() && request_waiting() {
+                yielded = true;
+                break;
+            }
         }
         self.delivery.poll(store);
         self.maintenance.poll(store);
@@ -318,7 +327,7 @@ impl Runtime {
         }
         (
             changes,
-            consumed == POLL_EVENTS || self.notifications.ready() && self.attention.work_pending(),
+            yielded || consumed == POLL_EVENTS || self.notifications.ready() && self.attention.work_pending(),
         )
     }
 

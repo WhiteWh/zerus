@@ -149,6 +149,58 @@ impl Fixture {
 }
 
 #[test]
+fn a_waiting_request_runs_between_catalog_pages_without_losing_the_tail() {
+    use zerus_watch_protocol::{topic, Body, Frame, Hello, Limits, Snapshot};
+
+    let _serial = preparation::TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    let (release, resume) = mpsc::sync_channel(1);
+    f.runtime.notifications.block_selection_for_test(resume);
+    let mut seq = 0;
+    let packet = |seq, body| feed::Packet::Watch {
+        computer: "fresh".into(),
+        generation: 1,
+        frame: Box::new(Frame { v: 1, seq, body }),
+    };
+    let hello = Body::Hello(Hello {
+        machine_id: Some("example".into()),
+        host: "fresh".into(),
+        hgs_version: "1.56.0".into(),
+        stream: "fixture".into(),
+        heartbeat_ms: 1000,
+        max_frame_bytes: zerus_watch_protocol::MAX_FRAME_BYTES,
+        topics: vec![topic::CATALOG.into()],
+        limits: Limits::default(),
+    });
+    f.runtime.fleet.enqueue_for_test(packet(1, hello));
+    for page in 0..3 {
+        let body = Body::Snapshot(Snapshot {
+            topic: topic::CATALOG.into(),
+            page,
+            last: page == 2,
+            cursor: 0,
+            key: None,
+            value: None,
+            items: Some(Vec::new()),
+        });
+        f.runtime.fleet.enqueue_for_test(packet(u64::from(page) + 2, body));
+    }
+    let (_, full) = f.runtime.poll(&mut f.store, &mut f.broker, &mut seq, || true);
+    assert!(full && f.broker.available("fresh") && !f.broker.coverage("fresh"));
+    let mut checks = 0;
+    f.runtime.poll(&mut f.store, &mut f.broker, &mut seq, || {
+        checks += 1;
+        false
+    });
+    assert_eq!(checks, 2);
+    assert!(f.broker.coverage("fresh"));
+    release.send(()).unwrap();
+    f.runtime.drain(&mut f.store, Duration::from_secs(3)).unwrap();
+}
+
+#[test]
 fn cached_readiness_matches_the_published_components_including_drain() {
     let mut f = Fixture::new();
     for stopping in [false, true] {
@@ -266,7 +318,7 @@ fn slow_replacement_keeps_draining_on_actor_turns_without_a_client_retry() {
     let mut seq = 0;
     while !runtime.drained() {
         assert!(Instant::now() < until, "original selection did not join");
-        runtime.poll(&mut store, &mut broker, &mut seq);
+        runtime.poll(&mut store, &mut broker, &mut seq, || false);
         thread::sleep(Duration::from_millis(2));
     }
     assert!(location.handoff_lock().is_ok());

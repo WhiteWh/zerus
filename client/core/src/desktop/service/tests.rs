@@ -337,6 +337,37 @@ fn startup_sample_requires_an_empty_unpublished_online_view() {
 }
 
 #[test]
+fn progressive_pages_do_not_claim_membership_or_mix_with_a_preview() {
+    let mut value = page();
+    value["online"] = json!(true);
+    value["loading"] = json!(true);
+    value["revision"] = Value::Null;
+    value["projection"] = Value::Null;
+    value["next_cursor"] = json!(REQUEST);
+    value["items"][0]["row"]["run_id"] = json!("example");
+    let checked = |v| CatalogPage::checked(v, REQUEST, EPOCH, "peer");
+    assert!(checked(value.clone()).unwrap().loading);
+    let item = &value["items"][0];
+    for (field, invalid) in [
+        ("complete", json!(true)),
+        ("online", json!(false)),
+        ("last_known", json!(false)),
+        ("stale", json!(true)),
+        ("start_revision", json!("0")),
+        ("revision", json!("1")),
+        ("projection", page()["projection"].clone()),
+        ("preview", json!([item])),
+        ("items", json!([item, item])),
+    ] {
+        let mut bad = value.clone();
+        bad[field] = invalid;
+        assert!(checked(bad).is_err(), "{field}");
+    }
+    value["items"][0]["row"]["run_id"] = json!("another");
+    assert!(checked(value).is_err());
+}
+
+#[test]
 fn oversized_or_authoritative_catalog_pages_are_refused() {
     let mut value = page();
     value["items"] = json!(vec![json!({"key":"example","row":{}}); CATALOG_ROWS + 1]);

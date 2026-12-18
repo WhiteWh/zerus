@@ -334,6 +334,33 @@ fn window_reaches_the_pump_while_the_plain_cursor_is_blocked() {
 }
 
 #[test]
+fn progressive_catalog_shows_each_page_without_arming_actions_or_finishing_membership() {
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(json!({"progressive":true}));
+        let (service, pump) = fixture.start(true);
+        eventually("first loading row", || {
+            fixture.0.join("loading-second").exists()
+                && pump.take(Duration::ZERO).upserts.iter().any(|r| r.key == "run:row")
+        }).await;
+        assert!(pump.row("", "run:row").is_none());
+        assert!(!pump.live(""));
+        fs::write(fixture.0.join("release-second"), []).unwrap();
+        eventually("second loading row", || {
+            pump.take(Duration::ZERO).upserts.iter().any(|r| r.key == "run:prefix-only")
+        }).await;
+        assert!(pump.row("", "run:prefix-only").is_none());
+        assert!(!fixture.0.join("delta-number").exists());
+        fs::write(fixture.0.join("publish"), []).unwrap();
+        eventually("published baseline", || pump.live("") && pump.row("", "run:row").is_some()).await;
+        let final_batch = pump.take(Duration::ZERO);
+        assert!(final_batch.removes.iter().any(|r| r.key == "run:prefix-only"));
+        assert!(!final_batch.removes.iter().any(|r| r.key == "run:row"));
+        service.join().await.unwrap();
+    });
+}
+
+#[test]
 fn startup_preview_reaches_the_window_without_arming_actions() {
     let _process = crate::PROCESS_TREE.read().unwrap();
     tauri::async_runtime::block_on(async {

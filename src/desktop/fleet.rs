@@ -71,6 +71,11 @@ fn spawn(command: &mut Command) -> std::io::Result<Child> {
 
 impl Runtime {
     #[cfg(test)]
+    pub(super) fn enqueue_for_test(&mut self, packet: feed::Packet) {
+        self.pending.push_back(packet);
+    }
+
+    #[cfg(test)]
     pub(super) fn empty_for_test(epoch: &str) -> Self {
         let (sender, receiver) = source::channel_with_legacy(
             spawn,

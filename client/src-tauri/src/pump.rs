@@ -43,7 +43,8 @@ struct Inner {
     coalescer: Coalescer,
     // At most one bounded display sample per bootstrapping source. These
     // rows bypass the action mirror, desk, grouping and notification indexes.
-    previews: BTreeMap<String, Vec<(String, ViewRow)>>,
+    previews: BTreeMap<String, BTreeMap<String, ViewRow>>,
+    loading: BTreeSet<String>,
     /// Ordering hints only. These never enter the mirror or identify a target.
     viewport: Vec<zerus_client_core::git::RowInterest>,
     startup: Vec<zerus_client_core::git::RowInterest>,
@@ -307,6 +308,7 @@ impl Pump {
     pub(crate) fn startup_preview(&self, host: &str, sample: Vec<(String, ViewRow)>) {
         let mut inner = self.lock();
         if sample.is_empty() {
+            inner.loading.remove(host);
             if let Some(rows) = inner.previews.remove(host) {
                 for (key, _) in rows {
                     inner.coalescer.push(Change::Remove {
@@ -333,8 +335,47 @@ impl Pump {
                 row: row.clone(),
             });
         }
-        inner.previews.insert(host.into(), sample);
+        inner.previews.insert(host.into(), sample.into_iter().collect());
         self.wake(inner);
+    }
+
+    /// Contiguous Watch pages may extend the empty computer's sample.
+    /// Keep a fleet-wide cap in addition to the service's per-walk budget.
+    /// Only regular upserts enter the mirror or start native observations.
+    pub(crate) fn loading_rows(&self, host: &str, rows: Vec<(String, ViewRow)>) {
+        let mut inner = self.lock();
+        if rows.is_empty() || inner.mirror.computers.get(host).is_none_or(|current| {
+            !current.rows.is_empty()
+                || !matches!(current.status, Some(ComputerStatus::Reconnecting { .. }))
+        }) {
+            return;
+        }
+        let total: usize = inner.previews.values().map(BTreeMap::len).sum();
+        let mut remaining = 4096usize.saturating_sub(total);
+        for (key, row) in rows {
+            let sample = inner.previews.entry(host.into()).or_default();
+            if !sample.contains_key(&key) {
+                if remaining == 0 || sample.len() >= 2048 {
+                    break;
+                }
+                remaining -= 1;
+            }
+            sample.insert(key.clone(), row.clone());
+            inner.loading.insert(host.into());
+            inner.coalescer.push(Change::Upsert {
+                computer: ComputerId::from(host),
+                key,
+                row,
+            });
+        }
+        self.wake(inner);
+    }
+
+    pub(crate) fn reset_loading(&self, host: &str) {
+        let loading = self.lock().loading.contains(host);
+        if loading {
+            self.startup_preview(host, Vec::new());
+        }
     }
 
     pub(crate) fn notification_scope(
@@ -535,14 +576,16 @@ impl Inner {
             match &change {
                 Change::Upsert { computer, key, .. } | Change::Remove { computer, key, .. } => {
                     if let Some(sample) = self.previews.get_mut(&computer.0) {
-                        sample.retain(|(old, _)| old != key);
+                        sample.remove(key);
                         if sample.is_empty() {
                             self.previews.remove(&computer.0);
+                            self.loading.remove(&computer.0);
                         }
                     }
                 }
                 Change::Replace { computer, .. } => {
                     self.previews.remove(&computer.0);
+                    self.loading.remove(&computer.0);
                 }
                 _ => {}
             }
@@ -2242,6 +2285,32 @@ mod tests {
         });
         assert_eq!(pump.take(Duration::ZERO).replaces[0].rows.len(), 1);
         assert!(pump.take(Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn loading_pages_merge_with_the_sample_and_reset_only_unpublished_rows() {
+        let pump = Pump::default();
+        let host = ComputerId::local();
+        pump.push(Change::Computer {
+            computer: host.clone(),
+            status: ComputerStatus::Reconnecting { attempt: 0 },
+        });
+        pump.startup_preview("", vec![("a".into(), row("a"))]);
+        pump.reset_loading("");
+        assert_eq!(pump.take(PARK).upserts.len(), 1);
+        pump.loading_rows("", vec![("a".into(), row("a")), ("b".into(), row("b"))]);
+        pump.loading_rows("", vec![("c".into(), row("c"))]);
+        assert_eq!(pump.take(PARK).upserts.len(), 3);
+        pump.replay_window();
+        assert_eq!(pump.take(PARK).upserts.len(), 3);
+        pump.push(Change::Upsert { computer: host, key: "b".into(), row: row("published") });
+        pump.reset_loading("");
+        let batch = pump.take(PARK);
+        assert_eq!(batch.removes.len(), 2);
+        assert!(!batch.removes.iter().any(|r| r.key == "b"));
+        assert_eq!(pump.row("", "b").unwrap().name, "published");
+        pump.loading_rows("", vec![("b".into(), row("old"))]);
+        assert!(pump.take(Duration::ZERO).upserts.is_empty());
     }
 
     #[test]

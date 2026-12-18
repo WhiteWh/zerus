@@ -930,13 +930,17 @@ fn serve(
                 }
             }
             let mut full_batch = false;
+            let mut ready = None;
             if let Some(runtime) = background.as_mut().filter(|_| !upgrade.requested()) {
                 let previous = seq;
                 runtime.notification_controls(
                     notification_controls.preferences(),
                     notification_controls.foreground_until(),
                 );
-                let (changes, full) = runtime.poll(&mut store, &mut feed, &mut seq);
+                let (changes, full) = runtime.poll(&mut store, &mut feed, &mut seq, || {
+                    ready = receive.try_recv().ok();
+                    ready.is_some()
+                });
                 full_batch = full || previous != seq;
                 for mut change in changes {
                     seq += 1;
@@ -983,11 +987,8 @@ fn serve(
             }
             #[cfg(all(test, target_os = "linux"))]
             upgrade::actor_tests::replacement_error(&upgrade, &fault_send, &active);
-            match receive.recv_timeout(if full_batch {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(200)
-            }) {
+            let timeout = if full_batch { Duration::ZERO } else { Duration::from_millis(200) };
+            match ready.map(Ok).unwrap_or_else(|| receive.recv_timeout(timeout)) {
                 Ok(Event::TaskControl(incoming)) => {
                     if let Some(runtime) = task_runtime.as_mut() {
                         let custody = if !upgrade.requested() {

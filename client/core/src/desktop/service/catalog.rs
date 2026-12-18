@@ -61,6 +61,8 @@ pub struct CatalogPage {
     pub last_known: bool,
     pub stale: bool,
     pub complete: bool,
+    #[serde(default)]
+    pub loading: bool,
     pub items: Vec<CatalogItem>,
     #[serde(default)]
     pub preview: Vec<CatalogItem>,
@@ -99,6 +101,25 @@ impl CatalogPage {
             return Err("invalid_catalog_page");
         }
         let page: Self = serde_json::from_value(value).map_err(|_| "invalid_catalog_page")?;
+        if page.loading {
+            let mut keys = std::collections::BTreeSet::new();
+            if !page.last_known
+                || !page.preview.is_empty()
+                || page.complete
+                || page.stale
+                || page.identity.projection.is_some()
+                || page.revision.is_some()
+                || page.start_revision.is_some()
+                || !page.online
+                || page.items.len() > CATALOG_ROWS
+                || page.items.iter().any(|i| {
+                    !keys.insert(&i.key)
+                        || zerus_watch_protocol::catalog_key(&i.row).as_ref() != Some(&i.key)
+                })
+            {
+                return Err("invalid_catalog_prefix");
+            }
+        }
         if !page.preview.is_empty() {
             let mut keys = std::collections::BTreeSet::new();
             if !page.online
