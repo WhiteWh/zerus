@@ -543,6 +543,8 @@ pub fn page(db: &Connection, computer: &str, cursor: Option<&Cursor>) -> Result<
 /// Only the actor retains the skipped insertion ids, for this cursor's lifetime.
 /// Never advance the sequential cursor past a row just because a hint found it.
 pub const VIEWPORT_KEYS: usize = 48;
+/// Bound the per-walk skip set even if the user keeps changing filters.
+pub const WINDOW_IDS: usize = 2048;
 pub fn viewport_page(
     db: &Connection,
     computer: &str,
@@ -550,8 +552,21 @@ pub fn viewport_page(
     preferred: &[String],
     promoted: &mut std::collections::BTreeSet<i64>,
 ) -> Result<Page> {
+    display_page(db, computer, cursor, preferred, promoted, false)
+}
+
+/// A demand read borrows the same insertion fence and returns only ranked
+/// candidates. The next ordinary read resumes at the unchanged floor.
+pub fn display_page(
+    db: &Connection,
+    computer: &str,
+    cursor: Option<&Cursor>,
+    preferred: &[String],
+    promoted: &mut std::collections::BTreeSet<i64>,
+    window: bool,
+) -> Result<Page> {
     ensure!(
-        preferred.len() <= VIEWPORT_KEYS && promoted.len() <= VIEWPORT_KEYS,
+        preferred.len() <= VIEWPORT_KEYS && promoted.len() <= WINDOW_IDS,
         "too many viewport keys"
     );
     let old = state(db, computer)?.context("unknown catalog source")?;
@@ -590,7 +605,7 @@ pub fn viewport_page(
     if !preferred.is_empty() {
         let mut lookup = db.prepare("SELECT id,key,json,bytes FROM desktop_catalog_rows WHERE generation=?1 AND key=?2 AND id>?3 AND id<=?4")?;
         for key in preferred {
-            if promoted.len() >= VIEWPORT_KEYS {
+            if promoted.len() >= if window { WINDOW_IDS } else { VIEWPORT_KEYS } {
                 break;
             }
             let mut query = lookup.query(params![generation, key, cursor.after, cursor.through])?;
@@ -613,6 +628,13 @@ pub fn viewport_page(
                 });
             }
         }
+    }
+    if window {
+        return Ok(Page {
+            rows,
+            next: Some(cursor),
+            complete: old.complete,
+        });
     }
     let mut statement = db.prepare("SELECT id,key,json,bytes FROM desktop_catalog_rows WHERE generation=?1 AND id>?2 AND id<=?3 ORDER BY id LIMIT ?4")?;
     let mut query = statement.query(params![

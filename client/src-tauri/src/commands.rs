@@ -1107,6 +1107,26 @@ const NO_LIVE: &str = "this build has no live data source (cargo feature `live` 
 
 #[cfg(feature = "live")]
 #[tauri::command]
+pub(crate) async fn catalog_demand(
+    state: State<'_, AppState>,
+    demand: Option<crate::pump::CatalogDemand>,
+) -> Result<(), String> {
+    let live = Arc::clone(&state.live);
+    blocking(move || {
+        live.pump.set_demand(demand);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(not(feature = "live"))]
+#[tauri::command]
+pub(crate) fn catalog_demand(demand: Option<Value>) {
+    let _ = demand;
+}
+
+#[cfg(feature = "live")]
+#[tauri::command]
 pub async fn git_rows(
     state: State<'_, AppState>,
     rows: Vec<zerus_client_core::git::RowInterest>,

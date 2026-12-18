@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 mod catalog;
 pub use catalog::{
-    CatalogIdentity, CatalogItem, CatalogPage, ChangeItem, ChangePage, Revision, CHANGES_ABI,
-    CHANGES_HELP, RELAY_ABI, RELAY_HELP,
+    CatalogIdentity, CatalogItem, CatalogPage, CatalogWindow, ChangeItem, ChangePage, Revision,
+    WindowFilter, WindowFolder, CHANGES_ABI, CHANGES_HELP, RELAY_ABI, RELAY_HELP,
 };
 pub mod details;
 

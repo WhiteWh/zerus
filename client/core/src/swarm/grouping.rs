@@ -943,6 +943,22 @@ impl Grouping {
         self.headers_dirty = true;
     }
 
+    /// Read a bounded slice of saved order even before the live rows arrive.
+    /// Only same-machine names may be sent to a catalog reader.
+    pub fn window_names(&self, projects: &[String], machine: &str, offset: usize) -> Vec<String> {
+        projects
+            .iter()
+            .take(64)
+            .flat_map(|id| self.layout.ordered_members(id))
+            .take(2048)
+            .filter_map(|member| member.split_once('\n'))
+            .filter(|(host, _)| *host == machine)
+            .skip(offset)
+            .take(48)
+            .map(|(_, name)| name.to_owned())
+            .collect()
+    }
+
     /// A project's listed rows in list order, with their titles.
     pub fn members_of(&self, project: &str) -> Vec<(String, String)> {
         let mut rows: Vec<&Slot> = self
@@ -1126,6 +1142,18 @@ mod tests {
     use crate::ViewRow;
     use serde_json::json;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn demand_reads_only_the_requested_hosts_saved_project_order() {
+        let mut layout = Layout::default();
+        for member in ["peer\nz", "other\nx", "peer\na"] {
+            layout.rank("p", member);
+        }
+        let grouping = Grouping::new(layout);
+        assert_eq!(grouping.window_names(&["p".into()], "peer", 0), ["z", "a"]);
+        assert_eq!(grouping.window_names(&["p".into()], "peer", 1), ["a"]);
+        assert!(grouping.window_names(&["p".into()], "none", 0).is_empty());
+    }
 
     fn row(machine: &str, name: &str) -> ViewRow {
         ViewRow {

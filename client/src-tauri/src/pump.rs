@@ -47,6 +47,7 @@ struct Inner {
     /// Ordering hints only. These never enter the mirror or identify a target.
     viewport: Vec<zerus_client_core::git::RowInterest>,
     startup: Vec<zerus_client_core::git::RowInterest>,
+    demand: Option<Arc<CatalogDemand>>,
     replay: VecDeque<String>,
     /// A change arrived since the last take.
     dirty: bool,
@@ -92,7 +93,83 @@ pub(crate) struct GitScope {
     pub path: String,
 }
 
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogDemand {
+    pub window: zerus_client_core::desktop::service::CatalogWindow,
+    pub machines: Vec<String>,
+    pub projects: Vec<String>,
+    pub limit: usize,
+}
+
+impl CatalogDemand {
+    fn valid(&self) -> bool {
+        (1..=2048).contains(&self.limit)
+            && self.window.valid()
+            && self.window.names.is_empty()
+            && [&self.machines, &self.projects].into_iter().all(|ids| {
+                ids.len() <= 64
+                    && ids
+                        .iter()
+                        .all(|id| id.len() <= 255 && !id.chars().any(char::is_control))
+            })
+    }
+}
+
 impl Pump {
+    pub(crate) fn set_demand(&self, demand: Option<CatalogDemand>) {
+        self.lock().demand = demand.filter(CatalogDemand::valid).map(Arc::new);
+    }
+
+    pub(crate) fn demand(&self) -> Option<Arc<CatalogDemand>> {
+        self.lock().demand.clone()
+    }
+
+    pub(crate) fn window_for(
+        &self,
+        demand: &CatalogDemand,
+        computer: &str,
+        offset: usize,
+    ) -> Option<zerus_client_core::desktop::service::CatalogWindow> {
+        let inner = self.lock();
+        let machine = if computer.is_empty() {
+            inner
+                .mirror
+                .computers
+                .get(computer)
+                .and_then(|r| r.machine.as_ref())
+                .and_then(|m| m.host.as_deref())
+                .unwrap_or("this computer")
+        } else {
+            computer
+        };
+        if (!demand.machines.is_empty() && !demand.machines.iter().any(|m| m == machine))
+            || demand
+                .window
+                .folder
+                .as_ref()
+                .is_some_and(|f| f.computer != computer)
+        {
+            return None;
+        }
+        let mut window = demand.window.clone();
+        if machine
+            .to_lowercase()
+            .contains(&window.query.to_lowercase())
+        {
+            window.query.clear();
+        }
+        if !demand.projects.is_empty() {
+            window.names = inner
+                .grouping
+                .window_names(&demand.projects, machine, offset);
+            if window.names.is_empty() {
+                return None;
+            }
+        }
+        window.valid().then_some(window)
+    }
+
     pub(crate) fn start_viewport(&self, rows: Vec<zerus_client_core::git::RowInterest>) {
         let rows: Vec<_> = rows.into_iter().take(48).filter(|r| r.valid()).collect();
         let mut inner = self.lock();

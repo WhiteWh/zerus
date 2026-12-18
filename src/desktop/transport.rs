@@ -146,6 +146,29 @@ mod native {
             socket.set_nonblocking(true)?;
             Ok(Self { socket, path, identity })
         }
+        /// Wake on a new connection, retaining a bounded shutdown check.
+        /// Readiness is advisory. Only accept() acquires a stream.
+        pub fn wait_readable(&self, timeout_ms: u16) -> io::Result<bool> {
+            let mut fd = libc::pollfd {
+                fd: self.socket.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: the borrowed listener keeps the descriptor live and
+            // poll can write exactly one initialized entry.
+            let ready = unsafe { libc::poll(&mut fd, 1, i32::from(timeout_ms)) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+                return Ok(false);
+            }
+            if ready > 0 && fd.revents & libc::POLLIN == 0 {
+                return Err(io::Error::other("desktop listener unavailable"));
+            }
+            Ok(ready > 0)
+        }
         pub fn accept(&self) -> io::Result<Stream> {
             let (stream, _) = self.socket.accept()?;
             // BSD/macOS accept inherits O_NONBLOCK; reads/writes below use

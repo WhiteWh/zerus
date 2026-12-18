@@ -295,6 +295,10 @@ export const activityPort: ActivityPort = {
   unfollow: (computer, key) => source?.unfollow(computer, key) ?? Promise.resolve(),
 };
 
+/** Replace the current panel's display request without restarting its walk. */
+export const catalogDemand = (demand: import("./ui/sessions/catalog-demand").CatalogDemand | null) =>
+  inTauri() ? invoke<void>("catalog_demand", { demand }) : Promise.resolve();
+
 /** Bounded current row identities; native code selects the actual paths. */
 export const gitRows = (rows: { computer: string; key: string }[]) =>
   inTauri() ? invoke<void>("git_rows", { rows }) : Promise.resolve();

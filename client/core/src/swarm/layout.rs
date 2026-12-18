@@ -381,6 +381,13 @@ impl Layout {
         self.index.is_empty()
     }
 
+    pub(super) fn ordered_members(&self, project: &str) -> impl Iterator<Item = &str> {
+        self.order
+            .get(project)
+            .into_iter()
+            .flat_map(|m| m.values().map(String::as_str))
+    }
+
     /// The member's rank in `project`: where it is, else last.
     pub fn rank(&mut self, project: &str, member: &str) -> u64 {
         if let Some((owner, rank)) = self.index.get(member) {
