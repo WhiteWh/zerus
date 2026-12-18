@@ -66,7 +66,7 @@ def startup(hgs, env, root, size, run, preview, label):
             first_page_seconds=catalog["first_page_seconds"], catalog_seconds=catalog["seconds"],
             pages=catalog["pages"], output_bytes=catalog["output_bytes"], watch_peak_bytes=peak,
         )), flush=True)
-        return catalog["key_digest"]
+        return catalog["row_digest"]
     finally:
         watch.stop()
 
@@ -130,11 +130,15 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview, publish
         expected = None
         order = [reference, hgs, hgs, reference] if reference else [hgs]
         for i, binary in enumerate(order):
-            # Only rotate the disposable indexes after the prior private
-            # worker has released its leases. Keep the same canonical files.
+            # Start each pair with cold indexes and cold Git metadata once
+            # the previous worker has released its leases. A short trial can
+            # otherwise lend the next binary its 15-second workspace cache.
             if i:
                 for name in ("listing-metadata", "listing-coverage-v1"):
                     (root / "state" / name).rename(root / f"{name}-{i}")
+                cache = root / "state" / "metadata-cache"
+                if cache.exists():
+                    cache.rename(root / f"metadata-cache-{i}")
             label = dict(trial=i, reference=binary == reference) if reference else {}
             worker = (scale.counted_worker(binary, env, root, 240) if foreground
                       else auto_worker(binary, env, root))
@@ -142,7 +146,7 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview, publish
                 for run in range(startup_runs):
                     digest = startup(binary, env, root, size, run, preview, label)
                     if expected is not None and digest != expected:
-                        raise RuntimeError("Catalog membership changed on a static fixture")
+                        raise RuntimeError("Catalog identity, order or status changed on a static fixture")
                     expected = digest
         return
     with scale.counted_worker(hgs, env, root, 240):

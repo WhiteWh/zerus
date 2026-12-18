@@ -168,6 +168,60 @@ pub(crate) struct Reader(
     Option<coverage::CanonicalWrites>,
 );
 
+/// One ordered pass over Watch sources. Only the directory is shared.
+/// Each file gets a fresh no-follow open and descriptor stamp, even if a
+/// source occurs twice. A successful pass must finish before publication.
+#[must_use]
+pub(super) struct SourceChecks<'a> {
+    pub reader: &'a Reader,
+    watch: bool,
+    parent: Option<(String, Directory)>,
+    remaining: usize,
+}
+
+impl SourceChecks<'_> {
+    fn close_parent(&mut self) -> anyhow::Result<()> {
+        if let Some((_, parent)) = self.parent.take() {
+            checked(parent.verify_listing()).map_err(|_| PublicationPending::ListingDirectoryStamp(
+                "Session listing changed before publication; no complete body returned",
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> anyhow::Result<()> {
+        self.close_parent()
+    }
+
+    pub fn matches(&mut self, source: &str, stamp: &str) -> anyhow::Result<bool> {
+        if !self.watch {
+            return self.reader.source_matches(source, stamp);
+        }
+        let key = Key(source.to_owned());
+        key.validate()?;
+        let (folder, name) = source.rsplit_once('/').unwrap_or(("", source));
+        if self.remaining == 0 || self.parent.as_ref().is_none_or(|(path, _)| path != folder) {
+            self.close_parent()?;
+            let (parent, _) = self.reader.0.source_parent(&key)?;
+            self.parent = Some((folder.to_owned(), parent));
+            self.remaining = WATCH_ROWS;
+        }
+        self.remaining -= 1;
+        let (_, parent) = self.parent.as_ref().unwrap();
+        let Some(file) = checked(parent.open_existing_optional(name))? else {
+            return Ok(false);
+        };
+        Ok(stamp.len() <= 1024 && store::version(&file)? == stamp)
+    }
+
+    pub fn verify(&mut self, source: &str, stamp: &str) -> anyhow::Result<()> {
+        if !self.matches(source, stamp)? {
+            return Err(PublicationPending::Listing(source!("Public listing source changed before publication")).into());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 fn pause_reader(root: &Path, point: &str) {
     if std::env::var("ZERUS_LISTING_PAUSE_POINT").as_deref() != Ok(point) {
@@ -196,11 +250,11 @@ fn pause_reader(root: &Path, point: &str) {
 }
 
 impl Reader {
+    pub(super) fn source_checks(&self, watch: bool) -> SourceChecks<'_> {
+        SourceChecks { reader: self, watch, parent: None, remaining: 0 }
+    }
     pub(super) fn verify_source(&self, source: &str, stamp: &str) -> anyhow::Result<()> {
-        if !self.source_matches(source, stamp)? {
-            return Err(PublicationPending::Listing(source!("Public listing source changed before publication")).into());
-        }
-        Ok(())
+        self.source_checks(false).verify(source, stamp)
     }
     pub(super) fn open_index(root: &Path, index: store::Index) -> anyhow::Result<Self> {
         Self::with_canonical(Store::read_listing(root, index)?)

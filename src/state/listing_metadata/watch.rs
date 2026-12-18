@@ -41,7 +41,7 @@ impl WatchWalk {
     pub(crate) fn verify_first_page(&self, root: &Path) -> anyhow::Result<()> {
         let until = Instant::now() + Duration::from_millis(150);
         let scope = storage::listing_scope::Scope::enter(until);
-        self.witnesses.borrow().verify(root, &self.reader, until, false)?;
+        self.witnesses.borrow().verify(root, self.reader.source_checks(true), until, false)?;
         self.original.reopen(root)?;
         scope.verify().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(Instant::now() < until, "Startup page timed out");
@@ -251,7 +251,7 @@ impl WatchWalk {
         check_disable_marker(root)?;
         let until = Instant::now() + Duration::from_secs(10);
         let observation = storage::listing_scope::Scope::enter(until);
-        self.witnesses.borrow().verify(root, &self.reader, until, true)?;
+        self.witnesses.borrow().verify(root, self.reader.source_checks(true), until, true)?;
         observation.verify().map_err(anyhow::Error::msg)?;
         let original = &self.original.cut;
         let store = WatchCut::read(
