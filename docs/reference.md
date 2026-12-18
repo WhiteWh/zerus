@@ -11456,6 +11456,15 @@ empty while `window_more` is true. Repeating the window continues the search.
 Changing it starts another search within the same baseline. A plain read
 continues sequential delivery. Only a null `next_cursor` ends the baseline.
 
+During initial loading and the first regular walk the service can
+[skip groups without a matching substring](benchmarks/2026-12-19-catalog-fragments.md).
+For queries of at least four UTF-8 bytes after case conversion, it checks
+a bounded in-memory filter. If no more than 32 groups of 32 IDs remain,
+SQLite checks their current text and applies the same ranking and scope.
+Missing coverage or a wider match uses the ordinary ranked scan.
+All sources share up to 8 MiB of filter bits plus bookkeeping.
+The filters are disposable and never provide row contents.
+
 These are delivery hints. Local marks, drafts, project assignment, final
 order and visibility remain client decisions. A missing match cannot
 establish absence. The desktop alternates up to four demand reads with a

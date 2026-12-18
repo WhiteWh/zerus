@@ -46,7 +46,7 @@ pub(super) fn read(
         prefix.reads += 1;
         let selection = if let Some(window) = &request.window {
             let selected = windows::select(
-                &store.db,
+                store,
                 &request.computer,
                 Some(&cursor),
                 &prefix.promoted,

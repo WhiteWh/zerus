@@ -855,19 +855,22 @@ fn sparse_windows_resume_switch_queries_and_keep_the_original_walk() {
     let mut reader = Reader::default();
     let now = Instant::now();
     let mut request = query("catalog_page", "peer", None);
-    request["window"] = json!({"query":"EXAMPLE/9999"});
-    let mut keys = std::collections::BTreeSet::new();
+    // A short miss still yields at the ranked scan budget.
     for step in 0..3 {
+        request["window"] = json!({"query":"@z"});
         let p = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
-        assert_eq!(p["items"].as_array().unwrap().len(), usize::from(step == 2));
+        assert_eq!(p["items"], json!([]));
         assert_eq!(p["window_more"], step < 2);
-        if step == 2 {
-            assert_eq!(p["items"][0]["key"], item(9999).key);
-            keys.insert(item(9999).key);
-        }
         request = query("catalog_page", "peer", Some(&token(&p)));
-        request["window"] = json!({"query":"EXAMPLE/9999"});
     }
+    // A selective fragment can now reach the end in one bounded read.
+    request["window"] = json!({"query":"EXAMPLE/9999"});
+    let hit = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    assert_eq!(hit["items"].as_array().unwrap().len(), 1);
+    assert_eq!(hit["items"][0]["key"], item(9999).key);
+    assert_eq!(hit["window_more"], false);
+    let mut keys = std::collections::BTreeSet::from([item(9999).key]);
+    request = query("catalog_page", "peer", Some(&token(&hit)));
     let mut recent = item(9000);
     recent.row["last_event_at"] = json!(1890000000);
     f.delta(seq, 1, vec![recent, item(10_000)], vec![item(9001).key]);
@@ -945,4 +948,66 @@ fn window_combines_masks_scope_and_layout_order_and_tracks_transaction_rollback(
         )["closed"],
         true
     );
+}
+
+#[test]
+fn fragment_pages_match_ranked_search_after_changes_and_rollback() {
+    let (mut f, seq) = Fixture::watch(2_000);
+    let updates = (0..91).map(|i| {
+        let mut row = item(1700 + i);
+        row.row["name"] = json!(format!("codex/example/проект-север-{i}"));
+        row.row["last_event_at"] = json!(1890000000 + (i % 7));
+        if i < 10 {
+            row.row["git_branch"] = json!("testing/東京-branch");
+            row.row["account_id"] = json!("sample");
+            row.row["agent"] = json!("codex");
+            row.row["cwd_canonical"] = json!("/sample");
+        }
+        if i % 2 == 0 {
+            row.row["state"] = json!("paused");
+        }
+        row
+    }).collect();
+    f.delta(seq, 1, updates, vec![]);
+    f.store.db.execute_batch(
+        "BEGIN;
+         UPDATE desktop_catalog_rows SET json=json_set(json,'$.name','codex/old/ghost-alpine')
+         WHERE key='run:run-1710';
+         DELETE FROM desktop_catalog_rows WHERE key='run:run-1711';
+         ROLLBACK;"
+    ).unwrap();
+    f.delta(seq + 1, 2, vec![item(1712)], vec![item(1713).key]);
+    let read = |f: &Fixture, window: Value| {
+        let mut reader = Reader::default();
+        let mut request = query("catalog_page", "peer", None);
+        request["window"] = window;
+        let mut keys = Vec::new();
+        for _ in 0..4 {
+            let page = reader.request(&f.store, &f.feed, &f.epoch, &request);
+            assert_eq!(page["accepted"], true);
+            for row in page["items"].as_array().unwrap() {
+                keys.push(row["key"].as_str().unwrap().to_string());
+            }
+            if page["window_more"] == false {
+                return keys;
+            }
+            request["cursor"] = json!(token(&page));
+        }
+        panic!("fragment pagination stalled")
+    };
+    for (window, expected) in [
+        (json!({"query":"еКТ-Сев"}), 89),
+        (json!({"query":"СЕВЕР","filter":"paused"}), 45),
+        (json!({"query":"東京-BR","accounts":["4:peer5:codex2:id6:sample"],
+                "folder":{"computer":"peer","path":"/sample","style":"posix","checkout":false}}), 10),
+        (json!({"query":"東京-BR","accounts":["4:peer5:codex2:id7:another"]}), 0),
+        (json!({"query":"ghost-alpine"}), 0),
+    ] {
+        let keys = read(&f, window.clone());
+        assert_eq!(keys.len(), expected);
+        // An empty filter has no coverage and forces the original ranked walk.
+        let filters = std::mem::take(&mut f.store.fragments);
+        assert_eq!(keys, read(&f, window));
+        f.store.fragments = filters;
+    }
 }

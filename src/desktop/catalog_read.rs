@@ -253,7 +253,7 @@ impl Reader {
             .filter(|_| current.complete && promoted.len() < catalog::WINDOW_IDS)
         {
             let selection = windows::select(
-                &store.db,
+                store,
                 &request.computer,
                 cursor,
                 &promoted,
