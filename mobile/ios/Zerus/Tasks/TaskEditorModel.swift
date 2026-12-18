@@ -117,7 +117,7 @@ struct TaskEditorPicker: Equatable {
     /// Freeze picker identity and save current text before asking a document provider.
     func preparePicker(_ token: UUID, comment: Bool, ready: @escaping (TaskEditorPicker) -> Void) {
         guard var captured = state, captured.id == token, !captured.busy, let session = captured.session, let form = captured.form else { return }
-        guard form.files.count + form.commentFiles.count < 8, comment || form.kept.count + form.files.count < 8 else {
+        guard form.files.count + form.commentFiles.count < AttachmentPolicy.maxTaskFiles, comment || form.kept.count + form.files.count < AttachmentPolicy.maxTaskFiles else {
             state?.error = taskEditText("task_media_limit"); return
         }
         guard let writer = checkpoints else { state?.error = taskEditText("task_edit_storage_failed"); return }
@@ -145,11 +145,14 @@ struct TaskEditorPicker: Equatable {
             var added: [Attachment] = [], persisting = false
             defer { ConversationModel.discardTemporary(sources) }
             do {
+                guard form.files.count + form.commentFiles.count + sources.count <= AttachmentPolicy.maxTaskFiles else {
+                    throw ZerusError.invalid(taskEditText("task_media_limit"))
+                }
                 for source in sources {
                     let current = form.files + form.commentFiles + added
                     let file = try await replicas.run { try ConversationModel.importSource(source, store: assets, current: current) }
                     added.append(file)
-                    if !ticket.comment && (form.kept.count + form.files.count + added.count > 8 || form.kept.reduce(Int64(0), { $0 + Int64($1.size) }) + form.files.reduce(0, { $0 + $1.bytes }) + added.reduce(0, { $0 + $1.bytes }) > AttachmentPolicy.maxTotalBytes) {
+                    if !ticket.comment && (form.kept.count + form.files.count + added.count > AttachmentPolicy.maxTaskFiles || form.kept.reduce(Int64(0), { $0 + Int64($1.size) }) + form.files.reduce(0, { $0 + $1.bytes }) + added.reduce(0, { $0 + $1.bytes }) > AttachmentPolicy.maxTotalBytes) {
                         throw ZerusError.invalid(taskEditText("task_media_limit"))
                     }
                 }

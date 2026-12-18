@@ -2506,8 +2506,8 @@ fn message_content(request: &Value) -> Result<Vec<Value>> {
     }
     let files = match &request["attachments"] {
         Value::Null => &[][..],
-        Value::Array(files) if files.len() <= 8 => files,
-        Value::Array(_) => return Err("At most 8 attachments are allowed".into()),
+        Value::Array(files) if files.len() <= attachments::MAX_ATTACHMENTS => files,
+        Value::Array(_) => return Err(format!("At most {} attachments are allowed", attachments::MAX_ATTACHMENTS)),
         _ => return Err("Invalid attachments".into()),
     };
     if files.iter().any(|file| {
@@ -4035,6 +4035,20 @@ mod pending_identity_tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_images_and_uploads_share_one_message_limit() {
+        let mut files: Vec<_> = (0..attachments::MAX_ATTACHMENTS).map(|i| json!({
+            "name":format!("shot-{i}.png"),"mime":"image/png","data_base64":"YQ=="
+        })).collect();
+        files[0]["mime"] = json!("text/plain");
+        let parts = message_content(&json!({"attachments":files})).unwrap();
+        assert_eq!(parts.len(), attachments::MAX_ATTACHMENTS);
+        assert_eq!(parts[0]["type"], "file");
+        assert_eq!(parts.last().unwrap()["type"], "image");
+        files.push(files[0].clone());
+        assert!(message_content(&json!({"attachments":files})).is_err());
+    }
 
     /// zerus-63rru.102: only the host's own disposal reads as ended; any
     /// other source, or a bad time, reads as unavailable, never ended.

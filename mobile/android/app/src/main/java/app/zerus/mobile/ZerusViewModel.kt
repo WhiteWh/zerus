@@ -4020,7 +4020,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             val added = mutableListOf<Attachment>()
             val revision = UUID.randomUUID().toString(); val detachedId = UUID.randomUUID().toString()
             try {
-                require(origin.attachments.size + uris.size <= AttachmentPolicy.MAX_FILES) { "Attach at most 8 files." }
+                require(origin.attachments.size + uris.size <= AttachmentPolicy.MAX_FILES) { AttachmentPolicy.FILE_LIMIT_MESSAGE }
                 for (uri in uris) added += attachmentStore.importDocument(uri, origin.attachments + added)
                 val newIds = added.map { it.id }.toSet()
                 val result = withContext(NonCancellable) { durable({ state ->

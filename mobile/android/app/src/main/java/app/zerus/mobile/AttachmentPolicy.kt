@@ -19,7 +19,9 @@ data class Attachment(val id: String, val name: String, val mime: String, val by
 class AttachmentException(message: String) : Exception(message)
 
 object AttachmentPolicy {
-    const val MAX_FILES = 8
+    const val MAX_FILES = 32
+    const val MAX_TASK_FILES = 8
+    const val FILE_LIMIT_MESSAGE = "Attach at most $MAX_FILES files."
     const val MAX_FILE_BYTES = 10L * 1024 * 1024
     const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
     private val mimePattern = Regex("^[a-z0-9][a-z0-9!#$&^_.+\\-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+\\-]{0,126}$")
@@ -60,7 +62,7 @@ object AttachmentPolicy {
 
     fun selection(values: List<Attachment>, adding: Boolean = false): Long {
         if (values.size + (if (adding) 1 else 0) > MAX_FILES)
-            throw AttachmentException("Attach at most 8 files.")
+            throw AttachmentException(FILE_LIMIT_MESSAGE)
         if (values.map { it.id }.toSet().size != values.size)
             throw AttachmentException("The same attachment cannot appear twice.")
         values.forEach(::validate)

@@ -1087,7 +1087,7 @@ and is filtered too. Explicit human-origin records, structured user content,
 pasted-content wrappers and independently recorded hook user rows are retained;
 ordinary slash prompts and partial examples are not those complete envelopes.
 
-Limits match native input: eight files, ten MiB per file, twenty MiB total and
+Limits match native input: 32 files, ten MiB per file, twenty MiB total and
 64 KiB of message text. `/v1/requests` accepts a bounded 29 MiB JSON envelope;
 other request bodies remain limited to one MiB. Relay and connector independently
 validate attachment metadata, canonical base64 and decoded sizes. Retained

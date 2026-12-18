@@ -574,9 +574,9 @@ raise SystemExit(result)
 
     def test_maximum_legal_attachments_keep_the_legacy_route_and_exact_payload(self):
         import base64
-        data = b'x' * ((20 << 20) // 8)
+        data = b'x' * ((20 << 20) // 32)
         attachments = [dict(name=f'file-{i}.txt', mime='text/plain', reference=f'[File #{i}]',
-                            data_base64=base64.b64encode(data).decode()) for i in range(1, 9)]
+                            data_base64=base64.b64encode(data).decode()) for i in range(1, 33)]
         text = ' '.join(file['reference'] for file in attachments)
         text = (text * ((64 << 10) // len(text) + 1))[:64 << 10]
         self.request.update(text=text, attachments=attachments)
@@ -591,7 +591,7 @@ raise SystemExit(result)
         self.assertLess(seconds, 15)
         self.assert_legacy_settings_route()
         self.assertLessEqual(len(receipt['submitted_text'].encode()), 1 << 20)
-        self.assertEqual(len(receipt['attachments']), 8)
+        self.assertEqual(len(receipt['attachments']), 32)
         for file in receipt['attachments']:
             self.assertEqual(Path(file['path']).read_bytes(), data)
             self.assertEqual(receipt['submitted_text'].count(json.dumps(file['path'])), 1)
@@ -600,7 +600,7 @@ raise SystemExit(result)
         self.assertEqual(sum(row['args'][0] == 'load-buffer' for row in self.rows()), 1)
         self.assertEqual(sum(row['args'][0] == 'paste-buffer' for row in self.rows()), 1)
         print('ZERUS_MAX_SEND=' + json.dumps(dict(kind=self.proof_kind, raw_bytes=len(self.raw.encode()),
-              decoded_bytes=8*len(data), pasted_bytes=len(receipt['submitted_text'].encode()),
+              decoded_bytes=len(attachments)*len(data), pasted_bytes=len(receipt['submitted_text'].encode()),
               reply_bytes=len(json.dumps(receipt).encode()), seconds=seconds)), flush=True)
 
     def recovery_job(self):

@@ -26,6 +26,7 @@ const image = (a: AttachmentView) => a.mime.startsWith("image/");
 export function DraftAttachments(props: {
   owner?: number;
   items: readonly AttachmentView[];
+  maxFiles: number;
   canPick: boolean;
   locked: boolean;
   pickDisabled?: boolean;
@@ -141,7 +142,7 @@ export function DraftAttachments(props: {
         <div class={`att-pop att-drafts pv-${pos().side}`} classList={{ "att-below": pos().below }} ref={list} tabindex="-1" role="dialog" aria-label={tr("Attachments")} data-shortcut-context="none" onKeyDown={onKey}
           style={{ left: `${pos().left}px`, "max-height": `${pos().height}px`,
             top: pos().below ? `${pos().offset}px` : undefined, bottom: pos().below ? undefined : `${pos().offset}px` }}>
-          <div class="att-head"><b>{tr("Attachments")}</b><span class="dim">{tr("%1 of 8, up to 10 MiB each", items().length)}</span>
+          <div class="att-head"><b>{tr("Attachments")}</b><span class="dim">{tr("%1 of %2, up to 10 MiB each", items().length, props.maxFiles)}</span>
             <Show when={props.canPick}><button type="button" class="btn small ghost" disabled={pickDisabled()} onClick={pick}>{tr("Attach files")}</button></Show>
           </div>
           {/* Rows are keyed by their reference, so a new view (a minute tick) keeps them and their focus. */}

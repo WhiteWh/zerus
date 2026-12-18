@@ -1,9 +1,10 @@
+import { MAX_MESSAGE_ATTACHMENTS } from "../../attachmentLimits";
 import { composer } from "../../store/composer";
 import { tr } from "../../i18n";
 import { DraftAttachments } from "./DraftAttachments";
 
 export function AttachmentsChip(props: { canPick: boolean; mention: (reference: string) => void }) {
-  return <DraftAttachments owner={composer.view()?.handle} items={composer.view()?.attachments ?? []} canPick={props.canPick}
+  return <DraftAttachments maxFiles={MAX_MESSAGE_ATTACHMENTS} owner={composer.view()?.handle} items={composer.view()?.attachments ?? []} canPick={props.canPick}
     locked={composer.locked()} pickDisabled={!composer.view()?.attachments_available}
     label={tr("Attach files to message")}
     pickTitle={composer.view()?.attachments_available === false ? composer.view()!.attachments_reason

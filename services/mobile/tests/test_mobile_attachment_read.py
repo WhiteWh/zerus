@@ -51,7 +51,7 @@ class ReadValidationTests(unittest.TestCase):
         child = read_payload(agent_id="worker-1", archive_id=ARCHIVE)
         validate_read(child, child["request_id"])
         for change in ({"path": "/private/file.png"}, {"message_id": "../../etc/passwd"}, {"message_id": "00000000-0000-4000-8000-00000000000A"},
-                       {"message_id": "--archive"}, {"index": 8}, {"index": -1}, {"index": True}, {"index": 0.0},
+                       {"message_id": "--archive"}, {"index": 32}, {"index": -1}, {"index": True}, {"index": 0.0},
                        {"offset": MAX_FILE_BYTES}, {"offset": -1}, {"length": 0}, {"length": MAX_READ_BYTES + 1},
                        {"offset": MAX_FILE_BYTES - 10, "length": 11}, {"expected_conversation_id": ""}, {"expected_run_id": ""},
                        {"agent_id": "../child"}, {"archive_id": "00000000-0000-0000-0000-000000000000"},

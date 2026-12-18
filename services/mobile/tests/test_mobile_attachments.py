@@ -12,7 +12,7 @@ import uuid
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestClient, TestServer
 
-from zerus_mobile.attachments import MAX_FILE_BYTES, MAX_TOTAL_BYTES, validate_send
+from zerus_mobile.attachments import MAX_COUNT, MAX_FILE_BYTES, MAX_TOTAL_BYTES, validate_send
 from zerus_mobile.connector import Connector
 from zerus_mobile.server import Config, create_app
 from zerus_mobile.store import Store
@@ -36,8 +36,9 @@ class AttachmentValidationTests(unittest.TestCase):
             validate_send({**payload([file()]), "path": "/etc/passwd"})
         with self.assertRaises(ValueError):
             validate_send(payload([file(reference="[File #1]"), file(reference="[File #1]")]))
+        validate_send(payload([file()] * MAX_COUNT))
         with self.assertRaises(ValueError):
-            validate_send(payload([file()] * 9))
+            validate_send(payload([file()] * (MAX_COUNT + 1)))
 
     def test_native_file_and_total_limits_and_utf8_text(self):
         maximum = file(b"a" * MAX_FILE_BYTES)

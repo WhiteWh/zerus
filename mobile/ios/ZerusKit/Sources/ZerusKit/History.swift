@@ -200,7 +200,7 @@ public enum AttachmentIdentity {
 
     /// A native receipt position the computer can resolve; the phone never names a path.
     public static func remote(_ file: DisplayedAttachment) -> Bool {
-        validMessageId(file.messageId) && (0...7).contains(file.index) && (1...AttachmentPolicy.maxFileBytes).contains(file.bytes)
+        validMessageId(file.messageId) && (0..<AttachmentPolicy.maxFiles).contains(file.index) && (1...AttachmentPolicy.maxFileBytes).contains(file.bytes)
     }
 
     /// This phone's private encrypted copy of a draft/outbox file, when still present.

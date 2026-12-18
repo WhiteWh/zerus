@@ -3,7 +3,7 @@
 //! This module never calls a runner, store, reservation, reducer or release.
 use crate::{
     actions::{Exit, Invocation},
-    attachments::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_TOTAL_BYTES},
+    attachments::{Attachment, MAX_ATTACHMENT_BYTES, MAX_TASK_ATTACHMENTS, MAX_TOTAL_BYTES},
     creation, task_details, tasks_write,
 };
 use serde::{
@@ -164,7 +164,7 @@ fn content(bytes: &[u8]) -> Result<Value, ()> {
                 let mut total = 0;
                 while let Some(raw) = seq.next_element::<&RawValue>()? {
                     count += 1;
-                    if count > MAX_ATTACHMENTS {
+                    if count > MAX_TASK_ATTACHMENTS {
                         return Err(serde::de::Error::custom("attachment count"));
                     }
                     raw_fields(
@@ -838,7 +838,7 @@ mod tests {
             json!({"text":null}),
             json!({"text":"body","attachments":null}),
             json!({"text":"body","attachments":[{"name":"file","mime":"text/plain","data_base64":"!bad!"}]}),
-            json!({"text":"body","attachments":vec![json!({"name":"file","mime":"text/plain","data_base64":"eA=="});MAX_ATTACHMENTS+1]}),
+            json!({"text":"body","attachments":vec![json!({"name":"file","mime":"text/plain","data_base64":"eA=="});MAX_TASK_ATTACHMENTS+1]}),
         ] {
             let mut record = record("queue", "");
             record["intent"]["content"] = value;

@@ -116,7 +116,7 @@ internal class TaskEditorModel(private val app: Application, private val scope: 
     fun picker(token: String, comment: Boolean, ready: (TaskEditorPicker) -> Unit) {
         val captured = state?.takeIf { it.token == token && !it.busy && it.session != null && it.form != null && !it.complete } ?: return
         val form = captured.form!!
-        if (form.files.size + form.commentFiles.size >= AttachmentPolicy.MAX_FILES || !comment && form.kept.size + form.files.size >= AttachmentPolicy.MAX_FILES) {
+        if (form.files.size + form.commentFiles.size >= AttachmentPolicy.MAX_TASK_FILES || !comment && form.kept.size + form.files.size >= AttachmentPolicy.MAX_TASK_FILES) {
             state = captured.copy(error = text(R.string.task_media_limit)); return
         }
         val writer = checkpoints ?: run { reportError(token, text(R.string.task_edit_storage_failed)); return }
@@ -144,10 +144,13 @@ internal class TaskEditorModel(private val app: Application, private val scope: 
             var persisting = false
             try {
                 val form = captured.form!!
+                require(form.files.size + form.commentFiles.size + uris.size <= AttachmentPolicy.MAX_TASK_FILES) {
+                    text(R.string.task_media_limit)
+                }
                 for (uri in uris) {
                     val file = assets.importDocument(uri, form.files + form.commentFiles + added)
                     added += file
-                    if (!ticket.comment) check(form.kept.size + form.files.size + added.size <= 8 &&
+                    if (!ticket.comment) check(form.kept.size + form.files.size + added.size <= AttachmentPolicy.MAX_TASK_FILES &&
                         form.kept.sumOf { it.size.toLong() } + form.files.sumOf { it.bytes } + added.sumOf { it.bytes } <= AttachmentPolicy.MAX_TOTAL_BYTES)
                 }
                 val next = (if (ticket.comment) form.copy(commentFiles = form.commentFiles + added) else form.copy(files = form.files + added)).copy(sequence = form.sequence + 1)

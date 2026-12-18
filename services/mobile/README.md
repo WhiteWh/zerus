@@ -465,7 +465,7 @@ Phone attachments use the existing native send payload:
 ```
 
 This is part of the identity-checked `send` payload, alongside its request UUID,
-text and expected run/conversation IDs. Limits match native input: eight files,
+text and expected run/conversation IDs. Limits match native input: 32 files,
 10 MiB per file, 20 MiB total decoded bytes and 64 KiB UTF-8 text. The relay and
 connector validate independently. Names must be plain filenames; filesystem
 paths, URLs and unexpected fields are rejected. References are optional native

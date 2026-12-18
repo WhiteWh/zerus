@@ -122,14 +122,16 @@ class AttachmentReadTests(OperationCase, BlackBoxCase):
     async def test_archived_and_child_reads_name_their_flags(self):
         archived = ["inspect", SESSION, "--archive", ARCHIVE, "--skip-processes"]
         self.hgs.prepend({"argv": archived, "stdout": detail(archive_id=ARCHIVE, state="archived")})
-        self.serve(b"archived child file", argv=attachment_argv(MESSAGE, 0, "--archive", ARCHIVE, "--agent", "worker-1"))
+        last = OPERATIONS["constants"]["attachments.LIMITS"]["max_count"] - 1
+        self.serve(b"archived child file", index=last,
+                   argv=attachment_argv(MESSAGE, last, "--archive", ARCHIVE, "--agent", "worker-1"))
         process = await self.launch()
         mark = self.mark()
-        response = await self.submit(self.read(0, 19, archive_id=ARCHIVE, agent_id="worker-1"), process)
+        response = await self.submit(self.read(0, 19, index=last, archive_id=ARCHIVE, agent_id="worker-1"), process)
         self.assertEqual(response["state"], "completed", response)
         self.assertEqual((response["result"]["archive_id"], response["result"]["agent_id"]), (ARCHIVE, "worker-1"))
         self.assertEqual([call["argv"] for call in self.work(mark)],
-                         [archived, attachment_argv(MESSAGE, 0, "--archive", ARCHIVE, "--agent", "worker-1")])
+                         [archived, attachment_argv(MESSAGE, last, "--archive", ARCHIVE, "--agent", "worker-1")])
 
     async def test_foreign_identities_and_answers_are_refused(self):
         process = await self.launch()
@@ -185,7 +187,7 @@ class AttachmentReadTests(OperationCase, BlackBoxCase):
                 ("path", {"path": "/private/file.png"}, fields),
                 ("message path", {"message_id": "../../etc/passwd"}, message),
                 ("message option", {"message_id": "--archive"}, message),
-                ("index 8", {"index": 8}, position), ("index -1", {"index": -1}, position),
+                ("index 32", {"index": 32}, position), ("index -1", {"index": -1}, position),
                 ("index float", {"index": 0.0}, position),
                 ("offset at 10 MiB", {"offset": MAX_FILE}, position), ("negative offset", {"offset": -1}, position),
                 ("long range", {"length": CHUNK + 1}, position),

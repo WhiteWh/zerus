@@ -477,7 +477,7 @@ and Archive filters, or select one or more computers. Projects shows the logical
 project catalog, including empty projects; project details offer a View sessions
 action. Open a session to read messages, send a message or answer a supported
 question. Attach documents using the composer's file picker: up to
-eight files, ten MiB per file and twenty MiB total. The app keeps private copies
+32 files, ten MiB per file and twenty MiB total. The app keeps private copies
 with the draft. Sending immediately adds an outgoing message with its delivery
 status and frees the composer for the next text.
 

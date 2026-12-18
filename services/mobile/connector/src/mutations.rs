@@ -74,7 +74,7 @@ const EFFORTS: [&str; 11] = [
 ];
 
 /// `attachments.py` limits.
-pub const MAX_COUNT: usize = 8;
+pub use zerus_relay::protocol::ATTACHMENT_COUNT_MAX as MAX_COUNT;
 pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;

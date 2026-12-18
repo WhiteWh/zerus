@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildTranscript, isDetailedActivityEvent, mergeAttachmentMessages, createActivityProjections, localFileAvailable, mergeLocal, createTranscriptProjection, timeText, toolPreview, TOOL_PREVIEW_SCAN } from "./transcript";
+import { receiptFiles, buildTranscript, isDetailedActivityEvent, mergeAttachmentMessages, createActivityProjections, localFileAvailable, mergeLocal, createTranscriptProjection, timeText, toolPreview, TOOL_PREVIEW_SCAN } from "./transcript";
 import type { ActivityEvent, EventAttachment, LocalMessage, TerminalOutboxReceipt } from "../../types";
 import type { ActivityItem, MediaMessage } from "./types";
 import { cardTarget, rowScope } from "./attachment-card";
@@ -66,6 +66,15 @@ it("displays inherited Codex prompts and keeps a reused native ID scoped to its 
   expect(buildTranscript([], { provider_messages: [inherited(source), inherited(parentReply), childReply] }).filter(item => item.kind !== "context"))
     .toMatchObject([{ kind: "user", body: "Parent prompt" }, { kind: "agent", body: "Parent reply" },
       { kind: "agent", body: "Child reply" }]);
+});
+
+it("retains all 32 receipt positions and rejects excess or shifted files", () => {
+  const files = Array.from({ length: 32 }, (_, index) => ({
+    request_id: "request", index, name: "shot.png", mime: "image/png", bytes: 42, reference: `[Image #${index + 1}]`,
+  }));
+  expect(receiptFiles("request", files)).toBe(true);
+  expect(receiptFiles("request", [...files, { ...files[0], index: 32 }])).toBe(false);
+  expect(receiptFiles("request", files.slice(1))).toBe(false);
 });
 
 describe("direct Claude attachments", () => {

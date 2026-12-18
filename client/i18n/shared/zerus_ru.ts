@@ -3211,8 +3211,8 @@ Open the path to check whether the folder exists before trying again.</source>
     </message>
     <message>
       <location filename="../src/HgsClient.cpp" line="1991" />
-      <source>Use at most 64 KiB of text and 8 attachments.</source>
-      <translation>Используйте не более 64 КиБ текста и 8 вложений.</translation>
+      <source>Use at most 64 KiB of text and 32 attachments.</source>
+      <translation>Используйте не более 64 КиБ текста и 32 вложений.</translation>
     </message>
     <message>
       <location filename="../src/HgsClient.cpp" line="1998" />
@@ -3251,8 +3251,8 @@ Open the path to check whether the folder exists before trying again.</source>
     </message>
     <message>
       <location filename="../src/HgsClient.cpp" line="2114" />
-      <source>Drop between 1 and 8 files.</source>
-      <translation>Перетащите от 1 до 8 файлов.</translation>
+      <source>Drop between 1 and 32 files.</source>
+      <translation>Перетащите от 1 до 32 файлов.</translation>
     </message>
     <message>
       <location filename="../src/HgsClient.cpp" line="2120" />
@@ -4435,8 +4435,8 @@ Unsaved connection</source>
     </message>
     <message>
       <location filename="../src/MessageComposer.cpp" line="983" />
-      <source>Attach up to 8 files per message.</source>
-      <translation>Прикрепляйте до 8 файлов к сообщению.</translation>
+      <source>Attach up to 32 files per message.</source>
+      <translation>Прикрепляйте до 32 файлов к сообщению.</translation>
     </message>
     <message>
       <location filename="../src/MessageComposer.cpp" line="984" />

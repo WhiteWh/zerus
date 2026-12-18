@@ -1,3 +1,4 @@
+import { MAX_TASK_ATTACHMENTS } from "../../attachmentLimits";
 import { createMemo, Show } from "solid-js";
 import { openTaskAttachment } from "../../bridge";
 import { tr } from "../../i18n";
@@ -24,7 +25,7 @@ export function TaskAttachments(props: {
     }).catch(error => notify("error", String(error)));
   };
   return <Show keyed when={props.handle}>{(_handle) =>
-    <DraftAttachments portal items={items()} canPick locked={props.locked}
+    <DraftAttachments maxFiles={MAX_TASK_ATTACHMENTS} portal items={items()} canPick locked={props.locked}
       label={tr("Attach files")} pickTitle={tr("Attach files (up to 8 files, 10 MiB each, 20 MiB per task)")}
       pick={props.pick} openFile={open} remove={props.remove} />
   }</Show>;

@@ -38,8 +38,9 @@ class AttachmentViewTest {
 
     @Test fun receiptPositionsAreTheOnlyRemoteIdentity() {
         assertTrue(AttachmentIdentity.remote(file))
+        assertTrue(AttachmentIdentity.remote(file.copy(index = 31)))
         for (invalid in listOf(file.copy(messageId = ""), file.copy(messageId = message.uppercase().replace('0', 'A')),
-            file.copy(messageId = "../../private/file.png"), file.copy(index = -1), file.copy(index = 8),
+            file.copy(messageId = "../../private/file.png"), file.copy(index = -1), file.copy(index = 32),
             file.copy(bytes = 0), file.copy(bytes = AttachmentPolicy.MAX_FILE_BYTES + 1)))
             assertFalse(invalid.toString(), AttachmentIdentity.remote(invalid))
         val payload = AttachmentIdentity.payload(target, file, "request", 524_288, 524_288)

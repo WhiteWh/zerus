@@ -29,7 +29,7 @@ object AttachmentIdentity {
         runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
 
     /** A native receipt position the computer can resolve; the phone never names a path. */
-    fun remote(file: DisplayedAttachment) = validMessageId(file.messageId) && file.index in 0..7 &&
+    fun remote(file: DisplayedAttachment) = validMessageId(file.messageId) && file.index in 0 until AttachmentPolicy.MAX_FILES &&
         file.bytes in 1..AttachmentPolicy.MAX_FILE_BYTES
 
     /** This phone's private encrypted copy of a draft/outbox file, when still present. */
