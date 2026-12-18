@@ -10,6 +10,7 @@ use std::time::Duration;
 
 pub(crate) use super::provider_messages::{Tail as TranscriptTail, TailRead};
 pub(crate) use super::scan_cache::enter_listing_worker;
+pub(crate) use super::workspace::deferred;
 pub(crate) use super::git_status::watch_remote_interval;
 
 /// Internal first-page terminal rows awaiting ownership resolution by Watch.

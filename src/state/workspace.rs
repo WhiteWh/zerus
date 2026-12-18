@@ -1,4 +1,5 @@
 //! Passive, bounded workspace metadata. Never used to authorize lifecycle actions.
+pub(crate) mod deferred;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -193,7 +194,45 @@ fn missing_directory(cwd: &str) -> bool {
     }
 }
 
-fn cached(cwd: &str, deadline: Instant) -> Value {
+fn cache_path(cwd: &str) -> PathBuf {
+    root().join("metadata-cache").join(format!("{:x}.json", Sha256::digest(cwd.as_bytes())))
+}
+
+fn read_cache(path: &Path, cwd: &str, target: &deferred::Target) -> Option<(f64, Value)> {
+    let file = crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() >= 32768 {
+        return None;
+    }
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(32768).read_to_end(&mut bytes).ok()?;
+    let mut cache: Value = serde_json::from_slice(&bytes).ok()?;
+    let age = now() - cache["at"].as_f64()?;
+    if age < 0.0 || cache["cwd"] != cwd || cache["target"] != target.stamp() {
+        return None;
+    }
+    let data = cache["data"].take();
+    let fields = data.as_object()?;
+    let shape = empty("ok");
+    if !matches!(data["git_metadata_state"].as_str(), Some("ok" | "not_repo"))
+        || fields.len() != shape.as_object()?.len()
+        || !fields.iter().all(|(k, v)| matches!((&shape[k], v),
+            (Value::String(_), Value::String(_)) | (Value::Bool(_), Value::Bool(_))))
+    {
+        return None;
+    }
+    Some((age, data))
+}
+
+fn write_cache(path: &Path, cwd: &str, target: &deferred::Target, data: &Value) {
+    let record = json!({"cwd":cwd,"at":now(),"target":target.stamp(),"data":data}).to_string();
+    if record.len() < 32768 {
+        let _ = atomic(path, &record);
+    }
+}
+
+fn cached(cwd: &str, canonical: &Value, deadline: Instant) -> Value {
     if !valid_path(cwd) {
         return empty("unavailable");
     }
@@ -205,28 +244,20 @@ fn cached(cwd: &str, deadline: Instant) -> Value {
     if missing_directory(cwd) {
         return empty("not_repo");
     }
-    let path = root()
-        .join("metadata-cache")
-        .join(format!("{:x}.json", Sha256::digest(cwd.as_bytes())));
-    let cached = fs::metadata(&path)
-        .ok()
-        .filter(|m| m.len() < 32768)
-        .and_then(|_| fs::read_to_string(&path).ok())
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    if let Some(cache) = &cached {
-        let age = now() - cache["at"].as_f64().unwrap_or(0.0);
-        if cache["cwd"] == cwd && (0.0..15.0).contains(&age) && cache["data"].is_object() {
-            return cache["data"].clone();
+    let path = cache_path(cwd);
+    let target = deferred::Target::observe(cwd, canonical);
+    if let Some((age, data)) = target.as_ref().and_then(|t| read_cache(&path, cwd, t)) {
+        if age < 15.0 {
+            return data;
         }
     }
     if Instant::now() >= deadline {
         return empty("unavailable");
     }
     let data = inspect_git(cwd, deadline);
-    let _ = atomic(
-        &path,
-        &json!({"cwd":cwd,"at":now(),"data":data}).to_string(),
-    );
+    if let Some(target) = target.filter(|_| data["git_metadata_state"] != "unavailable") {
+        write_cache(&path, cwd, &target, &data);
+    }
     data
 }
 
@@ -244,7 +275,11 @@ pub(super) fn enrich(rows: &mut [Value], live_cwds: &BTreeMap<String, String>) {
         // resolution and Git observation. A new page resolves it afresh.
         let (canonical, value) = values
             .entry(string(row, "cwd").to_owned())
-            .or_insert_with_key(|cwd| (json!(crate::platform::canonical(cwd).ok()), cached(cwd, deadline)));
+            .or_insert_with_key(|cwd| {
+                let canonical = json!(crate::platform::canonical(cwd).ok());
+                let data = deferred::lookup(cwd, &canonical).unwrap_or_else(|| cached(cwd, &canonical, deadline));
+                (canonical, data)
+            });
         row["cwd_canonical"] = canonical.clone();
         if let (Some(target), Some(data)) = (row.as_object_mut(), value.as_object()) {
             target.extend(data.clone());
@@ -289,7 +324,7 @@ mod missing_folder_tests {
         GIT_CALLS.with(|calls| calls.set(0));
         let far = Instant::now() + Duration::from_secs(60);
         for _ in 0..3 {
-            assert_eq!(cached(&missing, far), empty("not_repo"));
+            assert_eq!(cached(&missing, &Value::Null, far), empty("not_repo"));
             assert_eq!(search_scopes(&missing, far).unwrap()["git_root"], "");
         }
         assert_eq!(GIT_CALLS.with(|calls| calls.get()), 0);

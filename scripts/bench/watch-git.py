@@ -30,14 +30,63 @@ def auto_worker(hgs, env, root):
         scale.disable_worker(hgs, env, root)
 
 
-def startup(hgs, env, root, size, run, preview, label):
+class Workspaces:
+    """Check the fixture rows through their last workspace update."""
+
+    def __init__(self, paths, expected):
+        self.paths = set(paths)
+        self.seen = set()
+        self.expected = expected
+        self.rows = 0
+        self.pending = {}
+
+    def observe(self, items, *, delta=False):
+        for item in items:
+            row = item["row"]
+            path = row.get("cwd")
+            if not delta and path not in self.paths:
+                continue
+            identity = tuple(row.get(k) for k in
+                             ("name", "state", "activity", "phase", "cwd", "cwd_canonical"))
+            if delta:
+                if self.pending.pop(item["key"], None) != identity:
+                    raise RuntimeError("Unexpected workspace update or changed session")
+            else:
+                self.rows += 1
+            self.seen.add(path)
+            if not delta and row.get("git_metadata_state") == "unavailable":
+                self.pending[item["key"]] = identity
+            elif (row.get("git_metadata_state"), row.get("git_root"), row.get("git_branch")) != (
+                    "ok", path, "main"):
+                raise RuntimeError("Incorrect checkout metadata")
+
+    def settle(self, watch, catalog):
+        if self.seen != self.paths or self.rows != self.expected:
+            raise RuntimeError("Missing fixture checkout")
+        count = len(self.pending)
+        deadline = time.monotonic() + 30
+        cursor, = catalog["cursors"]
+        while self.pending:
+            frame = watch.next(deadline)
+            if not frame or frame.get("topic") != "catalog":
+                continue
+            if frame["t"] != "delta" or frame.get("remove") or frame["cursor"] != cursor + 1:
+                raise RuntimeError("Unexpected catalog change during enrichment")
+            cursor = frame["cursor"]
+            self.observe(frame["upsert"], delta=True)
+        return dict(deferred_rows=count, git_ready_seconds=time.monotonic() - watch.started)
+
+
+def startup(hgs, env, root, size, run, preview, label, paths, expected):
     """Time one new Watch process against a disposable catalog."""
     watch = scale.Watch(hgs, env, root, 240, private_log=True)
     try:
-        catalog = watch.first_catalog(preview, fingerprint=True)
+        workspaces = Workspaces(paths, expected)
+        catalog = watch.first_catalog(preview, fingerprint=True, workspaces=workspaces)
         if (catalog["unique_keys"] != size or catalog["rows"] != size
                 or len(catalog["cursors"]) != 1 or catalog["listing_failures"]):
             raise RuntimeError("Incomplete or inconsistent first catalog")
+        resolved = workspaces.settle(watch, catalog)
         peak = scale.sample(watch.process)["peak_rss_bytes"]
         watch.close()
         starts = []
@@ -56,7 +105,7 @@ def startup(hgs, env, root, size, run, preview, label):
             raise RuntimeError("Missing admission of the first catalog")
         admitted = starts[-1]
         print(json.dumps(dict(
-            **label,
+            **label, **resolved,
             **({k: catalog[k] for k in ("preview_seconds", "preview_rows")} if preview else {}),
             run=run, rows=size, mode="warm" if run else "cold",
             attempts=len(starts), opens=sum(1 + s["start_wait_count"] for s in starts),
@@ -98,9 +147,10 @@ def publisher(hgs, env, root, size, jobs):
 
 
 def measure(hgs, root, size, visible, startup_runs, foreground, preview, publisher_only,
-            with_jobs, reference):
+            with_jobs, reference, shared):
     generator = scale.generator(ROOT)
-    fixture = generator.generate(root, size, 0, with_jobs=with_jobs)
+    folders = [root / f"checkout-{i}" for i in range(visible)] if shared else []
+    fixture = generator.generate(root, size, 0, with_jobs=with_jobs, folders=folders)
     env = {k: v for k, v in generator.environment(root).items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CEILING_DIRECTORIES=str(root),
                ZERUS_WATCH_PROFILE="1")
@@ -113,9 +163,10 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview, publish
     for i, record in enumerate(sorted((root / "state").glob("*.json"))[:visible]):
         folder = root / f"checkout-{i}"
         subprocess.run([git, "init", "-q", "-b", "main", folder], env=env, check=True)
-        row = json.loads(record.read_bytes())
-        row.update(cwd=str(folder), launch_dir=str(folder))
-        record.write_text(json.dumps(row))
+        if not shared:
+            row = json.loads(record.read_bytes())
+            row.update(cwd=str(folder), launch_dir=str(folder))
+            record.write_text(json.dumps(row))
         paths.append(str(folder))
     # Count actual inventories separately from catalog metadata and test writes.
     calls = root / "inventories"
@@ -144,7 +195,8 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview, publish
                       else auto_worker(binary, env, root))
             with worker:
                 for run in range(startup_runs):
-                    digest = startup(binary, env, root, size, run, preview, label)
+                    digest = startup(binary, env, root, size, run, preview, label, paths,
+                                     size if shared else visible)
                     if expected is not None and digest != expected:
                         raise RuntimeError("Catalog identity, order or status changed on a static fixture")
                     expected = digest
@@ -152,9 +204,11 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview, publish
     with scale.counted_worker(hgs, env, root, 240):
         watch = scale.Watch(hgs, env, root, 240, private_log=True)
         try:
-            baseline = watch.first_catalog()
+            workspaces = Workspaces(paths, len(paths))
+            baseline = watch.first_catalog(workspaces=workspaces)
             if baseline["unique_keys"] != size or baseline["rows"] != size or baseline["listing_failures"]:
                 raise RuntimeError(f"Incomplete catalog: {baseline}")
+            workspaces.settle(watch, baseline)
             before = watch.listing_counters("start")["counts"]
             deadline = time.monotonic() + 60
 
@@ -210,9 +264,13 @@ def main():
                         help="Measure the first certified publication without Watch (Linux)")
     parser.add_argument("--without-jobs", action="store_true",
                         help="Use compact records with an empty shell job map")
+    parser.add_argument("--shared-checkouts", action="store_true",
+                        help="Distribute all sessions across the visible checkouts")
     parser.add_argument("--compare-hgs", type=Path,
                         help="Run startup on the same records in reference, candidate, candidate, reference order")
     args = parser.parse_args()
+    if args.shared_checkouts and not args.startup_runs:
+        parser.error("--shared-checkouts requires --startup-runs")
     if args.compare_hgs and not args.startup_runs:
         parser.error("--compare-hgs requires --startup-runs")
     if args.publisher_only and (args.startup_runs or args.preview or args.foreground_worker):
@@ -231,7 +289,8 @@ def main():
             scale.compile_darwin_metrics(Path(tmp))
             measure(args.hgs.resolve(strict=True), Path(tmp).resolve(), size, args.visible,
                     args.startup_runs, args.foreground_worker, args.preview, args.publisher_only,
-                    not args.without_jobs, args.compare_hgs.resolve(strict=True) if args.compare_hgs else None)
+                    not args.without_jobs, args.compare_hgs.resolve(strict=True) if args.compare_hgs else None,
+                    args.shared_checkouts)
 
 
 if __name__ == "__main__":

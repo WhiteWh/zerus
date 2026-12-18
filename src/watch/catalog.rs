@@ -142,6 +142,7 @@ pub(super) fn slots(rows: &mut [(String, Value)]) -> BTreeMap<String, Slot> {
 pub(super) struct Packed {
     wire: Box<RawValue>,
     pub digest: Digest32,
+    pub workspace_missing: bool,
 }
 
 // A Value contains valid UTF-8 and finite numbers, and serde_json builds
@@ -185,6 +186,7 @@ impl Packed {
         } else {
             Sha256::digest(wire.get().as_bytes()).into()
         };
+        let workspace_missing = row["git_metadata_state"] == "unavailable";
         row.as_object_mut()?.retain(|field, _| matches!(field.as_str(),
             "name" | "run_id" | "session_id" | "conversation_id" | "launch_id" |
             "state" | "process_state" | "parent" | "backend" | "tracked" | "activity" |
@@ -192,7 +194,7 @@ impl Packed {
             "runtime_state" | "attached" | "process_work" | "phase" |
             "terminal_supported" | "schedules" | "native_readiness"
         ));
-        Some(Self { wire, digest })
+        Some(Self { wire, digest, workspace_missing })
     }
 
     pub fn expand(&self) -> Value {

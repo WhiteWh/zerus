@@ -21,7 +21,7 @@ import uuid
 MARKER = '.zerus-scale-fixture'
 
 
-def generate(root, current, archives, *, distinct_transcripts=False, with_jobs=True):
+def generate(root, current, archives, *, distinct_transcripts=False, with_jobs=True, folders=()):
     state = root / 'state'
     (state / 'archives').mkdir(parents=True, mode=0o700)
     (root / MARKER).write_text('Disposable synthetic search fixture\n')
@@ -46,6 +46,9 @@ def generate(root, current, archives, *, distinct_transcripts=False, with_jobs=T
             pid=None, process_start=None, cwd='/srv/example/project', launch_dir='/srv/example/project',
             run_id=str(uuid.UUID(int=n+1)), conversation_id=str(uuid.UUID(int=100000+n)),
             shell_jobs=jobs, active_tools={}, subagents={}, base=['codex'], transcript=str(transcript))
+        if folders:
+            folder = str(folders[n % len(folders)])
+            record.update(cwd=folder, launch_dir=folder)
         if distinct_transcripts:
             conversation = record["conversation_id"]
             native = root / "transcripts" / f"rollout-{conversation}.jsonl"

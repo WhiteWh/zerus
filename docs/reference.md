@@ -11359,6 +11359,23 @@ and filtering. They remain outside action and notification lookups until
 the regular catalog supplies them. A retained list stays in place during
 later refreshes.
 
+Watch publishes session rows without waiting for Git to locate a checkout
+or name its branch. A row can initially have `git_metadata_state` set to
+`unavailable`. Watch reuses a result younger than 15 seconds for the same
+path, canonical folder and native directory identity. While refreshing,
+it can show a previous positive observation less than an hour old. An
+expired negative result never hides a newly initialized repository.
+Cache entries without directory identity are ignored.
+
+Two background workers share checks across sessions in a folder and
+prioritize paths with active Git subscriptions. After the snapshot, changed
+rows arrive as ordinary catalog upserts on the same cursor sequence. A
+late observation cannot replace a newer session state or follow a row to
+another folder. These fields are display hints only. The separate `git`
+subscription supplies current file counts and remote verification. When a
+subscription moves from a subfolder to its checkout root, the desktop can
+keep counts for the same root and named branch until fresh evidence arrives.
+
 On a complete projection, a baseline response with `window_limit: 48`
 allows a subsequent `catalog_page` to include a `window` on the same
 one-use cursor. A window returns ordinary rows ahead of the sequential

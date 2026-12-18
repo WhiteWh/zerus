@@ -200,6 +200,45 @@ class ListingIndex(unittest.TestCase):
             if frame['last']:break
         return frames,rows
 
+    def test_watch_updates_only_workspace_fields_and_retires_a_removed_checkout(self):
+        from test_watch import Stream
+
+        repo = self.root / 'checkout'
+        subprocess.run(['git', 'init', '-q', '-b', 'main', repo], env=self.env, check=True)
+        record, path = self.saved(1)
+        path.write_text(json.dumps(dict(record, cwd=str(repo))))
+        self.ready()
+
+        def observe(state, branch, update=None):
+            stream = Stream(self, executable=HGS)
+            frames, items = self.watch_snapshot(stream)
+            item, = items
+            row = item['row']
+            self.assertEqual((row['git_metadata_state'], row['git_branch']), (state, branch))
+            self.assertEqual(row['git_root'], str(repo) if branch else '')
+            if update:
+                delta = stream.next(lambda f: f.get('topic') == 'catalog')
+                self.assertEqual((delta['t'], delta['cursor'], delta['remove']),
+                                 ('delta', frames[-1]['cursor'] + 1, []))
+                changed, = delta['upsert']
+                self.assertEqual(changed['key'], item['key'])
+                after = changed['row']
+                self.assertEqual((after['git_metadata_state'], after['git_root'], after['git_branch']),
+                                 ('ok', str(repo), update))
+                fields = {k: v for k, v in after.items() if k.startswith('git_')}
+                self.assertEqual(after, {**row, **fields})
+            self.assertEqual(stream.close(), 0)
+
+        observe('unavailable', '', 'main')
+        subprocess.run(['git', '-C', repo, 'symbolic-ref', 'HEAD', 'refs/heads/topic'],
+                       env=self.env, check=True)
+        cache, = (self.state / 'metadata-cache').glob('*.json')
+        old = json.loads(cache.read_bytes())
+        cache.write_text(json.dumps(dict(old, at=time.time() - 25)))
+        observe('ok', 'main', 'topic')
+        repo.rename(self.root / 'moved')
+        observe('not_repo', '')
+
     def test_indexed_watch_matches_legacy_frames_updates_and_kill_switch(self):
         from test_watch import Stream
 
@@ -1738,6 +1777,7 @@ class MacListingIndex(ListingIndex):
     __unittest_skip__ = sys.platform != "darwin" or not shutil.which("tmux")
     for _case in dir(ListingIndex):
         if _case.startswith("test_") and _case not in {
+            "test_watch_updates_only_workspace_fields_and_retires_a_removed_checkout",
             "test_indexed_watch_retains_bounded_damage_across_pages",
             "test_explicit_disable_before_first_listing_persists_on_qualified_linux",
             "test_first_rename_after_qualified_setup",
@@ -2009,6 +2049,9 @@ class LiveListingIndex(test_pause.Harness):
                     for frame in catalog], items
 
         self.hgs('listing-index', 'disable', '--json')
+        # Match the indexed run's synchronous listing below. Comparing a
+        # cold Git observation to a warm one would obscure frame parity.
+        self.ready_rows()
         legacy_frames, legacy_items = frames()
         self.assertEqual([item['row']['name'] for item in legacy_items], [untracked, live, saved])
         self.hgs('listing-index', 'enable', '--json')
