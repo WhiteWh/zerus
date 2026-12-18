@@ -190,7 +190,7 @@ The first, `deferred_send` (`desktop::deferred_send`, ABI
   (`deferred_send_agent_refused`). The CLI's own send rules are mirrored, so an
   original the CLI would refuse never spawns: a run, a non-empty message
   within 64 KiB without control characters, no `/` or `!` command, at most
-  eight attachments with valid names, types and labels, each 10 MiB and
+  32 attachments with valid names, types and labels, each 10 MiB and
   20 MiB in total. An intent whose service line does not fit the control
   frame stays on the direct path, decided before any offer.
 - **Plan and binding.** The fixed `send <session> --json` call. The plan's

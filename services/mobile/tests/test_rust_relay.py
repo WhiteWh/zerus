@@ -295,7 +295,7 @@ class RustHttpContracts(unittest.IsolatedAsyncioTestCase):
         await self.call('POST', '/v1/requests', command, expected=409)
         snapshot = {'sessions': [], 'mobile_capabilities': {'protocol_version': 1, 'operations': ['attachment_read'], 'features': []}}
         await self.call('POST', '/v1/node/heartbeat', {'snapshot': snapshot}, node=True)
-        for change in ({'path': '/private/file.png'}, {'message_id': '../../private/file.png'}, {'index': 8},
+        for change in ({'path': '/private/file.png'}, {'message_id': '../../private/file.png'}, {'index': 32},
                        {'length': 524289}, {'offset': 10 * 1024 * 1024}, {'expected_conversation_id': ''}, {'text': 'Hello'}):
             invalid = self.command('attachment_read')
             invalid['payload'] = {**command['payload'], 'request_id': invalid['request_id'], **change}

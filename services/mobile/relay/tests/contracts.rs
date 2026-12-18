@@ -3065,7 +3065,7 @@ async fn attachment_read_is_exact_gated_and_short_lived() {
         ("message_id", Value::Null),
         ("message_id", json!("00000000-0000-4000-8000-00000000000A")),
         ("message_id", json!("not-a-uuid")),
-        ("index", json!(8)),
+        ("index", json!(protocol::ATTACHMENT_COUNT_MAX)),
         ("index", json!(-1)),
         ("index", json!(0.0)),
         ("index", json!("0")),

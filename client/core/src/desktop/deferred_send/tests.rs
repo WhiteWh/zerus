@@ -748,10 +748,10 @@ fn verify_refuses_what_the_cli_itself_would_refuse_before_any_spawn() {
         ("slash command", with("text", json!("  /compact now"))),
         ("shell", with("text", json!("!ls"))),
         (
-            "nine files",
+            "too many files",
             with(
                 "attachments",
-                json!(vec![file("a.txt", "text/plain", &hello, ""); 9]),
+                json!(vec![file("a.txt", "text/plain", &hello, ""); MAX_FILES + 1]),
             ),
         ),
         (

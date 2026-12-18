@@ -71,7 +71,7 @@
   {"count":1,"exception":"ValueError","function":"validate_read","message":"invalid attachment position or range","module":"attachments"},
   {"count":1,"exception":"ValueError","function":"validate_read","message":"invalid attachment read fields","module":"attachments"},
   {"count":1,"exception":"ValueError","function":"validate_read","message":"invalid child identity","module":"attachments"},
-  {"count":1,"exception":"ValueError","function":"validate_send","message":"at most eight attachments are allowed","module":"attachments"},
+  {"count":1,"exception":"ValueError","function":"validate_send","message":"at most 32 attachments are allowed","module":"attachments"},
   {"count":2,"exception":"ValueError","function":"validate_send","message":"attachment base64 must be canonical","module":"attachments"},
   {"count":1,"exception":"ValueError","function":"validate_send","message":"attachment exceeds 10 MiB","module":"attachments"},
   {"count":1,"exception":"ValueError","function":"validate_send","message":"attachment must be nonempty and at most 10 MiB","module":"attachments"},

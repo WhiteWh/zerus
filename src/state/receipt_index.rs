@@ -1769,7 +1769,8 @@ fn read_scoped_original(path: &Path, queue_display: bool) -> std::result::Result
         && value["codex_outbox"] == true
         && value["text"].as_str().is_some_and(|text| text.len() <= 64 * 1024)
         && value["submitted_text"].as_str().is_some_and(|text| text.len() <= 96 * 1024)
-        && value["attachments"].as_array().is_some_and(|files| files.len() <= 8)
+        && value["attachments"].as_array()
+            .is_some_and(|files| files.len() <= super::attachments::MAX_ATTACHMENTS)
     {
         Ok(value)
     } else {

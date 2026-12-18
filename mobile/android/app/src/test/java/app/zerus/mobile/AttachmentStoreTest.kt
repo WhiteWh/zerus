@@ -78,7 +78,7 @@ class AttachmentStoreTest {
             .message!!.contains("20 MiB"))
         assertEquals(0, root.listFiles()!!.size)
         assertTrue(failure { files.copyFrom(ByteArrayInputStream(byteArrayOf(1)), "small.bin", null,
-            List(8) { metadata() }) }.message!!.contains("8 files"))
+            List(AttachmentPolicy.MAX_FILES) { metadata() }) }.message!!.contains("32 files"))
     }
 
     @Test fun cancellationAndReadFailureCleanAllPartialFiles() {

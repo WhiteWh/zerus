@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Files per message, and the size of one file (`attachments.LIMITS`).
-pub const MAX_COUNT: usize = 8;
+pub use zerus_relay::protocol::ATTACHMENT_COUNT_MAX as MAX_COUNT;
 pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 /// One range (`attachments.MAX_READ_BYTES`): its base64 stays below the
 /// 1 MiB result limit.

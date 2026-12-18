@@ -1,3 +1,4 @@
+import { MAX_TASK_ATTACHMENTS } from "../attachmentLimits";
 import { createSignal } from "solid-js";
 import * as bridge from "../bridge";
 import { notify } from "./actions";
@@ -12,7 +13,7 @@ export type TaskFileChange = { kind: "pick"; start: number; end: number } | { ki
 type Details = { description?: string; manual?: boolean };
 
 async function clipboardFiles(files: File[]) {
-  if (files.length > 8 || files.some(f => f.size > 10 * 1024 * 1024) ||
+  if (files.length > MAX_TASK_ATTACHMENTS || files.some(f => f.size > 10 * 1024 * 1024) ||
       files.reduce((total, f) => total + f.size, 0) > 20 * 1024 * 1024) {
     throw new Error("Use up to 8 files, 10 MiB each and 20 MiB in total.");
   }

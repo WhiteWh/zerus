@@ -2699,6 +2699,18 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_outbox_preserves_every_image_and_its_digest() {
+        let files: Vec<_> = (1..=attachments::MAX_ATTACHMENTS).map(|i| json!({
+            "name":format!("shot-{i}.png"),"mime":"image/png",
+            "reference":format!("[Image #{i}]"),"data_base64":"YQ=="
+        })).collect();
+        let offer = outbox::Files::from_request(&json!({"attachments":files})).unwrap();
+        assert_eq!(offer.digests.len(), attachments::MAX_ATTACHMENTS);
+        assert_eq!(offer.wire.len(), attachments::MAX_ATTACHMENTS);
+        assert_eq!(offer.wire.last().unwrap()["name"], "shot-32.png");
+    }
+
+    #[test]
     fn new_session_tags_reject_shell_syntax() {
         assert!(validate_rename("opencode/project/old$tag", "opencode/project/safe name").is_ok());
         assert!(validate_rename("opencode/project/old.tag", "opencode/project/safe name").is_ok());

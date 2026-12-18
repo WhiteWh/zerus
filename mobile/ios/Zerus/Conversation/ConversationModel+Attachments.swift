@@ -30,7 +30,7 @@ extension ConversationModel {
         if current.status != "editing" { return "Review the saved draft before adding files." }
         if messageState.pickerDraft != nil || attachmentPreparing || attachmentImporting { return "Wait for the selected files to finish importing." }
         if preparingTargets.contains(target.key) { return "Preparing your message. Try again in a moment." }
-        if current.attachments.count >= AttachmentPolicy.maxFiles { return "Attach at most 8 files." }
+        if current.attachments.count >= AttachmentPolicy.maxFiles { return AttachmentPolicy.fileLimitMessage }
         return ""
     }
 
@@ -74,7 +74,7 @@ extension ConversationModel {
             var added: [Attachment] = []
             let revision = UUID().uuidString.lowercased(), detachedId = UUID().uuidString.lowercased()
             do {
-                guard origin.attachments.count + sources.count <= AttachmentPolicy.maxFiles else { throw ZerusError.invalid("Attach at most 8 files.") }
+                guard origin.attachments.count + sources.count <= AttachmentPolicy.maxFiles else { throw ZerusError.invalid(AttachmentPolicy.fileLimitMessage) }
                 for (index, source) in sources.enumerated() {
                     try Task.checkCancellation()
                     let current = origin.attachments + added

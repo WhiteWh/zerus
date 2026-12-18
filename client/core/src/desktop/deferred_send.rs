@@ -15,6 +15,9 @@
 //! compaction (`compact_to_send` is its own kind), no `@alias` or other
 //! machine.
 use super::question_route;
+use crate::attachments::{
+    MAX_ATTACHMENTS as MAX_FILES, MAX_ATTACHMENT_BYTES as MAX_FILE, MAX_TOTAL_BYTES as MAX_TOTAL,
+};
 use crate::{creation, operation_recovery::deferred_input};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -92,9 +95,6 @@ pub const AGENT_REFUSED: &str = "deferred_send_agent_refused";
 /// The CLI's own bounds on one send, mirrored so that an original the CLI
 /// would refuse never spawns.
 const MAX_TEXT: usize = 64 * 1024;
-const MAX_FILES: usize = 8;
-const MAX_FILE: usize = 10 * 1024 * 1024;
-const MAX_TOTAL: usize = 20 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

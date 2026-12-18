@@ -22,7 +22,11 @@ use std::sync::{Arc, Mutex};
 
 pub mod image;
 
-pub const MAX_ATTACHMENTS: usize = 8;
+/// Attachments per session message, including images.
+pub const MAX_ATTACHMENTS: usize = 32;
+/// Task descriptions and comments use the separate replica format.
+pub const MAX_TASK_ATTACHMENTS: usize = 8;
+pub const ATTACHMENT_LIMIT_MESSAGE: &str = "Attach up to 32 files per message.";
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 /// A pasted image must stay below this many pixels.
@@ -140,7 +144,7 @@ impl Draft {
                 .map(|attachment| attachment.bytes.len())
                 .sum::<usize>();
         if self.attachments.len() >= MAX_ATTACHMENTS {
-            return Err("Attach up to 8 files per message.".into());
+            return Err(ATTACHMENT_LIMIT_MESSAGE.into());
         }
         if bytes.is_empty() {
             return Err("The attachment is empty.".into());
@@ -190,7 +194,7 @@ impl Draft {
     /// Conflicting references are replaced in one pass, never by cascading replacements.
     pub fn append(&mut self, original: &Draft) -> Result<(), String> {
         if self.attachments.len() + original.attachments.len() > MAX_ATTACHMENTS {
-            return Err("Attach up to 8 files per message.".into());
+            return Err(ATTACHMENT_LIMIT_MESSAGE.into());
         }
         let bytes = self
             .attachments
@@ -739,14 +743,14 @@ mod tests {
     }
 
     #[test]
-    fn limits_are_qt_texts() {
+    fn enforces_message_attachment_limits() {
         let mut full = draft("");
-        for _ in 0..8 {
+        for _ in 0..MAX_ATTACHMENTS {
             full.add("a.txt", "text/plain", vec![1], at(0)).unwrap();
         }
         assert_eq!(
             full.add("b.txt", "text/plain", vec![1], at(0)).unwrap_err(),
-            "Attach up to 8 files per message."
+            "Attach up to 32 files per message."
         );
         assert_eq!(
             draft("")
@@ -837,13 +841,13 @@ mod tests {
         assert_eq!(empty, original);
 
         let mut full = current.clone();
-        for _ in 0..5 {
+        for _ in full.attachments.len()..MAX_ATTACHMENTS - 1 {
             full.add("extra.txt", "text/plain", vec![1], at(0)).unwrap();
         }
         let before = full.clone();
         assert_eq!(
             full.append(&original).unwrap_err(),
-            "Attach up to 8 files per message."
+            "Attach up to 32 files per message."
         );
         assert_eq!(full, before);
     }

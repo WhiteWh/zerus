@@ -4,7 +4,7 @@
 //! bytes are read on their own with `hgs task attachment` when it is needed,
 //! and must match the digest and size its page gave.
 use crate::{
-    attachments::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_TOTAL_BYTES},
+    attachments::{Attachment, MAX_ATTACHMENT_BYTES, MAX_TASK_ATTACHMENTS, MAX_TOTAL_BYTES},
     creation::canonical_uuid,
     run::run_limited,
     tasks_write::{decode, TaskCall, TASK_REPLY_LIMIT},
@@ -217,7 +217,7 @@ pub fn file_metadata(files: &Value) -> Result<Vec<FileMeta>, String> {
         _ => return Err(OLD_FILES.into()),
     };
     let invalid = || "Task attachments could not be read.".to_owned();
-    if items.len() > MAX_ATTACHMENTS {
+    if items.len() > MAX_TASK_ATTACHMENTS {
         return Err(invalid());
     }
     let mut total = 0;
@@ -262,7 +262,7 @@ pub fn attachment_call(
         || !text_ok(project, 128)
         || !canonical_uuid(task)
         || entry.is_some_and(|id| id.is_empty() || !text_ok(id, 512))
-        || !(1..=MAX_ATTACHMENTS).contains(&number)
+        || !(1..=MAX_TASK_ATTACHMENTS).contains(&number)
     {
         return Err("Invalid task attachment request.".into());
     }
@@ -774,7 +774,7 @@ mod tests {
             assert_eq!(old(&bad), "Task attachments could not be read.", "{key}");
         }
         let mut many = page.clone();
-        many["task"]["attachments"] = json!(vec![meta("hello"); MAX_ATTACHMENTS + 1]);
+        many["task"]["attachments"] = json!(vec![meta("hello"); MAX_TASK_ATTACHMENTS + 1]);
         assert!(checked(&many, "example", ID).is_err());
     }
     #[test]
@@ -794,7 +794,7 @@ mod tests {
             ]
         );
         assert!(attachment_call("example", ID, None, 0).is_err());
-        assert!(attachment_call("example", ID, None, MAX_ATTACHMENTS + 1).is_err());
+        assert!(attachment_call("example", ID, None, MAX_TASK_ATTACHMENTS + 1).is_err());
         assert!(attachment_call("example", "T-abcdef", None, 1).is_err());
         assert!(attachment_call("example", ID, Some("a\nb"), 1).is_err());
         let expected: FileMeta = serde_json::from_value(meta("hello")).unwrap();

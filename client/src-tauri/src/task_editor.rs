@@ -462,7 +462,7 @@ pub(super) fn apply_files(
             cursor
         }
         FileChange::Attach { paths, start, end } => {
-            if paths.len() > attachments::MAX_ATTACHMENTS {
+            if draft.attachments.len() + paths.len() > attachments::MAX_TASK_ATTACHMENTS {
                 return Err("Attach up to 8 files.".into());
             }
             let mut selection = Selection { start, end };
@@ -473,7 +473,9 @@ pub(super) fn apply_files(
         }
         FileChange::Paste { files, start, end } => {
             let decoded = tasks_write::decode_files(&files);
-            if decoded.is_empty() {
+            if decoded.is_empty()
+                || draft.attachments.len() + decoded.len() > attachments::MAX_TASK_ATTACHMENTS
+            {
                 return Err("Use up to 8 files, 10 MiB each and 20 MiB in total.".into());
             }
             let mut selection = Selection { start, end };
@@ -1115,6 +1117,20 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
     mod restart;
+
+    #[test]
+    fn task_file_limit_includes_the_files_already_attached() {
+        let mut draft = Draft::default();
+        let paste = |count| FileChange::Paste {
+            files: json!(vec![json!({"name":"file.txt","data_base64":"YQ=="}); count]),
+            start: 0,
+            end: 0,
+        };
+        apply_files(&mut draft, paste(8), (0, 0)).unwrap();
+        assert!(apply_files(&mut draft, paste(1), (0, 0)).is_err());
+        assert_eq!(draft.attachments.len(), 8);
+    }
+
     const ID: &str = "11111111-1111-4111-8111-111111111111";
     fn slot(mode: Mode) -> Slot {
         Slot {

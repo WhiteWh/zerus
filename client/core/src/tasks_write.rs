@@ -11,7 +11,7 @@
 //! `addTask`, `createNamedTask`, `reorderTask`, `stageTask`, `renameTask`,
 //! `saveTaskNote`, the cancel dialog) and `tray/src/TaskContent.h`.
 use crate::actions::{Exit, Invocation};
-use crate::attachments::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_TOTAL_BYTES};
+use crate::attachments::{Attachment, MAX_ATTACHMENT_BYTES, MAX_TASK_ATTACHMENTS, MAX_TOTAL_BYTES};
 use crate::run::{run_limited, TooLarge};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -399,7 +399,7 @@ pub fn decode_files(files: &Value) -> Vec<Attachment> {
     let Some(items) = files.as_array() else {
         return Vec::new();
     };
-    if items.len() > MAX_ATTACHMENTS {
+    if items.len() > MAX_TASK_ATTACHMENTS {
         return Vec::new();
     }
     let mut total = 0;
@@ -1115,7 +1115,7 @@ pub mod outbox {
 /// rebuilt stdin must hash to the frozen digest.
 pub mod references {
     use super::{
-        input_digest, message_input, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_TOTAL_BYTES,
+        input_digest, message_input, MAX_ATTACHMENT_BYTES, MAX_TASK_ATTACHMENTS, MAX_TOTAL_BYTES,
     };
     use base64::Engine;
     use serde_json::{json, Value};
@@ -1161,7 +1161,7 @@ pub mod references {
             return Err(INVALID);
         }
         let items = attachments(projection).ok_or(INVALID)?;
-        if items.is_empty() || items.len() > MAX_ATTACHMENTS {
+        if items.is_empty() || items.len() > MAX_TASK_ATTACHMENTS {
             return Err(INVALID);
         }
         let mut total = 0u64;
@@ -1738,8 +1738,8 @@ mod references_tests {
             changed["intent"]["content"]["attachments"] = json!(items);
             references::of(&changed).is_err()
         };
-        assert!(!many(MAX_ATTACHMENTS, 1));
-        assert!(many(MAX_ATTACHMENTS + 1, 1));
+        assert!(!many(MAX_TASK_ATTACHMENTS, 1));
+        assert!(many(MAX_TASK_ATTACHMENTS + 1, 1));
         assert!(many(3, MAX_ATTACHMENT_BYTES), "over the total");
     }
 }

@@ -2602,7 +2602,7 @@ attachment button. Open the paperclip in the composer toolbar to preview,
 open or remove files. Click **@** beside a file or press **@** on its focused
 row to insert its label, such as `[Image #1]` or `[File #2]`, at the cursor
 or over the selection. You can mention the same file several times. It counts
-once toward the eight-file limit. Removing a file clears its mentions and
+once toward the 32-file limit. Removing a file clears its mentions and
 keeps the other labels unchanged. Text, cursor/selection and attachment
 bytes are saved locally as they change, separately for each machine, session and
 subagent. They survive GUI crashes, restarts, unavailable machines and ended
@@ -10704,7 +10704,9 @@ the available full roster. Profile groups without individual IDs remain groups.
 
 `hgs [@host] send SESSION --json` accepts stdin containing a UUID `request_id`,
 `text`, `expected_run_id`, `expected_conversation_id` and optional attachments
-`{name, mime, data_base64, reference?}`. Unique `[Image #1]` / `[File #2]` references
+`{name, mime, data_base64, reference?}`. One message accepts up to 32 files,
+including images, with up to 10 MiB per file and 20 MiB in total.
+Unique `[Image #1]` / `[File #2]` references
 place attachments at their first marker; otherwise they append. IDs come from a
 fresh inspection. `status: submitted` confirms native input delivery, not a model
 reply. Saved receipts make identical requests idempotent. An uncertain result
@@ -10714,8 +10716,7 @@ DeepSeek sends supported raster images inline. A root conversation can also
 accept files when its resident adapter advertises native uploads. Zerus checks
 the route and converts those files to session-scoped upload receipts before
 recording a pending send. Continuable child conversations accept inline images,
-and other files are refused before a receipt or prompt is offered. DeepSeek
-send requests support up to eight attachments, 10 MiB each and 20 MiB total.
+and other files are refused before a receipt or prompt is offered.
 If the upload reply is lost, a completed preparation error confirms the
 message was unsent. A lost reply after the pending send is written leaves
 delivery uncertain. The desktop's own 30-second local and 45-second remote

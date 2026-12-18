@@ -8,7 +8,7 @@ import unicodedata
 import uuid
 from .context import validate_compaction_id, bounded
 
-MAX_COUNT = 8
+MAX_COUNT = 32
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_TOTAL_BYTES = 20 * 1024 * 1024
 MAX_TEXT_BYTES = 64 * 1024
@@ -83,7 +83,7 @@ def validate_send(payload: dict) -> None:
         raise ValueError("use native Terminal for provider commands")
     files = payload.get("attachments", [])
     if not isinstance(files, list) or len(files) > MAX_COUNT:
-        raise ValueError("at most eight attachments are allowed")
+        raise ValueError(f"at most {MAX_COUNT} attachments are allowed")
     if not text.strip() and not files:
         raise ValueError("message is empty")
     total, references = 0, set()
