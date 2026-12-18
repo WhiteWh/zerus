@@ -1,6 +1,72 @@
 use super::*;
 
 #[test]
+fn watch_checks_reopen_every_leaf_and_isolate_binding_folders() {
+    let root = fixture();
+    let store = Store::open(root.path()).unwrap();
+    let name = format!("{}.json", storage::label_key("codex/example/one"));
+    let mut stamps = Vec::new();
+    for folder in storage::BINDING_DIRS {
+        let parent = root.path().join(folder);
+        fs::create_dir_all(&parent).unwrap();
+        let file = if folder.ends_with("sessions") {
+            parent.join("11111111-1111-4111-8111-111111111111.json")
+        } else {
+            parent.join(&name)
+        };
+        fs::write(&file, b"one").unwrap();
+        let key = Key::at(root.path(), &file).unwrap();
+        let stamp = store.source_stamp(&key).unwrap().unwrap();
+        stamps.push((key.0, stamp));
+    }
+
+    let reader = pages::Reader::open_watch(store);
+    let mut checks = reader.source_checks(true);
+    for (source, stamp) in &stamps {
+        checks.verify(source, stamp).unwrap();
+    }
+    let (source, stamp) = &stamps[0];
+    checks.verify(source, stamp).unwrap();
+    let file = root.path().join(source);
+    fs::rename(&file, root.path().join("retired")).unwrap();
+    fs::write(&file, b"two").unwrap();
+    assert!(!checks.matches(source, stamp).unwrap());
+    fs::remove_file(&file).unwrap();
+    assert!(!checks.matches(source, stamp).unwrap());
+    checks.finish().unwrap();
+
+    std::os::unix::fs::symlink("retired", &file).unwrap();
+    assert!(reader.source_checks(true).matches(source, stamp).is_err());
+    assert!(reader.source_checks(true).matches("../bad.json", stamp).is_err());
+}
+
+#[test]
+fn watch_checks_refuse_a_detached_parent_at_finish_and_folder_change() {
+    for switch in [false, true] {
+        let root = fixture();
+        let store = Store::open(root.path()).unwrap();
+        let parent = root.path().join("bindings");
+        fs::create_dir_all(&parent).unwrap();
+        let file = path(&parent);
+        fs::write(&file, b"original").unwrap();
+        let key = Key::at(root.path(), &file).unwrap();
+        let stamp = store.source_stamp(&key).unwrap().unwrap();
+        let reader = pages::Reader::open_watch(store);
+        let mut checks = reader.source_checks(true);
+        checks.verify(&key.0, &stamp).unwrap();
+        fs::rename(&parent, root.path().join("detached")).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(&file, b"replacement").unwrap();
+        let error = if switch {
+            checks.matches(key.0.strip_prefix("bindings/").unwrap(), &stamp).unwrap_err()
+        } else {
+            checks.finish().unwrap_err()
+        };
+        assert!(matches!(error.downcast_ref(), Some(PublicationPending::ListingDirectoryStamp(_))));
+    }
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn rename_staging_preserves_only_the_pinned_read_until_publication() {
     let root = fixture();

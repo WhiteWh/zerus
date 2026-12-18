@@ -240,11 +240,12 @@ pub(super) fn enrich(rows: &mut [Value], live_cwds: &BTreeMap<String, String>) {
                 row["cwd_source"] = json!("tmux");
             }
         }
-        let cwd = string(row, "cwd").to_owned();
-        row["cwd_canonical"] = json!(crate::platform::canonical(&cwd).ok());
-        let value = values
-            .entry(cwd.clone())
-            .or_insert_with(|| cached(&cwd, deadline));
+        // Rows sharing a folder in this listing should see the same path
+        // resolution and Git observation. A new page resolves it afresh.
+        let (canonical, value) = values
+            .entry(string(row, "cwd").to_owned())
+            .or_insert_with_key(|cwd| (json!(crate::platform::canonical(cwd).ok()), cached(cwd, deadline)));
+        row["cwd_canonical"] = canonical.clone();
         if let (Some(target), Some(data)) = (row.as_object_mut(), value.as_object()) {
             target.extend(data.clone());
         }
@@ -254,6 +255,32 @@ pub(super) fn enrich(rows: &mut [Value], live_cwds: &BTreeMap<String, String>) {
 #[cfg(test)]
 mod missing_folder_tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn shared_paths_resolve_after_pane_selection_and_again_on_the_next_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let alias = dir.path().join("alias");
+        let missing = dir.path().join("missing");
+        let mut rows = vec![
+            json!({"name":"live", "cwd":missing}),
+            json!({"name":"saved", "cwd":alias}),
+            json!({"name":"archived", "state":"archived", "cwd":missing}),
+        ];
+        let live = ["live", "archived"].map(|name| (name.into(), alias.to_str().unwrap().into())).into();
+        for name in ["first", "next"] {
+            // A regular file keeps this fixture out of Git and its disk cache.
+            let target = dir.path().join(name);
+            fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            enrich(&mut rows, &live);
+            let resolved = json!(crate::platform::canonical(target).unwrap());
+            assert_eq!(rows[0]["cwd_canonical"], resolved);
+            assert_eq!(rows[1]["cwd_canonical"], resolved);
+            assert!(rows[2]["cwd_canonical"].is_null());
+            fs::remove_file(&alias).unwrap();
+        }
+    }
 
     #[test]
     fn a_missing_folder_never_calls_git() {

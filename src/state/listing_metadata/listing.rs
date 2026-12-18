@@ -548,17 +548,18 @@ impl SourceWitnesses {
     pub(super) fn verify(
         &self,
         root: &Path,
-        reader: &pages::Reader,
+        mut checks: pages::SourceChecks<'_>,
         until: Instant,
         allow_newer: bool,
     ) -> anyhow::Result<()> {
+        let reader = checks.reader;
         let namespace = self.rows.iter().any(|witness| witness.damaged)
             .then(|| reader.namespace_witness()).transpose()?;
         let (mut bytes, mut files) = (0, 0);
         for SourceWitness { source, stamp, identity, damaged, .. } in &self.rows {
             anyhow::ensure!(Instant::now() < until, source!("Public listing verification deadline exceeded"));
             if let Some(identity) = identity {
-                if !reader.source_matches(source, stamp)? {
+                if !checks.matches(source, stamp)? {
                     // The row already used a complete canonical record. A
                     // later write can advance its fields, but not its identity.
                     let seed = json!({"native_stamp": stamp, "record": identity});
@@ -568,12 +569,13 @@ impl SourceWitnesses {
                     )?;
                 }
             } else {
-                reader.verify_source(source, stamp)?;
+                checks.verify(source, stamp)?;
             }
             if *damaged {
                 reader.verify_legacy_route(source)?;
             }
         }
+        checks.finish()?;
         if let Some(namespace) = namespace {
             if namespace != reader.namespace_witness()? {
                 return Err(PublicationPending::ListingDirectoryStamp(
@@ -922,6 +924,7 @@ pub(in crate::state) fn merge(
             };
             let saved = SavedInputs::from(&shared);
             let mut pending = Vec::new();
+            let mut checks = reader.map(|r| r.source_checks(query.watch.is_some()));
             for (source, seed) in &batch {
                 let preceding = last_source.replace(source.as_str());
                 anyhow::ensure!(Instant::now() < until, OVERLAY_DEADLINE);
@@ -940,12 +943,12 @@ pub(in crate::state) fn merge(
                     continue;
                 }
                 let mut record = std::borrow::Cow::Borrowed(&seed["record"]);
-                let witness = if let Some(reader) = reader {
+                let witness = if let Some(checks) = &mut checks {
                     let stamp = seed["native_stamp"].as_str().ok_or_else(|| {
                         anyhow::anyhow!(source!("Missing public native version"))
                     })?;
                     if seed["record"]["_listing"]["subagents_deferred"] != true
-                        && reader.source_matches(source, stamp)?
+                        && checks.matches(source, stamp)?
                     {
                         Some(witnesses.push(source, stamp, None, witness_limit)?)
                     } else {
@@ -1104,6 +1107,9 @@ pub(in crate::state) fn merge(
                     row[WATCH_SAVED_SOURCE] = json!(source);
                 }
                 push_row(&mut rows, &mut counts, query, row);
+            }
+            if let Some(checks) = checks {
+                checks.finish()?;
             }
             saved::fill(&mut rows, &pending, &saved, until)?;
             drop(screens);
@@ -1308,7 +1314,7 @@ pub(in crate::state) fn merge(
         } else if let Some((reader, cut)) = owned_reader.as_ref().zip(cut.as_ref()) {
             #[cfg(test)]
             watch::pause("indexed-final", Some(cut.high_water))?;
-            witnesses.verify(&root, reader, until, allow_newer)?;
+            witnesses.verify(&root, reader.source_checks(false), until, allow_newer)?;
             if rename_free && repair::rename_pending(&root)? {
                 let page = reader.cut_page(cut, cursor.as_ref(), 1)?;
                 if confirm_rename(&root, until, |epoch| {

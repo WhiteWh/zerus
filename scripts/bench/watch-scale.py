@@ -264,6 +264,7 @@ class Watch:
 
     def first_catalog(self, preview=False, *, fingerprint=False):
         deadline = time.monotonic() + self.timeout
+        digest = hashlib.sha256() if fingerprint else None
         pages = 0
         rows = 0
         keys = set()
@@ -294,6 +295,14 @@ class Watch:
             items = frame.get("items") or []
             rows += len(items)
             keys.update(item["key"] for item in items)
+            if digest is not None and items:
+                # Check the ordered static fixture across builds and restarts.
+                # Frame boundaries and observation clocks can differ.
+                fields = ("name", "state", "activity", "phase", "cwd_canonical",
+                          "git_root", "git_branch", "git_metadata_state")
+                batch = [[i["key"], *(i["row"].get(k) for k in fields)] for i in items]
+                digest.update(json.dumps(batch, separators=(",", ":"), sort_keys=True)[1:-1].encode())
+                digest.update(b",")
             if sample and any(i["key"] in sample and sample[i["key"]] != i["row"]["name"] for i in items):
                 raise RuntimeError("Preview name mismatch on static fixture")
             if frame.get("last"):
@@ -306,8 +315,7 @@ class Watch:
                     "pages": pages,
                     "rows": rows,
                     "unique_keys": len(keys),
-                    **({"key_digest": hashlib.sha256(json.dumps(sorted(keys)).encode()).hexdigest()}
-                       if fingerprint else {}),
+                    **({"row_digest": digest.hexdigest()} if digest is not None else {}),
                     "cursors": sorted(cursors),
                     "output_bytes": self.output_bytes,
                     "listing_failures": self.listing_failures,
