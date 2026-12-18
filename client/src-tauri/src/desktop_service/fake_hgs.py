@@ -329,6 +329,18 @@ def desktop_request():
     elif op == 'catalog_page':
         number = counter('page-number')
         page = dict(common, start_revision='0', revision='0', items=[row('row')])
+        if config.get('window_walk'):
+            if number == 1:
+                page.update(items=[row('first')], window_limit=48, next_cursor=cursor)
+            elif number == 2:
+                assert value['window']['query'] == 'wanted'
+                page.update(items=[row('wanted')], window_limit=48, window_more=False,
+                            next_cursor=str(uuid.UUID(int=102)))
+            else:
+                assert 'window' not in value
+                (root / 'tail-started').touch()
+                wait(root / 'release-tail')
+                page.update(items=[row('last')])
         if config.get('local_catalog_failure'):
             page['items'][0]['row'].update(run_id='run-before-walk', conversation_id='conversation-before-walk',
                                            reply_id='reply-before-walk', runtime_state='live', process_state='running',

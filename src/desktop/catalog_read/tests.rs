@@ -702,3 +702,101 @@ fn startup_sample_is_ephemeral_and_yields_to_the_first_real_view() {
         assert!(!after.to_string().contains("run:run-1"));
     }
 }
+
+#[test]
+fn sparse_windows_resume_switch_queries_and_keep_the_original_walk() {
+    let (mut f, seq) = Fixture::watch(10_000);
+    let mut reader = Reader::default();
+    let now = Instant::now();
+    let mut request = query("catalog_page", "peer", None);
+    request["window"] = json!({"query":"EXAMPLE/9999"});
+    let mut keys = std::collections::BTreeSet::new();
+    for step in 0..3 {
+        let p = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+        assert_eq!(p["items"].as_array().unwrap().len(), usize::from(step == 2));
+        assert_eq!(p["window_more"], step < 2);
+        if step == 2 {
+            assert_eq!(p["items"][0]["key"], item(9999).key);
+            keys.insert(item(9999).key);
+        }
+        request = query("catalog_page", "peer", Some(&token(&p)));
+        request["window"] = json!({"query":"EXAMPLE/9999"});
+    }
+    let mut recent = item(9000);
+    recent.row["last_event_at"] = json!(1890000000);
+    f.delta(seq, 1, vec![recent, item(10_000)], vec![item(9001).key]);
+    let mut bad = request.clone();
+    bad["window"] = json!({"query":"x".repeat(513)});
+    assert_eq!(
+        reader.at(&f.store, &f.feed, &f.epoch, &bad, now)["code"],
+        "invalid_catalog_request"
+    );
+    request["window"] = json!({"query":"example/9"});
+    let mut page = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    assert_eq!(page["items"][0]["key"], item(9000).key);
+    assert_eq!(
+        page["items"].as_array().unwrap().len(),
+        catalog::VIEWPORT_KEYS
+    );
+    loop {
+        assert_eq!(page["start_revision"], "0");
+        assert_eq!(page["revision"], "1");
+        assert_eq!(page["stale"], true);
+        for i in page["items"].as_array().unwrap() {
+            assert!(keys.insert(i["key"].as_str().unwrap().to_string()));
+        }
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        page = f.read(&mut reader, Some(&token(&page)), now);
+    }
+    assert_eq!(keys.len(), 9999);
+    assert!(!keys.contains(&item(10_000).key));
+    assert!(!keys.contains(&item(9001).key));
+    let delta = f.changes(&mut reader, &page, "0", None, now);
+    assert_eq!(delta["items"].as_array().unwrap().len(), 3);
+    assert!(reader.walks.is_empty());
+}
+
+#[test]
+fn window_combines_masks_scope_and_layout_order_and_tracks_transaction_rollback() {
+    let (mut f, seq) = Fixture::watch(400);
+    let mut rows = vec![item(395), item(397), item(399)];
+    for i in &mut rows {
+        i.row["state"] = json!("paused");
+        i.row["agent"] = json!("codex");
+        i.row["account_id"] = json!("a🐈");
+        i.row["cwd_canonical"] = json!("/sample");
+    }
+    rows[1].row["account_id"] = json!("other");
+    f.delta(seq, 1, rows, vec![]);
+    let mut reader = Reader::default();
+    let mut request = query("catalog_page", "peer", None);
+    request["window"] = json!({"filter":"paused", "names":["codex/example/399","codex/example/397","codex/example/395"],
+        "folder":{"computer":"peer","path":"/sample","style":"posix","checkout":false},
+        "accounts":["4:peer5:codex2:id3:a🐈"]});
+    f.store
+        .db
+        .execute_batch("BEGIN; DELETE FROM desktop_catalog_rows; ROLLBACK;")
+        .unwrap();
+    let p = reader.request(&f.store, &f.feed, &f.epoch, &request);
+    assert_eq!(
+        p["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["run:run-399", "run:run-395"]
+    );
+    assert_eq!(p["window_more"], false);
+    assert_eq!(
+        reader.request(
+            &f.store,
+            &f.feed,
+            &f.epoch,
+            &query("catalog_close", "peer", Some(&token(&p)))
+        )["closed"],
+        true
+    );
+}

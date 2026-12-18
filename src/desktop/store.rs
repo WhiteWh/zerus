@@ -759,6 +759,7 @@ impl Store {
         zerus_desktop_ledger::operations::cache::recover(&tx)?;
         tx.commit()?;
         zerus_desktop_catalog::begin_service(&mut db, epoch)?;
+        super::catalog_read::windows::install(&db)?;
         // No marker or previous policy re-enables a worker after restart.
         zerus_desktop_ledger::begin_service(&mut db, epoch)?;
         zerus_desktop_ledger::recover_batch(&mut db, epoch)?;

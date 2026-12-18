@@ -201,3 +201,51 @@ impl ChangePage {
         Ok(page)
     }
 }
+
+/// Only affects which rows arrive first. The client owns local marks, draft
+/// visibility, project membership, manual ordering and action eligibility.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CatalogWindow {
+    pub filter: WindowFilter,
+    pub query: String,
+    pub accounts: Vec<String>,
+    pub folder: Option<WindowFolder>,
+    /// Ranked names from the local project layout, scoped to this computer.
+    pub names: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowFilter {
+    #[default]
+    All,
+    Attention,
+    Active,
+    Paused,
+    Archived,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowFolder {
+    pub computer: String,
+    pub path: String,
+    pub checkout: bool,
+    pub style: crate::paths::Style,
+}
+
+impl CatalogWindow {
+    pub fn valid(&self) -> bool {
+        let text = |s: &str, max| s.len() <= max && !s.chars().any(char::is_control);
+        text(&self.query, 512)
+            && self.accounts.len() <= 64
+            && self.accounts.iter().all(|s| !s.is_empty() && text(s, 4096))
+            && self.names.len() <= 48
+            && self.names.iter().all(|s| !s.is_empty() && text(s, 1024))
+            && self
+                .folder
+                .as_ref()
+                .is_none_or(|f| text(&f.computer, 255) && !f.path.is_empty() && text(&f.path, 4096))
+    }
+}

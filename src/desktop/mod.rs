@@ -796,6 +796,14 @@ fn serve(
                             );
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            #[cfg(unix)]
+                            if listener.wait_readable(50).is_err() {
+                                if !stopped.load(Ordering::SeqCst) {
+                                    let _ = send.try_send(Event::ListenerFailed);
+                                }
+                                break;
+                            }
+                            #[cfg(windows)]
                             thread::sleep(Duration::from_millis(50))
                         }
                         Err(_) if stopped.load(Ordering::SeqCst) => break,

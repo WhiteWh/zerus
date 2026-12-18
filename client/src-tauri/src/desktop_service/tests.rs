@@ -294,6 +294,46 @@ fn catalog_workers_skip_busy_sources_and_keep_one_pending_successor() {
 }
 
 #[test]
+fn window_reaches_the_pump_while_the_plain_cursor_is_blocked() {
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(json!({"window_walk":true}));
+        let _release = ReleaseFixtureGate(fixture.0.join("release-tail"));
+        let pump = crate::pump::Pump::default();
+        pump.set_demand(Some(crate::pump::CatalogDemand {
+            window: service::CatalogWindow {
+                query: "wanted".into(),
+                ..Default::default()
+            },
+            machines: vec![],
+            projects: vec![],
+            limit: 48,
+        }));
+        let (service, pump) = fixture.start_with_pump(true, pump, None);
+        eventually("window upsert", || {
+            fixture.0.join("tail-started").exists() && pump.row("", "wanted").is_some()
+        })
+        .await;
+        assert!(pump
+            .take(Duration::ZERO)
+            .upserts
+            .iter()
+            .any(|r| r.key == "wanted"));
+        assert!(pump.row("", "last").is_none());
+        assert!(!pump.live(""));
+        fs::write(fixture.0.join("release-tail"), []).unwrap();
+        eventually("finished membership", || {
+            pump.live("") && pump.row("", "last").is_some()
+        })
+        .await;
+        for key in ["first", "wanted", "last"] {
+            assert!(pump.row("", key).is_some());
+        }
+        service.join().await.unwrap();
+    });
+}
+
+#[test]
 fn startup_preview_reaches_the_window_without_arming_actions() {
     let _process = crate::PROCESS_TREE.read().unwrap();
     tauri::async_runtime::block_on(async {

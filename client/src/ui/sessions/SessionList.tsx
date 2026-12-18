@@ -3,7 +3,8 @@ import { sessionTitle } from "../../store/rename";
 import { TextInput } from "../lib/TextField";
 import { ListingIssues } from "./ListingIssues";
 import { steadyTitle } from "../lib/steady-title";
-import { advisorBinding, inspectSession, sessionListPreview, windowVisibility } from "../../bridge";
+import { demandWriter, windowLimit } from "./catalog-demand";
+import { advisorBinding, catalogDemand, inspectSession, sessionListPreview, windowVisibility } from "../../bridge";
 import { openSession } from "../../store/desk";
 import { terminal } from "../../store/terminal";
 import { saveTerminal, terminalHidden } from "../../store/discovered";
@@ -613,6 +614,8 @@ function slideOpenLater(el: () => HTMLElement | undefined, width: () => number) 
   requestAnimationFrame(() => { if (request === slideRequest) slide(el(), width(), true); });
 }
 
+const publishDemand = demandWriter(value => catalogDemand(value));
+
 export function SessionList() {
   compactNewChildren(hasParents);
   const refreshAccounts = () => { void openFilterAccounts().catch(() => {}); };
@@ -638,6 +641,21 @@ export function SessionList() {
     ...(!stripMode() || peek() ? list.gitKeys() : stripGitRows()),
   ])].slice(0, 48), followGitRows));
   onCleanup(() => followGitRows([]));
+  const demandLimit = createMemo(() => {
+    const last = list.keys().at(-1);
+    return windowLimit(last ? list.indexOf(last) ?? 0 : 0);
+  });
+  createEffect(() => {
+    if (page() !== "sessions" || pageHidden() || gitWindowHidden() || stateFilter() === "archived") {
+      publishDemand(null);
+      return;
+    }
+    publishDemand({
+      window: { filter: stateFilter(), query: search().trim(), accounts: [...accountFilterSet()], folder: folderFilter() },
+      machines: machineFilter(), projects: projectFilter(), limit: demandLimit(),
+    });
+  });
+  onCleanup(() => publishDemand(null));
   // Reveal the selected row once it exists. A creation card can be replaced
   // by its live session before the frame, invalidating the earlier scroll.
   createEffect(on([revealing, selectedKey, () => revealing() ? list.indexOf(revealing()!) : undefined], ([id, selected, index]) => {

@@ -1,5 +1,6 @@
 //! Two independent walkers, with at most one cursor owner per computer.
 use super::*;
+mod demand;
 
 pub(super) async fn catalog_loop(
     shared: Arc<Shared>,
@@ -455,6 +456,7 @@ async fn walk(
         if since.is_none() {
             let mut first = true;
             let mut hints = true;
+            let mut windows = demand::Windows::default();
             loop {
                 if stop.load(Ordering::Acquire) || !shared.current(computer, &source, epoch) { return Ok(()); }
                 let id = uuid::Uuid::new_v4().to_string();
@@ -469,6 +471,7 @@ async fn walk(
                         }
                     }
                 }
+                if !refresh { windows.prepare(&shared.pump, computer, &mut request); }
                 let mut value = relay.request(shared, configuration, request.clone(), &stop).await?;
                 // Older actors reject unknown fields before consuming the
                 // cursor. Only that explicit refusal permits a plain read.
@@ -476,6 +479,7 @@ async fn walk(
                     request.as_object_mut().unwrap().remove("preferred");
                     value = relay.request(shared, configuration, request, &stop).await?;
                 }
+                windows.observe(&value);
                 let page = CatalogPage::checked(value, &id, epoch, computer)?;
                 cursor = page.next_cursor.clone();
                 if !shared.current(computer, &source, epoch) { return Ok(()); }

@@ -11348,6 +11348,32 @@ Real upserts supersede them individually. Source invalidation or a completed
 baseline and catch-up discard any remainder. The sample never enters the
 desktop database or change journal.
 
+On a complete projection, a baseline response with `window_limit: 48`
+allows a subsequent `catalog_page` to include a `window` on the same
+one-use cursor. A window returns ordinary rows ahead of the sequential
+read. It keeps the original insertion fence and start revision. Each
+promoted ID is skipped on later pages. The cursor holds at most 2,048
+such IDs including startup keys. Never combine `window` with `preferred`.
+An older actor receives only ordinary pages.
+
+The window accepts a status filter, case-insensitive substring query,
+account bindings, a folder scope and up to 48 ordered session names.
+Sessions derives the names from the saved project order on that computer.
+Without names the service orders by attention, current work, scheduled
+or waiting work, favorites and the remaining rows. Within each class it
+uses newest activity first and insertion ID for ties. A search examines
+up to 4,096 indexed candidates per request. A page may be empty while
+`window_more` is true. Repeating the window continues the search.
+Changing it starts another search within the same baseline. A plain read
+continues sequential delivery. Only a null `next_cursor` ends the baseline.
+
+These are delivery hints. Local marks, drafts, project assignment, final
+order and visibility remain client decisions. A missing match cannot
+establish absence. The desktop alternates up to four demand reads with a
+sequential page and still reconciles the complete baseline and journal
+before declaring the source current. See the
+[catalog window measurements](benchmarks/2026-12-18-catalog-windows.md).
+
 On the existing watch stream, `{"op":"subscribe","topic":"catalog.meta","interval_ms":2000}`
 requests fast machine readings for 30 seconds. Overview renews every ten
 seconds. The matching `unsubscribe` releases the request immediately.
