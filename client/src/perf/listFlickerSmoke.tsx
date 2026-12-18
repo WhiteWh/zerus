@@ -310,6 +310,50 @@ async function visibleChanges() {
   archive();
   check(Math.abs(midway - before) <= 1 && Math.abs(anchor!.getBoundingClientRect().top - before) <= 1, "same-turn reversal flashed the inserted position");
   await sleep(280);
+
+  // A second lifecycle change can arrive while the first row is still
+  // sliding. Sample both sides of that commit, including the Git glyphs.
+  const second = "run:second-insert";
+  const checkout = "/srv/example/0";
+  receive(batchOf({ git: [{ computer: "", key: checkout, kind: "state", payload: { rev: 1, value: {
+    state: "ok", root: checkout, branch: "main", changed_files: 4, ahead: 2, behind: 0,
+    upstream: "origin/main", remote_state: "verified", remote_age_seconds: 1,
+  } } }] }));
+  const glyphs = Array.from(anchor!.querySelectorAll(".gmark svg, .sc-meta-ico"));
+  const intact = () => steady() && glyphs.length === 3 && glyphs.every(node => anchor!.contains(node))
+    && anchor!.querySelector(".gmarks")?.textContent === "42" && !anchor!.querySelector(".gmark.t-muted");
+  const top = () => anchor!.getBoundingClientRect().top;
+  const interrupt = (name: string, change: Partial<Batch>) => {
+    // Sample the same instant even when WebKit's compositor advances
+    // during the synchronous catalog update on a loaded machine.
+    for (const animation of scroller.getAnimations({ subtree: true })) {
+      if (animation.effect instanceof KeyframeEffect && animation.effect.target?.matches(".vrow")) {
+        animation.pause();
+        animation.currentTime = 35;
+      }
+    }
+    const from = top();
+    check(from > before && from < before + 2 * (inserted - before), `${name}: no glide to interrupt`);
+    receive(batchOf(change));
+    const jump = Math.abs(top() - from);
+    check(jump <= 1 && intact(), `${name}: jumped ${jump}px or lost a Git mark`);
+    cases.push({ name, jump });
+  };
+  insert();
+  await frame(); await frame();
+  interrupt("overlapping launches", {
+    upserts: [{ computer: "", key: second, row: view(42, { run_id: "second-insert" }) }],
+    groups: [{ computer: "", key: second, group: defaultProject(), rank: 0 }],
+  });
+  await sleep(300);
+  check(intact() && Math.abs(top() - (before + 2 * (inserted - before))) <= 1, "launch burst did not settle");
+  archive();
+  await frame(); await frame();
+  interrupt("overlapping archives", { removes: [{ computer: "", key: second, reason: "archived" }] });
+  await sleep(300);
+  check(intact() && Math.abs(top() - before) <= 1 && !scroller.querySelector(".sp-exiting-row"),
+    "archive burst left a gap, a stale copy or a missing Git mark");
+
   const badge = anchor!.querySelector<HTMLElement>(".sbadge")!;
   const update = (row: ViewRow) => applyBatch(batchOf({ upserts: [{ computer: "", key: anchorKey, row }] }));
   const working = view(0, { status: "working", caption: "Working", turn_started: now - 30, phase: "working", activity: "busy" });
@@ -457,7 +501,8 @@ async function terminalGeometry() {
     discovered_terminal: { id: `42:1:${now}`, program },
   } as ViewRow });
   applyBatch(batchOf({ upserts: [observed("unknown"), rows("done")[1]] }));
-  await frame(); await frame();
+  // Let both arriving cards finish their entrance before testing detection.
+  await sleep(300);
   const id = "\n" + key, next = "\nrun:run-1";
   const before = snapshot(), original = before.get(id);
   const height = before.get("\nrun:run-0")?.node.getBoundingClientRect().height;

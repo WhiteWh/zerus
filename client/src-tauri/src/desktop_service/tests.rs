@@ -1284,6 +1284,60 @@ fn refused_local_catalog_keeps_service_online() {
 }
 
 #[test]
+fn online_resnapshot_keeps_the_existing_git_route_until_its_row_leaves() {
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(json!({
+            "online_resync":true, "details":true, "catalog_git_delay":true,
+        }));
+        let (service, pump) = fixture.start(true);
+        eventually("complete initial catalog", || {
+            pump.live("") && pump.row("", "row").is_some()
+        })
+        .await;
+        let visible = || {
+            service
+                .git_rows(vec![zerus_client_core::git::RowInterest {
+                    computer: String::new(),
+                    key: "row".into(),
+                }])
+                .unwrap();
+        };
+        visible();
+        eventually("initial Git status", || {
+            pump.take(Duration::ZERO)
+                .git
+                .iter()
+                .any(|g| g.kind == "state" && g.payload["value"]["changed_files"] == 4)
+        })
+        .await;
+        fs::write(fixture.0.join("release-staging"), []).unwrap();
+        eventually("staging page requested", || {
+            fixture.0.join("staging-page").exists()
+        })
+        .await;
+        // A selection or viewport update also reconciles during the slow walk.
+        visible();
+        let staging = pump.take(Duration::ZERO).git;
+        fs::write(fixture.0.join("release-resync"), []).unwrap();
+        eventually("original checkout left the catalog", || {
+            pump.row("", "replacement").is_some() && pump.row("", "row").is_none()
+        })
+        .await;
+        visible();
+        let removed = pump.take(Duration::ZERO).git;
+        service.join().await.unwrap();
+        assert!(
+            staging.is_empty(),
+            "online refresh invalidated Git: {staging:?}"
+        );
+        assert!(removed
+            .iter()
+            .any(|g| g.payload["code"] == "git_interest_retired"));
+    });
+}
+
+#[test]
 fn refused_local_catalog_walk_marks_the_same_git_checkout_pending() {
     let _process = crate::PROCESS_TREE.read().unwrap();
     tauri::async_runtime::block_on(async {
