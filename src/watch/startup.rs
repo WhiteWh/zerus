@@ -1,5 +1,6 @@
-//! An optional, display-only head start. One bounded sample per connection.
-//! Never repurpose the authoritative catalog cursor or delay writer progress.
+//! A display-only sample followed by optional checked, non-final catalog pages.
+mod prefix;
+pub(crate) use prefix::Prefix;
 use super::*;
 use crate::state::WatchWalk;
 use std::path::Path;

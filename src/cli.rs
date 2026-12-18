@@ -3093,7 +3093,7 @@ pub(crate) fn local_status_counts(_config: &Config) -> Result<Value> {
 }
 
 // This rank rides only the internal page rows. The complete catalog strips it.
-const WATCH_TERMINAL_RANK: &str = "_watch_terminal_rank";
+pub(crate) const WATCH_TERMINAL_RANK: &str = "_watch_terminal_rank";
 
 pub(crate) struct IndexedListing {
     pub listing: Value,
@@ -3105,7 +3105,7 @@ pub(crate) fn local_indexed_listing(
     config: &Config,
     initial: bool,
     startup: &crate::watch::Startup,
-    mut send_preview: impl FnMut(String),
+    prefix: &mut crate::watch::Prefix,
     mut save: impl FnMut(&mut Value, Box<serde_json::value::RawValue>) -> anyhow::Result<()>,
 ) -> anyhow::Result<IndexedListing> {
     const MAX_PAGES: usize = 4096;
@@ -3115,7 +3115,7 @@ pub(crate) fn local_indexed_listing(
     state::repair_listing_watch(&root);
     let walk = state::WatchWalk::start(&root, initial).inspect_err(|error| {
         if initial && state::listing_publication_pending(error) {
-            startup.publish(startup.sample(&root), &mut send_preview);
+            startup.publish(startup.sample(&root), |body| prefix.preview(body));
         }
     })?;
     let launches = state::launches::Evidence::read();
@@ -3167,17 +3167,18 @@ pub(crate) fn local_indexed_listing(
                 && row.get(WATCH_TERMINAL_RANK).is_none()
                 && row.get(state::watch_source::UNCLAIMED_TERMINAL).is_none()
         };
-        if initial && cursor.is_none() && next.is_some() && startup.pending() {
-            let sample = rows
-                .iter()
-                .zip(&wires)
-                .filter(|(row, _)| saved(row))
-                .filter_map(|(_, wire)| serde_json::from_str(wire.as_ref()?.get()).ok())
-                .take(zerus_watch_protocol::PREVIEW_ROWS)
-                .collect::<Vec<_>>();
-            if !sample.is_empty() && walk.verify_first_page(&root).is_ok() {
-                startup.publish(sample, &mut send_preview);
+        if initial && next.is_some() && prefix.check(startup, cursor.is_none(), &walk, &root) {
+            if cursor.is_none() && startup.pending() {
+                let sample = rows
+                    .iter()
+                    .zip(&wires)
+                    .filter(|(row, _)| saved(row))
+                    .filter_map(|(_, wire)| serde_json::from_str(wire.as_ref()?.get()).ok())
+                    .take(zerus_watch_protocol::PREVIEW_ROWS)
+                    .collect::<Vec<_>>();
+                startup.publish(sample, |body| prefix.preview(body));
             }
+            prefix.page(&rows, &wires, terminal_listing.sessions.len());
         }
         for (row, wire) in rows.iter_mut().zip(wires) {
             if saved(row) {
