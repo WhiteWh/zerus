@@ -26,7 +26,8 @@ use zerus_client_core::desktop::windows::{
 
 /// The largest app whose digest is read.
 #[cfg(windows)]
-const DIGEST_BYTES: u64 = 256 * 1024 * 1024;
+// A debug test binary hashes itself as the CLI and outgrows the release cap.
+const DIGEST_BYTES: u64 = if cfg!(test) { 1024 * 1024 * 1024 } else { 256 * 1024 * 1024 };
 /// Reading the bound app's digest for `session-host status`.
 #[cfg(windows)]
 const STATUS_TIME: Duration = Duration::from_secs(10);

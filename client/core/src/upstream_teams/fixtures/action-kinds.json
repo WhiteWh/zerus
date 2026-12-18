@@ -13,6 +13,7 @@
   "cancel",
   "create",
   "decide",
+  "delete_archived",
   "edit_draft_phase",
   "edit_phase_corrections",
   "hold",

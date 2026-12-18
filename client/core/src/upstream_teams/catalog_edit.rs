@@ -32,7 +32,7 @@ fn account() -> Value {
     )
 }
 fn agent() -> Value {
-    choice("agent", "Agent", &["claude", "codex", "kimi", "dsh"])
+    choice("agent", "Agent", &["claude", "codex", "kimi", "dsh", "cursor"])
 }
 fn multiline(name: &str, label: &str) -> Value {
     json!({"name":name,"label":label,"type":"multiline","default":""})
@@ -149,12 +149,12 @@ pub fn validate(value: Value, base: Value) -> Result<Value, String> {
     problems.extend(zerus_team_plan::validate_catalog(&merged));
     problems.extend(zerus_team_plan::admission_problems(&merged));
     for role in &merged.roles {
-        if !["claude", "codex", "kimi", "dsh"].contains(&role.agent.as_str()) {
+        if !["claude", "codex", "kimi", "dsh", "cursor"].contains(&role.agent.as_str()) {
             return Err(format!("Role {} has an unsupported agent.", role.id));
         }
     }
     for template in &merged.templates {
-        if !["claude", "codex", "kimi", "dsh"].contains(&template.lead.agent.as_str()) {
+        if !["claude", "codex", "kimi", "dsh", "cursor"].contains(&template.lead.agent.as_str()) {
             return Err(format!(
                 "Template {} has an unsupported lead agent.",
                 template.id
