@@ -414,10 +414,20 @@ fn large_catalog_uses_indexed_pages_and_bounded_obsolete_collection() {
     assert_eq!(status(&db, "peer").unwrap().visible_rows, COUNT as i64);
     let started = std::time::Instant::now();
     let last = item(COUNT - 1).key;
-    let priority = viewport_page(&db, "peer", None, std::slice::from_ref(&last), &mut Default::default()).unwrap();
+    let priority = viewport_page(
+        &db,
+        "peer",
+        None,
+        std::slice::from_ref(&last),
+        &mut Default::default(),
+    )
+    .unwrap();
     assert_eq!(priority.rows[0].key, last);
     assert_eq!(priority.rows.len(), PAGE_ROWS);
-    eprintln!("100k SQLite last key in first page: {:?}", started.elapsed());
+    eprintln!(
+        "100k SQLite last key in first page: {:?}",
+        started.elapsed()
+    );
     let mut next = None;
     let mut total = 0;
     loop {
@@ -676,16 +686,14 @@ fn viewport_moves_existing_ids_once_without_extending_or_skipping_a_page() {
         .collect();
     expected.sort();
     assert_eq!(keys, expected);
-    assert!(
-        viewport_page(
-            &db,
-            "peer",
-            None,
-            &vec![item(0).key; VIEWPORT_KEYS + 1],
-            &mut Default::default()
-        )
-        .is_err()
-    );
+    assert!(viewport_page(
+        &db,
+        "peer",
+        None,
+        &vec![item(0).key; VIEWPORT_KEYS + 1],
+        &mut Default::default()
+    )
+    .is_err());
 }
 
 #[test]
