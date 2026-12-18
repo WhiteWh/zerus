@@ -102,15 +102,24 @@ def measure(fixture, size, search, progressive, trace_staging=False, variants=Fa
         if not row:
             return
         name = json.loads(row[0])["name"]
-        staging["probe"] = dict(observed_rows=count, **probe_name(name, name, True))
+        text = name.rsplit("/", 1)[-1][1:] if loading_search == "fragment" else name
+        staging["probe"] = dict(observed_rows=count, **probe_name(name, text, staged=True))
 
-    def probe_name(name, text, staged):
+    def probe_name(name, text, staged=False, *, first_match=False):
         # A fresh cursor isolates each query and its promoted IDs.
         cursor = None if staged else read()["next_cursor"]
         before = time.monotonic()
+        demand = ordinary = 0.0
+        sequential = 0
         for n in range(1, 33):
             window = n % 5 != 0
+            start = time.monotonic()
             result = read(cursor, text if window else None, start=staged and n == 1)
+            if window:
+                demand += time.monotonic() - start
+            else:
+                sequential += 1
+                ordinary += time.monotonic() - start
             fixture.assertTrue(result["accepted"] and not result["authority"])
             fixture.assertEqual(bool(result.get("loading")), staged)
             fixture.assertEqual(result["complete"], not staged)
@@ -119,14 +128,21 @@ def measure(fixture, size, search, progressive, trace_staging=False, variants=Fa
             cursor = result["next_cursor"]
             names = [item["row"]["name"] for item in result["items"]]
             if window:
-                fixture.assertTrue(all(text in value for value in names))
-            if name in names:
-                stats = dict(reads=n, ms=round((time.monotonic() - before) * 1000, 2), via_window=window)
+                fixture.assertTrue(all(text.lower() in value.lower() for value in names))
+                if name is None and not first_match:
+                    fixture.assertFalse(names)
+            found = (window and names) if first_match else name in names
+            exhausted = window and not result["window_more"]
+            if found or exhausted:
+                fixture.assertEqual(bool(found), name is not None or first_match)
+                stats = dict(reads=n, ms=round((time.monotonic() - before) * 1000, 2), via_window=window,
+                             search_reads=n - sequential, search_ms=round(demand * 1000, 2),
+                             sequential_ms=round(ordinary * 1000, 2))
                 if cursor:
                     fixture.assertTrue(read(cursor, close=True)["closed"])
                 return stats
-            fixture.assertTrue(cursor and (not window or result["window_more"]))
-        raise AssertionError("Indexed name not found")
+            fixture.assertTrue(cursor)
+        raise AssertionError("Search probe exceeded its read budget")
 
     preview = {}
     preview_seconds = None
@@ -239,8 +255,11 @@ def measure(fixture, size, search, progressive, trace_staging=False, variants=Fa
     elapsed = time.monotonic() - started
     if variants:
         tag = name.rsplit("/", 1)[-1]
-        stats["tag"] = probe_name(name, tag, False)
-        stats["substring"] = probe_name(name, tag[1:], False)
+        stats["tag"] = probe_name(name, tag)
+        stats["substring"] = probe_name(name, tag[1:])
+        stats["interior"] = probe_name(name, tag[3:-1].upper())
+        stats["missing"] = probe_name(None, "session-zzzzz")
+        stats["common"] = probe_name(None, "sess", first_match=True)
     print(json.dumps(dict(rows=size, preview_rows=len(preview), preview_seconds=preview_seconds,
                           loading_rows=len(loading), loading_seconds=loading_seconds, loading_last=loading_last,
                           loading_reads=loading_reads, loading_bytes=loading_bytes,
@@ -254,10 +273,14 @@ def main():
     parser.add_argument("--hgs", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=10_000)
     parser.add_argument("--search", action="store_true", help="Request the last stored name after page one")
-    parser.add_argument("--search-variants", action="store_true", help="Also test the tag and a substring on fresh cursors")
+    parser.add_argument("--search-variants", action="store_true", help="Test tag, partial, missing and common queries on fresh cursors")
     parser.add_argument("--progressive", action="store_true", help="Read the first snapshot while it is being indexed")
     parser.add_argument("--trace-staging", action="store_true", help="Sample staged row counts between relay reads")
-    parser.add_argument("--loading-search", action="store_true", help="Probe a staged name at one quarter of the walk")
+    probe = parser.add_mutually_exclusive_group()
+    probe.add_argument("--loading-search", action="store_const", const="name",
+                       help="Probe a staged name at one quarter of the walk")
+    probe.add_argument("--loading-fragment", dest="loading_search", action="store_const", const="fragment",
+                       help="Probe a staged partial name at one quarter of the walk")
     parser.add_argument("--scratch-parent", type=Path, required=True)
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or not 1 <= args.rows <= 100_000:

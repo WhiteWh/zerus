@@ -333,6 +333,7 @@ pub(super) fn operation_undrained(db: &Connection) -> Result<u64> {
 pub struct Store {
     pub(super) db: Connection,
     pub(super) row_cache: super::counts::RowCache,
+    pub(super) fragments: super::catalog_read::windows::Fragments,
     // On Windows the connection closes before its original handle. Unix's
     // registry keeps that one original descriptor for the whole process.
     _startup_pin: Option<std::sync::Arc<fs::File>>,
@@ -765,7 +766,7 @@ impl Store {
         zerus_desktop_ledger::operations::cache::recover(&tx)?;
         tx.commit()?;
         zerus_desktop_catalog::begin_service(&mut db, epoch)?;
-        super::catalog_read::windows::install(&db)?;
+        let fragments = super::catalog_read::windows::install(&db)?;
         // No marker or previous policy re-enables a worker after restart.
         zerus_desktop_ledger::begin_service(&mut db, epoch)?;
         zerus_desktop_ledger::recover_batch(&mut db, epoch)?;
@@ -799,6 +800,7 @@ impl Store {
         Ok(Self {
             db,
             row_cache,
+            fragments,
             _startup_pin: startup.map(|startup| startup.pin().file()),
             generation,
             recovery_error: false,

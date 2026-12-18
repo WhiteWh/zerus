@@ -6,6 +6,9 @@ use rusqlite::{params, Connection};
 use std::collections::BTreeSet;
 use zerus_client_core::desktop::service::{CatalogWindow, WindowFilter};
 
+mod fragments;
+pub(in crate::desktop) use fragments::Fragments;
+
 const SCAN: usize = 4096;
 const ATTENTION: i64 = 1;
 const ACTIVE: i64 = 2;
@@ -77,7 +80,7 @@ pub(in crate::desktop) fn hint(row: zerus_client_core::ViewRow) -> String {
     .to_string()
 }
 
-pub(in crate::desktop) fn install(db: &Connection) -> Result<()> {
+pub(in crate::desktop) fn install(db: &Connection) -> Result<Fragments> {
     db.execute_batch(
         "CREATE TEMP TABLE desktop_window_rows(
            id INTEGER PRIMARY KEY, generation INTEGER, key TEXT, priority INTEGER, stamp REAL,
@@ -93,7 +96,8 @@ pub(in crate::desktop) fn install(db: &Connection) -> Result<()> {
             "CREATE TEMP TRIGGER window_{name} AFTER {event} ON main.desktop_catalog_rows BEGIN
                INSERT INTO desktop_window_rows
                WITH hint(v) AS MATERIALIZED (SELECT desktop_window_hint(new.json))
-               SELECT new.id,new.generation,new.key,v->>0,v->>1,v->>2,v->>3,v->>4,v->>5,v->>6,v->>7,v->>8
+               SELECT new.id,new.generation,new.key,v->>0,v->>1,v->>2,
+                      desktop_record_terms(new.id,v->>3),v->>4,v->>5,v->>6,v->>7,v->>8
                FROM hint WHERE v IS NOT NULL
                ON CONFLICT(id) DO UPDATE SET key=excluded.key, priority=excluded.priority,
                  stamp=excluded.stamp,flags=excluded.flags,terms=excluded.terms,
@@ -102,7 +106,7 @@ pub(in crate::desktop) fn install(db: &Connection) -> Result<()> {
              END;"
         ))?;
     }
-    Ok(())
+    Fragments::install(db)
 }
 
 #[derive(Clone)]
@@ -117,13 +121,14 @@ pub(super) struct Selection {
 }
 
 pub(super) fn select(
-    db: &Connection,
+    store: &Store,
     computer: &str,
     cursor: Option<&catalog::Cursor>,
     promoted: &BTreeSet<i64>,
     window: &CatalogWindow,
     previous: Option<Seek>,
 ) -> Result<Selection> {
+    let db = &store.db;
     let mut keys = Vec::new();
     let previous = previous.filter(|s| s.window == *window);
     let exact = window.query.trim();
@@ -223,16 +228,33 @@ pub(super) fn select(
             });
         }
     }
-    // Keep filters out of WHERE. A miss may inspect at most SCAN candidates
-    // per actor turn, resuming by the last visited tuple even on zero hits.
-    let mut stmt = db.prepare_cached(
+    // Only filter inside SQL when the candidate ranges already bound
+    // the work. Otherwise limit the ranked input even on zero hits.
+    let ranges = store
+        .fragments
+        .ranges(db, generation, after, through, &query)?;
+    let mut stmt = db.prepare_cached(if ranges.is_some() {
+        fragments::SQL
+    } else {
         "SELECT priority,stamp,id,flags,instr(terms,?5)>0,account,cwd,checkout,key
         FROM desktop_window_rows WHERE generation=?1 AND (priority,stamp,id)>(?2,?3,?4)
-        ORDER BY priority,stamp,id LIMIT ?6",
-    )?;
+        ORDER BY priority,stamp,id LIMIT ?6"
+    })?;
     let (priority, stamp, id) = seek.position;
     let scan = SCAN - usize::from(probe);
-    let mut rows = stmt.query(params![generation, priority, stamp, id, query, scan])?;
+    let mut rows = match ranges {
+        Some(groups) => stmt.query(params![
+            generation,
+            priority,
+            stamp,
+            id,
+            query,
+            scan,
+            groups,
+            fragments::ROWS - 1
+        ])?,
+        None => stmt.query(params![generation, priority, stamp, id, query, scan])?,
+    };
     for i in 1..=scan {
         let Some(row) = rows.next()? else {
             return Ok(Selection { keys, next: None });
