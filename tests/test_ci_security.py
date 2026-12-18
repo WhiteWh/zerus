@@ -1988,14 +1988,49 @@ class WorkflowSecurityTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertFalse(runs(**change))
 
-    def assemble_runs(self, workflow, verify, macos, enabled, requested=True, source="success"):
+    def test_testflight_only_keeps_verification_and_excludes_desktop_publication(self):
+        nightly = (ROOT / '.github/workflows/nightly.yml').read_text()
+        publisher = (ROOT / '.github/workflows/publish-nightly.yml').read_text()
+        guard = steps(job(nightly, 'version'))[0]
+        self.assertIn("if: inputs.ios_only_commit != ''", guard)
+        self.assertIn('EXPECTED_COMMIT: ${{ inputs.ios_only_commit }}', guard)
+        self.assertIn('TESTFLIGHT_ENABLED: ${{ vars.IOS_TESTFLIGHT_ENABLED }}', guard)
+        command = textwrap.dedent(guard.split('run: |\n', 1)[1])
+        sha = 'a' * 40
+        for expected, enabled, ok in ((sha, 'true', True), ('b' * 40, 'true', False), (sha, 'false', False)):
+            result = subprocess.run(['bash', '-e', '-c', command],
+                                    env=dict(os.environ, GITHUB_SHA=sha, EXPECTED_COMMIT=expected,
+                                             TESTFLIGHT_ENABLED=enabled))
+            self.assertEqual(result.returncode == 0, ok)
+        for key in ('verify', 'review', 'gate', 'ios'):
+            self.assertNotIn('ios_only_commit', job(nightly, key))
+        for key in ('verify', 'review'):
+            for platform in ('linux', 'arch', 'macos', 'windows', 'ios'):
+                self.assertIn(f'run_{platform}: true', job(nightly, key))
+        self.assertIn('!inputs.ios_only_commit', field(job(nightly, 'macos'), 'if'))
+        for enabled in (False, True):
+            for result in ('success', 'skipped'):
+                self.assertFalse(self.assemble_runs(nightly, 'success', result, enabled, ios_only=sha))
+
+        title = re.search(r'(?m)^run-name: (.+)$', nightly)[1]
+        publish = field(job(publisher, 'publish'), 'if')
+        for pin in ('', None, sha):
+            name = rendered(title, Null(run_number=83), inputs=Null(ios_only_commit=pin))
+            event = Null(repository=Null(private=False), workflow_run=Null(
+                conclusion='success', head_repository=Null(full_name='ufna/zerus'), display_title=name))
+            github = Null(repository='ufna/zerus', ref='refs/heads/main', event_name='workflow_run', event=event)
+            self.assertEqual(bool(github_expression(publish, github)), not pin)
+            event.workflow_run.conclusion = 'failure'
+            self.assertFalse(github_expression(publish, github))
+
+    def assemble_runs(self, workflow, verify, macos, enabled, requested=True, source="success", ios_only=""):
         expression = field(job(workflow, "assemble"), "if")
         self.assertIn("!cancelled()", expression)
         expression = expression.replace("&&", " and ").replace("||", " or ")
         expression = re.sub(r"!(?!=)", "not ", expression)
         expression = re.sub(r"(?<!')\btrue\b(?!')", "True", expression)
         return bool(eval(expression, {"__builtins__": {}}, {
-            "cancelled": lambda: False, "inputs": SimpleNamespace(macos_cask=requested),
+            "cancelled": lambda: False, "inputs": SimpleNamespace(macos_cask=requested, ios_only_commit=ios_only),
             "vars": SimpleNamespace(MACOS_CASKS_ENABLED="true" if enabled else ""),
             "needs": SimpleNamespace(verify=SimpleNamespace(result=verify), gate=SimpleNamespace(result=verify), macos=SimpleNamespace(result=macos), source=SimpleNamespace(result=source)),
         }))
@@ -2409,7 +2444,8 @@ def github_expression(text, github, inputs=None, variables=None):
     python = re.sub(r"\bfalse\b", "False", re.sub(r"\btrue\b", "True", python))
     python = python.replace("format(", "fmt(")
     return eval(python, {"__builtins__": {}}, {
-        "fmt": fmt, "github": github, "inputs": inputs or Null(), "vars": variables or Null()})
+        "fmt": fmt, "endsWith": lambda s, suffix: s.lower().endswith(suffix.lower()),
+        "github": github, "inputs": inputs or Null(), "vars": variables or Null()})
 
 
 def rendered(value, github, **context):

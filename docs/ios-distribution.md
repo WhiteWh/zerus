@@ -68,6 +68,12 @@ distribution or Developer ID certificate.
   signing identity import. Known valid/processing builds are kept without
   uploading again; failed/expired/ambiguous records or API errors refuse.
   Internal testers with automatic distribution receive processed new builds.
+  To release only the iOS beta, wait for the selected main push's successful
+  CI and run `gh workflow run nightly.yml --ref main -f ios_only_commit="$(git rev-parse HEAD)"`
+  from that exact checkout. A moved branch or disabled TestFlight stops the
+  request before verification. The full Nightly checks still run. Desktop
+  signing, assembly and publication are skipped. Check the Public beta job
+  and App Store Connect separately because promotion can fail after upload.
 - **Public beta:** after a successful Nightly Dev upload, a separate protected
   job waits up to ten minutes for that exact marketing version/build number to
   finish processing. It preserves existing English What to Test notes (or creates
