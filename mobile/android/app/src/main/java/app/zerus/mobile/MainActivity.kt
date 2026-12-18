@@ -132,6 +132,9 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() { if (::filePicker.isInitialized) filePicker.close(); super.onDestroy() }
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(FILE_SELECTION, filePicker.launchedId)
+        if (!model.demo && !model.terminalVisible) {
+            model.selected?.target?.let(ChatRestore::token)?.let { outState.putString(ChatRestore.KEY, it) }
+        }
         super.onSaveInstanceState(outState)
     }
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -144,6 +147,7 @@ class MainActivity : ComponentActivity() {
         SessionNotifications.initialize(this)
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.rgb(16, 21, 23)))
+        model.restoreActivityChat(savedInstanceState?.getString(ChatRestore.KEY))
         readIntent(intent)
         setContent { MaterialTheme(colorScheme = Scheme) {
             LaunchedEffect(model.storageReady, model.pickerId) {
@@ -178,6 +182,8 @@ class MainActivity : ComponentActivity() {
         intent.replaceExtras(retained)
     }
     private fun readIntent(intent: Intent) {
+        if (invitation != null || intent.hasExtra("session") || intent.getBooleanExtra("open_updates", false))
+            model.restoreActivityChat(null)
         if(intent.getBooleanExtra("open_updates", false)) { updateRequest++;intent.removeExtra("open_updates") }
         intent.data?.toString()?.let { PairingInvite.parse(it) }?.let { invitation = it;intent.data = null }
         val session = intent.getStringExtra("session")
@@ -227,8 +233,10 @@ class MainActivity : ComponentActivity() {
     val live = LiveConnectionService.running
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(model, lifecycle, updater) {
+        var stopped = false
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) { model.flushDrafts(); model.stopTaskSync() }
+            if (event == Lifecycle.Event.ON_STOP) { stopped = true; model.flushDrafts(); model.stopTaskSync() }
+            if (event == Lifecycle.Event.ON_START && stopped) { stopped = false; model.refreshOnReturn() }
             if (event == Lifecycle.Event.ON_RESUME) updater.recover()
         }
         lifecycle.addObserver(observer)
@@ -238,18 +246,9 @@ class MainActivity : ComponentActivity() {
     val refreshTarget = model.selected?.target
     val reviewingNativeInput = refreshTarget != null && model.conversationQuestions.isNotEmpty()
     LaunchedEffect(model, lifecycle, tab, refreshTarget, reviewingNativeInput, model.demo) { lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-        if (refreshTarget?.archiveId?.isBlank() == true && !reviewingNativeInput && !model.demo) {
-            var started = android.os.SystemClock.elapsedRealtime()
-            model.awaitActivityRead()
-            while (true) {
-                // At most one inspection: wait for its actual completion before the
-                // next turn, with a two-second floor and a short idle yield.
-                delay(if (model.error.isNotBlank()) 5_000L else
-                    maxOf(200L, 2_000L - (android.os.SystemClock.elapsedRealtime() - started)))
-                started = android.os.SystemClock.elapsedRealtime()
-                model.refreshActivity()
-                model.awaitActivityRead()
-            }
+        if (refreshTarget?.archiveId?.isBlank() == true && !model.demo) {
+            ChatRefresh.poll(model, refreshTarget, reviewingNativeInput)
+            return@repeatOnLifecycle
         }
         while (true) {
             delay(5_000)
@@ -992,12 +991,24 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
         if (!key.startsWith("event:")) return null
         return (currentRowKeys.eventIdByKey[key] ?: key.removePrefix("event:")).takeIf { it in currentEventIds }
     }
-    val listState = rememberLazyListState()
+    // Measure the intended messages on the first layout when the cache was ready
+    // before navigation. The normal opening effect still owns later arrivals.
+    val initialAnchor = remember(target.key) { positions[target.key] }
+    val initialPosition = remember(target.key) {
+        if (events.isEmpty() || !readReady) null
+        else UnreadPresentation.opening(initialAnchor, savedViewport, unreadBoundary, keys, rowKeys::key)
+    }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = when {
+            initialPosition == null -> 0
+            initialPosition.anchor == null -> keys.lastIndex
+            else -> keys.indexOf(initialPosition.anchor.itemKey).coerceAtLeast(0)
+        },
+        initialFirstVisibleItemScrollOffset = initialPosition?.anchor?.offset ?: 0)
     val cardVisible by remember(listState) { derivedStateOf {
         listState.layoutInfo.visibleItemsInfo.any { it.key == "history:questions" &&
             it.offset < listState.layoutInfo.viewportEndOffset && it.offset + it.size > listState.layoutInfo.viewportStartOffset }
     } }
-    val initialAnchor = remember(target.key) { positions[target.key] }
     var follow by remember(target.key) { mutableStateOf(ConversationFollowState(
         following = initialAnchor?.following ?: true, ownSendId = ownSendId, anchor = initialAnchor)) }
     var programmatic by remember { mutableStateOf(false) }
@@ -1281,6 +1292,9 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
         atLatest = follow.following && !model.hasNewer, unreadLabel = unread?.label.orEmpty(),
         read = model.sharedReadStatus(target))
     val short = shortWindow()
+    // Keep the latest bubble clear while typing. A short landscape window
+    // already hides these controls while the keyboard occupies the viewport.
+    val inlineNavigation = if (short) !imeVisible else imeVisible
     val navigationButtons: @Composable (Modifier) -> Unit = { modifier ->
         if ((events.isNotEmpty() || questions.isNotEmpty()) && !(questions.isNotEmpty() && cardVisible))
             Row(modifier,horizontalArrangement = Arrangement.spacedBy(if (short) 2.dp else 8.dp),verticalAlignment = Alignment.CenterVertically) {
@@ -1322,7 +1336,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
     }
     Column(Modifier.fillMaxSize().imePadding()) {
         ConversationStatusStrip(syncFacts, refreshing = sync.refreshVisible, sync = sync,
-            navigation = short && !imeVisible, onRefresh = { model.refreshActivity(explicit = true) }) {
+            navigation = inlineNavigation, onRefresh = { model.refreshActivity(explicit = true) }) {
             // Compact here ("17 unread", "17+ unread"); the full wording is its description and the Position detail.
             if (unread != null) Text("${unread.text} unread", Modifier.semantics { contentDescription = unread.description },
                 color = if (SessionNotificationPreferences.parse(raw ?: session.raw,target)?.muted != true) Mint else Muted,
@@ -1330,7 +1344,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
             if (offeredQuestionCount > 0) TextButton(onClick = {
                 if (!questionDisplay.expanded) questionQueue.selected?.let { question -> updateQuestionDisplay { it.open(question) } }
             }) { Text("Questions ($offeredQuestionCount)") }
-            if (short && !imeVisible && offeredQuestionCount == 0) navigationButtons(Modifier)
+            if (inlineNavigation && offeredQuestionCount == 0) navigationButtons(Modifier)
         }
         if(searchNotice.isNotBlank()) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),verticalAlignment = Alignment.CenterVertically) {
             Text(searchNotice,Modifier.weight(1f),color = Amber,style = MaterialTheme.typography.bodySmall)
@@ -1341,7 +1355,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
             Box(Modifier.fillMaxSize().semantics { if (videoCapture || videoOverlayVisible) hideFromAccessibility() }) {
             ConversationTailRefresh(model, target.key, Modifier.fillMaxSize()) {
             // Keep the newest bubble above the floating navigation controls.
-            LazyColumn(Modifier.fillMaxSize().nestedScroll(ownGesture), state = listState, contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = if (short) 4.dp else 72.dp),
+            LazyColumn(Modifier.fillMaxSize().nestedScroll(ownGesture), state = listState, contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = if (short || imeVisible) 4.dp else 72.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item(key = "history:earlier") { if (loadStatus?.initial != true) Column(Modifier.fillMaxWidth(),horizontalAlignment = Alignment.CenterHorizontally) {
                     if(model.olderError.isNotBlank()) {
@@ -1411,7 +1425,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(loadStatus.text, Modifier.semantics { if (!obscured) liveRegion = LiveRegionMode.Polite }, color = Muted, style = MaterialTheme.typography.bodyMedium)
             }
-            if (!short) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
+            if (!short && !imeVisible) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
             }
             RoundVideoRecordingOverlay(model.speech, Modifier.matchParentSize()) { videoOverlayVisible = it }
         }
@@ -1616,7 +1630,14 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
             Box(Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = 280.dp)
                 .verticalScroll(rememberScrollState())) { SpeechComposerStatus(model) }
         }
-        if (WindowInsets.ime.getBottom(LocalDensity.current) == 0 || !shortWindow()) ContextFooter(model, session) {
+        if (!online && !model.demo && draft.status == "editing" && editor.text.isNotBlank()) {
+            val notice = when {
+                model.conversationReadOffline(target) -> "Offline. Your draft will stay here until you send it."
+                model.detailBusy -> "Checking the session before you can send."
+                else -> "Refresh the session to send your draft."
+            }
+            Text(notice, Modifier.padding(horizontal = 12.dp), color = Muted, style = MaterialTheme.typography.labelMedium)
+        } else if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) ContextFooter(model, session) {
             model.edit(target, editor.text.toString())
             model.draft(target)
         }

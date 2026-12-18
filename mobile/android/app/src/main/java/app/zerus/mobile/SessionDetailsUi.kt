@@ -234,6 +234,22 @@ import org.json.JSONObject
     LaunchedEffect(raw,target,verified) { parsed = withContext(Dispatchers.Default) { SessionDetailsPresentation.parse(raw,target,verified) } }
     val details = parsed
     var tab by remember(target.key) { mutableIntStateOf(0) }
+    val deferred = raw?.optJSONObject("processes")?.optBoolean("mobile_deferred") == true
+    if (tab == 3) {
+        DisposableEffect(model, target) {
+            model.showProcessDetails(target, true)
+            onDispose { model.showProcessDetails(target, false) }
+        }
+        // An in-flight chat read can finish after the tab opens. Join it
+        // before requesting details so the lightweight read cannot win.
+        LaunchedEffect(model, target, deferred) {
+            if (deferred) {
+                model.awaitActivityRead()
+                if (model.selected?.target == target && model.activity?.optJSONObject("processes")?.optBoolean("mobile_deferred") == true)
+                    model.refreshActivity(explicit = true)
+            }
+        }
+    }
     var stop by remember(target.key) { mutableStateOf<Pair<DetailProcess,String>?>(null) }
     var showOutput by remember(target.key) { mutableStateOf<DetailProcess?>(null) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -294,7 +310,10 @@ import org.json.JSONObject
                             HorizontalDivider()
                         }
                     }
-                    3 -> {
+                    3 -> if (deferred) {
+                        if (model.detailBusy) Text("Loading processes…")
+                        else TextButton(onClick = { model.refreshActivity(explicit = true) }) { Text("Retry loading processes") }
+                    } else {
                         if (details.processes.isEmpty()) Text("No native processes reported.")
                         if (!details.processComplete) Text("Process inventory is incomplete. Missing entries are not proof that a process stopped.", style = MaterialTheme.typography.bodySmall)
                         details.processNotes.forEach { note -> SelectionContainer { Text(note, style = MaterialTheme.typography.bodySmall) } }

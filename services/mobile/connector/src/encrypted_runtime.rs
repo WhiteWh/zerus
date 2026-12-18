@@ -20,6 +20,7 @@ use zerus_mobile_crypto::{
 };
 use zerus_relay::alerts;
 
+mod chat_sync;
 mod inventory;
 mod snapshot_budget;
 
@@ -899,6 +900,9 @@ impl<N: Native + 'static> Engine<'_, N> {
         {
             return Err(Failure::Retry);
         }
+        // A transport preference, never a native argument. Earlier gateways
+        // discard the entire binding and return a normal full inspection.
+        let chat = chat_sync::Preference::parse(&body, h.operation_class);
         let object = body.as_object_mut().ok_or(Failure::Retry)?;
         object.remove("encrypted_transport");
         object.insert("expires_at".into(), json!(h.expires_at));
@@ -1026,6 +1030,17 @@ impl<N: Native + 'static> Engine<'_, N> {
                     h,
                     crate::request::receipt("failed", Value::Null, Some(&error)),
                 )?;
+            }
+            Ok(Outcome::Finished(receipt)) => {
+                let Some(preference) = chat else {
+                    return Ok(());
+                };
+                // Native admission, bounding and the durable full receipt have
+                // already settled. Crash recovery may always send that full copy.
+                let receipt = tokio::task::spawn_blocking(move || preference.project(receipt))
+                    .await
+                    .map_err(|_| Failure::Retry)?;
+                self.seal_receipt(&profile, h, receipt)?;
             }
             Ok(_) => {}
             Err(Fatal(error)) => return Err(Failure::Fatal(error)),
@@ -1234,6 +1249,12 @@ mod tests {
         async fn call(&self, call: Call) -> NativeResult {
             self.calls.borrow_mut().push(call.argv.clone());
             self.payloads.borrow_mut().push(call.payload.clone());
+            if call.argv == ["--expect-machine", MACHINE, "inspect", "codex/fixture/sync"] {
+                return Ok(Output::Json(
+                    json!({"name":"codex/fixture/sync","run_id":"run","conversation_id":"conversation",
+                    "events":[{"seq":1,"detail":"message"}],"processes":{"items":[{"command":"large"}]}}),
+                ));
+            }
             if call.argv == ["--expect-machine", MACHINE, "task", "mobile-edit", "--json"] {
                 if let Some(before) = self.before_edit.borrow_mut().take() {
                     before();
@@ -2342,6 +2363,48 @@ mod tests {
                 .is_none());
         }
     }
+    #[tokio::test]
+    async fn chat_sync_is_only_a_wire_preference_and_replays_the_same_ciphertext() {
+        let f = Fixture::new();
+        f.connector
+            .state
+            .borrow_mut()
+            .sessions
+            .insert("codex/fixture/sync".into());
+        let engine = f.engine();
+        let profile = workspace::load_active(&f.private_dir).unwrap();
+        let me = &profile.identity.device;
+        let header = f.request(&profile, REQUEST, &me.device_id, "").header;
+        let body = json!({"request_id":REQUEST,"computer_id":MACHINE,"session":"codex/fixture/sync",
+            "operation":"inspect","payload":{},"encrypted_transport":{
+            "gateway_id":me.device_id,"route_id":me.device_id,"machine_id":MACHINE,
+            "inspect_sync_v1":{"known":{},"processes":false}}});
+        let envelope =
+            crypto::seal(&f.phone, me, header, &serde_json::to_vec(&body).unwrap()).unwrap();
+        let wire = serde_json::to_value(envelope).unwrap();
+        engine.receive(&profile, wire.clone()).await.unwrap();
+        let journal = &f.connector.journal;
+        let native: Value =
+            serde_json::from_str(&journal.encrypted_native_receipt(REQUEST).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(
+            native["result"]["processes"]["items"][0]["command"],
+            "large"
+        );
+        assert!(native.get("inspect_sync_v1").is_none());
+        let pending = journal.encrypted_pending().unwrap();
+        let result: EncryptedEnvelope =
+            serde_json::from_str(pending[0].2.as_ref().unwrap()).unwrap();
+        let bytes = crypto::open(&f.phone, me, &result.header, &result).unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["request_id"], REQUEST);
+        assert!(reply["inspect_sync_v1"]["revisions"]["events"].is_string());
+        assert_eq!(reply["result"]["processes"]["mobile_deferred"], true);
+        engine.receive(&profile, wire).await.unwrap();
+        assert_eq!(journal.encrypted_pending().unwrap(), pending);
+        assert_eq!(f.connector.native.calls.borrow().len(), 1);
+    }
+
     #[tokio::test]
     async fn windows_gateway_authenticated_dispatch_checks_provider_before_execution() {
         assert_authenticated_native_dispatch(true).await;
