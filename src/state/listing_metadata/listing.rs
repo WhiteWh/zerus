@@ -3,6 +3,7 @@ use super::*;
 use zerus_client_core::source;
 
 mod compact;
+mod saved;
 
 const COMPAT_ENTRIES: usize = 256;
 const COMPAT_BYTES: u64 = 16 << 20;
@@ -637,7 +638,29 @@ fn native_locator(
 
 pub(crate) const WATCH_SAVED_SOURCE: &str = "_watch_saved_source";
 
-fn saved_row(record: &Value, shared: &Shared<'_>, counts: bool) -> Value {
+// Only inputs used by saved rows can cross a worker boundary. Live route
+// outcomes and native readiness remain private to the listing thread.
+struct SavedInputs<'a> {
+    replies: &'a ListingReplies,
+    marks: &'a Value,
+    preferences: Option<&'a notifications::Store>,
+    keep_warm: Option<&'a keep_warm::Store>,
+    question_routing: Option<&'a question_routing::Store>,
+}
+
+impl<'a> From<&Shared<'a>> for SavedInputs<'a> {
+    fn from(shared: &Shared<'a>) -> Self {
+        Self {
+            replies: shared.replies,
+            marks: shared.marks,
+            preferences: shared.preferences,
+            keep_warm: shared.keep_warm,
+            question_routing: shared.question_routing,
+        }
+    }
+}
+
+fn saved_row(record: &Value, shared: &SavedInputs<'_>, counts: bool) -> Value {
     let name = string(record, "name");
     let mut parts = name.splitn(3, '/').skip(1);
     let mut row = if counts {
@@ -696,16 +719,12 @@ pub(super) fn project_saved_rows<'a>(
     let preferences = notifications::load();
     let warm = keep_warm::load();
     let routing = question_routing::load();
-    let shared = Shared {
+    let shared = SavedInputs {
         replies: &ListingReplies::default(),
         marks: &marks,
         preferences: preferences.as_ref(),
         keep_warm: warm.as_ref(),
         question_routing: routing.as_ref(),
-        route_outcomes: None,
-        budget: until,
-        #[cfg(target_os = "linux")]
-        readiness_until: until,
     };
     let mut rows: Vec<_> = records.into_iter().map(|record| saved_row(record, &shared, false)).collect();
     finish(&mut rows, &marks);
@@ -901,6 +920,8 @@ pub(in crate::state) fn merge(
             } else {
                 Default::default()
             };
+            let saved = SavedInputs::from(&shared);
+            let mut pending = Vec::new();
             for (source, seed) in &batch {
                 let preceding = last_source.replace(source.as_str());
                 anyhow::ensure!(Instant::now() < until, OVERLAY_DEADLINE);
@@ -1069,14 +1090,22 @@ pub(in crate::state) fn merge(
                 } else {
                     None
                 };
-                let mut row = saved_row(&record, &shared, query.counts);
-                if query.watch.is_some() && witness.is_some_and(|index| witnesses.rows[index].identity.is_none())
-                    && seed["record"]["_listing"]["requires_canonical"] == false
-                {
+
+                let indexed_saved = query.watch.is_some()
+                    && witness.is_some_and(|index| witnesses.rows[index].identity.is_none())
+                    && seed["record"]["_listing"]["requires_canonical"] == false;
+                if indexed_saved && !query.counts && matches!(record, std::borrow::Cow::Borrowed(_)) {
+                    pending.push((rows.len(), source.as_str(), &seed["record"]));
+                    rows.push(Value::Null);
+                    continue;
+                }
+                let mut row = saved_row(&record, &saved, query.counts);
+                if indexed_saved {
                     row[WATCH_SAVED_SOURCE] = json!(source);
                 }
                 push_row(&mut rows, &mut counts, query, row);
             }
+            saved::fill(&mut rows, &pending, &saved, until)?;
             drop(screens);
             // Resolve deferred terminal membership before a slow provider can
             // consume the shared native observation clock.

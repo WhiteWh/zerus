@@ -20,6 +20,14 @@ pub(crate) struct Directory {
     _ancestors: Vec<File>,
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Creation {
+    Exclusive,
+    History,
+    Listing,
+}
+
 // Per-thread, exact-private-directory fault injection at the publication sync
 // boundary. It cannot affect a concurrent test or any production build.
 #[cfg(all(test, unix))]
@@ -165,7 +173,14 @@ impl Directory {
                 (self.child(name)?, false)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
-                self.create(name, &format!(".hgs-dir-{}", uuid::Uuid::new_v4()))?,
+                {
+                    let staging = format!(".hgs-dir-{}", uuid::Uuid::new_v4());
+                    #[cfg(unix)]
+                    let child = self.create_inner(name, &staging, Creation::Listing)?;
+                    #[cfg(windows)]
+                    let child = self.create(name, &staging)?;
+                    child
+                },
                 true,
             ),
             Err(error) => return Err(error.to_string()),
@@ -442,16 +457,16 @@ impl Directory {
     }
 
     pub fn create(&self, name: &str, staging: &str) -> Result<Self> {
-        self.create_inner(name, staging, false)
+        self.create_inner(name, staging, Creation::Exclusive)
     }
 
     /// Switch owns its private, empty staging directory until publication.
     /// Clone operations keep their existing retained-staging policy.
     pub(in crate::state) fn create_history(&self, name: &str, staging: &str) -> Result<Self> {
-        self.create_inner(name, staging, true)
+        self.create_inner(name, staging, Creation::History)
     }
 
-    fn create_inner(&self, name: &str, staging: &str, history: bool) -> Result<Self> {
+    fn create_inner(&self, name: &str, staging: &str, creation: Creation) -> Result<Self> {
         use std::os::fd::AsRawFd;
         self.verify()?;
         let from = c_name(std::ffi::OsStr::new(staging))?;
@@ -497,7 +512,17 @@ impl Directory {
         let rc = -1; // Refuse publication without an atomic no-replace primitive.
         if rc != 0 {
             let error = std::io::Error::last_os_error();
-            if history {
+            // The first Watch reader and the writer can both see a missing
+            // metadata directory. Only this idempotent path may reopen the
+            // winner. Keep exclusive clone and history publication strict.
+            if creation == Creation::Listing && error.kind() == std::io::ErrorKind::AlreadyExists {
+                Self { path: self.path.join(staging), file }.remove_own(self)?;
+                self.verify()?;
+                let child = self.child(name)?;
+                child.verify()?;
+                return Ok(child);
+            }
+            if creation == Creation::History {
                 let staged = Self {
                     path: self.path.join(staging),
                     file,
@@ -1107,6 +1132,24 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("missing", path).unwrap();
         assert!(dir.read_publication(name).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_walk_reopens_a_concurrent_winner_without_following_an_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonical(temp.path()).unwrap();
+        let parent = Directory::open(&root).unwrap();
+        let winner = parent.ensure_listing_metadata_child("coverage").unwrap();
+        let other = parent.create_inner("coverage", ".staging", Creation::Listing).unwrap();
+        assert_eq!(winner.object().unwrap(), other.object().unwrap());
+        assert!(!root.join(".staging").exists());
+        std::os::unix::fs::symlink(root.join("coverage"), root.join("alias")).unwrap();
+        assert!(parent.create_inner("alias", ".staging", Creation::Listing).is_err());
+        assert!(!root.join(".staging").exists());
+        assert!(parent.create("coverage", ".exclusive").is_err());
+        assert!(root.join(".exclusive").is_dir());
+        winner.verify().unwrap();
     }
 
     #[cfg(unix)]

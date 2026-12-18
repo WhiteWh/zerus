@@ -1582,6 +1582,28 @@ fn startup_preview_precedes_the_authoritative_catalog_only_when_requested() {
 }
 
 #[test]
+fn census_releases_its_snapshot_and_publisher_gate_between_slices() {
+    let mut fixture = Fixture::new(ROWS);
+    for _ in 0..64 {
+        let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+        assert!(!step.done);
+        if step.rows > 0 {
+            break;
+        }
+    }
+    let reader = fixture.work.as_ref().unwrap().census_connection().unwrap();
+    assert!(reader.is_autocommit());
+    assert!(reader.is_readonly(rusqlite::MAIN_DB).unwrap());
+    await_writer_release(&fixture.state);
+    let writer = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
+    let busy: i64 = writer.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).unwrap();
+    assert_eq!(busy, 0);
+    drop(writer);
+    fixture.publish(0);
+    assert!(fixture.work.as_ref().unwrap().census_connection().is_none());
+}
+
+#[test]
 fn startup_hints_require_the_unchanged_binding_and_never_admit_a_cut() {
     let mut fixture = Fixture::new(ROWS);
     for _ in 0..64 {
@@ -1591,7 +1613,7 @@ fn startup_hints_require_the_unchanged_binding_and_never_admit_a_cut() {
             break;
         }
     }
-    let sample = WatchWalk::startup_rows(&fixture.state).unwrap();
+    let sample = WatchWalk::startup_rows(&fixture.state).unwrap().unwrap();
     assert!(!sample.is_empty() && sample.len() <= 32);
     for row in &sample {
         assert!(row.get("git_metadata_state").is_none());

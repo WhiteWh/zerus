@@ -200,7 +200,7 @@ impl Store {
         // the shared index under this same gate.
         let dir = match index {
             Index::Shared => dir,
-            Index::Certified => checked(dir.ensure_child(Index::CERTIFIED))?,
+            Index::Certified => checked(dir.ensure_listing_metadata_child(Index::CERTIFIED))?,
         };
         if !checkpoint {
             wal_budget(&dir)?;

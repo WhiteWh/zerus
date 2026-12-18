@@ -21,6 +21,10 @@ pub(in crate::state) struct Background {
     covered_cut: Option<coverage::Cut>,
     deferred_rename: Option<DeferredRename>,
     decoders: decode::Pool,
+    // Keep SQLite from checkpointing and recreating the WAL on every
+    // short census slice. This connection holds neither a snapshot nor
+    // the publisher gate. All work still uses a freshly verified Store.
+    census_reader: Option<Store>,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) before_point_commit: Option<PointCommitHook>,
     #[cfg(all(test, target_os = "linux"))]
@@ -1048,7 +1052,26 @@ fn try_point(
 }
 
 impl Background {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn census_connection(&self) -> Option<&Connection> {
+        self.census_reader.as_ref().map(|reader| &reader.db)
+    }
+
+    fn keep_census_wal(&mut self, store: &Store) {
+        if self.storage != store::Index::Certified {
+            return;
+        }
+        let Ok(object) = store.object() else { return };
+        if self.census_reader.as_ref().is_some_and(|r| r.object().ok() == Some(object)) {
+            return;
+        }
+        self.census_reader = Store::read_watch_index(&self.root, Some(object))
+            .ok()
+            .filter(|reader| reader.db.execute_batch("ROLLBACK").is_ok() && reader.db.is_autocommit());
+    }
+
     fn reset_feed(&mut self) {
+        self.census_reader = None;
         self.decoders = decode::Pool::default();
         self.iterator = None;
         self.changes = None;
@@ -1280,6 +1303,7 @@ impl Background {
         } else {
             None
         };
+        self.keep_census_wal(&store);
         store.db.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<Stats> {
             let until = Instant::now() + Duration::from_millis(50);
@@ -1378,40 +1402,48 @@ impl Background {
                             stats.entries += 1;
                         }
                     }
-                    2 | 3 => {
-                        let sql = if s.phase == 2 {
-                            "SELECT source FROM queue WHERE generation=?1 AND source>?2 ORDER BY source LIMIT 128"
-                        } else {
-                            "SELECT source FROM sources WHERE ?1>=0 AND source>?2 ORDER BY source LIMIT 128"
-                        };
-                        let names = keys(&store, sql, s.generation, &s.after)?;
+                    2 => {
+                        let names = keys(
+                            &store,
+                            "SELECT source FROM queue WHERE generation=?1 AND source>?2 ORDER BY source LIMIT 128",
+                            s.generation, &s.after,
+                        )?;
                         if names.is_empty() {
-                            if s.phase == 2 {
-                                self.decoders = decode::Pool::default();
-                            }
+                            self.decoders = decode::Pool::default();
                             s.phase += 1;
                             s.after.clear();
                             continue;
                         }
-                        if s.phase == 2 {
-                            if !project_queue(
-                                &store, &mut s, names, &mut stats, &writers, &mut self.decoders, until,
-                            )? {
-                                save(&store, &s)?;
-                                return Ok(stats);
-                            }
+                        if !project_queue(
+                            &store, &mut s, names, &mut stats, &writers, &mut self.decoders, until,
+                        )? {
+                            save(&store, &s)?;
+                            return Ok(stats);
+                        }
+                    }
+                    3 => {
+                        // Limit the sources examined, including matching ones.
+                        // Filtering with NOT EXISTS before LIMIT could scan
+                        // the whole catalogue in one slice.
+                        let names = store.db.prepare_cached(
+                            "SELECT s.source, EXISTS(SELECT 1 FROM queue q
+                               WHERE q.generation=?1 AND q.source=s.source)
+                             FROM sources s WHERE s.source>?2 ORDER BY s.source LIMIT 128",
+                        )?.query_map(params![s.generation, s.after], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+                        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        if names.is_empty() {
+                            s.phase += 1;
+                            s.after.clear();
                             continue;
                         }
-                        for name in names {
+                        for (name, visited) in names {
                             if stats.entries == STEP_ENTRIES
                                 || stats.rows == STEP_ROWS
                                 || Instant::now() >= until
                             {
                                 break;
                             }
-                            let visited: bool = store.db.prepare_cached(
-                                "SELECT EXISTS(SELECT 1 FROM queue WHERE generation=?1 AND source=?2)",
-                            )?.query_row(params![s.generation, name], |r| r.get(0))?;
                             if visited {
                                 s.after = name;
                                 stats.entries += 1;
@@ -1597,6 +1629,7 @@ impl Background {
                     .execute_batch("COMMIT")
                     .context("Display repair COMMIT failed")?;
                 if stats.done {
+                    self.census_reader = None;
                     self.covered_cut = stats.published_cut.clone().filter(|_| self.changes.is_some());
                 }
                 Ok(stats)
@@ -1635,6 +1668,7 @@ pub(super) fn background_for(
             covered_cut: None,
             deferred_rename: None,
             decoders: decode::Pool::default(),
+            census_reader: None,
             #[cfg(all(test, target_os = "linux"))]
             before_point_commit: None,
             #[cfg(all(test, target_os = "linux"))]
