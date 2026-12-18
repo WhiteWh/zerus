@@ -468,6 +468,7 @@ mod tests {
 marker=sys.argv[1]
 def term(*_):
  with open(marker,'ab') as f: f.write(b'T')
+ os.write(1,b'term\n')
 signal.signal(signal.SIGTERM,term)
 print('ready',flush=True)
 for line in sys.stdin:
@@ -493,6 +494,9 @@ for line in sys.stdin:
             result
         }
         fn ready(&mut self) {
+            self.expect_line("ready\n");
+        }
+        fn expect_line(&mut self, expected: &str) {
             use std::os::fd::AsRawFd;
             let mut p = libc::pollfd {
                 fd: self.output.get_ref().as_raw_fd(),
@@ -502,7 +506,7 @@ for line in sys.stdin:
             assert_eq!(unsafe { libc::poll(&mut p, 1, 5000) }, 1);
             let mut line = String::new();
             self.output.read_line(&mut line).unwrap();
-            assert_eq!(line, "ready\n");
+            assert_eq!(line, expected);
         }
         fn data(&self) -> (Scope, Input) {
             let until = Instant::now() + Duration::from_secs(3);
@@ -584,6 +588,9 @@ for line in sys.stdin:
         assert!(attempted);
         assert_eq!(normal.state, State::Incomplete);
         assert_eq!(normal.members[0].observation, Observation::Surviving);
+        // A surviving process may have received SIGTERM before its Python
+        // handler has written the marker. Wait only for this fixture's receipt.
+        process.expect_line("term\n");
         assert_eq!(std::fs::read(&process.marker).unwrap(), b"T");
         assert!(
             process.child.try_wait().unwrap().is_none(),
