@@ -455,12 +455,17 @@ async fn walk(
         let mut staging = false;
         if since.is_none() {
             let mut first = true;
+            let mut loading = false;
+            let mut loading_reads = 0;
             let mut hints = true;
             let mut windows = demand::Windows::default();
             loop {
                 if stop.load(Ordering::Acquire) || !shared.current(computer, &source, epoch) { return Ok(()); }
                 let id = uuid::Uuid::new_v4().to_string();
                 let mut request = json!({"op":"catalog_page","request_id":id,"computer":computer,"cursor":cursor});
+                if first && !refresh && source.online && source.projection.is_none() {
+                    request["progressive"] = json!(true);
+                }
                 if hints {
                     let keys = shared.pump.preferred_keys(computer);
                     if !keys.is_empty() {
@@ -475,6 +480,10 @@ async fn walk(
                 let mut value = relay.request(shared, configuration, request.clone(), &stop).await?;
                 // Older actors reject unknown fields before consuming the
                 // cursor. Only that explicit refusal permits a plain read.
+                if request.get("progressive").is_some() && value["accepted"] == false && value["code"] == "invalid_catalog_request" {
+                    request.as_object_mut().unwrap().remove("progressive");
+                    value = relay.request(shared, configuration, request.clone(), &stop).await?;
+                }
                 if request.get("preferred").is_some() && value["accepted"] == false && value["code"] == "invalid_catalog_request" {
                     request.as_object_mut().unwrap().remove("preferred");
                     value = relay.request(shared, configuration, request, &stop).await?;
@@ -484,10 +493,31 @@ async fn walk(
                 cursor = page.next_cursor.clone();
                 if !shared.current(computer, &source, epoch) { return Ok(()); }
                 if first {
+                    loading = page.loading;
+                    if loading && (refresh || source.projection.is_some()) {
+                        return Err("unexpected_catalog_prefix");
+                    }
                     let Some(bound) = shared.page_source(computer, &source, &page) else { return Ok(()); };
                     source = bound; start = page.start_revision; staging = page.last_known; first = false;
-                } else if page.identity != source.identity() || page.online != source.online || page.start_revision != start {
+                } else if page.loading != loading || page.identity != source.identity() || page.online != source.online || page.start_revision != start {
                     return Err("catalog_scope_changed");
+                }
+                if loading {
+                    // This is a separate, bounded display walk. Never finish
+                    // membership, consume the publish hint or advance deltas.
+                    loading_reads += 1;
+                    if page.items.is_empty() {
+                        if cursor.is_some() {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    } else {
+                        let rows = page.items.into_iter()
+                            .map(|item| (item.key, project(shared, computer, &source, &item.row)))
+                            .collect();
+                        deliver(shared, computer, &source, epoch, &stop, CatalogValue::Loading(rows)).await?;
+                    }
+                    if cursor.is_none() || loading_reads >= 32 { return Ok(()); }
+                    continue;
                 }
                 if let Some(head) = page.revision { shared.catalog_head(computer, &source, head); }
                 if !refresh && page.identity.projection.is_none() {

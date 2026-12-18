@@ -9,6 +9,7 @@ use std::{
 };
 use zerus_desktop_catalog::{self as catalog, changes};
 pub(super) mod windows;
+mod loading;
 
 pub const ABI: &str = "desktop-catalog-v1";
 pub const CHANGES_ABI: &str = "desktop-catalog-changes-v1";
@@ -37,6 +38,7 @@ impl std::error::Error for WalkCapacity {}
 
 #[derive(Clone)]
 enum Position {
+    Loading(loading::Prefix),
     Baseline {
         cursor: catalog::Cursor,
         start: changes::Watermark,
@@ -48,6 +50,7 @@ enum Position {
 impl Position {
     fn computer(&self) -> &str {
         match self {
+            Self::Loading(prefix) => &prefix.cursor.computer,
             Self::Baseline { cursor, .. } => &cursor.computer,
             Self::Changes(cursor) => &cursor.scope.source.computer,
         }
@@ -68,6 +71,8 @@ pub struct Reader {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default)]
+    progressive: bool,
     request_id: String,
     op: String,
     computer: String,
@@ -117,6 +122,7 @@ impl Reader {
         if !uuid::Uuid::parse_str(&request.request_id)
             .is_ok_and(|u| u.to_string() == request.request_id)
             || request.computer.len() > 255
+            || (request.progressive && (request.op != "catalog_page" || request.cursor.is_some()))
             || request.preferred.len() > catalog::VIEWPORT_KEYS
             || request.window.as_ref().is_some_and(|w| {
                 !w.valid() || request.op != "catalog_page" || !request.preferred.is_empty()
@@ -201,6 +207,17 @@ impl Reader {
         current.online &=
             current.scope.source.service_epoch == epoch && feed.available(&request.computer);
         current.complete &= current.online && feed.coverage(&request.computer);
+        let prefix = match old.as_ref().map(|w| &w.position) {
+            Some(Position::Loading(prefix)) => Some(prefix),
+            _ => None,
+        };
+        if prefix.is_some() || (request.progressive && current.online
+            && !current.complete && current.scope.projection.is_none())
+        {
+            if let Some((value, next)) = loading::read(store, request, &current, prefix)? {
+                return self.finish(epoch, value, next.map(Position::Loading), old.as_ref(), now);
+            }
+        }
         let (cursor, start, mut promoted, mut seek) = match old.as_mut().map(|w| &mut w.position) {
             Some(Position::Baseline {
                 cursor,

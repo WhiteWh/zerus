@@ -17,7 +17,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def measure(fixture, size, search):
+def measure(fixture, size, search, progressive):
     fixture.setUp()
     fixture.env.update(HGS_PEERS="", XDG_RUNTIME_DIR=str(fixture.root), XDG_SESSION_TYPE="wayland",
                        DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(fixture.root / "no-bus"),
@@ -32,8 +32,10 @@ def measure(fixture, size, search):
     fixture.serve(background=True)
     child, _, replies = fixture.relay()
 
-    def read(cursor=None, query=None):
+    def read(cursor=None, query=None, start=False):
         request = dict(op="catalog_page", request_id=str(uuid.uuid4()), computer="", cursor=cursor)
+        if start:
+            request["progressive"] = True
         if query is not None:
             request["window"] = dict(query=query)
         child.stdin.write(json.dumps(request) + "\n")
@@ -44,8 +46,40 @@ def measure(fixture, size, search):
 
     preview = {}
     preview_seconds = None
+    loading = {}
+    loading_seconds = None
+    loading_last = None
+    loading_reads = 0
+    loading_bytes = 0
+    loading_slowest = 0
     while time.monotonic() - started < 240:
-        page = read()
+        before = time.monotonic()
+        page = read(start=progressive and not loading_reads)
+        if page.get("loading"):
+            while True:
+                loading_reads += 1
+                loading_slowest = max(loading_slowest, time.monotonic() - before)
+                fixture.assertTrue(page["accepted"] and page["loading"] and page["online"]
+                                   and page["last_known"] and not page["complete"] and not page["authority"]
+                                   and page["projection"] is None and page["start_revision"] is None
+                                   and page["revision"] is None and len(page["items"]) <= 128)
+                fixture.assertLessEqual(loading_reads, 32)
+                loading_bytes += len(json.dumps(page, separators=(",", ":"), ensure_ascii=False).encode())
+                if page["items"]:
+                    loading_last = time.monotonic() - started
+                    if not loading:
+                        loading_seconds = loading_last
+                    for item in page["items"]:
+                        fixture.assertNotIn(item["key"], loading)
+                        loading[item["key"]] = item["row"]["name"]
+                if not page["next_cursor"]:
+                    break
+                if not page["items"]:
+                    time.sleep(0.025)
+                before = time.monotonic()
+                page = read(page["next_cursor"])
+            fixture.assertLessEqual(len(loading), 2048)
+            continue
         if page.get("preview") and not preview:
             preview_seconds = time.monotonic() - started
             fixture.assertTrue(page["online"] and page["last_known"] and not page["items"]
@@ -84,6 +118,8 @@ def measure(fixture, size, search):
                 raise RuntimeError("Duplicate key in static catalog")
             if key in preview:
                 fixture.assertEqual(preview[key], item["row"]["name"])
+            if key in loading:
+                fixture.assertEqual(loading[key], item["row"]["name"])
             keys.add(key)
             if pending and pending in item["row"]["name"]:
                 stats = dict(search_ms=round((time.monotonic() - query_started) * 1000, 2),
@@ -102,7 +138,11 @@ def measure(fixture, size, search):
     fixture.assertEqual(len(keys), size)
     fixture.assertIsNone(pending)
     fixture.assertTrue(preview.keys() <= keys)
+    fixture.assertTrue(loading.keys() <= keys)
     print(json.dumps(dict(rows=size, preview_rows=len(preview), preview_seconds=preview_seconds,
+                          loading_rows=len(loading), loading_seconds=loading_seconds, loading_last=loading_last,
+                          loading_reads=loading_reads, loading_bytes=loading_bytes,
+                          max_loading_read_ms=round(loading_slowest * 1000, 2),
                           first_page_seconds=first, catalog_seconds=time.monotonic() - started, search=stats)), flush=True)
 
 
@@ -111,6 +151,7 @@ def main():
     parser.add_argument("--hgs", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=10_000)
     parser.add_argument("--search", action="store_true", help="Request the last stored name after page one")
+    parser.add_argument("--progressive", action="store_true", help="Read the first snapshot while it is being indexed")
     parser.add_argument("--scratch-parent", type=Path, required=True)
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or not 1 <= args.rows <= 100_000:
@@ -124,7 +165,7 @@ def main():
     from test_desktop_catalog_relay import CatalogRelay
     fixture = CatalogRelay()
     try:
-        measure(fixture, args.rows, args.search)
+        measure(fixture, args.rows, args.search, args.progressive)
     finally:
         if not fixture.doCleanups():
             raise RuntimeError("Private service cleanup failed")

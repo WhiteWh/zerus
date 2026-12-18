@@ -677,12 +677,39 @@ fn startup_sample_is_ephemeral_and_yields_to_the_first_real_view() {
         assert_eq!(page["complete"], false);
         assert!(!f.feed.coverage("fresh"));
         let staging = snapshot(4, topic::CATALOG, 0, false, vec![2]);
-        assert!(f
+        let started = f
             .feed
             .apply(&mut f.store, &f.producer, &staging)
             .unwrap()
-            .is_none());
+            .unwrap();
+        assert_eq!(started["complete"], false);
+        assert!(started["projection"].is_null());
         assert_eq!(read(&f, &mut reader)["preview"], page["preview"]);
+        let mut progressive = request.clone();
+        progressive["progressive"] = json!(true);
+        let first = reader.request(&f.store, &f.feed, &f.epoch, &progressive);
+        assert_eq!(first["loading"], true, "{first}");
+        assert_eq!(first["items"][0]["key"], "run:run-2");
+        assert!(first["start_revision"].is_null() && first["projection"].is_null());
+        assert_eq!(first["last_known"], true);
+        assert_eq!(first["authority"], false);
+        assert_eq!(first["complete"], false);
+        assert!(!f.feed.coverage("fresh"));
+        assert_eq!(first["window_limit"], 48);
+        let mut next = query("catalog_page", "fresh", Some(&token(&first)));
+        next["window"] = json!({"query":"example/5"});
+        let continued = snapshot(5, topic::CATALOG, 1, false, vec![3,4,5]);
+        assert!(f.feed.apply(&mut f.store, &f.producer, &continued).unwrap().is_none());
+        let second = reader.request(&f.store, &f.feed, &f.epoch, &next);
+        assert_eq!(second["items"].as_array().unwrap().len(), 1);
+        assert_eq!(second["items"][0]["key"], "run:run-5");
+        assert_eq!(second["window_more"], false);
+        assert_eq!(reader.request(&f.store,&f.feed,&f.epoch,&next)["accepted"], false);
+        let rest = reader.request(&f.store, &f.feed, &f.epoch,
+            &query("catalog_page", "fresh", Some(&token(&second))));
+        assert_eq!(rest["items"].as_array().unwrap().len(), 2);
+        assert_eq!(rest["items"][0]["key"], "run:run-3");
+        assert_eq!(rest["items"][1]["key"], "run:run-4");
         if gap {
             f.apply(packet(
                 6,
@@ -693,12 +720,17 @@ fn startup_sample_is_ephemeral_and_yields_to_the_first_real_view() {
                 }),
             ));
         } else {
-            f.apply(snapshot(5, topic::CATALOG, 1, true, vec![3]));
+            f.apply(snapshot(6, topic::CATALOG, 2, true, vec![6]));
         }
+        let last = reader.request(&f.store, &f.feed, &f.epoch,
+            &query("catalog_page", "fresh", Some(&token(&rest))));
+        assert_eq!(last["loading"], true);
+        assert_eq!(last["items"], json!([]));
+        assert!(last["next_cursor"].is_null());
         let after = read(&f, &mut reader);
         assert!(after.get("preview").is_none());
         assert_eq!(after["complete"], !gap);
-        assert_eq!(after["items"].as_array().unwrap().len(), if gap { 0 } else { 2 });
+        assert_eq!(after["items"].as_array().unwrap().len(), if gap { 0 } else { 5 });
         assert!(!after.to_string().contains("run:run-1"));
     }
 }

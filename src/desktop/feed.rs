@@ -90,6 +90,12 @@ fn page_items<'de, D: serde::Deserializer<'de>>(
     decoder.deserialize_seq(Items)
 }
 impl Packet {
+    pub(super) fn catalog_page(&self) -> Option<u32> {
+        let Self::Watch { frame, .. } = self else { return None };
+        let Body::Snapshot(snapshot) = &frame.body else { return None };
+        (snapshot.topic == watch::topic::CATALOG).then_some(snapshot.page)
+    }
+
     pub(super) fn scope(&self) -> Option<(&str, u64)> {
         match self {
             Self::Keepalive {} => None,
@@ -565,9 +571,10 @@ impl Broker {
         }
         let metadata = matches!(packet, Packet::Watch { frame, .. }
             if matches!(&frame.body, Body::Snapshot(s) if s.topic==watch::topic::CATALOG_META));
-        // Incoming private pages cannot change an empty visible projection.
-        // Repeated resets would otherwise cancel a read of the same sample.
-        if staging || (outcome == Applied::Unchanged && !metadata && !changed) {
+        // Wake a cold reader once, when actual catalog rows start arriving.
+        // Subsequent staging hints would cancel the same in-flight cursor.
+        let first = packet.catalog_page() == Some(0);
+        if (staging && !first) || (outcome == Applied::Unchanged && !metadata && !changed) {
             return Ok(None);
         }
         let mark = catalog::changes::watermark(&store.db, computer)?;

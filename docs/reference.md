@@ -11352,6 +11352,13 @@ Real upserts supersede them individually. Source invalidation or a completed
 baseline and catch-up discard any remainder. The sample never enters the
 desktop database or change journal.
 
+During a cold start, the desktop can also
+[read incoming catalog pages](desktop-catalog-read.md#reading-the-first-snapshot-during-startup)
+while the service indexes the first snapshot. These rows support browsing
+and filtering. They remain outside action and notification lookups until
+the regular catalog supplies them. A retained list stays in place during
+later refreshes.
+
 On a complete projection, a baseline response with `window_limit: 48`
 allows a subsequent `catalog_page` to include a `window` on the same
 one-use cursor. A window returns ordinary rows ahead of the sequential

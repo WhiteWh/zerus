@@ -273,6 +273,7 @@ pub struct CatalogDelivery {
 }
 enum CatalogValue {
     Preview(Vec<(String, zerus_client_core::ViewRow)>),
+    Loading(Vec<(String, zerus_client_core::ViewRow)>),
     Row(Box<Change>),
     /// A delta removal after its revision's upserts. One revision is one
     /// native catalog frame, whose removal is `replaced` when that frame lists
@@ -322,6 +323,7 @@ impl CatalogDelivery {
         }
         match self.value {
             CatalogValue::Preview(sample) => pump.startup_preview(&self.computer, sample),
+            CatalogValue::Loading(rows) => pump.loading_rows(&self.computer, rows),
             CatalogValue::Row(mut change) => {
                 if let Change::Upsert { row, .. } = change.as_mut() {
                     row.catalog_source = Some((
@@ -1708,6 +1710,8 @@ impl Shared {
         }
         if scope_changed && dirty.sources.contains_key(computer) {
             self.pump.startup_preview(computer, Vec::new());
+        } else if reset {
+            self.pump.reset_loading(computer);
         }
         let replaced = reset || scope_changed;
         if replaced {

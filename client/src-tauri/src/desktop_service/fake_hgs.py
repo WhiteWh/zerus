@@ -329,6 +329,19 @@ def desktop_request():
     elif op == 'catalog_page':
         number = counter('page-number')
         page = dict(common, start_revision='0', revision='0', items=[row('row')])
+        if config.get('progressive'):
+            page.update(items=[resumed('run:row', 'row', 'running')])
+        if config.get('progressive') and not (root / 'publish').exists():
+            page.update(projection=None, revision=None, start_revision=None,
+                        complete=False, last_known=True, loading=True)
+            if not value.get('cursor'):
+                assert value.get('progressive') is True
+                page.update(next_cursor=cursor)
+            else:
+                assert 'progressive' not in value and value['cursor'] == cursor
+                (root / 'loading-second').touch()
+                wait(root / 'release-second')
+                page.update(items=[resumed('run:prefix-only', 'prefix-only', 'stopped')], next_cursor=None)
         if config.get('window_walk'):
             if number == 1:
                 page.update(items=[row('first')], window_limit=48, next_cursor=cursor)
@@ -787,7 +800,7 @@ elif args == ['desktop', 'watch', '--json']:
         frame(3, 'heartbeat', status())
     if config.get('details'):
         frame(7, 'status', status())  # No replacement lease on ordinary status.
-    if config.get('startup_preview'):
+    if config.get('startup_preview') or config.get('progressive'):
         wait(root / 'publish')
         hint(1, '0')
     if config.get('dirty_walk'):
