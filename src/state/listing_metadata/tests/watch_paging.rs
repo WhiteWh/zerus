@@ -1582,6 +1582,59 @@ fn startup_preview_precedes_the_authoritative_catalog_only_when_requested() {
 }
 
 #[test]
+fn cold_queue_reconciles_changes_on_both_sides_of_the_cursor() {
+    for previous_schema in [false, true] {
+        let mut fixture = Fixture::new(ROWS);
+        if previous_schema {
+            let db = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
+            db.db.execute_batch(
+                "DROP INDEX sources_issues;
+                 DROP TABLE queue;
+                 CREATE TABLE queue(generation INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(generation,source));",
+            ).unwrap();
+        }
+        for _ in 0..64 {
+            let stats = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+            assert!(!stats.done);
+            if stats.rows >= 2 {
+                break;
+            }
+        }
+        let mut ordered: Vec<_> = fixture.names.iter().cloned().collect();
+        ordered.sort_by_key(|name| fixture.binding(name));
+        let first = &ordered[1];
+        let last = ordered.last().unwrap();
+        let reader = fixture.reader();
+        let projected = |name: &str| {
+            let source = format!("{}.json", storage::label_key(name));
+            reader.db.query_row("SELECT EXISTS(SELECT 1 FROM sources WHERE source=?1)",
+                                [source], |row| row.get::<_, bool>(0)).unwrap()
+        };
+        assert!(projected(first) && !projected(last));
+        assert!(reader.active_cut().unwrap().is_none());
+        drop(reader);
+        fixture.remove_first_source();
+        fixture.replace_prompt(first, "already read");
+        fixture.replace_prompt(last, "still queued");
+        fixture.add(ROWS);
+        let (generation, revision) = fixture.publish(0);
+        let reader = fixture.reader();
+        let mut statement = reader.db.prepare(
+            "SELECT json_extract(seed,'$.record.name'), json_extract(seed,'$.record.prompt')
+             FROM snapshots WHERE generation=?1",
+        ).unwrap();
+        let rows: BTreeMap<String, Option<String>> = statement.query_map([generation],
+            |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(rows.keys().cloned().collect::<BTreeSet<_>>(), fixture.names);
+        assert_eq!(rows[first].as_deref(), Some("already read"));
+        assert_eq!(rows[last].as_deref(), Some("still queued"));
+        let high: i64 = reader.db.query_row("SELECT max(revision) FROM source_changes", [],
+            |row| row.get(0)).unwrap();
+        assert_eq!(high, revision);
+    }
+}
+
+#[test]
 fn census_releases_its_snapshot_and_publisher_gate_between_slices() {
     let mut fixture = Fixture::new(ROWS);
     for _ in 0..64 {

@@ -1,7 +1,7 @@
 use super::*;
 mod decode;
 use anyhow::Context;
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, sync::Arc};
 
 const STEP_BYTES: usize = 16 << 20;
 const STEP_ENTRIES: usize = 256;
@@ -44,6 +44,9 @@ pub(in crate::state) struct Stats {
     pub complete: bool,
 }
 struct Scan {
+    // Sampled in the same immediate transaction as project(). No other
+    // writer can reserve an intent until this slice has released the gate.
+    has_intents: bool,
     generation: i64,
     phase: i64,
     folder: i64,
@@ -55,8 +58,10 @@ struct Scan {
     base: i64,
 }
 fn scan(db: &Connection) -> anyhow::Result<Option<Scan>> {
-    Ok(db.query_row("SELECT generation,phase,folder,after_key,dirs,writes,gap,problems,base FROM scan WHERE id=1",[],|r|Ok(Scan{
+    Ok(db.query_row("SELECT generation,phase,folder,after_key,dirs,writes,gap,problems,base,
+        EXISTS(SELECT 1 FROM intents) FROM scan WHERE id=1",[],|r|Ok(Scan{
         generation:r.get(0)?,phase:r.get(1)?,folder:r.get(2)?,after:r.get(3)?,dirs:r.get(4)?,writes:r.get(5)?,gap:r.get(6)?,problems:r.get(7)?,base:r.get(8)?,
+        has_intents: r.get(9)?,
     })).optional()?)
 }
 // Directory identities and metadata surround each bounded census.
@@ -541,25 +546,59 @@ impl WriterSeeds {
     }
 }
 
-fn observe(
-    store: &Store,
-    key: &Key,
-    stats: &mut Stats,
-    census: Option<(&WriterSeeds, &mut decode::Pool)>,
-) -> anyhow::Result<Observation> {
-    key.validate()?;
+// Only the ordered queue shares a directory, within one transaction and
+// one page. Reads still verify its identity and reopen each leaf.
+struct QueuePage<'a> {
+    writers: &'a WriterSeeds,
+    pool: &'a mut decode::Pool,
+    parent: Option<Arc<Directory>>,
+    has_sources: bool,
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn queue_page_rechecks_each_leaf_and_rejects_a_replaced_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonical(tmp.path()).unwrap();
+    Directory::open(&root).unwrap().ensure_child("listing-metadata").unwrap()
+        .replace_file("enabled", b"1\n").unwrap();
+    let store = Store::open(&root).unwrap();
+    let mut pool = decode::Pool::default();
+    let writers = WriterSeeds::default();
+    let mut page = QueuePage { writers: &writers, pool: &mut pool, parent: None, has_sources: false };
+    let mut stats = Stats::default();
+    let name = "codex/example/pinned";
+    let leaf = format!("{}.json", storage::label_key(name));
+    let folder = root.join("bindings");
+    fs::create_dir(&folder).unwrap();
+    let key = Key(format!("bindings/{leaf}"));
+    let record = json!({"version":1,"name":name,"agent":"codex","phase":"idle"});
+    let read = |key: &Key, page: &mut QueuePage<'_>, stats: &mut Stats| {
+        observe(&store, key, stats, Some(page))
+    };
+    fs::write(root.join(&leaf), record.to_string()).unwrap();
+    assert!(matches!(read(&Key(leaf.clone()), &mut page, &mut stats), Ok(Observation::Known { seed: Some(_), .. })));
+    fs::write(folder.join(&leaf), record.to_string()).unwrap();
+    assert!(matches!(read(&key, &mut page, &mut stats), Ok(Observation::Known { seed: Some(_), .. })));
+    let parent = page.parent.clone().unwrap();
+    assert_eq!(parent.path, folder);
+    fs::remove_file(folder.join(&leaf)).unwrap();
+    assert!(matches!(read(&key, &mut page, &mut stats), Ok(Observation::Known { stamp: None, .. })));
+    assert!(Arc::ptr_eq(&parent, page.parent.as_ref().unwrap()));
+    fs::rename(&folder, root.join("old")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join(&leaf), record.to_string()).unwrap();
+    assert!(read(&key, &mut page, &mut stats).is_err());
+}
+
+fn open_parent(store: &Store, folder: &Path) -> anyhow::Result<Option<Arc<Directory>>> {
     let mut parent = checked(Directory::open_listing(&store.root.path))?;
-    let relative = Path::new(&key.0);
-    for part in relative.parent().unwrap().components() {
+    for part in folder.components() {
         let name = part.as_os_str().to_str().unwrap();
         match fs::symlink_metadata(parent.path.join(name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 store.verify()?;
-                return Ok(Observation::Known {
-                    seed: None,
-                    stamp: None,
-                    shadow: false,
-                });
+                return Ok(None);
             }
             Err(e) => return Err(e.into()),
             Ok(m) => anyhow::ensure!(
@@ -569,26 +608,48 @@ fn observe(
         }
         parent = checked(parent.child(name))?;
     }
-    let path = parent.path.join(relative.file_name().unwrap());
-    let file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            checked(parent.verify_listing())?;
-            return Ok(Observation::Known {
-                seed: None,
-                stamp: None,
-                shadow: false,
-            });
+    Ok(Some(Arc::new(parent)))
+}
+
+fn observe(
+    store: &Store,
+    key: &Key,
+    stats: &mut Stats,
+    mut census: Option<&mut QueuePage<'_>>,
+) -> anyhow::Result<Observation> {
+    key.validate()?;
+    let relative = Path::new(&key.0);
+    let folder = relative.parent().unwrap();
+    let pinned = census.as_ref().and_then(|page| page.parent.as_ref())
+        .filter(|dir| dir.path.strip_prefix(&store.root.path).ok() == Some(folder));
+    let parent = if let Some(parent) = pinned {
+        Arc::clone(parent)
+    } else {
+        let Some(parent) = open_parent(store, folder)? else {
+            return Ok(Observation::Known { seed: None, stamp: None, shadow: false });
+        };
+        if let Some(page) = &mut census {
+            page.parent = Some(Arc::clone(&parent));
         }
-        Err(e) => return Err(e.into()),
+        parent
     };
+    let name = relative.file_name().unwrap().to_str().unwrap();
+    let Some(file) = checked(parent.open_existing_optional(name))? else {
+        checked(parent.verify_listing())?;
+        return Ok(Observation::Known { seed: None, stamp: None, shadow: false });
+    };
+    let path = parent.path.join(name);
     let (stamp, length) = store::version_and_length(&file)?;
     anyhow::ensure!(
         length <= storage::ID_RECORD_BYTES,
         "Display source exceeds the saved-record bound"
     );
-    if let Some((seed, projected)) = cached_source(store, key, &stamp)?
-        .or_else(|| census.as_ref()?.0.get(store, key, &stamp))
+    let cached = if census.as_ref().is_none_or(|page| page.has_sources) {
+        cached_source(store, key, &stamp)?
+    } else {
+        None
+    };
+    if let Some((seed, projected)) = cached.or_else(|| census.as_ref()?.writers.get(store, key, &stamp))
     {
         if projected.get("damaged").is_some() {
             damage::legacy_route_absent(&store.root, key)?;
@@ -613,8 +674,8 @@ fn observe(
         return Ok(Observation::Later);
     }
     let input = decode::Input { parent, path, file, length, stamp };
-    let input = if let Some((_, pool)) = census {
-        match pool.submit(key, input) {
+    let input = if let Some(page) = census {
+        match page.pool.submit(key, input) {
             decode::Submission::Queued(slot) => {
                 // Charge the entire reservation before scheduling the next
                 // source, even if this read fails or its result is discarded.
@@ -680,7 +741,9 @@ fn project(
                  ON CONFLICT(source) DO UPDATE SET seed=excluded.seed,stamp=excluded.stamp,
                  revision=excluded.revision,tombstone=excluded.tombstone,issue=NULL",
             )?.execute(params![key.0, seed, stamp, i64::from(stamp.is_none())])?;
-            store.db.prepare_cached("DELETE FROM intents WHERE source=?1")?.execute([&key.0])?;
+            if s.has_intents {
+                store.db.prepare_cached("DELETE FROM intents WHERE source=?1")?.execute([&key.0])?;
+            }
             #[cfg(target_os = "linux")]
             Store::record_change(
                 &store.db, key, seed.as_deref(), stamp.as_deref(), stamp.is_none() || shadow,
@@ -716,6 +779,14 @@ fn project_queue(
     pool: &mut decode::Pool,
     until: Instant,
 ) -> anyhow::Result<bool> {
+    // Queue keys increase strictly. If no local source remains above the
+    // cursor, inserts of earlier keys cannot turn a later miss into a hit.
+    // Probe again on every page, still checking the independent writer cache.
+    let has_sources = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE source>?1)",
+        [&s.after], |row| row.get(0),
+    )?;
+    let mut page = QueuePage { writers, pool, parent: None, has_sources };
     let mut pending = std::collections::VecDeque::new();
     let mut names = names.into_iter();
     loop {
@@ -726,7 +797,7 @@ fn project_queue(
         {
             let Some(name) = names.next() else { break };
             let key = Key(name);
-            let item = observe(store, &key, stats, Some((writers, pool)));
+            let item = observe(store, &key, stats, Some(&mut page));
             let scheduled = matches!(item, Ok(Observation::Pending(..)));
             pending.push_back((key, item));
             if !scheduled {
