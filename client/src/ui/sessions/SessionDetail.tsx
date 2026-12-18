@@ -105,6 +105,11 @@ function Header() {
   const folders = () => folderEntries(s(), folderRequest(s(), details(), child()), folderStatus()?.scope === folderScope() ? folderStatus()?.status : undefined);
 
   const copyId = () => { void copyIdentity(snapshotOf(s()), details(), child()); };
+  const copyIdEntry = (): MenuEntry => {
+    const row = snapshotOf(s()), inspected = details(), agent = child();
+    return { label: identity().caption, icon: "copy", disabled: !identity().value,
+      action: () => { void copyIdentity(row, inspected, agent); } };
+  };
   const act = createMemo(() => actionEntries(s(), details()));
   const copies = createMemo(() => copyEntries(s(), details()));
   const mark = createMemo(() => markEntry(s()));
@@ -118,7 +123,7 @@ function Header() {
   const actions = (): MenuEntry[] => [
     folders().folder,
     folders().shell,
-    { label: identity().caption, icon: "copy", disabled: !identity().value, action: copyId },
+    copyIdEntry(),
     { separator: true },
     act().rename,
     act().fork,
@@ -139,24 +144,27 @@ function Header() {
   return (
     <header class="detail-head">
       <div class="dh-row1">
-        <Show when={!subagentOpen() && feed.position?.id === s().key}>
-          <button type="button" class="icon-btn" title={tr("Back to dashboard list")} aria-label={tr("Back to dashboard list")}
-            onClick={() => { feed.back = true; setPage("dashboard"); }}><Icon name="chevron-left" size={16} /></button>
-        </Show>
-        <h1 class="ell" title={s().name}>{s().project} / {sessionTitle(s())}<Show when={subagentOpen()}> / {s().subagents?.find((k) => k.id === subagentOpen())?.name}</Show></h1>
-        <ShowInListButton />
-        <Show when={s().computer !== "" && statusOf(s()) === "working" && !activity.loaded()}><span class="busy-arc" title={tr("Waiting for the remote read")} /></Show>
-        <span class="grow" />
-        <span class={`hbadge t-${tone()}`}>{headerCaption()}</span>
-        <button class="icon-btn" data-tip={folders().folder.hint} aria-label={tr("Open session folder in file manager")} disabled={folders().folder.disabled} onClick={() => folders().folder.action?.()}><Icon name="folder-open" size={16} /></button>
-        <button class="icon-btn" data-tip={tr("Open shell in session folder")} aria-label={tr("Open shell in session folder")} disabled={folders().shell.disabled} onClick={() => folders().shell.action?.()}><Icon name="square-terminal" size={16} /></button>
-        <button class="icon-btn" data-tip={identity().caption} aria-label={identity().caption} disabled={!identity().value} onClick={copyId}><Icon name="copy" size={15} /></button>
-        <Show when={slot() === "clear"}>
-          <button class="icon-btn" data-tip={clear()?.reason || tr("Clear session")}
-            aria-label={clear()?.running ? tr("Clearing…") : tr("Clear session")} disabled={!clear()?.enabled} onClick={() => composer.openClear()}><Icon name="clear" size={15} /></button>
-        </Show>
-        <Show when={!subagentOpen() && (s().status === "ended" || s().state === "archived")}><button class="btn small primary" title={act().change.hint} disabled={act().change.disabled} onClick={() => act().change.action()}><Icon name="play" size={12} />{tr("Restore")}</button></Show>
-        <button class="icon-btn" data-tip={tr("Session actions")} aria-label={tr("Session actions")} onClick={(e) => setMenu({ x: e.clientX - 200, y: e.clientY + 12, items: actions() })}><Icon name="ellipsis" size={16} /></button>
+        <div class="dh-name">
+          <Show when={!subagentOpen() && feed.position?.id === s().key}>
+            <button type="button" class="icon-btn" title={tr("Back to dashboard list")} aria-label={tr("Back to dashboard list")}
+              onClick={() => { feed.back = true; setPage("dashboard"); }}><Icon name="chevron-left" size={16} /></button>
+          </Show>
+          <h1 class="ell" title={sessionTitle(s()) === s().name ? s().name : sessionTitle(s()) + "\n" + s().name}>{s().project} / {sessionTitle(s())}<Show when={subagentOpen()}> / {s().subagents?.find((k) => k.id === subagentOpen())?.name}</Show></h1>
+          <ShowInListButton />
+          <Show when={s().computer !== "" && statusOf(s()) === "working" && !activity.loaded()}><span class="busy-arc" title={tr("Waiting for the remote read")} /></Show>
+        </div>
+        <div class="dh-actions">
+          <span class={`hbadge t-${tone()}`}>{headerCaption()}</span>
+          <button class="icon-btn" data-tip={folders().folder.hint} aria-label={tr("Open session folder in file manager")} disabled={folders().folder.disabled} onClick={() => folders().folder.action?.()}><Icon name="folder-open" size={16} /></button>
+          <button class="icon-btn" data-tip={tr("Open shell in session folder")} aria-label={tr("Open shell in session folder")} disabled={folders().shell.disabled} onClick={() => folders().shell.action?.()}><Icon name="square-terminal" size={16} /></button>
+          <button class="icon-btn" data-tip={identity().caption} aria-label={identity().caption} disabled={!identity().value} onClick={copyId}><Icon name="copy" size={15} /></button>
+          <Show when={slot() === "clear"}>
+            <button class="icon-btn" data-tip={clear()?.reason || tr("Clear session")}
+              aria-label={clear()?.running ? tr("Clearing…") : tr("Clear session")} disabled={!clear()?.enabled} onClick={() => composer.openClear()}><Icon name="clear" size={15} /></button>
+          </Show>
+          <Show when={!subagentOpen() && (s().status === "ended" || s().state === "archived")}><button class="btn small primary" title={act().change.hint} disabled={act().change.disabled} onClick={() => act().change.action()}><Icon name="play" size={12} />{tr("Restore")}</button></Show>
+          <button class="icon-btn" data-tip={tr("Session actions")} aria-label={tr("Session actions")} onClick={(e) => setMenu({ x: e.clientX - 200, y: e.clientY + 12, items: actions() })}><Icon name="ellipsis" size={16} /></button>
+        </div>
       </div>
       <div class="dh-row2">
         <AgentBadge agent={s().agent} />

@@ -7,7 +7,7 @@ import { catalog as appCatalog, computerOffline, type CatalogState } from "./cat
 import { marks as appMarks, type Marks } from "./marks";
 import { activityReadOnly } from "./activitySource";
 import { bus as appBus, createNoticeBus, sessionNoticeKey, type NoticeBus } from "./notices";
-import { copyState, sessionIdentity, detailsFromInspection, lifecycleReady, MUTE_PENDING, STATE_CHANGED, forgetsBindingOnly, notificationsStillAllowed, snapshotOf, terminates, type ActionRow, type ChildIdentity, type ForgetScope, type PendingNotifications } from "../ui/sessions/actions-ui";
+import { copyState, shellLaunch, sessionIdentity, detailsFromInspection, lifecycleReady, MUTE_PENDING, STATE_CHANGED, forgetsBindingOnly, notificationsStillAllowed, snapshotOf, terminates, type ActionRow, type ChildIdentity, type ForgetScope, type PendingNotifications } from "../ui/sessions/actions-ui";
 import type { Action, Details, Outcome, Target } from "../types";
 import type { Session } from "../ui/sessions/types";
 import type { MuteOutcome } from "../ui/sessions/selection";
@@ -431,10 +431,12 @@ export function createActions(
     return live ? copy(live.name) : failed(tr(GONE));
   }
 
-  /** The native conversation ID shown as Session ID in the header and Details. */
+  /** The row menu copies a conversation ID, or the launch of a standalone shell. */
   async function copySessionId(row: ActionRow): Promise<Outcome> {
     const live = stillListed(row);
     if (!live) return failed(tr(GONE));
+    const launch = shellLaunch(row);
+    if (launch) return shellLaunch(live) === launch ? copy(launch) : failed(tr(CHANGED));
     if (!row.conversationId || live.runId !== row.runId) return failed(tr(CHANGED));
     return copy(row.conversationId);
   }
@@ -444,11 +446,15 @@ export function createActions(
     const live = current(row);
     if (!live) return failed(tr(GONE));
     const sel = selection();
-    if (live.runId !== row.runId || (sel.key && sel.key !== live.key) || sel.subagent !== child?.id) return failed(tr(CHANGED));
+    if (live.runId !== row.runId || shellLaunch(live) !== shellLaunch(row)
+      || (sel.key && sel.key !== live.key) || sel.subagent !== child?.id) return failed(tr(CHANGED));
     const identity = sessionIdentity(live, details ?? selectedDetails(live), child);
     if (!identity.value) return failed("nothing to copy");
     const out = await copy(identity.value);
-    if (out.outcome === "done") notify("info", identity.title === "Session ID" ? tr("The session ID is on the clipboard") : identity.title === "Agent ID" ? tr("The agent ID is on the clipboard") : tr("The run ID is on the clipboard"), false, undefined, tr("Copied"));
+    if (out.outcome === "done") notify("info", identity.title === "Session ID" ? tr("The session ID is on the clipboard")
+      : identity.title === "Agent ID" ? tr("The agent ID is on the clipboard")
+      : identity.title === "Launch ID" ? tr("The launch ID is on the clipboard")
+      : tr("The run ID is on the clipboard"), false, undefined, tr("Copied"));
     return out;
   }
 

@@ -162,6 +162,12 @@ the portable URI. Successful text copies use the window's status confirmation
 without a system notification on Linux or macOS. Before that ID is reported,
 **Run ID** identifies the current
 process run; it can change on resume. Child details also show their agent ID.
+For a running shell created with `hgs sh`, the desktop header, row menu and
+Details offer **Copy launch ID**. This UUID identifies the shell launch.
+The shell has no provider conversation. Opening its folder or starting a
+shell there checks the launch ID, creation time and active pane's current
+directory on the session's computer. A changed folder or an older host that
+cannot confirm the launch leaves the action unavailable until a fresh check.
 Search accepts complete IDs or
 parts of conversation, run, archive and reported child IDs; a child match
 identifies its parent conversation.
@@ -220,7 +226,8 @@ menu to use the current row.
 Offline, paused, unidentified and unsupported adapters show a disabled reason;
 DeepSeek's Native UI remains in Session actions. Copy session ID copies the
 native conversation ID shown as Session ID in the header and Details, rather
-than its name or run ID. Rows without this identity show a disabled reason.
+than its name or run ID. Standalone Zerus shells offer **Copy launch ID**
+instead. Rows without either identity show a disabled reason.
 
 Desktop pop-up notices close automatically after 3 seconds for information
 and success, 5 seconds for warnings and 6 seconds for errors. Notices with

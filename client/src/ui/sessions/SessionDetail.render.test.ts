@@ -37,6 +37,7 @@ vi.mock("../../bridge", async (original) => {
   };
   return {
     ...bridge,
+    sessionFolderOpen: withDesktop(bridge.sessionFolderOpen), copyText: withDesktop(bridge.copyText),
     composerEdit: withDesktop(bridge.composerEdit), sendMessage: withDesktop(bridge.sendMessage),
     composerRemoveWaiting: withDesktop(bridge.composerRemoveWaiting),
     composerDismissCompactionNotice: withDesktop(bridge.composerDismissCompactionNotice),
@@ -1349,6 +1350,34 @@ function expectEmpty() {
   for (const selector of [".detail-head", ".detail-tabs", ".inspector"]) expect(host.querySelector(selector), selector).toBeNull();
   expect(bridge.reportDetailInvariant).not.toHaveBeenCalled();
 }
+
+it("opens a shell's actual folder and copies its launch ID from the untracked header and Details", async () => {
+  const name = "sh/sample/tools", key = "name:" + name;
+  const cwd = "/srv/sample/very-long-folder-name-without-whitespace/tools";
+  const row: ViewRow = { name, project: "sample", title: "Tools", agent: "sh", tracked: false, state: "running",
+    status: "untracked", caption: "Not tracked", launch_id: uuid(4321), created: 42, cwd };
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  transport.composer = (command, args) => { calls.push([command, args]); };
+  vi.mocked(bridge.sessionFolderStatus).mockResolvedValue({ folder: true, shell: true, folder_hint: "Open session folder in file manager\n" + cwd });
+  receive({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }], upserts: [{ computer: "", key, row }] });
+  setSelectedKey("\n" + key);
+  await setSetting("workspace/inspectorTab", "details", { persist: false });
+  await vi.dynamicImportSettled(); await flush();
+  const header = (label: string) => host.querySelector<HTMLButtonElement>(`.detail-head button[aria-label="${label}"]`)!;
+  const folder = header("Open session folder in file manager");
+  expect(folder.dataset.tip).toBe("Open session folder in file manager\n" + cwd);
+  const shell = header("Open shell in session folder");
+  const copy = header("Copy launch ID");
+  expect([folder.disabled, shell.disabled, copy.disabled]).toEqual([false, false, false]);
+  expect(host.querySelector(".insp-body")?.textContent).toContain(row.launch_id);
+  folder.click(); shell.click(); copy.click(); await flush();
+  const input = { target: { computer: "", name, conversation_id: "", run_id: "" }, directory: cwd,
+    agent_id: null, archive_id: null, folder_launch: { id: row.launch_id, created: 42 } };
+  expect(calls.filter(([cmd]) => cmd === "session_folder_open")).toEqual([
+    ["session_folder_open", { input, kind: "folder" }], ["session_folder_open", { input, kind: "shell" }],
+  ]);
+  expect(calls).toContainEqual(["copy_text", { text: row.launch_id }]);
+});
 
 it("offers a keyboard-accessible Show in session list button immediately after the conversation title", async () => {
   await open(fixtureRow());

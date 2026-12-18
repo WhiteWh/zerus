@@ -79,6 +79,19 @@ afterEach(() => {
 });
 
 describe("the owner's compact session row menu", () => {
+  it("copies the launch ID of the selected shell row without inventing a conversation", () => {
+    const row = { name: "sh/p/tools", agent: "sh", created: 55, state: "running", tracked: false,
+      launch_id: "cdd45678-1000-4000-8000-0123456789ab" };
+    const key = "name:" + row.name;
+    applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key, row }] });
+    const items = sessionMenu(toSession("", key, row));
+    expect(labels(items)).not.toContain("Copy session ID");
+    const entry = menuItem("Copy launch ID", items);
+    expect(entry.disabled).toBe(false);
+    entry.action?.();
+    expect(copyText).toHaveBeenCalledWith(row.launch_id);
+    applyBatch({ ...emptyBatch(), removes: [{ computer: "", key }] });
+  });
   it("an archived row has no terminal entry and no Mute or Mark group, and no doubled separators", () => {
     const expected = [
       "Compact session row", "---", "Copy restore command", "Copy session ID", "---",

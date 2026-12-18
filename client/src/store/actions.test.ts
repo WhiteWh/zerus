@@ -1221,6 +1221,19 @@ describe("explicit cleanup confirmation", () => {
 
 
 describe("copy session ID from a row", () => {
+  it("copies the exact standalone shell launch and rejects a same-name replacement", async () => {
+    const shell = { name: "sh/sample-project/shell", agent: "sh", created: 33, tracked: false,
+      run_id: undefined, conversation_id: undefined, launch_id: "c6f13ad0-4210-4140-a042-04bb5f7ea825" };
+    const a = setup(rowOut(shell));
+    const shown = snapshotOf(session(shell));
+    expect((await a.copySessionId(shown)).outcome).toBe("done");
+    expect((await a.copyIdentity(shown)).outcome).toBe("done");
+    expect(mocked.copyText).toHaveBeenCalledWith(shell.launch_id);
+    a.applyBatch(batchOf({ upserts: [rowOut({ ...shell, launch_id: "6c30e368-9452-435d-b44a-b07ec31a7780" })] }));
+    expect((await a.copySessionId(shown)).outcome).toBe("failed");
+    expect((await a.copyIdentity(shown)).outcome).toBe("failed");
+    expect(mocked.copyText).toHaveBeenCalledTimes(2);
+  });
   it("copies the ID of an unselected row", async () => {
     const a = setup(rowOut({ session_id: "session-1" }), () => true, () => ({ key: "another-session" }));
     const shown = snapshotOf(session({ session_id: "session-1" }));

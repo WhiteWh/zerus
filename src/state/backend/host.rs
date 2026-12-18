@@ -756,6 +756,19 @@ impl<C: Connector> TerminalBackend for HostBackend<C> {
             .collect())
     }
     /// Each session has its one pane, active in its one window.
+    fn shell_folder(&self, name: &str) -> Option<super::ShellFolder> {
+        let listed = self.list().ok()?;
+        let session = listed.sessions.iter().find(|row| row.name == name)?;
+        let pane = listed.panes.into_iter().find(|pane| {
+            pane.session_id == session.id && pane.session == name && !pane.dead && pane.run_marker.is_empty()
+        })?;
+        Some(super::ShellFolder {
+            launch_id: listed_launch_id(&session.launch_id),
+            created: session.created,
+            cwd: pane.current_path,
+        })
+    }
+
     fn pane_paths(&self) -> Result<Vec<PanePath>> {
         Ok(self
             .list()?
@@ -1630,6 +1643,25 @@ mod tests {
             Some("can't find pane: %9".into())
         );
         assert!(missing.probe(Target::Pane("%9"), &[Dead]).is_none());
+    }
+
+    #[test]
+    fn shell_folder_binds_the_windows_pane_to_its_launch() {
+        let mut rows = listed();
+        rows.sessions[0].name = "sh/p/one".into();
+        rows.panes[0].session = "sh/p/one".into();
+        rows.panes[0].run_marker.clear();
+        rows.panes[0].current_path = r"C:\work\p".into();
+        let inspect = |rows: &Listed| {
+            let value = serde_json::to_value(rows).unwrap();
+            HostBackend::new(Fake::new(move |_| Ok(value.clone()))).shell_folder("sh/p/one")
+        };
+        let folder = inspect(&rows).unwrap();
+        assert_eq!(folder.launch_id, rows.sessions[0].launch_id);
+        assert_eq!(folder.created, rows.sessions[0].created);
+        assert_eq!(folder.cwd, rows.panes[0].current_path);
+        rows.panes[0].session_id = "$9".into();
+        assert!(inspect(&rows).is_none());
     }
 
     #[test]
