@@ -593,7 +593,10 @@ pub fn dispatch(config: &Config, target: &str, args: &[String], dry: bool) -> cl
 }
 
 fn frame(epoch: &str, seq: u64, kind: &str, value: Value) -> Value {
-    json!({"abi":ABI,"epoch":epoch,"seq":seq,"t":kind,"value":value})
+    // json! serializes nested Values again, copying a whole catalog page.
+    let mut envelope = json!({"abi":ABI,"epoch":epoch,"seq":seq,"t":kind});
+    envelope["value"] = value;
+    envelope
 }
 fn attention_counts(store: &Store, epoch: &str, seq: u64, feed: &feed::Broker) -> Value {
     let mut value = counts::projection(
@@ -2249,12 +2252,12 @@ fn exchange(location: &Location, op: &str, request: Option<Value>) -> Result<Opt
     }
     let bytes = protocol::line(&mut BufReader::new(stream), protocol::FRAME_BYTES)?
         .context("desktop service disconnected")?;
-    let response: Value = serde_json::from_slice(&bytes)?;
+    let mut response: Value = serde_json::from_slice(&bytes)?;
     ensure!(
         response["abi"] == ABI && response["t"] != "error",
         "desktop service refused the request"
     );
-    Ok(Some(response["value"].clone()))
+    Ok(Some(response["value"].take()))
 }
 /// Restart only the worker retained by an already-running background service.
 /// Offline/passive/revoked owners are refused; this never starts a service or GUI.

@@ -124,7 +124,7 @@ fn prepared_projection_requires_exact_bytes_and_bounds_legacy_fallback() {
     let large = row.to_string();
     cache.prepare(&large, &row);
     assert_eq!(read(&large).unwrap(), project(&row));
-    assert_eq!(cache.last().as_ref().unwrap().0, original);
+    assert_eq!(cache.rows().last.as_ref().unwrap().0, original);
 }
 
 #[test]
@@ -148,7 +148,9 @@ fn shared_read_mute_archive_background_and_deltas_reuse_the_existing_projection(
         }),
     };
     catalog::connect(&mut db, &source, &hello).unwrap();
-    let mut rows: Vec<_> = (0..5).map(item).collect();
+    let mut rows: Vec<_> = (0..catalog::INSERT_ROWS * 2 + 5).map(item).collect();
+    // A row too large to prime must not consume the next projection.
+    rows[catalog::INSERT_ROWS - 2].row["extra"] = json!("x".repeat(CACHE_BYTES));
     rows[1].row["read"] = json!({"conversation_id":"c-1","attention_signature":"sig"});
     rows[2].row["notification_preferences"] = json!({
         "conversation_id":"c-2", "muted":true, "revision":1, "suppressed":{
@@ -185,10 +187,36 @@ fn shared_read_mute_archive_background_and_deltas_reuse_the_existing_projection(
             cursor: 1,
         }),
     };
+    let mut peak = 0;
     catalog::apply_with_rows(&mut db, &source, &frame, |raw, value| {
-        cache.prepare(raw, value)
+        cache.prepare(raw, value);
+        peak = peak.max(cache.rows().prepared.len());
     })
     .unwrap();
+    assert_eq!(peak, catalog::INSERT_ROWS);
+    assert!(cache.rows().prepared.is_empty());
+    let hints = db
+        .prepare(
+            "SELECT w.key,w.terms,r.shared_flags FROM desktop_window_rows w
+                            JOIN desktop_catalog_rows r ON r.id=w.id ORDER BY w.id",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(hints.len(), rows.len());
+    for (entry, (key, terms, flags)) in rows.iter().zip(hints) {
+        assert_eq!(entry.key, key);
+        assert_eq!(terms.lines().next(), entry.row["name"].as_str());
+        assert_eq!(flags, project(&entry.row).0);
+    }
     assert_eq!(
         projection(&db, "epoch-1", |_| true, None).unwrap()["aggregate"]["attention"],
         expected
@@ -214,7 +242,7 @@ fn shared_read_mute_archive_background_and_deltas_reuse_the_existing_projection(
     .unwrap();
     let counts = projection(&db, "epoch-1", |_| true, None).unwrap();
     assert_eq!(counts["aggregate"]["attention"], expected - 1);
-    assert_eq!(counts["aggregate"]["total"], 4);
+    assert_eq!(counts["aggregate"]["total"], rows.len() - 1);
     let terms: String = db
         .query_row(
             "SELECT terms FROM desktop_window_rows WHERE key=?1",

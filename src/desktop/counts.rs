@@ -6,7 +6,7 @@ use rusqlite::{
     Connection,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 // A Watch write and the two triggers can share one projection. Only the exact
@@ -21,13 +21,18 @@ fn project(value: &Value) -> Projection {
     (flags, super::catalog_read::windows::hint(row))
 }
 
-type LastRow = Option<(String, Projection)>;
+#[derive(Default)]
+struct Rows {
+    last: Option<(String, Projection)>,
+    // At most one VALUES group, released even when SQLite rejects the frame.
+    prepared: VecDeque<(String, Projection)>,
+}
 
 #[derive(Clone, Default)]
-pub(super) struct RowCache(Arc<Mutex<LastRow>>);
+pub(super) struct RowCache(Arc<Mutex<Rows>>);
 
 impl RowCache {
-    fn last(&self) -> std::sync::MutexGuard<'_, LastRow> {
+    fn rows(&self) -> std::sync::MutexGuard<'_, Rows> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -35,8 +40,16 @@ impl RowCache {
 
     pub(super) fn prepare(&self, raw: &str, value: &Value) {
         if raw.len() <= CACHE_BYTES {
-            *self.last() = Some((raw.to_owned(), project(value)));
+            let mut rows = self.rows();
+            if rows.prepared.len() == zerus_desktop_catalog::INSERT_ROWS {
+                rows.prepared.pop_front();
+            }
+            rows.prepared.push_back((raw.to_owned(), project(value)));
         }
+    }
+
+    pub(super) fn clear_prepared(&self) {
+        self.rows().prepared.clear();
     }
 
     fn lookup<T>(
@@ -44,14 +57,21 @@ impl RowCache {
         ctx: &Context<'_>,
         select: impl FnOnce(&Projection) -> T,
     ) -> rusqlite::Result<T> {
-        let last = self.last();
-        if let Some((old, projected)) = last.as_ref() {
-            if matches!(ctx.get_raw(0), rusqlite::types::ValueRef::Text(raw) if raw == old.as_bytes())
+        if let rusqlite::types::ValueRef::Text(raw) = ctx.get_raw(0) {
+            let mut rows = self.rows();
+            // The first trigger consumes the next prepared row. Any other
+            // order or byte mismatch is safe to handle via the SQL input.
+            if rows
+                .prepared
+                .front()
+                .is_some_and(|(s, _)| s.as_bytes() == raw)
             {
+                rows.last = rows.prepared.pop_front();
+            }
+            if let Some((_, projected)) = rows.last.as_ref().filter(|(s, _)| s.as_bytes() == raw) {
                 return Ok(select(projected));
             }
         }
-        drop(last);
         // Direct SQL, legacy sources and large rows still work independently.
         let raw: String = ctx.get(0)?;
         let value: Value = serde_json::from_str(&raw)
@@ -59,7 +79,7 @@ impl RowCache {
         let projected = project(&value);
         let result = select(&projected);
         if raw.len() <= CACHE_BYTES {
-            *self.last() = Some((raw, projected));
+            self.rows().last = Some((raw, projected));
         }
         Ok(result)
     }

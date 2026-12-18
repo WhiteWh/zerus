@@ -502,9 +502,11 @@ impl Broker {
                 Applied::Incomplete
             }
             Packet::Watch { frame, .. } => {
-                catalog::apply_with_rows(&mut store.db, &source, frame, |raw, row| {
+                let result = catalog::apply_with_rows(&mut store.db, &source, frame, |raw, row| {
                     store.row_cache.prepare(raw, row)
-                })?
+                });
+                store.row_cache.clear_prepared();
+                result?
             }
             Packet::LegacyBegin {
                 metadata,
