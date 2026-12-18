@@ -65,6 +65,22 @@ REQUEST_MAX = 29 * MIB
 STARTUP_FAILURE = "Connector could not start; verify private configuration and journal availability"
 RESTART_ERROR = "connector stopped before recording the native result"
 
+
+def catalogued_raises(errors: dict, operations: dict) -> set[str]:
+    """Resolve the one reviewed count template without evaluating vector code."""
+    messages = set()
+    for row in errors["raises"]:
+        if "message" in row:
+            messages.add(row["message"])
+        elif (row.get("module"), row.get("function"), row.get("template")) == (
+                "attachments", "validate_send", "f'at most {MAX_COUNT} attachments are allowed'"):
+            count = operations["constants"]["attachments.LIMITS"]["max_count"]
+            messages.add(f"at most {count} attachments are allowed")
+        else:
+            raise AssertionError("unreviewed connector error template")
+    return messages
+
+
 # The calling agent's identity, which native hgs never receives. The rest of
 # the connector's environment, HGS_CONFIG_DIR and HGS_PEERS included, passes on.
 CONTEXT_KEYS = frozenset({

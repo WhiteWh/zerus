@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use zerus_client_core::attachments::{
     cached_at, prepare, prune, read_file, read_stored, store_at, touch, Attachment, StoredFile,
-    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES,
 };
 
 struct Scratch(PathBuf);
@@ -171,8 +171,13 @@ fn a_prepared_message_reads_back_until_its_copy_changes() {
     assert_eq!(read_stored(&root, &moved[1..]).unwrap_err(), unavailable);
     // Bounds are checked before anything is written.
     let failed = "Could not save the attachments. Your draft was kept without sending.";
-    let nine: Vec<_> = (0..9).map(|i| attachment("n", &[i])).collect();
-    assert_eq!(prepare(&root, &nine).unwrap_err(), failed);
+    let excess = vec![attachment("n", b"n"); MAX_ATTACHMENTS + 1];
+    let other_root = scratch.0.join("count-limit");
+    assert_eq!(prepare(&other_root, &excess).unwrap_err(), failed);
+    assert!(!other_root.exists());
+    let full = &excess[..MAX_ATTACHMENTS];
+    let prepared = prepare(&other_root, full).unwrap();
+    assert_eq!(read_stored(&other_root, &prepared).unwrap(), full);
     assert_eq!(prepare(&root, &[attachment("e", b"")]).unwrap_err(), failed);
     assert!(prepare(&root, &[]).unwrap().is_empty());
 }

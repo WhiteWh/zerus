@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl
 import uuid
 
 from connector_harness import (BlackBoxCase, CONVERSATION_ID, Exchange, HELP_TEXT, RUN_ID, SERVICE, SESSION,
-                               default_rules, inspection, listing, session_row)
+                               catalogued_raises, default_rules, inspection, listing, session_row)
 
 
 def vector(name: str):
@@ -26,7 +26,7 @@ def vector(name: str):
 
 IDENTITIES = vector("identities.json")
 OPERATIONS = vector("operations.json")
-CATALOGUED = {row["message"] for row in vector("errors.json")["raises"]}
+CATALOGUED = catalogued_raises(vector("errors.json"), OPERATIONS)
 MAX_PEERS = OPERATIONS["constants"]["fleet.MAX_PEERS"]
 MAX_PEER_SNAPSHOT = OPERATIONS["constants"]["fleet.MAX_PEER_SNAPSHOT"]
 ROUTE_NAMESPACE = uuid.UUID(IDENTITIES["route_namespace"])
