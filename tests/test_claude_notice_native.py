@@ -54,7 +54,8 @@ class NativeClaudeNotice(Base):
         # The receipt is that of every terminal choice: it names no transport.
         self.assertEqual((json.loads(result.stdout)['status'], json.loads(result.stdout)['question_id']), ('answered', card['question_id']))
         self.assertEqual(self.keys(), [['send-keys', '-t', record['pane'], 'Enter']] * 2)
-        self.wait_native(lambda: 'Accessing workspace:' in self.screen(), 'the folder trust panel')
+        self.wait_native(lambda: any(line.strip() in ('Accessing workspace:', 'Trust this folder?')
+                                     for line in self.screen().splitlines()), 'the folder trust panel')
         following = json.loads(self.hgs('inspect', self.name))['pending_questions']
         self.assertEqual([c['source'] for c in following], ['claude_folder_trust'])
         self.assertEqual(self.keys(), [['send-keys', '-t', record['pane'], 'Enter']] * 2)
