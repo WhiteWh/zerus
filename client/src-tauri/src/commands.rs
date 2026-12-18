@@ -636,7 +636,7 @@ mod live {
             )
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         fn start_from(
             self: &Arc<Self>,
             hgs: impl FnOnce() -> std::path::PathBuf,
