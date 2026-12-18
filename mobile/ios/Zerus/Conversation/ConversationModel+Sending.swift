@@ -216,7 +216,7 @@ extension ConversationModel {
             return
         }
         let original = draft(target)
-        if !original.attachments.isEmpty, let reason = attachmentReason(target).nonEmpty ?? (app.attachmentStore == nil ? "Private attachment storage is unavailable." : nil) {
+        if !original.attachments.isEmpty, let reason = attachmentReason(target, count: original.attachments.count).nonEmpty ?? (app.attachmentStore == nil ? "Private attachment storage is unavailable." : nil) {
             contextNotice = reason
             if !continuationId.isEmpty { cancelCompactContinuation("The draft was kept without sending. \(reason)") }
             return
