@@ -1249,9 +1249,23 @@ mod tests {
         async fn call(&self, call: Call) -> NativeResult {
             self.calls.borrow_mut().push(call.argv.clone());
             self.payloads.borrow_mut().push(call.payload.clone());
+            if call.argv
+                == [
+                    "--expect-machine",
+                    MACHINE,
+                    "inspect",
+                    "codex/fixture/sync",
+                    "--skip-processes",
+                ]
+            {
+                return Ok(Output::Json(
+                    json!({"name":"codex/fixture/sync","agent":"codex",
+                    "run_id":"run","conversation_id":"conversation"}),
+                ));
+            }
             if call.argv == ["--expect-machine", MACHINE, "inspect", "codex/fixture/sync"] {
                 return Ok(Output::Json(
-                    json!({"name":"codex/fixture/sync","run_id":"run","conversation_id":"conversation",
+                    json!({"name":"codex/fixture/sync","agent":"codex","run_id":"run","conversation_id":"conversation",
                     "events":[{"seq":1,"detail":"message"}],"processes":{"items":[{"command":"large"}]}}),
                 ));
             }
@@ -2365,7 +2379,19 @@ mod tests {
     }
     #[tokio::test]
     async fn chat_sync_is_only_a_wire_preference_and_replays_the_same_ciphertext() {
+        assert_chat_sync_replay(false).await;
+    }
+
+    #[tokio::test]
+    async fn windows_chat_sync_checks_the_provider_once_before_replaying_ciphertext() {
+        assert_chat_sync_replay(true).await;
+    }
+
+    async fn assert_chat_sync_replay(windows_gateway: bool) {
         let f = Fixture::new();
+        let mut flags = f.connector.flags.get();
+        flags.windows_gateway = windows_gateway;
+        f.connector.flags.set(flags);
         f.connector
             .state
             .borrow_mut()
@@ -2387,6 +2413,7 @@ mod tests {
         let native: Value =
             serde_json::from_str(&journal.encrypted_native_receipt(REQUEST).unwrap().unwrap())
                 .unwrap();
+        assert_eq!(native["state"], "completed", "{native}");
         assert_eq!(
             native["result"]["processes"]["items"][0]["command"],
             "large"
@@ -2402,7 +2429,15 @@ mod tests {
         assert_eq!(reply["result"]["processes"]["mobile_deferred"], true);
         engine.receive(&profile, wire).await.unwrap();
         assert_eq!(journal.encrypted_pending().unwrap(), pending);
-        assert_eq!(f.connector.native.calls.borrow().len(), 1);
+        let inspect = vec!["--expect-machine", MACHINE, "inspect", "codex/fixture/sync"];
+        let mut expected = Vec::new();
+        if windows_gateway {
+            let mut probe = inspect.clone();
+            probe.push("--skip-processes");
+            expected.push(probe);
+        }
+        expected.push(inspect);
+        assert_eq!(*f.connector.native.calls.borrow(), expected);
     }
 
     #[tokio::test]
