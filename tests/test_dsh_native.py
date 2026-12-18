@@ -29,7 +29,7 @@ import helper_custody
 
 REPO = Path(__file__).resolve().parents[1]
 DSH = shutil.which('dsh')
-DEADLINE_QUESTIONS = ('0.3.0-rc.3',)
+DEADLINE_QUESTIONS = ('0.3.0-rc.3', '0.3.0-rc.4')
 REVIEWED_03 = ('0.3.0-rc.1', '0.3.0-rc.2', *DEADLINE_QUESTIONS)
 HGS = Path(os.environ.get('HGS_TEST_BIN', REPO / 'target/debug/hgs'))
 _fixture_spec = importlib.util.spec_from_file_location('ci_dsh_fixture', REPO / 'scripts/ci/dsh_fixture.py')
