@@ -262,7 +262,7 @@ class Watch:
             raise RuntimeError(f"watch error: {frame}")
         return frame
 
-    def first_catalog(self, preview=False):
+    def first_catalog(self, preview=False, *, fingerprint=False):
         deadline = time.monotonic() + self.timeout
         pages = 0
         rows = 0
@@ -306,6 +306,8 @@ class Watch:
                     "pages": pages,
                     "rows": rows,
                     "unique_keys": len(keys),
+                    **({"key_digest": hashlib.sha256(json.dumps(sorted(keys)).encode()).hexdigest()}
+                       if fingerprint else {}),
                     "cursors": sorted(cursors),
                     "output_bytes": self.output_bytes,
                     "listing_failures": self.listing_failures,

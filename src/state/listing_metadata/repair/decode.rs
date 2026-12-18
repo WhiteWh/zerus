@@ -1,8 +1,9 @@
-//! A small read-ahead window for the cold census. Helpers parse and project
-//! already verified bytes. File access, routing and all database changes
-//! stay on the publisher thread in cursor order.
-use super::{Key, Seed};
+//! Cold census helpers read only the files opened by the publisher.
+//! Keep source selection, byte reservations, route decisions and all
+//! database changes on the publisher thread in cursor order.
+use super::{checked, store, Directory, File, Key, PathBuf, Seed};
 use serde_json::Value;
+use std::io::Read;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -13,9 +14,55 @@ pub(super) struct Prepared {
 }
 
 type Parsed = serde_json::Result<Prepared>;
-type Reply = (Vec<u8>, Parsed);
-type Work = (Key, Vec<u8>, SyncSender<Reply>);
-pub(super) type ResultSlot = Receiver<Reply>;
+type Reply = anyhow::Result<(String, Parsed)>;
+type Work = (Key, Input, SyncSender<Reply>);
+
+pub(super) struct Input {
+    pub parent: Directory,
+    pub path: PathBuf,
+    pub file: File,
+    pub length: u64,
+    pub stamp: String,
+}
+
+impl Input {
+    pub fn read(mut self, bytes: &mut Vec<u8>) -> anyhow::Result<String> {
+        bytes.clear();
+        Read::by_ref(&mut self.file)
+            .take(self.length)
+            .read_to_end(bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 == self.length && store::version(&self.file)? == self.stamp,
+            "Display source changed during bounded read"
+        );
+        checked(self.parent.verify_listing())?;
+        let current =
+            crate::platform::no_follow(std::fs::OpenOptions::new().read(true)).open(&self.path)?;
+        anyhow::ensure!(
+            store::version(&current)? == self.stamp,
+            "Display source route changed during bounded read"
+        );
+        Ok(self.stamp)
+    }
+}
+
+pub(super) struct ResultSlot(Option<Receiver<Reply>>);
+
+impl ResultSlot {
+    pub fn receive(mut self) -> Result<Reply, mpsc::RecvError> {
+        self.0.take().expect("unconsumed slot").recv()
+    }
+}
+
+impl Drop for ResultSlot {
+    fn drop(&mut self) {
+        // A seed limit, deadline or database error can abandon a suffix.
+        // Settle its file reads before releasing this slice's writer gate.
+        if let Some(receiver) = self.0.take() {
+            let _ = receiver.recv();
+        }
+    }
+}
 
 pub(super) fn prepare(key: &Key, bytes: &[u8]) -> Parsed {
     let mut record: Value = serde_json::from_slice(bytes)?;
@@ -30,43 +77,23 @@ pub(super) fn prepare(key: &Key, bytes: &[u8]) -> Parsed {
 }
 
 pub(super) const WINDOW: usize = 4;
-const HELPERS: usize = 2;
+const HELPERS: usize = 3;
 const MAX_INPUT: usize = 384 << 10;
 const INPUT: std::ops::RangeInclusive<usize> = 64 << 10..=MAX_INPUT;
 
 #[derive(Default)]
 pub(super) struct Pool {
     workers: Vec<(SyncSender<Work>, JoinHandle<()>)>,
-    buffers: Vec<Vec<u8>>,
     started: bool,
     next: usize,
 }
 
 impl Pool {
-    // Borrow one raw buffer per read-ahead slot. Return it with the result,
-    // including parse errors. Abandoned slots drop their own buffers.
-    pub(super) fn buffer(&mut self, length: usize) -> Vec<u8> {
-        if INPUT.contains(&length) {
-            self.buffers.pop().unwrap_or_else(|| Vec::with_capacity(MAX_INPUT))
-        } else {
-            Vec::with_capacity(length)
-        }
-    }
-
-    pub(super) fn receive(&mut self, slot: ResultSlot) -> Result<Parsed, mpsc::RecvError> {
-        let (mut bytes, parsed) = slot.recv()?;
-        if self.buffers.len() < WINDOW && bytes.capacity() <= MAX_INPUT {
-            bytes.clear();
-            self.buffers.push(bytes);
-        }
-        Ok(parsed)
-    }
-
-    pub(super) fn submit(&mut self, key: &Key, bytes: Vec<u8>) -> Result<ResultSlot, Vec<u8>> {
+    pub(super) fn submit(&mut self, key: &Key, input: Input) -> Result<ResultSlot, Input> {
         // Keep small rows inline. Avoid retaining multiple expanded
         // outliers while waiting for earlier results.
-        if !INPUT.contains(&bytes.len()) {
-            return Err(bytes);
+        if !INPUT.contains(&(input.length as usize)) {
+            return Err(input);
         }
         if !self.started {
             self.started = true;
@@ -76,9 +103,12 @@ impl Pool {
                 let worker = thread::Builder::new()
                     .name("catalog-json".into())
                     .spawn(move || {
-                        while let Ok((key, bytes, reply)) = receive.recv() {
-                            let parsed = prepare(&key, &bytes);
-                            let _ = reply.send((bytes, parsed));
+                        let mut bytes = Vec::with_capacity(MAX_INPUT);
+                        while let Ok((key, input, reply)) = receive.recv() {
+                            let result = input
+                                .read(&mut bytes)
+                                .map(|stamp| (stamp, prepare(&key, &bytes)));
+                            let _ = reply.send(result);
                         }
                     });
                 let Ok(handle) = worker else { break };
@@ -86,14 +116,14 @@ impl Pool {
             }
         }
         if self.workers.is_empty() {
-            return Err(bytes);
+            return Err(input);
         }
         let (reply, result) = mpsc::sync_channel(1);
         let worker = &self.workers[self.next];
         self.next = (self.next + 1) % self.workers.len();
-        match worker.0.send((key.clone(), bytes, reply)) {
-            Ok(()) => Ok(result),
-            Err(mpsc::SendError((_, bytes, _))) => Err(bytes),
+        match worker.0.send((key.clone(), input, reply)) {
+            Ok(()) => Ok(ResultSlot(Some(result))),
+            Err(mpsc::SendError((_, input, _))) => Err(input),
         }
     }
 }
@@ -104,5 +134,60 @@ impl Drop for Pool {
             drop(send);
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn queued_reads_recheck_the_open_file_its_route_and_its_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("bindings");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("record.json");
+        let body = vec![b'x'; 80 << 10];
+        fs::write(&path, &body).unwrap();
+        let open = || {
+            let file = File::open(&path).unwrap();
+            let (stamp, length) = store::version_and_length(&file).unwrap();
+            Input {
+                parent: Directory::open_listing(&dir).unwrap(),
+                path: path.clone(),
+                file,
+                length,
+                stamp,
+            }
+        };
+        let mut bytes = vec![b'z'; 128 << 10];
+        open().read(&mut bytes).unwrap();
+        assert_eq!(bytes, body);
+
+        let changed = open();
+        fs::write(&path, b"short").unwrap();
+        assert!(changed.read(&mut bytes).is_err());
+        fs::write(&path, &body).unwrap();
+
+        // Keep the open object's stamp intact and select a different name.
+        let mut redirected = open();
+        redirected.path = dir.join("other.json");
+        fs::write(&redirected.path, &body).unwrap();
+        assert!(redirected.read(&mut bytes).is_err());
+
+        let replaced = open();
+        fs::rename(&dir, tmp.path().join("retired")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(&path, &body).unwrap();
+        assert!(replaced.read(&mut bytes).is_err());
+    }
+
+    #[test]
+    fn dropping_an_unpublished_slot_waits_for_the_read() {
+        let (send, receive) = mpsc::sync_channel(0);
+        let worker = thread::spawn(move || send.send(Err(anyhow::anyhow!("discarded"))).is_ok());
+        drop(ResultSlot(Some(receive)));
+        assert!(worker.join().unwrap());
     }
 }

@@ -456,7 +456,7 @@ fn save(store: &Store, s: &Scan) -> anyhow::Result<()> {
     Ok(())
 }
 enum Observation {
-    Pending(decode::ResultSlot, String),
+    Pending(decode::ResultSlot),
     Known {
         seed: Option<String>,
         stamp: Option<String>,
@@ -545,7 +545,7 @@ fn observe(
     store: &Store,
     key: &Key,
     stats: &mut Stats,
-    mut census: Option<(&WriterSeeds, &mut decode::Pool)>,
+    census: Option<(&WriterSeeds, &mut decode::Pool)>,
 ) -> anyhow::Result<Observation> {
     key.validate()?;
     let mut parent = checked(Directory::open_listing(&store.root.path))?;
@@ -570,7 +570,7 @@ fn observe(
         parent = checked(parent.child(name))?;
     }
     let path = parent.path.join(relative.file_name().unwrap());
-    let mut file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path) {
+    let file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             checked(parent.verify_listing())?;
@@ -612,32 +612,24 @@ fn observe(
     if length as usize > STEP_BYTES - stats.bytes {
         return Ok(Observation::Later);
     }
-    let mut bytes = match census.as_mut() {
-        Some((_, pool)) => pool.buffer(length as usize),
-        None => Vec::with_capacity(length as usize),
-    };
-    let read = Read::by_ref(&mut file).take(length).read_to_end(&mut bytes);
-    stats.bytes += bytes.len();
-    read?;
-    anyhow::ensure!(
-        bytes.len() as u64 == length && store::version(&file)? == stamp,
-        "Display source changed during bounded read"
-    );
-    checked(parent.verify_listing())?;
-    let current = crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path)?;
-    anyhow::ensure!(
-        store::version(&current)? == stamp,
-        "Display source route changed during bounded read"
-    );
-    let bytes = if let Some((_, pool)) = census {
-        match pool.submit(key, bytes) {
-            Ok(result) => return Ok(Observation::Pending(result, stamp)),
-            Err(bytes) => bytes,
+    let input = decode::Input { parent, path, file, length, stamp };
+    let input = if let Some((_, pool)) = census {
+        match pool.submit(key, input) {
+            Ok(slot) => {
+                // Charge the entire reservation before scheduling the next
+                // source, even if this read fails or its result is discarded.
+                stats.bytes += length as usize;
+                return Ok(Observation::Pending(slot));
+            }
+            Err(input) => input,
         }
     } else {
-        bytes
+        input
     };
-    decoded(store, key, stats, stamp, decode::prepare(key, &bytes))
+    let mut bytes = Vec::with_capacity(length as usize);
+    let read = input.read(&mut bytes);
+    stats.bytes += bytes.len();
+    decoded(store, key, stats, read?, decode::prepare(key, &bytes))
 }
 
 fn decoded(
@@ -745,10 +737,10 @@ fn project_queue(
             return Ok(true);
         };
         let item = match item {
-            Ok(Observation::Pending(result, stamp)) => {
-                let parsed = pool.receive(result).context("Catalog decoder stopped")?;
-                decoded(store, &key, stats, stamp, parsed)
-            }
+            Ok(Observation::Pending(slot)) => slot
+                .receive()
+                .context("Catalog decoder stopped")?
+                .and_then(|(stamp, parsed)| decoded(store, &key, stats, stamp, parsed)),
             other => other,
         };
         if !project(store, s, &key, stats, item)? {
@@ -1123,7 +1115,7 @@ impl Background {
         }
         Ok((batch.caught_up, false))
     }
-    fn step(&mut self) -> anyhow::Result<Stats> {
+    fn step(&mut self, skip_seeds: bool) -> anyhow::Result<Stats> {
         let store = match Store::open_index(&self.root, self.storage) {
             Ok(store) => store,
             // No event has been consumed. Preserve discovery progress while a
@@ -1329,7 +1321,11 @@ impl Background {
             if restart {
                 return Ok(stats);
             }
-            let writers = WriterSeeds::default();
+            let writers = if skip_seeds {
+                WriterSeeds(std::cell::OnceCell::from(None))
+            } else {
+                WriterSeeds::default()
+            };
             while stats.entries < STEP_ENTRIES && stats.rows < STEP_ROWS && Instant::now() < until {
                 match s.phase {
                     0 => {
@@ -1653,6 +1649,15 @@ pub(super) fn background_for(
     storage: store::Index,
     state: &mut Option<Background>,
 ) -> anyhow::Result<Stats> {
+    background_with_hint(root, storage, state, false)
+}
+
+pub(super) fn background_with_hint(
+    root: &Path,
+    storage: store::Index,
+    state: &mut Option<Background>,
+    skip_seeds: bool,
+) -> anyhow::Result<Stats> {
     if !enabled(root) {
         *state = None;
         return Ok(Stats::default());
@@ -1677,7 +1682,7 @@ pub(super) fn background_for(
             after_idle_drain: None,
         });
     }
-    let mut result = state.as_mut().unwrap().step();
+    let mut result = state.as_mut().unwrap().step(skip_seeds);
     if let Err(error) = &result {
         let selected = state.as_ref().unwrap().root.clone();
         // An unexpected step may already have consumed native events. Discard
