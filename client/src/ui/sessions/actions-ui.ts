@@ -405,13 +405,23 @@ export function terminalAfterResume(s: Pick<ActionRow, "cmd" | "terminalAttachSu
 /** The selected child identity, when its conversation has been inspected. */
 export interface ChildIdentity { id: string; conversationId?: string; cwd?: string }
 
+/** A Zerus-created shell has a launch, but no provider conversation or run. */
+export function shellLaunch(s: ActionRow): string | undefined {
+  const id = s.launchId;
+  return s.cmd === "sh" && s.name.startsWith("sh/") && !s.tracked && !s.archiveId && s.state === "running"
+    && !s.runId && !s.conversationId && s.created > 0 && id && /[1-9a-f]/.test(id)
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ? id : undefined;
+}
+
 /** Qt's header and Details identity (SessionsWindow.cpp:4163-4173). */
-export function sessionIdentity(s: Pick<ActionRow, "runId" | "conversationId">, details?: Pick<Details, "run_id" | "conversation_id">, child?: ChildIdentity) {
+export function sessionIdentity(s: ActionRow, details?: Pick<Details, "run_id" | "conversation_id">, child?: ChildIdentity) {
+  const launch = !child && shellLaunch(s);
+  if (launch) return { value: launch, title: trNoop("Launch ID"), caption: tr("Copy launch ID") };
   const conversation = child ? child.conversationId ?? "" : details?.conversation_id ?? s.conversationId ?? "";
   const fallback = child ? child.id : details?.run_id ?? s.runId ?? "";
   const value = conversation || fallback;
   const title = conversation || !fallback ? trNoop("Session ID") : child ? trNoop("Agent ID") : trNoop("Run ID");
-  const caption = title === "Session ID" ? trNoop("Copy session ID") : title === "Agent ID" ? trNoop("Copy agent ID") : trNoop("Copy run ID");
+  const caption = title === "Session ID" ? tr("Copy session ID") : title === "Agent ID" ? tr("Copy agent ID") : tr("Copy run ID");
   return { value, title, caption };
 }
 

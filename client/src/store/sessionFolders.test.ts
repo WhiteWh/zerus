@@ -41,6 +41,26 @@ describe("session folder actions", () => {
     expect(bridge.sessionFolderOpen).toHaveBeenCalledExactlyOnceWith(request, "shell");
     expect(request.archive_id).toBe("archive-1");
   });
+  it("binds a shell folder to its launch on the right host, never to a child or an arbitrary terminal", async () => {
+    const id = "79889259-5a72-456b-a5c3-7213e234df11";
+    const row = toSession("peer", "name:sh/p/shell", { name: "sh/p/shell", agent: "sh", created: 55, tracked: false,
+      launch_id: id, cwd: "/srv/shell", state: "running" });
+    const request = folderRequest(row);
+    expect(request.folder_launch).toEqual({ id, created: 55 });
+    const entries = folderEntries(row, request, { ...available, folder: false });
+    expect(entries.shell.disabled).toBe(false);
+    expect(entries.folder.disabled).toBe(true);
+    entries.shell.action?.(); await tick();
+    expect(bridge.sessionFolderOpen).toHaveBeenCalledExactlyOnceWith(request, "shell");
+    expect(folderRequest(row, undefined, { id: "child" }).folder_launch).toBeUndefined();
+    for (const change of [{ tracked: true }, { launchId: undefined }, { launchId: "broken" }, { created: 0 }, { state: "archived" }]) {
+      const other = { ...row, ...change };
+      expect(folderEntries(other, folderRequest(other), available).shell.disabled).toBe(true);
+    }
+    vi.mocked(stillListed).mockReturnValueOnce({ ...row, launchId: undefined });
+    entries.shell.action?.(); await tick();
+    expect(bridge.sessionFolderOpen).toHaveBeenCalledTimes(1);
+  });
   it("disables unknown paths or identity and reports an unavailable folder with Qt's hint", () => {
     const row = session();
     const request = folderRequest(row);

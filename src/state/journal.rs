@@ -1488,6 +1488,18 @@ pub(super) fn inspection_with(
     if archive_id.is_none() && !record_path(name).exists() {
         session_id::verify_absent(name)?;
         drop(_guard);
+        if name.starts_with("sh/") {
+            if let Some(folder) = backend::current().shell_folder(name).filter(|folder| {
+                zerus_client_core::creation::canonical_uuid(&folder.launch_id)
+                    && folder.created > 0
+                    && std::path::Path::new(&folder.cwd).is_absolute()
+                    && !folder.cwd.chars().any(char::is_control)
+            }) {
+                let mut value = untracked(BTreeMap::from([(name.to_owned(), folder.cwd)]));
+                value["folder_launch"] = json!({"id": folder.launch_id, "created": folder.created});
+                return Ok(value);
+            }
+        }
         return Ok(untracked(workspace::pane_cwds()));
     }
     let mut record = if let Some(id) = archive_id {

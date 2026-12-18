@@ -3336,6 +3336,29 @@ class GitContext(Harness):
         for key in ("pid", "run_id", "conversation_id"):
             self.assertEqual(self.binding(name)[key], before[key], key)
 
+    def test_live_shell_folder_is_bound_to_the_launch_and_active_pane(self):
+        name = "sh/p/folder"
+        directory = self.root / "folder with spaces"
+        directory.mkdir()
+        self.t("new-session", "-d", "-s", name, "-c", str(directory), "sleep 60")
+
+        def inspect():
+            return json.loads(self.hgs("inspect", name, "--after", "0", "--skip-processes"))
+
+        self.assertNotIn("folder_launch", inspect())
+        launch = "7e24925e-68c8-478a-8204-e008c7c40e33"
+        self.t("set-environment", "-t", "=" + name, "HGS_LAUNCH_ID", launch)
+        row = self.row(name)
+        self.assertEqual(row["launch_id"], launch)
+        fresh = inspect()
+        self.assertEqual(fresh["folder_launch"], {"id": launch, "created": row["created"]})
+        self.assertEqual(Path(fresh["cwd"]).resolve(), directory.resolve())
+        self.assertFalse(fresh["tracked"])
+        self.t("new-window", "-t", "=" + name + ":", "-c", str(self.project), "sleep 60")
+        self.assertEqual(Path(inspect()["cwd"]).resolve(), self.project.resolve())
+        self.t("set-option", "-t", "=" + name + ":", "@hgs_run", "replacement")
+        self.assertNotIn("folder_launch", inspect())
+
     def test_non_repository_and_untracked_terminal_metadata_are_explicit(self):
         directory = self.root / "plain"
         directory.mkdir()

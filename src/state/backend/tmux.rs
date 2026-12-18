@@ -612,6 +612,31 @@ impl TerminalBackend for Tmux {
             })
             .collect())
     }
+    fn shell_folder(&self, name: &str) -> Option<super::ShellFolder> {
+        // The exact session's active pane. Keep the path between separators
+        // so trailing whitespace cannot be mistaken for command framing.
+        let output = tmux(
+            &owned(&[
+                "display-message",
+                "-p",
+                "-t",
+                &pane_target(Target::Name(name)),
+                "#{session_name}\t#{HGS_LAUNCH_ID}\t#{session_created}\t#{pane_current_path}\t#{pane_dead}\t#{@hgs_run}",
+            ]),
+            true,
+        ).ok()?;
+        let text = std::str::from_utf8(&output.stdout).ok()?.strip_suffix('\n')?;
+        let fields: Vec<_> = text.split('\t').collect();
+        let [actual, launch, created, cwd, "0", ""] = fields.as_slice() else {
+            return None;
+        };
+        (*actual == name).then_some(super::ShellFolder {
+            launch_id: (*launch).into(),
+            created: created.parse().ok()?,
+            cwd: (*cwd).into(),
+        })
+    }
+
     fn pane_paths(&self) -> Result<Vec<PanePath>> {
         let output = tmux(
             &owned(&[

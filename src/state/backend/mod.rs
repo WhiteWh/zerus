@@ -144,6 +144,14 @@ pub(crate) struct SessionRow {
     pub discovery: Option<serde_json::Value>,
 }
 
+/// One active pane and its Zerus launch, read together for a folder click.
+/// A shell does not have a conversation or an agent run.
+pub(crate) struct ShellFolder {
+    pub launch_id: String,
+    pub created: u64,
+    pub cwd: String,
+}
+
 /// The `hgs ls --json` view of the terminal: clients, then sessions.
 pub(crate) struct Listing {
     pub clients: Vec<ClientRow>,
@@ -398,6 +406,9 @@ pub(crate) trait TerminalBackend: Sync {
     }
     fn pane_paths(&self) -> Result<Vec<PanePath>> {
         Err(UNSUPPORTED.into())
+    }
+    fn shell_folder(&self, _name: &str) -> Option<ShellFolder> {
+        None
     }
 
     fn session_exists(&self, _name: &str) -> bool {

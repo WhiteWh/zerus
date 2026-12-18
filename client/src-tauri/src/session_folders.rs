@@ -45,6 +45,35 @@ pub struct Folder {
     archive_id: Option<String>,
     agent_id: Option<String>,
     directory: String,
+    folder_launch: Option<FolderLaunch>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct FolderLaunch {
+    id: String,
+    created: i64,
+}
+
+impl Folder {
+    fn identified(&self) -> bool {
+        let Some(launch) = &self.folder_launch else {
+            return !self.target.run_id.is_empty() && !self.target.conversation_id.is_empty();
+        };
+        self.target.name.starts_with("sh/")
+            && self.target.run_id.is_empty()
+            && self.target.conversation_id.is_empty()
+            && self.agent_id.is_none()
+            && self.archive_id.is_none()
+            && launch.created > 0
+            && zerus_client_core::creation::canonical_uuid(&launch.id)
+    }
+
+    fn row(&self, pump: &crate::pump::Pump) -> Option<ViewRow> {
+        match &self.folder_launch {
+            Some(launch) => pump.row_for_launch(&self.target.computer, &launch.id),
+            None => pump.row_named(&self.target.computer, &self.target.name),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -100,6 +129,19 @@ pub async fn session_folder_status(
 }
 
 fn current(row: Option<&ViewRow>, folder: &Folder) -> bool {
+    if let Some(launch) = &folder.folder_launch {
+        return folder.identified()
+            && row.is_some_and(|row| {
+                row.name == folder.target.name
+                    && row.agent == "sh"
+                    && !row.tracked
+                    && row.state == "running"
+                    && row.launch_id.as_ref() == Some(&launch.id)
+                    && row.created == launch.created
+                    && row.run_id.is_none()
+                    && row.conversation_id.is_none()
+            });
+    }
     current_target(row, &folder.target)
 }
 
@@ -194,7 +236,29 @@ fn inspected_directory(
     exit: zerus_client_core::Exit,
     fallback: &str,
 ) -> Option<String> {
-    if let Some(agent) = &folder.agent_id {
+    if let Some(launch) = &folder.folder_launch {
+        // Never use the catalog's fallback path for an untracked terminal.
+        // The current pane must report the launch and directory together.
+        #[derive(Deserialize)]
+        struct Inspection {
+            name: String,
+            tracked: bool,
+            folder_launch: FolderLaunch,
+            cwd: String,
+        }
+        let zerus_client_core::Exit::Code {
+            code: 0, stdout, ..
+        } = exit
+        else {
+            return None;
+        };
+        let fresh: Inspection = serde_json::from_slice(&stdout).ok()?;
+        (folder.identified()
+            && !fresh.tracked
+            && fresh.name == folder.target.name
+            && fresh.folder_launch == *launch)
+            .then_some(fresh.cwd)
+    } else if let Some(agent) = &folder.agent_id {
         parse_subagent_identity(&folder.target, agent, exit)?.cwd
     } else {
         Some(
@@ -215,14 +279,11 @@ pub async fn session_folder_open(
     if crate::actions::blocked() {
         return Err(crate::actions::REPLAY_NEEDS_HGS.into());
     }
-    if !absolute(&input.target.computer, &input.directory)
-        || input.target.run_id.is_empty()
-        || input.target.conversation_id.is_empty()
-    {
+    if !absolute(&input.target.computer, &input.directory) || !input.identified() {
         return Err(UNAVAILABLE.into());
     }
     let pump = app.pump();
-    let row = pump.row_named(&input.target.computer, &input.target.name);
+    let row = input.row(&pump);
     let archived = input.archive_id.as_ref().is_some_and(|id| !id.is_empty());
     if !archived && !current(row.as_ref(), &input) {
         return Err(CHANGED.into());
@@ -251,13 +312,7 @@ pub async fn session_folder_open(
     .await
     .map_err(|error| error.to_string())??;
     // Recheck after the read, including a run replaced while hgs was answering.
-    if !archived
-        && !current(
-            pump.row_named(&input.target.computer, &input.target.name)
-                .as_ref(),
-            &input,
-        )
-    {
+    if !archived && !current(input.row(&pump).as_ref(), &input) {
         return Err(CHANGED.into());
     }
     if matches!(kind, Kind::Shell) && !pump.online(&input.target.computer) {
@@ -310,6 +365,7 @@ mod tests {
                 conversation_id: "conversation-1".into(),
             },
             directory: "/srv/sample-project".into(),
+            folder_launch: None,
             archive_id: None,
             agent_id: None,
         }
@@ -333,6 +389,79 @@ mod tests {
             terminal_supported: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn shell_folder_needs_the_same_live_launch_and_fresh_pane_on_its_host() {
+        let id = "01020304-2222-4333-8444-555555555555";
+        let name = "sh/sample/shell";
+        let launch = json!({"id":id, "created":91});
+        let mut input: Folder = serde_json::from_value(json!({
+            "target":{"computer":"peer", "name":name, "run_id":"", "conversation_id":""},
+            "directory":"/srv/project", "folder_launch":launch,
+        }))
+        .unwrap();
+        let row = zerus_client_core::view::row(&json!({
+            "cmd":"sh","name":name,"launch_id":id,"created":91,"cwd":"/srv/project"
+        }));
+        assert!(current(Some(&row), &input));
+        let fresh =
+            json!({"tracked":false, "name":name, "folder_launch":launch, "cwd":"/srv/project"});
+        assert_eq!(
+            inspected_directory(&input, exit(fresh.clone()), "").as_deref(),
+            Some("/srv/project")
+        );
+        for field in ["folder_launch", "cwd", "name", "tracked"] {
+            let mut older = fresh.clone();
+            older.as_object_mut().unwrap().remove(field);
+            assert!(inspected_directory(&input, exit(older), "/srv/project").is_none());
+        }
+        for (pointer, replacement) in [
+            (
+                "/folder_launch/id",
+                json!("01020304-2222-4333-8444-666666666666"),
+            ),
+            ("/folder_launch/created", json!(90)),
+            ("/tracked", json!(true)),
+            ("/name", json!("sh/sample/other")),
+        ] {
+            let mut changed = fresh.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            assert!(inspected_directory(&input, exit(changed), "/srv/project").is_none());
+        }
+        assert!(!current(None, &input));
+        for changed in [
+            ViewRow {
+                tracked: true,
+                ..row.clone()
+            },
+            ViewRow {
+                launch_id: None,
+                ..row.clone()
+            },
+            ViewRow {
+                created: 92,
+                ..row.clone()
+            },
+            ViewRow {
+                state: "stopped".into(),
+                ..row.clone()
+            },
+            ViewRow {
+                run_id: Some("run".into()),
+                ..row.clone()
+            },
+        ] {
+            assert!(!current(Some(&changed), &input));
+        }
+        input.agent_id = Some("child".into());
+        assert!(!input.identified());
+        input.agent_id = None;
+        input.archive_id = Some("archive".into());
+        assert!(!input.identified());
+        input.archive_id = None;
+        input.folder_launch = None;
+        assert!(!input.identified());
     }
 
     #[test]

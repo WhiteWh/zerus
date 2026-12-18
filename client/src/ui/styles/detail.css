@@ -14,8 +14,18 @@
   .detail-empty .btn.primary { margin-top: 16px; }
 
   .detail-head { padding: 8px 12px 4px; display: flex; flex-direction: column; gap: 4px; }
-  .dh-row1 { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .dh-row1, .dh-name, .dh-actions { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .dh-row1 { position: relative; flex-wrap: wrap; }
+  .dh-name { flex: 1 1 220px; }
+  .dh-actions { margin-left: auto; }
   .dh-row1 h1 { font-size: calc(var(--fs-base) * 1.23); font-weight: 600; min-width: 0; }
+  /* The detail pane clips overflow. Anchor action hints to its header,
+     preserving the line break before the path even beside the right edge. */
+  .dh-actions > [data-tip] { position: static; }
+  .dh-actions > [data-tip]:hover::after {
+    left: auto; right: 0; translate: none; width: max-content; max-width: 100%;
+    text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45;
+  }
   .busy-arc { width: 14px; height: 14px; flex: none; margin-left: 6px; border-radius: 50%; border: 2px solid var(--z-color-warn); border-right-color: transparent; animation: spin 1s linear infinite; }
   .hbadge { --t: var(--z-color-muted); flex: none; height: 24px; padding: 0 8px; margin-right: 4px; border-radius: 5px; display: inline-flex; align-items: center; font-size: calc(var(--fs-base) * .85); font-weight: 600; background: var(--z-color-hover); color: var(--t); }
   .hbadge.t-working { --t: var(--z-color-status-working); }
