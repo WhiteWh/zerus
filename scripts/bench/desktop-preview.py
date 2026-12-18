@@ -17,6 +17,12 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def cpu_seconds(process):
+    # Linux stat fields 14 and 15, after the parenthesized process name.
+    fields = (Path("/proc") / str(process.pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
 def measure(fixture, size, search, progressive, trace_staging=False, variants=False, loading_search=False):
     fixture.setUp()
     fixture.env.update(HGS_PEERS="", XDG_RUNTIME_DIR=str(fixture.root), XDG_SESSION_TYPE="wayland",
@@ -196,6 +202,7 @@ def measure(fixture, size, search, progressive, trace_staging=False, variants=Fa
         raise TimeoutError("No complete local catalog")
     first = time.monotonic() - started
     if trace_staging:
+        before_delivery = cpu_seconds(service), cpu_seconds(child), time.process_time()
         # Process totals to the first regular page, including pipe traffic.
         # These are logical bytes. They do not measure physical disk traffic.
         proc = Path("/proc") / str(service.pid)
@@ -253,6 +260,14 @@ def measure(fixture, size, search, progressive, trace_staging=False, variants=Fa
     fixture.assertTrue(preview.keys() <= keys)
     fixture.assertTrue(loading.keys() <= keys)
     elapsed = time.monotonic() - started
+    if trace_staging:
+        # Exclude the first regular page and all later variant probes.
+        after_delivery = cpu_seconds(service), cpu_seconds(child), time.process_time()
+        staging["delivery"] = dict(
+            seconds=round(elapsed - first, 3),
+            **{name: round(end - start, 3) for name, start, end in zip(
+                ("service_cpu", "relay_cpu", "reader_cpu"), before_delivery, after_delivery)}
+        )
     if variants:
         tag = name.rsplit("/", 1)[-1]
         stats["tag"] = probe_name(name, tag)
@@ -275,7 +290,7 @@ def main():
     parser.add_argument("--search", action="store_true", help="Request the last stored name after page one")
     parser.add_argument("--search-variants", action="store_true", help="Test tag, partial, missing and common queries on fresh cursors")
     parser.add_argument("--progressive", action="store_true", help="Read the first snapshot while it is being indexed")
-    parser.add_argument("--trace-staging", action="store_true", help="Sample staged row counts between relay reads")
+    parser.add_argument("--trace-staging", action="store_true", help="Sample staged counts and CPU during delivery")
     probe = parser.add_mutually_exclusive_group()
     probe.add_argument("--loading-search", action="store_const", const="name",
                        help="Probe a staged name at one quarter of the walk")

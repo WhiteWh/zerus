@@ -86,6 +86,15 @@ struct Request {
     preferred: Vec<String>,
     window: Option<zerus_client_core::desktop::service::CatalogWindow>,
 }
+
+// Keep validation on every read. Move the decoded row into its wrapper
+// and the wrappers into the page without serializing them through json!.
+fn display_item(row: catalog::Row) -> Result<Value> {
+    let mut item = json!({"key":row.key});
+    item["row"] = serde_json::from_str(&row.json).context("invalid private catalog row")?;
+    Ok(item)
+}
+
 impl Reader {
     pub fn status(&self) -> Value {
         json!({"abi":ABI,"changes_abi":CHANGES_ABI,
@@ -292,11 +301,7 @@ impl Reader {
         let rows = page
             .rows
             .into_iter()
-            .map(|r| {
-                let row: Value =
-                    serde_json::from_str(&r.json).context("invalid private catalog row")?;
-                Ok(json!({"key":r.key,"row":row}))
-            })
+            .map(display_item)
             .collect::<Result<Vec<_>>>()?;
         let stale = start.revision != current.revision;
         let mut value = json!({"request_id":request.request_id,"accepted":true,"durable":false,"abi":ABI,
@@ -305,7 +310,9 @@ impl Reader {
             "projection":current.scope.projection,"start_revision":start.revision.map(|r|r.to_string()),
             "revision":current.revision.map(|r|r.to_string()),"stale":stale,"online":current.online,
             "last_known":!current.complete,"display_only":true,"authority":false,
-            "complete":page.complete && current.complete && !stale,"items":rows});
+            "complete":page.complete && current.complete && !stale});
+        let empty = rows.is_empty();
+        value["items"] = Value::Array(rows);
         if available && position.is_some() {
             value["window_limit"] = json!(catalog::VIEWPORT_KEYS);
         }
@@ -319,7 +326,7 @@ impl Reader {
             && current.online
             && !current.complete
             && current.scope.projection.is_none()
-            && rows.is_empty()
+            && empty
         {
             if let Some(sample) = feed.startup(&request.computer, &request.preferred) {
                 value["preview"] = Value::Array(sample);
@@ -374,18 +381,20 @@ impl Reader {
         let page = changes::page(&store.db, &scope, since, cursor)?;
         let items=page.items.into_iter().map(|r| {
             let row:Option<Value>=r.json.as_deref().map(serde_json::from_str).transpose()?;
-            let mut item=json!({"op":if row.is_some(){"upsert"}else{"remove"},"revision":r.revision.to_string(),"key":r.key,"row":row});
+            let mut item=json!({"op":if row.is_some(){"upsert"}else{"remove"},"revision":r.revision.to_string(),"key":r.key});
+            item["row"] = row.unwrap_or(Value::Null);
             // Additive: only a removal with a known native reason carries one.
             if let Some(reason)=r.reason { item["reason"]=json!(reason); }
             Ok(item)
         }).collect::<Result<Vec<_>>>()?;
         let current = changes::watermark(&store.db, &request.computer)?;
-        let value = json!({"request_id":request.request_id,"accepted":true,"durable":false,"abi":ABI,
+        let mut value = json!({"request_id":request.request_id,"accepted":true,"durable":false,"abi":ABI,
             "changes_abi":CHANGES_ABI,"epoch":epoch,"computer":request.computer,
             "incarnation":scope.source.incarnation,"generation":scope.source.generation,"projection":scope.projection,
             "since_revision":revision,"through_revision":page.through.to_string(),
             "revision":current.revision.map(|r|r.to_string()),"stale":current.revision!=Some(page.through),
-            "online":true,"last_known":false,"complete":true,"display_only":true,"authority":false,"items":items});
+            "online":true,"last_known":false,"complete":true,"display_only":true,"authority":false});
+        value["items"] = Value::Array(items);
         self.finish(
             epoch,
             value,

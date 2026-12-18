@@ -85,8 +85,7 @@ pub(super) fn read(
                 more = false;
                 break;
             }
-            let value: Value = serde_json::from_str(&row.json)?;
-            items.push(json!({"key":row.key, "row":value}));
+            items.push(display_item(row)?);
             prefix.bytes += charge;
             prefix.rows += 1;
         }
@@ -104,8 +103,9 @@ pub(super) fn read(
         "incarnation":source.incarnation,"generation":source.generation,
         "projection":null,"revision":null,"start_revision":null,"online":mark.online,
         "last_known":true,"display_only":true,"authority":false,"stale":false,
-        "complete":false,"loading":true,"items":items,
+        "complete":false,"loading":true,
     });
+    response["items"] = Value::Array(items);
     if let Some(prefix) = &next {
         response["window_limit"] = json!(catalog::VIEWPORT_KEYS);
         // A previous search could only see the old high water mark.

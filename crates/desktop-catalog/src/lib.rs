@@ -31,6 +31,8 @@ impl std::error::Error for CapacityExceeded {}
 
 pub const MAX_GENERATIONS: i64 = 256;
 pub const PAGE_ROWS: usize = 128;
+/// Maximum validated Watch rows bound together before the SQL triggers run.
+pub const INSERT_ROWS: usize = 32;
 // One legal near-frame-sized row must still be readable without being dropped.
 pub const PAGE_BYTES: usize = watch::MAX_FRAME_BYTES;
 pub const GC_ROWS: usize = 256;
@@ -433,21 +435,18 @@ fn apply_inner(
                 snapshot.page as i64 == old.next_page && snapshot.cursor == old.cursor,
                 "non-contiguous snapshot"
             );
-            {
-                let mut insert = tx.prepare_cached(INSERT_ROW)?;
-                for item in snapshot.items.as_ref().context("snapshot has no items")? {
-                    // The watch object already owns the row. Borrow it and
-                    // retain the typed decoder for other wire shapes.
-                    if let (Some(key), Some(row)) =
-                        (item.get("key").and_then(Value::as_str), item.get("row"))
-                    {
-                        insert_row(&mut insert, stage, key, row, prepare)?;
-                    } else {
-                        let item: watch::CatalogItem = serde_json::from_value(item.clone())?;
-                        insert_row(&mut insert, stage, &item.key, &item.row, prepare)?;
-                    }
+            let items = snapshot.items.as_deref().context("snapshot has no items")?;
+            insert_snapshot(&tx, stage, items, |stmt, offset, item| {
+                // Borrow ordinary Watch objects and keep sequence input compatible.
+                if let (Some(key), Some(row)) =
+                    (item.get("key").and_then(Value::as_str), item.get("row"))
+                {
+                    bind_row(stmt, offset, key, row, prepare)
+                } else {
+                    let decoded: watch::CatalogItem = serde_json::from_value(item.clone())?;
+                    bind_row(stmt, offset, &decoded.key, &decoded.row, prepare)
                 }
-            }
+            })?;
             tx.execute("UPDATE desktop_catalog_sources SET staged=?2,next_page=?3,cursor=?4,complete=0 WHERE computer=?1",
                 params![source.computer, stage, old.next_page + 1, snapshot.cursor])?;
             if snapshot.last {
@@ -929,25 +928,46 @@ fn check_frame(frame: &Frame) -> Result<()> {
 fn charge(key: &str, json: &str) -> i64 {
     (key.len() + json.len() + 64) as i64
 }
-const INSERT_ROW: &str =
-    "INSERT INTO desktop_catalog_rows(generation,key,json,bytes,approval) VALUES(?1,?2,?3,?4,?5)";
-
-fn insert_row(
-    insert: &mut rusqlite::Statement<'_>,
+// SQLite journals changes for each statement as well as the enclosing
+// transaction. Amortize those writes without changing the commit boundary
+// or the order in which row IDs are allocated. Keep only a few SQL shapes.
+fn insert_snapshot<T>(
+    tx: &Transaction<'_>,
     stage: i64,
+    mut items: &[T],
+    mut bind: impl FnMut(&mut rusqlite::Statement<'_>, usize, &T) -> Result<()>,
+) -> Result<()> {
+    while !items.is_empty() {
+        let count = 1 << items.len().min(INSERT_ROWS).ilog2();
+        let (batch, rest) = items.split_at(count);
+        items = rest;
+        let mut sql = String::from(
+            "INSERT INTO desktop_catalog_rows(generation,key,json,bytes,approval) VALUES(?1,?,?,?,?)",
+        );
+        sql.push_str(&",(?1,?,?,?,?)".repeat(count - 1));
+        let mut insert = tx.prepare_cached(&sql)?;
+        insert.raw_bind_parameter(1, stage)?;
+        for (i, item) in batch.iter().enumerate() {
+            bind(&mut insert, 2 + i * 4, item)?;
+        }
+        insert.raw_execute()?;
+    }
+    Ok(())
+}
+
+fn bind_row(
+    insert: &mut rusqlite::Statement<'_>,
+    offset: usize,
     key: &str,
     row: &Value,
     prepare: &mut dyn FnMut(&str, &Value),
 ) -> Result<()> {
     let json = checked_row_json(key, row)?;
     prepare(&json, row);
-    insert.execute(params![
-        stage,
-        key,
-        json,
-        charge(key, &json),
-        approvals::approval_phase(row) as i64
-    ])?;
+    insert.raw_bind_parameter(offset, key)?;
+    insert.raw_bind_parameter(offset + 1, &json)?;
+    insert.raw_bind_parameter(offset + 2, charge(key, &json))?;
+    insert.raw_bind_parameter(offset + 3, approvals::approval_phase(row) as i64)?;
     Ok(())
 }
 
