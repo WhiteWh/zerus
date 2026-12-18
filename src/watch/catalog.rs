@@ -209,13 +209,21 @@ pub(super) fn snapshot_item(
     row: &Value,
     packed: Option<&Packed>,
 ) -> serde_json::Result<Box<RawValue>> {
+    wire_item(key, row, packed.map(|body| body.wire.as_ref()))
+}
+
+pub(super) fn wire_item(
+    key: &str,
+    row: &Value,
+    wire: Option<&RawValue>,
+) -> serde_json::Result<Box<RawValue>> {
     #[derive(serde::Serialize)]
     struct Entry<'a, T: ?Sized> {
         key: &'a str,
         row: &'a T,
     }
-    match packed {
-        Some(body) => to_raw_value(&Entry { key, row: body.wire.as_ref() }),
+    match wire {
+        Some(body) => to_raw_value(&Entry { key, row: body }),
         None => to_raw_value(&Entry { key, row }),
     }
 }

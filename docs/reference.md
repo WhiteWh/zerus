@@ -11367,6 +11367,19 @@ and filtering. They remain outside action and notification lookups until
 the regular catalog supplies them. A retained list stays in place during
 later refreshes.
 
+On a multi-page indexed walk a preview subscriber can receive the first
+non-final `catalog` pages while Watch is still building the rest. The
+[startup measurements](benchmarks/2026-12-18-watch-prefix.md) cover this
+path. It checks up to four internal pages and sends at most 2,048 rows
+and 6 MiB of snapshot bodies. An unresolved terminal, parent, duplicate
+key, failed check or busy writer can shorten the prefix or suppress it.
+Watch compares every staged frame with the final verified and ordered
+catalog before continuing the snapshot. A failed walk or mismatch after
+staging sends a `catalog` gap with reason `reset`. Discard that staging
+generation and await a new page zero with a fresh cursor. Only the final
+page commits membership. Clients without the subscription retain the
+ordinary snapshot path.
+
 Watch publishes session rows without waiting for Git to locate a checkout
 or name its branch. A row can initially have `git_metadata_state` set to
 `unavailable`. Watch reuses a result younger than 15 seconds for the same

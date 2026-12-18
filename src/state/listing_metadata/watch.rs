@@ -36,9 +36,9 @@ pub(crate) struct WatchWalk {
 }
 
 impl WatchWalk {
-    /// Recheck only the first bounded page, without advancing this walk or
+    /// Recheck the bounded startup prefix without advancing this walk or
     /// admitting a newer publication. The full walk must still finish.
-    pub(crate) fn verify_first_page(&self, root: &Path) -> anyhow::Result<()> {
+    pub(crate) fn verify_prefix(&self, root: &Path) -> anyhow::Result<()> {
         let until = Instant::now() + Duration::from_millis(150);
         let scope = storage::listing_scope::Scope::enter(until);
         self.witnesses.borrow().verify(root, self.reader.source_checks(true), until, false)?;
@@ -646,7 +646,7 @@ pub(crate) fn pause(point: &str, revision: Option<i64>) -> anyhow::Result<()> {
     ) else {
         return Ok(());
     };
-    if selected != point {
+    if !selected.split(',').any(|gate| gate == point) {
         return Ok(());
     }
     let directory = PathBuf::from(directory);

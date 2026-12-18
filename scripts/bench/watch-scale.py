@@ -271,6 +271,7 @@ class Watch:
         cursors = set()
         sample = {}
         preview_seconds = None
+        prefix_seconds = None
         if preview:
             self.process.stdin.write(json.dumps({"op": "subscribe", "topic": "catalog.preview"}) + "\n")
             self.process.stdin.flush()
@@ -286,14 +287,21 @@ class Watch:
                 if not 0 < len(sample) <= 48 or len(sample) != len(frame["items"]):
                     raise RuntimeError("Invalid preview identities")
                 continue
+            if frame.get("topic") == "catalog" and frame.get("t") == "gap":
+                raise RuntimeError("Unexpected catalog reset on static fixture")
             if frame.get("t") != "snapshot" or frame.get("topic") != "catalog":
                 continue
+            if frame.get("page") != pages:
+                raise RuntimeError("Non-contiguous initial catalog pages")
             if not pages:
                 first_page_seconds = time.monotonic() - self.started
+                first_page_rows = len(frame.get("items") or [])
             pages += 1
             cursors.add(frame["cursor"])
             items = frame.get("items") or []
             rows += len(items)
+            if prefix_seconds is None and rows >= 2048:
+                prefix_seconds = time.monotonic() - self.started
             keys.update(item["key"] for item in items)
             if workspaces is not None:
                 workspaces.observe(items)
@@ -321,6 +329,8 @@ class Watch:
                     **({"preview_seconds": preview_seconds, "preview_rows": len(sample)} if preview else {}),
                     "seconds": time.monotonic() - self.started,
                     "first_page_seconds": first_page_seconds,
+                    "first_page_rows": first_page_rows,
+                    "first_2048_seconds": prefix_seconds,
                     "pages": pages,
                     "rows": rows,
                     "unique_keys": len(keys),

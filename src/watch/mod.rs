@@ -15,7 +15,7 @@ mod git;
 mod processes;
 mod stamps;
 mod startup;
-pub(crate) use startup::Startup;
+pub(crate) use startup::{Prefix, Startup};
 mod organization;
 mod tasks;
 mod workspaces;
@@ -82,9 +82,8 @@ const ERROR_REPEAT: Duration = Duration::from_secs(60);
 const PAGE_LIMIT: usize = protocol::PAGE_BYTES - 4096;
 
 enum Input {
-    Startup(String),
     Metrics(Option<Value>),
-    Listed(Box<anyhow::Result<Listing>>),
+    Listed(Box<anyhow::Result<Listing>>, u32),
     Scanned(Box<anyhow::Result<LegacyScan>>),
     #[cfg(target_os = "linux")]
     Progress(Option<Box<crate::state::SavedProgress>>),
@@ -208,12 +207,7 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
                 }
             }
             Ok(Input::Scanned(result)) => watch.finish_scan(*result),
-            Ok(Input::Startup(body)) => {
-                if !watch.listed && watch.indexed && watch.startup.requested() {
-                    let _ = watch.out.writer.offer(Item { body, coalesce: None });
-                }
-            }
-            Ok(Input::Listed(result)) => watch.finish_listing(*result),
+            Ok(Input::Listed(result, pages)) => watch.finish_listing(*result, pages),
             Ok(Input::Refreshed(result, requests)) => watch.finish_refresh(result, requests),
             Ok(Input::Metrics(result)) => watch.finish_metrics(result),
             Ok(Input::Inspected(done)) => watch.inspected(done),
@@ -511,6 +505,7 @@ fn same_saved_row(old: &Value, next: &Value) -> bool {
 }
 
 struct Listing {
+    staged_rows: usize,
     workspaces: workspaces::Plan,
     rows: Vec<(String, Value)>,
     packed: Vec<Option<Packed>>,
@@ -530,16 +525,13 @@ impl Listing {
         indexed: bool,
         initial: bool,
         startup: &Startup,
-        sender: &mpsc::Sender<Input>,
+        prefix: &mut Prefix,
     ) -> anyhow::Result<Self> {
         let structure = source::structure_now().ok();
         let mut saved = BTreeMap::new();
         let (listing, cut, changes) = if indexed {
-            let send_preview = |body| {
-                let _ = sender.send(Input::Startup(body));
-            };
             let crate::cli::IndexedListing { listing, cut, changes } =
-                crate::cli::local_indexed_listing(config, initial, startup, send_preview, |row, wire| {
+                crate::cli::local_indexed_listing(config, initial, startup, prefix, |row, wire| {
                     let marker = crate::state::WATCH_SAVED_SOURCE;
                     let Some(source) = row[marker].as_str().map(str::to_owned) else {
                         return Ok(());
@@ -595,7 +587,8 @@ impl Listing {
         let digests = rows.iter().zip(&packed).map(|((_, row), body)| {
             body.as_ref().map_or_else(|| catalog::row_digest(row), |body| body.digest)
         }).collect();
-        Ok(Self { rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces: Default::default() })
+        let staged_rows = prefix.confirm(&rows, &packed);
+        Ok(Self { staged_rows, rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces: Default::default() })
     }
 }
 
@@ -990,34 +983,53 @@ impl<'a> Watch<'a> {
         let indexed = self.indexed;
         let initial = !self.listed;
         let startup = self.startup.clone();
+        let mut prefix = Prefix::new(self.out.writer.clone(), self.revision == 0);
         let sender = self.git_results.clone();
         if let Err(error) = std::thread::Builder::new().name("hgs-watch-list".into()).spawn(move || {
             crate::state::watch_source::enter_listing_worker();
-            let result = std::panic::catch_unwind(|| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (listing, requests) = workspaces::capture(initial && indexed, &sender, || {
-                    Listing::read(&config, indexed, initial, &startup, &sender)
+                    Listing::read(&config, indexed, initial, &startup, &mut prefix)
                 });
                 let mut listing = listing?;
                 listing.workspaces = workspaces::Plan::from_rows(&listing.rows, &listing.packed, &requests);
                 Ok(listing)
-            })
+            }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Listing worker stopped")));
-            let _ = sender.send(Input::Listed(Box::new(result)));
+            let _ = sender.send(Input::Listed(Box::new(result), prefix.pages()));
         }) {
-            self.finish_listing(Err(error.into()));
+            self.finish_listing(Err(error.into()), 0);
         }
     }
 
-    fn finish_listing(&mut self, result: anyhow::Result<Listing>) {
+    fn finish_listing(&mut self, result: anyhow::Result<Listing>, pages: u32) {
         self.workspaces.end_listing();
         self.catalog_job = None;
         let now = self.listed_at.expect("listing start");
-        if self.indexed != crate::state::listing_watch_enabled(&self.root) {
+        let mode_changed = self.indexed != crate::state::listing_watch_enabled(&self.root);
+        if pages > 0 {
+            // Cursor one was reserved by the initial listing worker. Even a
+            // rejected walk must retire it before a replacement page zero.
+            debug_assert_eq!(self.revision, 0);
+            self.revision += 1;
+            if mode_changed || !self.indexed || !result.as_ref().is_ok_and(|listing| listing.staged_rows > 0) {
+                self.out.put(&Body::Gap(protocol::Gap {
+                    topic: topic::CATALOG.into(), key: None, reason: reason::RESET.into(),
+                }));
+            }
+        }
+        if mode_changed {
             self.update_mode(Instant::now());
             return;
         }
         match result {
-            Ok(Listing { rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces }) => {
+            Ok(Listing { staged_rows, rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces }) => {
+                if self.indexed && staged_rows > 0 {
+                    self.snapshot_page = Some((staged_rows, pages));
+                    for (index, (key, row)) in rows.iter().take(staged_rows).enumerate() {
+                        self.sent.insert(key.clone(), Sent::of(row, digests[index]));
+                    }
+                }
                 self.workspaces.plan = workspaces;
                 if let Some(counters) = &mut self.listing_counters {
                     counters.packed_rows = packed.iter().flatten().count();
@@ -3038,8 +3050,7 @@ mod tests {
                 Input::Inspected(done) => format!("<inspected {}>", done.key),
                 #[cfg(target_os = "linux")]
                 Input::Progress(_) => unreachable!(),
-                Input::Startup(_)
-                | Input::Listed(_)
+                Input::Listed(..)
                 | Input::Scanned(_)
                 | Input::WarmFolder(..)
                 | Input::Workspace(_)

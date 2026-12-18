@@ -311,6 +311,10 @@ impl Stream {
     }
 
     fn snapshot(&mut self, expected: &BTreeSet<String>) -> (i64, BTreeMap<String, String>) {
+        self.snapshot_at(expected, 1, None)
+    }
+
+    fn snapshot_at(&mut self, expected: &BTreeSet<String>, cursor: i64, prompt: Option<(&str, &str)>) -> (i64, BTreeMap<String, String>) {
         let mut keys = BTreeMap::new();
         let mut page = 0;
         loop {
@@ -323,12 +327,15 @@ impl Stream {
                 (&json!("snapshot"), &json!("catalog")),
                 "{frame}"
             );
-            assert_eq!(frame["cursor"], 1);
+            assert_eq!(frame["cursor"], cursor);
             assert_eq!(frame["page"], page);
             page += 1;
             for item in frame["items"].as_array().unwrap() {
                 let name = string(&item["row"], "name").to_owned();
                 let key = string(item, "key").to_owned();
+                if let Some((_, text)) = prompt.filter(|(target, _)| *target == name) {
+                    assert_eq!(item["row"]["prompt"], text);
+                }
                 assert!(keys.insert(name, key).is_none());
             }
             if frame["last"] == true {
@@ -1578,6 +1585,93 @@ fn startup_preview_precedes_the_authoritative_catalog_only_when_requested() {
         let row = &item["row"];
         assert!(row.get(crate::state::WATCH_SAVED_SOURCE).is_none());
         assert_eq!(item["key"], roster[string(row, "name")]);
+    }
+}
+
+#[test]
+fn staged_first_pages_survive_only_an_exact_finish() {
+    for action in ["replace", "remove", "keep"] {
+        let mut fixture = Fixture::new(ROWS);
+        let (generation, _) = fixture.publish(0);
+        let original = fixture.reader().active_cut().unwrap().unwrap();
+        fixture.write_gate("armed", "");
+        let mut stream = fixture.stream("initial,final");
+        fixture.held("initial", &mut stream);
+        writeln!(stream.child.stdin.as_mut().unwrap(),
+            "{}", json!({"op":"subscribe","topic":"catalog.preview"})).unwrap();
+        stream.ping();
+        stream.quiescent_through_pong();
+        fixture.write_gate("initial-release", "");
+        fixture.held("final", &mut stream);
+        assert_eq!(stream.frame()["topic"], "catalog.preview");
+        // The entire walk is deliberately stopped before its final proof.
+        // Control traffic must still pass and no staged page may finish it.
+        stream.ping();
+        let mut names = BTreeSet::new();
+        let mut staged = BTreeMap::new();
+        let mut page = 0;
+        loop {
+            let frame = stream.frame();
+            if frame["t"] == "pong" {
+                break;
+            }
+            if frame["t"] == "heartbeat" {
+                continue;
+            }
+            assert_eq!(frame["topic"], "catalog");
+            assert_eq!(frame["t"], "snapshot");
+            assert_eq!(frame["cursor"], 1);
+            assert_eq!(frame["page"], page);
+            assert_eq!(frame["last"], false);
+            page += 1;
+            for item in frame["items"].as_array().unwrap() {
+                assert!(item["row"].get(crate::state::WATCH_SAVED_SOURCE).is_none());
+                staged.insert(string(&item["row"], "name").to_owned(), string(item, "key").to_owned());
+                assert!(names.insert(string(&item["row"], "name").to_owned()));
+            }
+        }
+        assert!(!names.is_empty() && names.len() < ROWS);
+        match action {
+            "replace" => {
+                fixture.replace_prompt(names.first().unwrap(), "New prompt after staging");
+                fixture.publish_point(&original);
+            }
+            "remove" => {
+                assert!(names.contains(&fixture.remove_first_source()));
+                fixture.add(ROWS);
+                fixture.publish(generation);
+            }
+            _ => {}
+        }
+        fixture.write_gate("final-release", "");
+        if action != "keep" {
+            let gap = stream.frame();
+            assert_eq!(gap["t"], "gap");
+            assert_eq!(gap["topic"], "catalog");
+            assert_eq!(gap["reason"], "reset");
+            let prompt = (action == "replace").then(|| (names.first().unwrap().as_str(), "New prompt after staging"));
+            stream.snapshot_at(&fixture.names, 2, prompt);
+            continue;
+        }
+        loop {
+            let frame = stream.frame();
+            assert_eq!(frame["topic"], "catalog");
+            assert_eq!(frame["cursor"], 1);
+            assert_eq!(frame["page"], page);
+            page += 1;
+            for item in frame["items"].as_array().unwrap() {
+                assert!(names.insert(string(&item["row"], "name").to_owned()));
+            }
+            if frame["last"] == true {
+                break;
+            }
+        }
+        assert_eq!(names, fixture.names);
+        assert_eq!(stream.frame()["topic"], "catalog.meta");
+        let removed = fixture.remove_first_source();
+        let added = fixture.add(ROWS);
+        fixture.publish(generation);
+        stream.replacement_delta(1, &added, &staged[&removed]);
     }
 }
 

@@ -113,7 +113,8 @@ def startup(hgs, env, root, size, run, preview, label, paths, expected):
             admission_ms=admitted["finish_ms"], certificate_age_ms=admitted["certificate"]["age_ms"],
             assembly_ms=event["start_ms"] - admitted["finish_ms"],
             verification_ms=event["finish_ms"] - event["start_ms"],
-            first_page_seconds=catalog["first_page_seconds"], catalog_seconds=catalog["seconds"],
+            first_page_seconds=catalog["first_page_seconds"], first_page_rows=catalog["first_page_rows"],
+            first_2048_seconds=catalog["first_2048_seconds"], catalog_seconds=catalog["seconds"],
             pages=catalog["pages"], output_bytes=catalog["output_bytes"], watch_peak_bytes=peak,
         )), flush=True)
         return catalog["row_digest"]
