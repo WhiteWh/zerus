@@ -347,8 +347,15 @@ if sys.argv[1:] == ['--version']:
         self.assertTrue(json.loads(observed.stdout)['found'])
 
     def restarted(self):
-        self.wait(lambda: self.count() == 2 and self.binding(self.name)['pid'] != self.original['pid'])
+        # While awaiting a choice the binding names the supervisor. The second
+        # child can log its launch before the supervisor publishes its PID.
+        def second_child_bound():
+            launches = (self.root / 'launches').read_text().splitlines()
+            return len(launches) == 2 and launches[1] == str(self.binding(self.name)['pid'])
+
+        self.wait(second_child_bound)
         record = self.binding(self.name)
+        self.assertNotEqual(record['pid'], self.original['pid'])
         for key in ('session_id', 'run_id', 'launch_id', 'launch_dir', 'base', 'account_id', 'pane', 'supervisor'):
             self.assertEqual(record.get(key), self.original.get(key), key)
         self.assertFalse(record['codex_update_restart'])

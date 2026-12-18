@@ -37,7 +37,7 @@ What a host runs, from a static reading of @deepseek-ai/dsh 0.2.0-rc.2:
   and follows the history on an in-history route, as DeepSeek's own route
   declares. The model fixture reports every system message and the effective
   one, so new, resumed and opted-out sessions are judged by what the model
-  reads. The 0.3.0-rc.3 host appends changes by named section on both
+  reads. The 0.3.0-rc.3 and rc.4 hosts append changes by named section on both
   routes, including an explicit withdrawal notice when a section is cleared.
 
 DeepSeekHint runs only with HGS_NATIVE_HINT_FIXTURES=1, after review, with the
@@ -504,7 +504,7 @@ class DeepSeekHint(unittest.TestCase):
             self.rpc('resume', {'sessionId': session})
             census = self.turn(step, session, host)
             self.assertEqual((census['effective'], census['other']), (expected, 0), step)
-            if 'updates' in census or os.environ.get('HGS_DSH_TEST_VERSION', VERSION) == '0.3.0-rc.3':
+            if 'updates' in census or os.environ.get('HGS_DSH_TEST_VERSION', VERSION) in ('0.3.0-rc.3', '0.3.0-rc.4'):
                 changes = {'resumed': [1], 'opted-out': [1, 0], 'enabled-again': [1, 0, 1]}
                 self.assertEqual(census['updates'], changes[step], step)
                 total = sum(changes[step])

@@ -8603,7 +8603,7 @@ the endpoint.
 
 The native adapter accepts exactly the reviewed `@deepseek-ai/dsh` releases
 `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.5`, `0.3.0-rc.1`,
-`0.3.0-rc.2` and `0.3.0-rc.3`. The reviewed 0.3 releases expose the model
+`0.3.0-rc.2`, `0.3.0-rc.3` and `0.3.0-rc.4`. The reviewed 0.3 releases expose the model
 catalog through the model controller.
 Existing session controllers keep their original read path. Neither path
 initializes or saves the account default when listing models.
@@ -8617,6 +8617,10 @@ enables the Computer Use plugin by default. This version also supports
 questions with a host deadline independent of the foreground wait. Zerus
 keeps these questions manual and lets the host expire them. Only ordinary
 questions with no time limit can route to the parent session.
+
+[Version `0.3.0-rc.4`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)
+accepts Bash calls without a description. The same question routing and
+input tracking rules apply.
 
 The Accounts installer still selects `0.2.2-rc.5`. To install the same release
 on the agent host, apply its reviewed overrides and sign in, run
