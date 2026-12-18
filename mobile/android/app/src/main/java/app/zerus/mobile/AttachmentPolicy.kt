@@ -21,6 +21,7 @@ class AttachmentException(message: String) : Exception(message)
 object AttachmentPolicy {
     const val MAX_FILES = 32
     const val MAX_TASK_FILES = 8
+    private const val LEGACY_MESSAGE_LIMIT = 8
     const val FILE_LIMIT_MESSAGE = "Attach at most $MAX_FILES files."
     const val MAX_FILE_BYTES = 10L * 1024 * 1024
     const val MAX_TOTAL_BYTES = 20L * 1024 * 1024
@@ -58,6 +59,23 @@ object AttachmentPolicy {
             || value.name.toByteArray(Charsets.UTF_8).size > 255 || value.mime != mime(value.mime)
             || value.bytes !in 1..MAX_FILE_BYTES || !value.sha256.matches(Regex("^[a-f0-9]{64}$")))
             throw AttachmentException("Saved attachment metadata is invalid. Select the file again.")
+    }
+
+    // A gateway limit gates new selections and sends. Saved drafts remain readable up to MAX_FILES.
+    fun messageLimit(capabilities: JSONObject?): Int {
+        val count = capabilities?.optJSONObject("attachment_limits")?.opt("max_count")
+        return when (count) {
+            is Int -> count.coerceIn(0, MAX_FILES)
+            is Long -> count.coerceIn(0L, MAX_FILES.toLong()).toInt()
+            else -> LEGACY_MESSAGE_LIMIT
+        }
+    }
+
+    fun limitReason(count: Int, limit: Int): String = when {
+        count <= limit -> ""
+        limit == 0 -> "This gateway does not accept file attachments."
+        limit == 1 -> "Attach at most one file per message on this gateway."
+        else -> "Attach at most $limit files per message on this gateway."
     }
 
     fun selection(values: List<Attachment>, adding: Boolean = false): Long {

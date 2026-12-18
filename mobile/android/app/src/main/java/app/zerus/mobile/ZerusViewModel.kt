@@ -262,6 +262,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private var relayFeatures by mutableStateOf<Map<String,Set<String>>>(emptyMap())
     private var machineFeatures by mutableStateOf<Map<MachineKey,Set<String>>>(emptyMap())
     private var parentSelection:Session?=null
+    private var relayAttachmentLimits by mutableStateOf<Map<String, Int>>(emptyMap())
     private var relayOperations by mutableStateOf<Map<String, Set<String>>>(emptyMap())
     private var machineOperations by mutableStateOf<Map<MachineKey, Set<String>>>(emptyMap())
     private var contextNoticeValue by mutableStateOf("")
@@ -2878,6 +2879,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             if (sessionProjectScope?.key?.connectionId == connection.id) clearSessionScope()
             machines = machines.filterNot { it.connectionId == connection.id }
             selectedMachines = selectedMachines.filterNot { it.connectionId == connection.id }.toSet()
+            relayAttachmentLimits = relayAttachmentLimits - connection.id
             relayOperations = relayOperations - connection.id; machineOperations = machineOperations.filterKeys { it.connectionId != connection.id }
             if (selected?.target?.connectionId == connection.id) { navigationId++; cancelDetail(); selected = null; activity = null; activeFrame = null; activityVerified = false /* BEGIN QUESTION_AVAILABILITY_PROBE writer-connection-forgotten */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.CONNECTION_FORGOTTEN) /* END QUESTION_AVAILABILITY_PROBE writer-connection-forgotten */; conversationEvents = emptyList(); conversationQuestions = emptyList(); conversationOutgoing = emptyList(); cancelCompactContinuation(); clearExpectation = null }
         } catch (e: Exception) { error = if(connection.protocolVersion==2) "Could not finish forgetting this encrypted connection. Try Forget again. ${e.message}"
@@ -2916,12 +2918,15 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                             val operations = OperationCapabilities.parse(capabilities,requireVersion=false)
                             if (!catalogGate.owns(operation.id) || connections != originalConnections) return@launch
                             relayFeatures=relayFeatures + (connection.id to capabilities.optJSONArray("features")?.let { value -> (0 until value.length()).map { value.optString(it) }.toSet() }.orEmpty())
+                            relayAttachmentLimits = relayAttachmentLimits + (connection.id to AttachmentPolicy.messageLimit(capabilities))
                             relayOperations = OperationCapabilities.replace(relayOperations,connection.id,operations)
                         } catch (e: CancellationException) { throw e }
                         catch (_: Exception) {
                             // Session discovery remains available; failed discovery is unknown, not an adapter refusal.
-                            if (catalogGate.owns(operation.id) && connections == originalConnections)
+                            if (catalogGate.owns(operation.id) && connections == originalConnections) {
+                                relayAttachmentLimits = relayAttachmentLimits - connection.id
                                 relayOperations = relayOperations - connection.id
+                            }
                         }
                     }
                     if (!catalogGate.owns(operation.id) || connections != originalConnections) return@launch
@@ -3805,7 +3810,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         if (childSendReason(target).isNotBlank() || !fresh(target) || demo || !storageReady || NativeParser.messageBlockReason(activity).isNotBlank() || sendingBlocked(target)) { if (continuationId.isNotBlank()) cancelCompactContinuation("The conversation is not ready. Your draft was kept without sending."); return@launch }
         val connection = connections.find { it.id == target.connectionId } ?: return@launch
         val original = draft(target)
-        if(original.attachments.isNotEmpty() && attachmentReason(target).isNotBlank()) { contextNotice=attachmentReason(target);return@launch }
+        val fileReason = attachmentReason(target, original.attachments.size)
+        if (fileReason.isNotBlank()) { contextNotice = fileReason; return@launch }
         if (expectedDraft != null && !ContextPolicies.sameDraft(expectedDraft, original)) { contextNotice = "Your composition changed. Review it before sending."; return@launch }
         if (expectedCompactionId.isNotBlank() && (continuationId != expectedCompactionId || continuation?.requestId != continuationId ||
             ContextPolicies.compactStatus(messageState.contextOperations.find { it.requestId == continuationId } ?: return@launch, activity ?: return@launch) != "completed")) return@launch
@@ -3994,13 +4000,22 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             }
         }; flushDrafts() } catch (e: Exception) { error = e.message.orEmpty() }
     }
-    fun attachmentReason(target:Target):String = NativeAttachments.reason(target,
-        activity?.takeIf { it.string("run_id")==target.run && it.string("conversation_id")==target.conversation } ?: sessions.find { it.target==target }?.raw)
+    private fun attachmentLimit(target: Target) =
+        relayAttachmentLimits[target.connectionId] ?: AttachmentPolicy.messageLimit(null)
+
+    fun attachmentReason(target: Target, count: Int): String {
+        if (count == 0) return ""
+        val raw = activity?.takeIf { it.string("run_id") == target.run && it.string("conversation_id") == target.conversation }
+            ?: sessions.find { it.target == target }?.raw
+        return NativeAttachments.reason(target, raw).ifBlank {
+            AttachmentPolicy.limitReason(count, attachmentLimit(target))
+        }
+    }
     fun beginAttachmentPick(target: Target, onReady: (String) -> Unit) {
-        if(attachmentReason(target).isNotBlank()) return
+        val origin = draft(target)
+        if (origin.status != "editing" || attachmentReason(target, origin.attachments.size + 1).isNotBlank()) return
         if (speech.recording || updateInstallPreparing || target.archiveId.isNotBlank() || childSendReason(target).isNotBlank() || demo || !storageReady || target.key in preparingTargets || attachmentPreparing || pickerDraft != null || importJob?.isActive == true || attachmentImporting) return
         if (continuation?.draft?.target == target) cancelCompactContinuation("Selecting files canceled the automatic continuation. Your composition is preserved.")
-        val origin = draft(target); if (origin.status != "editing") return
         val id = UUID.randomUUID().toString()
         save(origin); attachmentPreparing = true; preparingTargets += target.key
         viewModelScope.launch {
@@ -4020,7 +4035,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             val added = mutableListOf<Attachment>()
             val revision = UUID.randomUUID().toString(); val detachedId = UUID.randomUUID().toString()
             try {
-                require(origin.attachments.size + uris.size <= AttachmentPolicy.MAX_FILES) { AttachmentPolicy.FILE_LIMIT_MESSAGE }
+                val reason = AttachmentPolicy.limitReason(origin.attachments.size + uris.size, attachmentLimit(origin.target))
+                if (uris.isNotEmpty() && reason.isNotBlank()) throw AttachmentException(reason)
                 for (uri in uris) added += attachmentStore.importDocument(uri, origin.attachments + added)
                 val newIds = added.map { it.id }.toSet()
                 val result = withContext(NonCancellable) { durable({ state ->

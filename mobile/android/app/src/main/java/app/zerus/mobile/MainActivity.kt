@@ -1601,7 +1601,8 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
         if(target.agentId.isNotBlank()) model.childSendReason(target) else NativeParser.messageBlockReason(model.activity)
     }
         else "Refresh to verify the session before sending."
-    val canSend = (editor.text.isNotBlank() || draft.attachments.isNotEmpty()) && (draft.attachments.isEmpty() || model.attachmentReason(target).isBlank()) && !model.sendingBlocked(target) && !model.contextBlocked(target) &&
+    val fileReason = model.attachmentReason(target, draft.attachments.size)
+    val canSend = (editor.text.isNotBlank() || draft.attachments.isNotEmpty()) && fileReason.isBlank() && !model.sendingBlocked(target) && !model.contextBlocked(target) &&
         draft.status == "editing" && !model.demo && online && target.run.isNotBlank() && model.storageReady && blockReason.isBlank()
     val previous = model.outgoing.lastOrNull { it.belongsTo(target) && it.blocksSending }
     val pendingSelection = model.hasPendingAttachmentSelection(target)
@@ -1611,7 +1612,7 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
         !model.storageReady -> "Private storage is not ready. Sending is unavailable."
         draft.status == "submitting" -> "Sending the saved draft. Wait for its result."
         draft.status != "editing" -> "Review the saved draft before sending again."
-        draft.attachments.isNotEmpty() && model.attachmentReason(target).isNotBlank() -> model.attachmentReason(target)
+        fileReason.isNotBlank() -> fileReason
         blockReason.isNotBlank() -> blockReason
         !online || target.run.isBlank() -> "Refresh to verify the session before sending."
         previous?.status == "uncertain" -> "Delivery unknown. Check the previous message before sending again."
@@ -1674,7 +1675,7 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
             focusRequester = focusRequester, onFocusChanged = { focused = it },
             leading = {
                 IconButton(onClick = { restorePickerFocus = focused; pickerStarted = false; onAttach(target) },
-                    enabled = !recording && !model.demo && model.storageReady && !model.updateInstallPreparing && model.attachmentReason(target).isBlank() && draft.status == "editing" && model.pickerDraft == null && !model.attachmentPreparing && !model.attachmentImporting) {
+                    enabled = !recording && !model.demo && model.storageReady && !model.updateInstallPreparing && model.attachmentReason(target, draft.attachments.size + 1).isBlank() && draft.status == "editing" && model.pickerDraft == null && !model.attachmentPreparing && !model.attachmentImporting) {
                     Icon(Icons.Default.AttachFile, "Attach files", Modifier.size(24.dp).rotate(45f), tint = Muted)
                 }
             }, action = {
