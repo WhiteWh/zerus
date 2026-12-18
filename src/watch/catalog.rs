@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use zerus_watch_protocol::{self as protocol, reason};
 
+mod blocks;
+pub(super) use blocks::{Builder, Reader};
+
 /// Observation timestamps that change on every listing without any change in
 /// the session. Change detection ignores them; the rows still carry them.
 const VOLATILE_ROW: [&[&str]; 2] = [&["goal_observed_at"], &["process_work", "sampled_at"]];
@@ -140,7 +143,7 @@ pub(super) fn slots(rows: &mut [(String, Value)]) -> BTreeMap<String, Slot> {
 /// and parent resolution. Children stay expanded because decoration can
 /// mutate them. Only locally encoded, round-trippable values enter this cache.
 pub(super) struct Packed {
-    wire: Box<RawValue>,
+    wire: blocks::Wire,
     pub digest: Digest32,
     pub workspace_missing: bool,
 }
@@ -194,22 +197,12 @@ impl Packed {
             "runtime_state" | "attached" | "process_work" | "phase" |
             "terminal_supported" | "schedules" | "native_readiness"
         ));
-        Some(Self { wire, digest, workspace_missing })
+        Some(Self { wire: blocks::Wire::Plain(wire), digest, workspace_missing })
     }
 
     pub fn expand(&self) -> Value {
-        serde_json::from_str(self.wire.get()).expect("immutable verified catalog JSON")
+        serde_json::from_slice(Reader::default().bytes(&self.wire)).expect("immutable verified catalog JSON")
     }
-}
-
-/// Use the same exact bytes for page sizing and transmission. The only
-/// pre-encoded rows are the immutable ones verified in Packed::new.
-pub(super) fn snapshot_item(
-    key: &str,
-    row: &Value,
-    packed: Option<&Packed>,
-) -> serde_json::Result<Box<RawValue>> {
-    wire_item(key, row, packed.map(|body| body.wire.as_ref()))
 }
 
 pub(super) fn wire_item(
@@ -462,9 +455,10 @@ mod tests {
             cursor: i64::MAX,
         });
         let packed = Packed::new(&mut saved).unwrap();
+        let mut reader = Reader::default();
         let items = [
-            snapshot_item(key, &saved, Some(&packed)).unwrap(),
-            snapshot_item("run:b", &live, None).unwrap(),
+            reader.item(key, &saved, Some(&packed)).unwrap(),
+            reader.item("run:b", &live, None).unwrap(),
         ];
         let wire = protocol::encode_catalog_snapshot(&items, 5, true, i64::MAX).unwrap();
         assert_eq!(wire, protocol::encode_body(&normal).unwrap());

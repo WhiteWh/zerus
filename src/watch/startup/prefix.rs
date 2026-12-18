@@ -192,12 +192,13 @@ impl Prefix {
         packed: &[Option<Packed>],
     ) -> usize {
         let mut start = 0;
+        let mut reader = catalog::Reader::default();
         for (page, &(end, proof)) in self.frames.iter().enumerate() {
             if end > rows.len() {
                 return 0;
             }
             let items = (start..end)
-                .map(|i| catalog::snapshot_item(&rows[i].0, &rows[i].1, packed[i].as_ref()))
+                .map(|i| reader.item(&rows[i].0, &rows[i].1, packed[i].as_ref()))
                 .collect::<serde_json::Result<Vec<_>>>();
             let Ok(items) = items else { return 0 };
             let Ok(body) = protocol::encode_catalog_snapshot(&items, page as u32, false, CURSOR)

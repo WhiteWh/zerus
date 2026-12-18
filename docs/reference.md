@@ -11342,6 +11342,20 @@ array when no launch has ended; its newest-first, 32-entry shape is the same as
 an older peer as a reason to retain its bounded `ls --json` binding poll, and an
 explicit empty array as supported with no results.
 
+When `hello.topics` advertises `catalog.lz4`, the desktop source sends
+`{"op":"subscribe","topic":"catalog.lz4"}`. The writer may then encode a
+single regular `catalog` snapshot body as an LZ4 block without a length
+prefix. The exact v1 envelope order is
+`{"v":1,"seq":N,"t":"catalog_lz4","bytes":L,"data":"..."}`.
+`L` is the expanded UTF-8 byte count (8 KiB through 512 KiB). Decode
+standard padded Base64, then expand into exactly that bounded buffer.
+The result carries the original snapshot fields, including page, cursor
+and last. Malformed blocks end the source. Both queues budget for expanded
+pages. Plain snapshots can still arrive at any time. Preview, deltas,
+Activity and control frames retain their original encoding. Without the
+subscription all frames stay plain. See the [transfer and memory
+measurements](benchmarks/2026-12-18-watch-blocks.md).
+
 When `hello.topics` advertises `catalog.preview`, a client may send
 `{"op":"subscribe","topic":"catalog.preview"}` before the initial catalog.
 An indexed source can emit one optional single-page snapshot on that topic

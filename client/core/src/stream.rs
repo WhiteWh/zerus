@@ -17,6 +17,7 @@
 //! stream offers that topic. A followed organization comes from a stream that
 //! offers its topic; while none does, this computer's is polled with
 //! `hgs swarm get` every 5 s.
+pub mod catalog_block;
 use crate::{
     state::CatalogState, Change, ComputerId, ComputerStatus, NextAttempt, Retry as Schedule,
 };
@@ -412,6 +413,11 @@ pub(crate) fn classify(line: &str) -> Line {
         Err(FrameError::TooLarge(bytes)) => Line::Fatal(format!("a frame of {bytes} bytes")),
         Err(_) => match serde_json::from_str::<Value>(line) {
             Ok(Value::Object(frame)) if frame.get("v").and_then(Value::as_u64) == Some(1) => {
+                // Compact pages are admitted and charged before classification.
+                // A reordered or unsolicited block must never skip a snapshot page.
+                if frame.get("t").and_then(Value::as_str) == Some("catalog_lz4") {
+                    return Line::Fatal("unexpected catalog block".into());
+                }
                 // A fatal error always applies, even in a shape not known yet.
                 if frame.get("t").and_then(Value::as_str) == Some("error")
                     && frame.get("fatal").and_then(Value::as_bool) == Some(true)
@@ -1107,6 +1113,7 @@ fn spawn_with(
         last_frame: Instant::now(),
         launched: Instant::now(),
         source_seq: None,
+        compact_catalog: false,
         replaced_restart: None,
         reader_stop: None,
         schedule: std::cell::Cell::new(Schedule::Idle),
@@ -1182,6 +1189,7 @@ struct Supervisor {
     last_frame: Instant,
     launched: Instant,
     source_seq: Option<u64>,
+    compact_catalog: bool,
     /// The last restart for a replaced executable, which skipped the delay.
     replaced_restart: Option<Instant>,
     reader_stop: Option<Arc<AtomicBool>>,
@@ -1752,6 +1760,7 @@ impl Supervisor {
         self.last_frame = Instant::now();
         self.launched = self.last_frame;
         self.source_seq = None;
+        self.compact_catalog = false;
         Ok(())
     }
 
@@ -1790,7 +1799,18 @@ impl Supervisor {
                     } else {
                         Instant::now()
                     };
-                    match classify(&line) {
+                    let decoded = if self.source.is_some() && catalog_block::marked(line.as_bytes()) {
+                        if !self.compact_catalog {
+                            return Outcome::Ended;
+                        }
+                        let Some(frame) = catalog_block::decode(&line) else {
+                            return Outcome::Ended;
+                        };
+                        Line::Frame(Box::new(frame))
+                    } else {
+                        classify(&line)
+                    };
+                    match decoded {
                         // An update replaced the server's executable: the
                         // new one starts at once, with the rows kept, but
                         // only once a minute; a repeat waits like a failure.
@@ -1910,6 +1930,15 @@ impl Supervisor {
             return;
         }
         self.source_seq = Some(frame.seq);
+        if let Body::Hello(hello) = &frame.body {
+            if hello.topics.iter().any(|t| t == topic::CATALOG_LZ4) {
+                self.write(&Control::Subscribe(Subscription {
+                    topic: topic::CATALOG_LZ4.into(),
+                    ..Subscription::default()
+                }));
+                self.compact_catalog = true;
+            }
+        }
         let live = matches!(&frame.body, Body::Snapshot(snapshot) if snapshot.topic == topic::CATALOG && snapshot.last);
         let changes = source_lifecycle(&mut self.state, &self.computer, &frame);
         if hello {
@@ -2397,7 +2426,7 @@ fn read_stream(
             Ok(LineRead::Line) => {
                 let received_at = Instant::now();
                 let permit = if let Some(source) = &source {
-                    let Some(permit) = source.reserve(line.len() + 1 + 1024, &stop) else {
+                    let Some(permit) = source.reserve(catalog_block::charge(&line) + 1 + 1024, &stop) else {
                         return;
                     };
                     Some(permit)
@@ -2459,6 +2488,17 @@ fn organization_accounted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_negotiated_source_can_accept_a_catalog_block() {
+        for line in [
+            r#"{"v":1,"seq":1,"t":"catalog_lz4","bytes":12345,"data":"a"}"#,
+            r#"{"t":"catalog_lz4","v":1,"seq":1}"#,
+        ] {
+            assert!(matches!(classify(line), Line::Fatal(_)));
+        }
+        assert!(matches!(classify(r#"{"v":1,"seq":1,"t":"future"}"#), Line::Skip));
+    }
 
     #[test]
     fn raw_help_admission_needs_a_whole_marker_line() {
