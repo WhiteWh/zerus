@@ -2,6 +2,7 @@
 """Time private Watch catalogs at startup or with a fixed visible Git workload."""
 import argparse
 from contextlib import contextmanager
+import hashlib
 import importlib.util
 import json
 import os
@@ -120,7 +121,20 @@ def startup(hgs, env, root, size, run, preview, label, paths, expected):
         watch.stop()
 
 
-def publisher(hgs, env, root, size, jobs):
+def trials(root, hgs, reference):
+    order = [reference, hgs, hgs, reference] if reference else [hgs]
+    for i, binary in enumerate(order):
+        # Rotate only after the previous worker released its leases. Even
+        # the 15-second workspace cache must be cold for the next pair.
+        if i:
+            for name in ("listing-metadata", "listing-coverage-v1", "metadata-cache"):
+                path = root / "state" / name
+                if path.exists():
+                    path.rename(root / f"{name}-{i}")
+        yield binary, dict(trial=i, reference=binary == reference) if reference else {}
+
+
+def publisher(hgs, env, root, size, jobs, label):
     """Measure one isolated Linux census, including the CPU of retired helpers."""
     started = time.monotonic()
     with scale.counted_worker(hgs, env, root, 240) as (worker, log):
@@ -133,17 +147,32 @@ def publisher(hgs, env, root, size, jobs):
         fields = Path(f"/proc/{worker.pid}/stat").read_text().rsplit(")", 1)[1].split()
         cpu = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
         counters = scale.sample(worker)
+        io = dict(line.split(": ") for line in Path(f"/proc/{worker.pid}/io").read_text().splitlines())
         path = root / "state/listing-metadata/certified/index.sqlite3"
         db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        digest = hashlib.sha256()
         try:
-            count, = db.execute("SELECT count(*) FROM snapshots WHERE generation="
-                                "(SELECT generation FROM meta WHERE id=1 AND ready=1)").fetchone()
+            db.execute("BEGIN")
+            page_size, = db.execute("PRAGMA page_size").fetchone()
+            pages, = db.execute("PRAGMA page_count").fetchone()
+            count = 0
+            for row in db.execute("SELECT source, seed, stamp FROM snapshots WHERE generation="
+                                  "(SELECT generation FROM meta WHERE id=1 AND ready=1) ORDER BY source"):
+                digest.update(json.dumps(row, separators=(",", ":")).encode())
+                count += 1
             if count != size:
                 raise RuntimeError("Incomplete publication")
+            for row in db.execute("SELECT revision, source, seed, stamp, tombstone, bytes "
+                                  "FROM source_changes ORDER BY revision, source"):
+                digest.update(json.dumps(row, separators=(",", ":")).encode())
+            digest.update(json.dumps(db.execute("SELECT floor, items, bytes FROM source_change_state "
+                                                "WHERE id=1").fetchone()).encode())
         finally:
             db.close()
-        print(json.dumps(dict(rows=count, jobs_per_record=jobs, seconds=elapsed,
+        print(json.dumps(dict(**label, rows=count, jobs_per_record=jobs, seconds=elapsed,
+                              index_bytes=pages * page_size, logical_write_bytes=int(io["wchar"]),
                               cpu_seconds=cpu, **counters)), flush=True)
+        return digest.digest()
 
 
 def measure(hgs, root, size, visible, startup_runs, foreground, preview, publisher_only,
@@ -157,7 +186,13 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview, publish
     for name in ("CONFIG", "STATE", "CACHE", "DATA"):
         env[f"XDG_{name}_HOME"] = str(root / name.lower())
     if publisher_only:
-        return publisher(hgs, env, root, size, fixture["jobs_per_record"])
+        expected = None
+        for binary, label in trials(root, hgs, reference):
+            digest = publisher(binary, env, root, size, fixture["jobs_per_record"], label)
+            if expected is not None and digest != expected:
+                raise RuntimeError("Published rows or retained revision history changed")
+            expected = digest
+        return
     git = shutil.which("git")
     paths = []
     for i, record in enumerate(sorted((root / "state").glob("*.json"))[:visible]):
@@ -179,18 +214,7 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview, publish
 
     if startup_runs:
         expected = None
-        order = [reference, hgs, hgs, reference] if reference else [hgs]
-        for i, binary in enumerate(order):
-            # Start each pair with cold indexes and cold Git metadata once
-            # the previous worker has released its leases. A short trial can
-            # otherwise lend the next binary its 15-second workspace cache.
-            if i:
-                for name in ("listing-metadata", "listing-coverage-v1"):
-                    (root / "state" / name).rename(root / f"{name}-{i}")
-                cache = root / "state" / "metadata-cache"
-                if cache.exists():
-                    cache.rename(root / f"metadata-cache-{i}")
-            label = dict(trial=i, reference=binary == reference) if reference else {}
+        for binary, label in trials(root, hgs, reference):
             worker = (scale.counted_worker(binary, env, root, 240) if foreground
                       else auto_worker(binary, env, root))
             with worker:
@@ -271,8 +295,8 @@ def main():
     args = parser.parse_args()
     if args.shared_checkouts and not args.startup_runs:
         parser.error("--shared-checkouts requires --startup-runs")
-    if args.compare_hgs and not args.startup_runs:
-        parser.error("--compare-hgs requires --startup-runs")
+    if args.compare_hgs and not (args.startup_runs or args.publisher_only):
+        parser.error("--compare-hgs requires --startup-runs or --publisher-only")
     if args.publisher_only and (args.startup_runs or args.preview or args.foreground_worker):
         parser.error("Use --publisher-only separately from Watch startup options")
     if not 0 <= args.startup_runs <= 20:

@@ -10399,6 +10399,14 @@ candidates. A private marker records delivery progress. Dropped events, overflow
 or replaced namespaces require fresh coverage. Local status reduces the same
 verified inventory to counts. Windows retains its native host inventory.
 
+The [initial index build](benchmarks/2026-12-18-index-queue.md) walks
+saved bindings in key order. It may reuse a pinned parent directory for
+up to 128 consecutive sources in one page. Each file still has its own
+open, version and path checks. When a page starts beyond the last local
+cache entry, the worker can still reuse a verified record from a canonical
+writer. Existing databases keep their layout. Upgrading requires no
+cache reset or manual rebuild.
+
 A filename-valid binding with completely read, stable malformed JSON is a
 display diagnostic, not an unknown census gap. Other session rows remain
 available. `ls --json` and watch `catalog.meta` include `session_issues`, at most

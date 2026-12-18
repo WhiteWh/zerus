@@ -18,7 +18,7 @@ type Reply = anyhow::Result<(String, Parsed)>;
 type Work = (Key, Input, SyncSender<Reply>);
 
 pub(super) struct Input {
-    pub parent: Directory,
+    pub parent: std::sync::Arc<Directory>,
     pub path: PathBuf,
     pub file: File,
     pub length: u64,
@@ -159,7 +159,7 @@ mod tests {
             let file = File::open(&path).unwrap();
             let (stamp, length) = store::version_and_length(&file).unwrap();
             Input {
-                parent: Directory::open_listing(&dir).unwrap(),
+                parent: Directory::open_listing(&dir).unwrap().into(),
                 path: path.clone(),
                 file,
                 length,

@@ -264,8 +264,9 @@ impl Store {
               CREATE INDEX intents_source ON intents(source);
               CREATE INDEX sources_tombstone ON sources(tombstone,source);
               CREATE INDEX sources_name ON sources(json_extract(seed,'$.record.name')) WHERE tombstone=0;
+              CREATE INDEX sources_issues ON sources(source) WHERE issue IS NOT NULL;
               CREATE TABLE scan(id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL,phase INTEGER NOT NULL,folder INTEGER NOT NULL,after_key TEXT NOT NULL,dirs TEXT NOT NULL,writes INTEGER NOT NULL,gap TEXT NOT NULL,problems INTEGER NOT NULL,base INTEGER NOT NULL DEFAULT 0);
-              CREATE TABLE queue(generation INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(generation,source));
+              CREATE TABLE queue(generation INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(generation,source)) WITHOUT ROWID;
               CREATE TABLE dirty(generation INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(generation,source));
               CREATE TABLE snapshots(generation INTEGER NOT NULL,source TEXT NOT NULL,seed TEXT NOT NULL,stamp TEXT,PRIMARY KEY(generation,source));
               CREATE INDEX snapshots_session ON snapshots(generation,json_extract(seed,'$.record.session_id'));
