@@ -108,9 +108,9 @@ class RelayApi internal constructor(private val client: OkHttpClient = OkHttpCli
     suspend fun registerPush(connection:Connection,provider:String,token:String) = call(connection.url,connection.token,
         if(connection.protocolVersion==2) "/v2/push" else "/v1/push",JSONObject().put("provider",provider).put("token",token))
     suspend fun post(connection:Connection,computerId:String,session:String="",operation:String,payload:JSONObject,id:String,
-        attempt: SendAttempt):JSONObject {
+        attempt: SendAttempt, inspectionHint: JSONObject? = null):JSONObject {
         val body=JSONObject().put("request_id",id).put("computer_id",computerId).put("session",session).put("operation",operation).put("payload",payload)
-        return (if(connection.protocolVersion==2) encryptedPost(connection,body,attempt) else call(connection.url,connection.token,"/v1/requests",body,attempt = attempt)).also {
+        return (if(connection.protocolVersion==2) encryptedPost(connection,body,attempt,inspectionHint) else call(connection.url,connection.token,"/v1/requests",body,attempt = attempt)).also {
             check(it.string("request_id")==id) { "Gateway returned a mismatched receipt. Delivery remains unconfirmed." }
         }
     }
@@ -249,14 +249,25 @@ class RelayApi internal constructor(private val client: OkHttpClient = OkHttpCli
             pause={ RelayReadTiming.measure(RelayReadTiming.Stage.PollDelay) { delay(it) } },
             receipt={ receipt(connection,it) })
     }
-    suspend fun inspect(connection: Connection, target: Target): JSONObject = RelayReadTiming.read(RelayReadTiming.Operation.Inspect) {
+    suspend fun inspect(connection: Connection, target: Target): JSONObject =
+        inspectChat(connection, target, null, processes = true).raw
+
+    internal suspend fun inspectChat(connection: Connection, target: Target, previous: ChatSync.Inspection?,
+        processes: Boolean): ChatSync.Inspection = RelayReadTiming.read(RelayReadTiming.Operation.Inspect) {
         val payload = JSONObject().also {
             if (target.archiveId.isNotBlank()) it.put("archive_id", target.archiveId)
             if (target.agentId.isNotBlank()) it.put("agent_id",target.agentId).put("expected_run_id",target.run).put("expected_conversation_id",target.parentConversation)
         }
-        val result = await(connection, submit(connection, target, "inspect", payload, UUID.randomUUID().toString(), SendAttempt()),firstPollDelayMs=100)
+        val sync = ChatSync.request(connection, target, previous, processes)
+        val id = UUID.randomUUID().toString()
+        val initial = if (sync == null) submit(connection, target, "inspect", payload, id, SendAttempt())
+            else post(connection, target.computerId, target.session, "inspect", payload, id, SendAttempt(), sync.hint())
+        val result = await(connection, initial, firstPollDelayMs=100)
         check(result.string("state") == "completed") { result.string("error").ifBlank { "Computer has not returned its activity yet. Refresh to check again." } }
-        result.getJSONObject("result").also { activity ->
+        val inspection = if (sync != null) withContext(Dispatchers.Default) { sync.restore(result) }
+            else ChatSync.Inspection(result.getJSONObject("result"))
+        inspection.also {
+            val activity = it.raw
             if(target.agentId.isNotBlank()) check(activity.string("agent_id") == target.agentId && activity.string("parent_conversation_id") == target.parentConversation && activity.string("run_id") == target.run && activity.string("name") == target.session) { "Computer returned a different child conversation." }
             else check(activity.string("agent_id").isBlank()) { "Computer returned a child conversation for the parent." }
             if (target.archiveId.isNotBlank()) check(activity.string("archive_id") == target.archiveId && activity.string("name") == target.session) { "Computer returned a different archived conversation." }

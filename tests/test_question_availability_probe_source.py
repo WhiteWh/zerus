@@ -215,6 +215,10 @@ COMPACT_NAV_UPDATES_SHA = "99317b24c28b3019f51944309d8e4ae14e645012b0f2516a92b27
 # The same submit closure still verifies freshness and passes the original attempt.
 ATTACHMENT_PREPARATION = ROOT / "tests/fixtures/question-availability-attachment-preparation.patch"
 ATTACHMENT_PREPARATION_SHA = "3fd6b575675090cbd065e7aa3fe23c1f24ede39bc5c536a92686b0cd33efcda4"
+# Android foreground reads, conditional message streams, on-demand process
+# detail and draft status. Keep all verification writes and question guards.
+CHAT_SYNC_UPDATES = ROOT / "tests/fixtures/question-availability-chat-sync.patch"
+CHAT_SYNC_UPDATES_SHA = "7d4e00b2fa663ffe0bbc0da71287cad89e53acc065909c42f42d9e69f018b0fb"
 WORKSPACE_BASE_SHA = {
     "ZerusViewModel.kt": "5932d92ca74ccf37da9595a580bcb1457c93c83951976606c8defa8d1ee83326",
     "MainActivity.kt": "f68902349d1e0ac939582e9e139548663f5763c430a3c566f8823d9f045645f0",
@@ -223,6 +227,7 @@ BOTH_FILES = ("ZerusViewModel.kt", "MainActivity.kt")
 # Every reviewed update, newest first: reverse_reviewed_updates reverses them in
 # this order, and each fixture's duplicated-hunk check reverses the newer ones.
 REVIEWED_CHAIN = (
+    (CHAT_SYNC_UPDATES, CHAT_SYNC_UPDATES_SHA, BOTH_FILES),
     (ATTACHMENT_PREPARATION, ATTACHMENT_PREPARATION_SHA, ("ZerusViewModel.kt",)),
     (COMPACT_NAV_UPDATES, COMPACT_NAV_UPDATES_SHA, ("MainActivity.kt",)),
     (DRAFT_CONTROLS_UPDATES, DRAFT_CONTROLS_UPDATES_SHA, BOTH_FILES),
@@ -699,6 +704,18 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
                     self.assertFalse(original_source(name, source.replace(addition, replacement, 1), REVIEWED_CHAIN[at:]))
             self.assert_refuses_duplicated_hunk(name, SYNC_STATUS_UPDATES, addition.splitlines(keepends=True)[-1])
 
+    def test_chat_sync_review_rejects_edits_and_duplicate_hunks(self):
+        for name, line in (
+            ("MainActivity.kt", "            ChatRefresh.poll(model, refreshTarget, reviewingNativeInput)\n"),
+            ("ZerusViewModel.kt", "            publishPresentationVerification(false)\n"),
+        ):
+            source = (MAIN / name).read_text()
+            self.assertTrue(original_source(name, source))
+            self.assertEqual(source.count(line), 1)
+            for replacement in ("", line + line, line.rstrip() + " // changed\n"):
+                self.assertFalse(original_source(name, source.replace(line, replacement, 1)))
+            self.assert_refuses_duplicated_hunk(name, CHAT_SYNC_UPDATES, line)
+
     def test_attachment_preparation_preserves_the_reviewed_submit_boundary(self):
         name = "ZerusViewModel.kt"
         source = (MAIN / name).read_text()
@@ -746,19 +763,21 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
     def test_visible_refresh_projection_refuses_modified_missing_or_duplicate_hunks(self):
         # Reversing the exact UI change must not hide a later policy edit. The
         # visible-refresh status row itself became read timing in 288a92bf5 and is
-        # covered by the presentation projection; this is the reviewed background
-        # refresh gate that still yields to native question review.
+        # covered by the presentation projection. Check the original background
+        # gate before ChatRefresh took over the native question review interval.
         additions = {
             "ZerusViewModel.kt": "    private var lastHistoryReadCompletedAt=0L\n",
             "MainActivity.kt": "        if (refreshTarget?.archiveId?.isBlank() == true && !reviewingNativeInput && !model.demo) {\n",
         }
+        chain = chain_after_reviewed(CHAT_SYNC_UPDATES)
         for name, addition in additions.items():
-            source = (MAIN / name).read_text()
+            source = source_before_reviewed(name, chain[0][0])
+            self.assertTrue(original_source(name, source, chain))
             self.assertEqual(source.count(addition), 1)
             self.assert_refuses_duplicated_hunk(name, VISIBLE_REFRESH_UPDATES, addition)
             for replacement in (addition.rstrip("\n") + " // changed\n", "", addition + addition):
                 with self.subTest(source=name, replacement=replacement):
-                    self.assertFalse(original_source(name, source.replace(addition, replacement, 1)))
+                    self.assertFalse(original_source(name, source.replace(addition, replacement, 1), chain))
 
     def test_recent_activity_projection_refuses_changed_missing_or_duplicate_reviewed_hunks(self):
         additions = {

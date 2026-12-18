@@ -47,6 +47,7 @@ class ConversationCache(context: Context) {
     /** Immutable bytes already in memory; no filesystem or JSON work on the caller thread. */
     fun getMemory(target: Target): String? = files.getMemory(target)
     internal suspend fun saved(target: Target) = withContext(Dispatchers.IO) { files.readEntry(target) }
+    internal suspend fun recent(connected: Set<String>) = withContext(Dispatchers.IO) { files.recent(connected) }
     suspend fun write(target: Target, raw: JSONObject, observedAt: Long = System.currentTimeMillis()) {
         val generation = files.generation(target.connectionId)
         withContext(Dispatchers.IO) { files.write(target, raw, observedAt, generation) }
@@ -165,6 +166,20 @@ internal class EncryptedConversationFiles(
         true
     }
     fun read(target: Target): String? = readEntry(target)?.raw
+    /** One speculative read while the encrypted session list is opening.
+     * File time selects a candidate only. Authentication and the embedded
+     * target determine whether it can be used, just like a selected read. */
+    fun recent(connected: Set<String>): Entry? = synchronized(diskLock) {
+        if (connected.isEmpty() || !root.exists() || synchronized(memoryLock) { pendingClears > 0 }) return null
+        if (runCatching { ensureRoot() }.isFailure) return null
+        prune()
+        val file = objects().maxByOrNull { it.lastModified() } ?: return null
+        val entry = decode(file) ?: return null
+        val id = entry.target.connectionId
+        if (id !in connected || !remember(entry, generation(id))) return null
+        memoryEntry(entry.target)
+    }
+
     fun readEntry(target: Target): Entry? = memoryEntry(target) ?: synchronized(diskLock) {
         val generation = generation(target.connectionId)
         if (synchronized(memoryLock) { pendingClears > 0 || target.connectionId in disconnected }) return@synchronized null

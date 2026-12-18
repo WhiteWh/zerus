@@ -149,6 +149,34 @@ archives and report `mobile_archive.available=false`. The runtime vectors
 compare both heartbeats with Python: `heartbeat-legacy.json` and the paged
 `heartbeat-snapshot` of `projections.jsonl`.
 
+### Conditional chat inspections
+
+An enrolled V2 phone can add `inspect_sync_v1` inside the signed and encrypted
+request's `encrypted_transport` binding on a parent `inspect` read with an
+empty payload. The hint contains a `known` object and a `processes` boolean.
+The gateway strips the binding before native dispatch. Ordinary validation,
+the bounded native read, the durable full receipt and request identity all
+stay in place. The relay and native CLI need no changes.
+
+On success the receipt may include `inspect_sync_v1.revisions`, mapping each
+present message source to an opaque SHA-256 digest of its session name, session
+ID, run, conversation, field name and value. The eligible fields are `events`,
+`message_events`, `provider_messages`, `attachment_messages` and
+`user_message_bodies`. A matching entry in `known` allows that field to be
+omitted. A field absent from both result and revisions is absent now. The
+phone rejects references without the matching live base. Current status,
+questions, read evidence and permissions are always taken from the new result.
+With `processes: false`, the result can omit `processes.items`, setting
+`mobile_deferred` to true and `complete` to false inside `processes`.
+The separate background work summary remains current.
+
+For result JSON of at least 4 KiB the gateway uses level-one zlib compression
+when it saves space after base64url encoding. In that case the result is
+`{}` and `inspect_sync_v1.zlib` holds the compressed result inside the sealed
+receipt. The phone verifies the envelope before expanding at most 1 MiB.
+Earlier gateways and recovery before sealing may send the original full
+receipt. Once sealed, exact retries reuse the stored ciphertext.
+
 ### Opt-in encrypted inventory
 
 The local encrypted gateway accepts `inventory_reader` as a computer-scoped
@@ -544,6 +572,7 @@ envelope validation, operation sets), serde_json with `arbitrary_precision`
 for byte-exact request hashes, rusqlite with bundled SQLite (as in `hgs`, so
 gateways do not depend on the system library's version and options), and
 rustix for the effective uid, `flock` and `O_NOFOLLOW` through safe calls.
+Conditional inspection results use miniz_oxide for zlib compression.
 rustix needs no libc on Linux and replaces both fs2 and nix, whose closures
 are larger.
 
