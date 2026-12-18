@@ -21,6 +21,8 @@ pub(in crate::state) struct Background {
     covered_cut: Option<coverage::Cut>,
     deferred_rename: Option<DeferredRename>,
     decoders: decode::Pool,
+    #[cfg(unix)]
+    census_pager: Option<store::CensusPager>,
     // Keep SQLite from checkpointing and recreating the WAL on every
     // short census slice. This connection holds neither a snapshot nor
     // the publisher gate. All work still uses a freshly verified Store.
@@ -1187,7 +1189,9 @@ impl Background {
         Ok((batch.caught_up, false))
     }
     fn step(&mut self, skip_seeds: bool) -> anyhow::Result<Stats> {
-        let store = match Store::open_index(&self.root, self.storage) {
+        let store = match Store::open_for(
+            &self.root, self.storage, false, #[cfg(unix)] self.census_pager.take(),
+        ) {
             Ok(store) => store,
             // No event has been consumed. Preserve discovery progress while a
             // publisher holds the lease or a status reader recovers the WAL.
@@ -1367,6 +1371,8 @@ impl Background {
             None
         };
         self.keep_census_wal(&store);
+        #[cfg(unix)]
+        let before = store.census_files();
         store.db.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<Stats> {
             let until = Instant::now() + Duration::from_millis(50);
@@ -1699,6 +1705,10 @@ impl Background {
                     self.census_reader = None;
                     self.covered_cut = stats.published_cut.clone().filter(|_| self.changes.is_some());
                 }
+                #[cfg(unix)]
+                if !stats.done && stats.entries != 0 && self.census_reader.is_some() {
+                    self.census_pager = before.and_then(|files| store.park_census(&files));
+                }
                 Ok(stats)
             }
             Err(error) => {
@@ -1744,6 +1754,8 @@ pub(super) fn background_with_hint(
             covered_cut: None,
             deferred_rename: None,
             decoders: decode::Pool::default(),
+            #[cfg(unix)]
+            census_pager: None,
             census_reader: None,
             #[cfg(all(test, target_os = "linux"))]
             before_point_commit: None,

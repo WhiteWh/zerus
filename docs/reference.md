@@ -10441,6 +10441,15 @@ can finish one certified step behind and catches up through its normal path.
 Each read uses a read-only SQLite transaction and a coverage witness outside
 the replaceable cache. A mismatched witness sends the background worker through
 a new census.
+
+On Linux and macOS the [background census](benchmarks/2026-12-19-index-pager.md)
+can reuse one SQLite connection between productive slices of the certified
+index build. It releases the transaction and writer lock at every boundary.
+The next slice takes the lock again and checks the root, database directory,
+database, WAL and shared memory files before reusing cached pages. The
+connection has an 8 MiB page cache target and closes when the census ends.
+Ordinary readers and canonical writers keep their own connections.
+
 The legacy JSON body
 is complete or refused (64 MiB/10-second cooperative response bound).
 

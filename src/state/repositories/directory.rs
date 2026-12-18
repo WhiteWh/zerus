@@ -361,6 +361,14 @@ impl Directory {
         &self,
         name: &str,
     ) -> Result<Option<(crate::platform::FileIdentity, u64)>> {
+        Ok(self.private_file_version(name)?.map(|v| (v.id, v.length)))
+    }
+
+    #[cfg(unix)]
+    pub(in crate::state) fn private_file_version(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::platform::PrivateFileVersion>> {
         if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
             return Err("Invalid existing file name".into());
         }
