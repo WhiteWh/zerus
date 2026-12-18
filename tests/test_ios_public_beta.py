@@ -143,6 +143,22 @@ class Promotion(unittest.TestCase):
             self.apply(m, 'group', path)
         self.assertEqual(len(m.client.writes), 1)
 
+    def test_preserve_only_http_status_if_original_write_is_still_absent(self):
+        m = self.monitor(notes=False)
+        m.client.localization = True
+        path = self.intent(m, 'notes')
+        original = m.client.request
+        def refuse(method, endpoint, **kwargs):
+            if method == 'PATCH':
+                raise beta.HTTPRefusal(method, 403)
+            return original(method, endpoint, **kwargs)
+        with patch.object(m.client, 'request', side_effect=refuse) as calls:
+            with self.assertRaisesRegex(beta.Refusal, 'HTTP 403.*intent retained, no retry'):
+                self.apply(m, 'notes', path)
+            with self.assertRaisesRegex(beta.Refusal, 'already attempted'):
+                self.apply(m, 'notes', path)
+        self.assertEqual(sum(call.args[0]=='PATCH' for call in calls.call_args_list), 1)
+
     def test_terminal_state_appearing_after_plan_prevents_the_write(self):
         m = self.monitor(); path = self.intent(m, 'group'); m.client.member = True
         self.apply(m, 'group', path)
@@ -281,31 +297,57 @@ class Promotion(unittest.TestCase):
 
 
 class RequestsAndWorkflow(unittest.TestCase):
-    def test_readonly_refuses_all_mutations_before_signing(self):
-        for method, path in [('POST', '/v1/betaAppReviewSubmissions'), ('POST', '/v1/betaBuildLocalizations'), ('PATCH', '/v1/betaBuildLocalizations/notes-1'), ('POST', '/v1/betaGroups/group-1/relationships/builds')]:
-            with patch.dict(os.environ, {'ASC_KEY_ID': 'ABCDEFGH12', 'ASC_ISSUER_ID': '11111111-1111-4111-8111-111111111111'}), patch.object(beta.ASC, 'token', return_value='synthetic-bearer') as sign, patch.object(beta.urllib.request, 'build_opener', return_value=SimpleNamespace(open=lambda *a, **k: io.BytesIO(b'{}'))) as opener, self.assertRaises(beta.Refusal):
-                beta.Client(Path('/key')).request(method, path, body={})
-            sign.assert_not_called(); opener.assert_not_called()
+    def test_mutation_guards_run_before_signing_or_network_access(self):
+        for method, path in [('POST', '/v1/betaAppReviewSubmissions'), ('POST', '/v1/betaBuildLocalizations'),
+                             ('PATCH', '/v1/betaBuildLocalizations/notes-1'), ('POST', '/v1/betaGroups/group-1/relationships/builds')]:
+            self.assert_refused(True, method, path)
+        for method, path in [('PATCH', '/v1/builds/build-1'), ('POST', '/v1/betaBuildLocalizations/notes-1'),
+                             ('DELETE', '/v1/betaBuildLocalizations/notes-1'), ('PATCH', '/v1/betaAppReviewSubmissions'),
+                             ('POST', '/v1/betaGroups/group-1/relationships/builds/extra')]:
+            self.assert_refused(False, method, path)
+        self.assert_refused(False, 'PATCH', '/v1/betaBuildLocalizations/notes-1', {'extra': '1'})
 
-    def test_fresh_method_scopes_never_reuse_get_token_on_patch_or_post(self):
-        methods = []; bearers = []; scopes = []; actual_paths = []
+    def assert_refused(self, readonly, method, path, query=None):
+        with patch.dict(os.environ, {'ASC_KEY_ID': 'ABCDEFGH12', 'ASC_ISSUER_ID': '11111111-1111-4111-8111-111111111111'}), \
+             patch.object(beta.ASC.subprocess, 'check_output') as sign, patch.object(beta.urllib.request, 'build_opener') as opener, \
+             self.assertRaisesRegex(beta.Refusal, 'Invalid ASC operation|ASC write refused'):
+            beta.Client(Path('/key'), readonly=readonly).request(method, path, query, body={})
+        sign.assert_not_called(); opener.assert_not_called()
+
+    def test_only_reads_have_apple_get_scopes_and_every_request_is_signed_afresh(self):
+        methods = []; bearers = []; claims = []; actual_paths = []
         def opened(request, timeout):
             self.assertEqual(timeout, 20); bearer = request.get_header('Authorization').removeprefix('Bearer ')
-            claims = json.loads(base64.urlsafe_b64decode(bearer.split('.')[1]+'==')); url = urllib.parse.urlsplit(request.full_url)
-            scopes.append(claims['scope']); actual_paths.append(request.get_method()+' '+url.path+('?' + url.query if url.query else ''))
+            claims.append(json.loads(base64.urlsafe_b64decode(bearer.split('.')[1]+'==')))
+            url = urllib.parse.urlsplit(request.full_url)
+            self.assertEqual((url.scheme, url.netloc), ('https', 'api.appstoreconnect.apple.com'))
+            actual_paths.append(request.get_method()+' '+url.path+('?' + url.query if url.query else ''))
             methods.append(request.get_method()); bearers.append(bearer); return io.BytesIO(b'{}')
         with patch.dict(os.environ, {'ASC_KEY_ID': 'ABCDEFGH12', 'ASC_ISSUER_ID': '11111111-1111-4111-8111-111111111111'}), \
+             patch.object(beta.time, 'time', side_effect=itertools.count(1000)), \
              patch.object(beta.ASC.subprocess, 'check_output', return_value=b'\x30\x06\x02\x01\x01\x02\x01\x02') as sign, \
              patch.object(beta.urllib.request, 'build_opener', return_value=SimpleNamespace(open=opened)):
             client = beta.Client(Path('/key'), readonly=False)
             client.request('GET', '/v1/builds', {'filter[app]': '123', 'limit': '2'})
-            client.request('POST', '/v1/betaBuildLocalizations', body={}); client.request('PATCH', '/v1/betaBuildLocalizations/notes-1', body={})
-        self.assertEqual(methods, ['GET', 'POST', 'PATCH']); self.assertEqual(sign.call_count, 3); self.assertEqual(len(set(bearers)), 3)
-        self.assertEqual(scopes, [[path] for path in actual_paths])
+            client.request('POST', '/v1/betaBuildLocalizations', body={})
+            client.request('PATCH', '/v1/betaBuildLocalizations/notes-1', body={})
+            client.request('POST', '/v1/betaGroups/group-1/relationships/builds', body={})
+            client.request('POST', '/v1/betaAppReviewSubmissions', body={})
+            client.request('GET', '/v1/builds/build-1/buildBetaDetail')
+        self.assertEqual(methods, ['GET', 'POST', 'PATCH', 'POST', 'POST', 'GET'])
+        self.assertEqual(sign.call_count, len(methods))
+        self.assertEqual(len(set(bearers)), len(methods))
+        for method, path, payload in zip(methods, actual_paths, claims):
+            self.assertEqual(payload['aud'], 'appstoreconnect-v1')
+            self.assertEqual(payload['exp']-payload['iat'], 120 if method=='GET' else 60)
+            if method == 'GET':
+                self.assertEqual(payload['scope'], [path])
+            else:
+                self.assertNotIn('scope', payload)
 
     def test_http_failure_and_redirect_do_not_echo_secrets_or_retry(self):
         def opened(request, timeout): raise urllib.error.HTTPError(request.full_url, 405, 'private-key', {}, io.BytesIO(b'private-bearer'))
-        with patch.dict(os.environ, {'ASC_KEY_ID': 'ABCDEFGH12', 'ASC_ISSUER_ID': '11111111-1111-4111-8111-111111111111'}), patch.object(beta.ASC, 'token', return_value='private-bearer'), patch.object(beta.urllib.request, 'build_opener', return_value=SimpleNamespace(open=opened)) as opener, self.assertRaisesRegex(beta.Refusal, 'HTTP 405') as error:
+        with patch.dict(os.environ, {'ASC_KEY_ID': 'ABCDEFGH12', 'ASC_ISSUER_ID': '11111111-1111-4111-8111-111111111111'}), patch.object(beta.ASC, 'sign_claims', return_value='private-bearer'), patch.object(beta.urllib.request, 'build_opener', return_value=SimpleNamespace(open=opened)) as opener, self.assertRaisesRegex(beta.Refusal, 'HTTP 405') as error:
             beta.Client(Path('/key'), readonly=False).request('PATCH', '/v1/betaBuildLocalizations/notes-1', body={})
         self.assertNotIn('private', str(error.exception)); self.assertEqual(opener.call_count, 1)
         with self.assertRaises(ValueError): beta.ASC.NoRedirect().redirect_request(None, None, 302, 'redirect', {}, 'https://foreign.example')

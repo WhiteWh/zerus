@@ -1799,7 +1799,8 @@ impl Supervisor {
                     } else {
                         Instant::now()
                     };
-                    let decoded = if self.source.is_some() && catalog_block::marked(line.as_bytes()) {
+                    let decoded = if self.source.is_some() && catalog_block::marked(line.as_bytes())
+                    {
                         if !self.compact_catalog {
                             return Outcome::Ended;
                         }
@@ -2426,7 +2427,9 @@ fn read_stream(
             Ok(LineRead::Line) => {
                 let received_at = Instant::now();
                 let permit = if let Some(source) = &source {
-                    let Some(permit) = source.reserve(catalog_block::charge(&line) + 1 + 1024, &stop) else {
+                    let Some(permit) =
+                        source.reserve(catalog_block::charge(&line) + 1 + 1024, &stop)
+                    else {
                         return;
                     };
                     Some(permit)
@@ -2497,7 +2500,10 @@ mod tests {
         ] {
             assert!(matches!(classify(line), Line::Fatal(_)));
         }
-        assert!(matches!(classify(r#"{"v":1,"seq":1,"t":"future"}"#), Line::Skip));
+        assert!(matches!(
+            classify(r#"{"v":1,"seq":1,"t":"future"}"#),
+            Line::Skip
+        ));
     }
 
     #[test]
