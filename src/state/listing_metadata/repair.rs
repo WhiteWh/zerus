@@ -615,13 +615,13 @@ fn observe(
     let input = decode::Input { parent, path, file, length, stamp };
     let input = if let Some((_, pool)) = census {
         match pool.submit(key, input) {
-            Ok(slot) => {
+            decode::Submission::Queued(slot) => {
                 // Charge the entire reservation before scheduling the next
                 // source, even if this read fails or its result is discarded.
                 stats.bytes += length as usize;
                 return Ok(Observation::Pending(slot));
             }
-            Err(input) => input,
+            decode::Submission::Inline(input) => input,
         }
     } else {
         input
