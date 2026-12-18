@@ -46,6 +46,11 @@ impl Input {
     }
 }
 
+pub(super) enum Submission {
+    Queued(ResultSlot),
+    Inline(Input),
+}
+
 pub(super) struct ResultSlot(Option<Receiver<Reply>>);
 
 impl ResultSlot {
@@ -89,11 +94,11 @@ pub(super) struct Pool {
 }
 
 impl Pool {
-    pub(super) fn submit(&mut self, key: &Key, input: Input) -> Result<ResultSlot, Input> {
+    pub(super) fn submit(&mut self, key: &Key, input: Input) -> Submission {
         // Keep small rows inline. Avoid retaining multiple expanded
         // outliers while waiting for earlier results.
         if !INPUT.contains(&(input.length as usize)) {
-            return Err(input);
+            return Submission::Inline(input);
         }
         if !self.started {
             self.started = true;
@@ -116,14 +121,14 @@ impl Pool {
             }
         }
         if self.workers.is_empty() {
-            return Err(input);
+            return Submission::Inline(input);
         }
         let (reply, result) = mpsc::sync_channel(1);
         let worker = &self.workers[self.next];
         self.next = (self.next + 1) % self.workers.len();
         match worker.0.send((key.clone(), input, reply)) {
-            Ok(()) => Ok(ResultSlot(Some(result))),
-            Err(mpsc::SendError((_, input, _))) => Err(input),
+            Ok(()) => Submission::Queued(ResultSlot(Some(result))),
+            Err(mpsc::SendError((_, input, _))) => Submission::Inline(input),
         }
     }
 }
