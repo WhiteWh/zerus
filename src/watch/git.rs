@@ -386,6 +386,10 @@ impl Git {
         Self { folders: BTreeMap::new(), tokens: 0, rev: 0, queued: 0, broad_due: None, broad_last: None }
     }
 
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.folders.keys().map(String::as_str)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.folders.is_empty()
     }

@@ -18,6 +18,7 @@ mod startup;
 pub(crate) use startup::Startup;
 mod organization;
 mod tasks;
+mod workspaces;
 mod writer;
 
 use crate::cli::{Error, Result};
@@ -87,13 +88,15 @@ enum Input {
     Scanned(Box<anyhow::Result<LegacyScan>>),
     #[cfg(target_os = "linux")]
     Progress(Option<Box<crate::state::SavedProgress>>),
-    Refreshed(RefreshResult),
+    Refreshed(RefreshResult, source::deferred::Requests),
     Line(String),
     TooLong,
     /// Control lines arrived faster than they were handled; some were dropped.
     Dropped,
     /// A git status check finished on a worker.
     Git(git::Done),
+    Workspace(workspaces::Done),
+    WarmFolder(String, source::deferred::Target),
     /// A process inventory read finished on a worker.
     Processes(processes::Done),
     /// A task list read finished on a worker.
@@ -172,7 +175,7 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
         } else {
             watch.listing_due.into_iter().chain(watch.refresh_due).min()
         };
-        let deadline = [catalog_due, Some(watch.replacement_due)]
+        let deadline = [catalog_due, watch.workspace_due(now), Some(watch.replacement_due)]
             .into_iter()
             .flatten()
             .fold(next_pulse, Instant::min);
@@ -211,10 +214,12 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
                 }
             }
             Ok(Input::Listed(result)) => watch.finish_listing(*result),
-            Ok(Input::Refreshed(result)) => watch.finish_refresh(result),
+            Ok(Input::Refreshed(result, requests)) => watch.finish_refresh(result, requests),
             Ok(Input::Metrics(result)) => watch.finish_metrics(result),
             Ok(Input::Inspected(done)) => watch.inspected(done),
             Ok(Input::Git(done)) => watch.git_done(done),
+            Ok(Input::Workspace(done)) => watch.workspaces.done(done),
+            Ok(Input::WarmFolder(cwd, target)) => watch.workspaces.warm(cwd, target),
             Ok(Input::Processes(done)) => watch.processes_done(done),
             Ok(Input::Tasks(done)) => watch.tasks_done(done),
             Ok(Input::Organization(done)) => watch.organization_done(done),
@@ -247,6 +252,7 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
         watch.flush_tasks();
         watch.flush_organization();
         watch.flush_drive_folders();
+        watch.service_workspaces();
     }
 }
 
@@ -505,6 +511,7 @@ fn same_saved_row(old: &Value, next: &Value) -> bool {
 }
 
 struct Listing {
+    workspaces: workspaces::Plan,
     rows: Vec<(String, Value)>,
     packed: Vec<Option<Packed>>,
     digests: Vec<Digest32>,
@@ -588,7 +595,7 @@ impl Listing {
         let digests = rows.iter().zip(&packed).map(|((_, row), body)| {
             body.as_ref().map_or_else(|| catalog::row_digest(row), |body| body.digest)
         }).collect();
-        Ok(Self { rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents })
+        Ok(Self { rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces: Default::default() })
     }
 }
 
@@ -760,6 +767,7 @@ struct Watch<'a> {
     inspect_cursor: usize,
     // Git.
     git: git::Git,
+    workspaces: workspaces::Workspaces,
     /// Started with the first check; its results return as `Input::Git`.
     git_pool: Option<git::Pool>,
     startup: Startup,
@@ -854,6 +862,7 @@ impl<'a> Watch<'a> {
             outstanding: BTreeSet::new(),
             inspect_cursor: 0,
             git: git::Git::new(),
+            workspaces: Default::default(),
             git_pool: None,
             startup: Startup::default(),
             git_results,
@@ -984,7 +993,14 @@ impl<'a> Watch<'a> {
         let sender = self.git_results.clone();
         if let Err(error) = std::thread::Builder::new().name("hgs-watch-list".into()).spawn(move || {
             crate::state::watch_source::enter_listing_worker();
-            let result = std::panic::catch_unwind(|| Listing::read(&config, indexed, initial, &startup, &sender))
+            let result = std::panic::catch_unwind(|| {
+                let (listing, requests) = workspaces::capture(initial && indexed, &sender, || {
+                    Listing::read(&config, indexed, initial, &startup, &sender)
+                });
+                let mut listing = listing?;
+                listing.workspaces = workspaces::Plan::from_rows(&listing.rows, &listing.packed, &requests);
+                Ok(listing)
+            })
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Listing worker stopped")));
             let _ = sender.send(Input::Listed(Box::new(result)));
         }) {
@@ -993,6 +1009,7 @@ impl<'a> Watch<'a> {
     }
 
     fn finish_listing(&mut self, result: anyhow::Result<Listing>) {
+        self.workspaces.end_listing();
         self.catalog_job = None;
         let now = self.listed_at.expect("listing start");
         if self.indexed != crate::state::listing_watch_enabled(&self.root) {
@@ -1000,7 +1017,8 @@ impl<'a> Watch<'a> {
             return;
         }
         match result {
-            Ok(Listing { rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents }) => {
+            Ok(Listing { rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces }) => {
+                self.workspaces.plan = workspaces;
                 if let Some(counters) = &mut self.listing_counters {
                     counters.packed_rows = packed.iter().flatten().count();
                     counters.eligible_walks += u64::from(live_subset.is_some());
@@ -1091,16 +1109,18 @@ impl<'a> Watch<'a> {
         let sender = self.git_results.clone();
         self.catalog_job = Some(CatalogJob::Refresh);
         if let Err(error) = std::thread::Builder::new().name("hgs-watch-refresh".into()).spawn(move || {
-            let result = std::panic::catch_unwind(move || read_refresh(wanted, native, structure, probe, &roster))
-                .unwrap_or_else(|_| Err("Catalog refresh worker stopped".into()));
+            let (result, requests) = source::deferred::capture(|| {
+                std::panic::catch_unwind(move || read_refresh(wanted, native, structure, probe, &roster))
+                    .unwrap_or_else(|_| Err("Catalog refresh worker stopped".into()))
+            });
             // The read lease must be released before notifying the controller.
-            let _ = sender.send(Input::Refreshed(result));
+            let _ = sender.send(Input::Refreshed(result, requests));
         }) {
-            self.finish_refresh(Err(error.to_string()));
+            self.finish_refresh(Err(error.to_string()), Default::default());
         }
     }
 
-    fn finish_refresh(&mut self, result: RefreshResult) {
+    fn finish_refresh(&mut self, result: RefreshResult, requests: source::deferred::Requests) {
         self.catalog_job = None;
         let started = self.refreshed_at.expect("refresh start");
         if self.indexed != crate::state::listing_watch_enabled(&self.root) {
@@ -1109,7 +1129,7 @@ impl<'a> Watch<'a> {
         }
         match result {
             Ok(rows) => {
-                if !rows.is_some_and(|rows| self.apply_refresh(rows)) {
+                if !rows.is_some_and(|rows| self.apply_refresh(rows, &requests)) {
                     self.schedule(started, "row_refresh_unavailable");
                 }
             }
@@ -1123,7 +1143,7 @@ impl<'a> Watch<'a> {
 
     /// Check every key and name before replacing any row. A rename or
     /// membership change requires a complete listing.
-    fn apply_refresh(&mut self, rows: Vec<Value>) -> bool {
+    fn apply_refresh(&mut self, rows: Vec<Value>, requests: &source::deferred::Requests) -> bool {
         let mut updates = Vec::with_capacity(rows.len());
         for row in rows {
             let key = catalog::key(&row);
@@ -1136,6 +1156,7 @@ impl<'a> Watch<'a> {
         let roster = Arc::get_mut(&mut self.rows).expect("catalog worker has finished");
         let mut updated = BTreeSet::new();
         for (index, row) in updates {
+            self.workspaces.plan.replace(index, &roster[index].1, &row, requests);
             self.packed[index] = None;
             roster[index].1 = row;
             updated.insert(index);
@@ -1616,7 +1637,8 @@ impl<'a> Watch<'a> {
     fn apply_saved_change(&mut self, scan: &stamps::Scan, names: &mut BTreeSet<String>) -> anyhow::Result<Option<&'static str>> {
         use crate::state::WatchSavedChange;
         let applied = self.applied_cut.as_ref().expect("point changes need an applied cut");
-        let replacement = match applied.saved_change(&self.root)? {
+        let (replacement, requests) = source::deferred::capture(|| applied.saved_change(&self.root));
+        let replacement = match replacement? {
             WatchSavedChange::Unchanged => return Ok(None),
             WatchSavedChange::Regular => return Ok(self.indexed_changes(&Journal::Unchanged, names)),
             WatchSavedChange::Rebuild => return Ok(Some("point_interval")),
@@ -1650,6 +1672,7 @@ impl<'a> Watch<'a> {
         for change in replacement.rows {
             let index = self.slots[&catalog::key(&change.row)].index;
             let mut row = change.row;
+            self.workspaces.plan.replace(index, &roster[index].1, &row, &requests);
             self.packed[index] = Packed::new(&mut row);
             self.digests[index] = self.packed[index].as_ref().map_or_else(|| catalog::row_digest(&row), |body| body.digest);
             roster[index].1 = row;
@@ -1674,7 +1697,7 @@ impl<'a> Watch<'a> {
         let after = self.progress_revision;
         let sender = self.git_results.clone();
         if std::thread::Builder::new().name("hgs-watch-progress".into()).spawn(move || {
-            let progress = std::panic::catch_unwind(|| applied.saved_progress(&root, after))
+            let progress = std::panic::catch_unwind(|| source::deferred::capture(|| applied.saved_progress(&root, after)).0)
                 .ok().and_then(|result| result.ok()).flatten().map(Box::new);
             let _ = sender.send(Input::Progress(progress));
         }).is_ok() {
@@ -3018,7 +3041,9 @@ mod tests {
                 Input::Startup(_)
                 | Input::Listed(_)
                 | Input::Scanned(_)
-                | Input::Refreshed(_)
+                | Input::WarmFolder(..)
+                | Input::Workspace(_)
+                | Input::Refreshed(..)
                 | Input::Metrics(_) => unreachable!(),
                 Input::End => "<end>".into(),
             })

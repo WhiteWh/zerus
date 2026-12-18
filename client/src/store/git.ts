@@ -24,7 +24,7 @@ export function createGitProjection(port: {
   patch(id: string, git: Session["git"]): void;
 }, clock = () => Date.now()) {
   let wanted = new Set<string>();
-  const rowsByFolder = new Map<string, string[]>();
+  let rowsByFolder = new Map<string, string[]>();
   const facts = new Map<string, Facts>();
   const startup = new Map<string, GitHint>();
   const project = (s: Session): Session["git"] => {
@@ -50,13 +50,26 @@ export function createGitProjection(port: {
     };
   };
   const rebind = () => {
-    rowsByFolder.clear();
+    const priorRows = rowsByFolder;
+    rowsByFolder = new Map();
+    let restored = false;
     for (const id of wanted) {
       const row = port.row(id);
       if (!row || !port.online(row.computer) || !gitPath(row)) continue;
       const key = folderKey(row);
+      // The first subscription can name a subfolder until Watch resolves
+      // its checkout. Carry counts only across that same observed scope.
+      if (!facts.has(key) && row.gitRoot && row.branch && !row.gitDetached && row.gitMetadataState === "ok") {
+        const from = JSON.stringify([row.computer, row.cwdCanonical || row.cwdPath]);
+        const prior = priorRows.get(from)?.includes(id) && facts.get(from);
+        if (prior && prior.value.state === "ok" && prior.value.root === row.gitRoot
+            && prior.value.branch === row.branch && !prior.value.detached) {
+          facts.set(key, { ...prior, lastKnown: true });
+          restored = true;
+        }
+      }
       const previous = startup.get(id);
-      if (previous) {
+      if (previous && (row.gitRoot || row.gitMetadataState !== "unavailable")) {
         startup.delete(id);
         const age = clock() - previous.at;
         if (!facts.has(key) && age >= 0 && age < 15 * 60_000 && matchesIdentity(previous, row)
@@ -65,6 +78,7 @@ export function createGitProjection(port: {
             state: "ok", root: previous.root, branch: previous.branch, changed_files: previous.changed,
             ahead: previous.ahead, behind: previous.behind,
           } });
+          restored = true;
         }
       }
       const ids = rowsByFolder.get(key);
@@ -72,6 +86,7 @@ export function createGitProjection(port: {
       else rowsByFolder.set(key, [id]);
     }
     for (const key of facts.keys()) if (!rowsByFolder.has(key)) facts.delete(key);
+    return restored;
   };
   const paint = (ids: Iterable<string>) => {
     for (const id of ids) {
@@ -106,10 +121,10 @@ export function createGitProjection(port: {
       if (!wanted.size) return;
       // Rebuild only the viewport index when a watched row could have
       // moved. Ordinary Git frames visit just the rows sharing that checkout.
-      if (membershipChanged || upserts.some(s => wanted.has(s.key))) rebind();
-      if (!updates.length && !membershipChanged) return;
+      const restored = (membershipChanged || upserts.some(s => wanted.has(s.key))) && rebind();
+      if (!updates.length && !membershipChanged && !restored) return;
       const changed = new Set<string>();
-      let all = membershipChanged;
+      let all = membershipChanged || restored;
       for (const update of updates.slice(0, 129)) {
         if (update.key === "" && update.kind === "unavailable" && update.payload?.code === "git_batch_overflow") {
           startup.clear(); facts.clear(); all = true; continue;

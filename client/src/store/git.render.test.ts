@@ -21,6 +21,45 @@ let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); dispose = undefined; document.body.replaceChildren(); });
 
 describe("visible Git watch projection", () => {
+  it("keeps a subfolder count while the subscription moves to the verified root", () => {
+    const id = "\nrun:a", folder = "/fixture/project/src";
+    const pending = row("run:a", "", folder);
+    Object.assign(pending.row, { git_root: "", branch: "", git_metadata_state: "unavailable" });
+    for (const branch of ["topic", "other"]) {
+      const c = createCatalog();
+      c.applyBatch(batch({ upserts: [pending], computers: [{ computer: "", status: "live", attempt: 0 }] }));
+      c.gitInterests([id]);
+      c.applyBatch(batch({ git: [update("", folder, { root: "/fixture/project" })] }));
+      expect(c.catalog.rows[id].git?.changed).toBe(4);
+      const ready = row("run:a");
+      Object.assign(ready.row, { cwd: folder, branch });
+      c.applyBatch(batch({ upserts: [ready] }));
+      if (branch === "topic") {
+        expect(c.catalog.rows[id].git).toMatchObject({ changed: 4, localFresh: false, remoteVerified: false });
+        c.applyBatch(batch({ git: [update("", undefined, { changed_files: 2 })] }));
+        expect(c.catalog.rows[id].git).toMatchObject({ changed: 2, localFresh: true });
+      } else {
+        expect(c.catalog.rows[id].git).toBeUndefined();
+      }
+    }
+  });
+
+  it("waits for the checkout before testing a startup hint", () => {
+    const id = "\nrun:a", seed = createCatalog();
+    const start = batch({ upserts: [row("run:a")], computers: [{ computer: "", status: "live", attempt: 0 }] });
+    seed.applyBatch(start);
+    seed.gitInterests([id]);
+    seed.applyBatch(batch({ git: [update()] }));
+    const c = createCatalog(), pending = row("run:a");
+    Object.assign(pending.row, { git_root: "", branch: "", git_metadata_state: "unavailable" });
+    c.restoreGit([gitHint(seed.catalog.rows[id])!]);
+    c.applyBatch({ ...start, upserts: [pending] });
+    c.gitInterests([id]);
+    expect(c.catalog.rows[id].git).toBeUndefined();
+    c.applyBatch(batch({ upserts: [row("run:a")] }));
+    expect(c.catalog.rows[id].git).toMatchObject({ changed: 4, localFresh: false, remoteVerified: false });
+  });
+
   it("only restores matching, recent counts and never certifies cached publication", () => {
     const seed = createCatalog(), id = "\nrun:a";
     const start = batch({ upserts: [row("run:a")], computers: [{ computer: "", status: "live", attempt: 0 }] });
