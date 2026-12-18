@@ -1959,6 +1959,11 @@ class LiveListingIndex(test_pause.Harness):
                 result=subprocess.run([str(HGS),*args],env=self.env,capture_output=True,text=True,timeout=12)
                 if result.returncode:
                     self.assertEqual(result.stdout,'')
+                    # A continuation cannot switch generations on contention.
+                    # Restart the entire walk on the public SQLite busy reply.
+                    if (cursor and result.returncode == 1 and
+                            result.stderr.strip() == 'hgs: The session listing is busy. Try again shortly.'):
+                        retry=True;break
                     if any(reason in result.stderr for reason in ['database is locked','building, stale or unavailable','still rebuilding','changed before publication','The session listing index is still being built. Try again shortly.']):
                         retry=True;break
                     self.fail(result.stderr)
