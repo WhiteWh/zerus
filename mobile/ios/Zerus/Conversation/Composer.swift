@@ -237,7 +237,9 @@ struct Composer: View {
         if model.draft(target).text != text { model.edit(target, text: text) }
         Task {
             guard let id = await model.beginAttachmentPick(target) else { return }
-            pick = PickRequest(id: id, kind: kind, remaining: AttachmentPolicy.maxFiles - model.draft(target).attachments.count)
+            let remaining = model.attachmentLimit(target) - model.draft(target).attachments.count
+            guard remaining > 0 else { model.cancelAttachmentPick(id); return }
+            pick = PickRequest(id: id, kind: kind, remaining: remaining)
         }
     }
 
@@ -267,7 +269,7 @@ struct Composer: View {
         if draft.status == "submitting" { return "Sending the saved draft. Wait for its result." }
         if draft.status != "editing" { return "Review the saved draft before sending again." }
         if model.messageState.pendingAttachmentSelection(target) { return "Wait for the selected files to finish importing." }
-        if !draft.attachments.isEmpty, let attachments = model.attachmentReason(target).nonEmpty { return attachments }
+        if !draft.attachments.isEmpty, let attachments = model.attachmentReason(target, count: draft.attachments.count).nonEmpty { return attachments }
         if !block.isEmpty { return block }
         if !online || target.run.isEmpty { return "Refresh to verify the session before sending." }
         if previous?.status == "uncertain" { return "Delivery unknown. Check the previous message before sending again." }

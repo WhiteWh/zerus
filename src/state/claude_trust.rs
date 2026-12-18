@@ -9,6 +9,9 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const TITLE: &str = "Accessing workspace:";
+const FOLDER_TITLE: &str = "Trust this folder?";
+const FOLDER_WARNING: &str = "Files here can run code without asking.";
+const PERMISSIONS_LINK: &str = "Learn more: https://code.claude.com/docs/en/permissions";
 const HINT: &str = "Enter to confirm · Esc to cancel";
 const GUIDE: &str = "Security guide";
 const LINKED_GUIDE: &str = "Security guide: https://code.claude.com/docs/en/security";
@@ -19,6 +22,8 @@ struct Panel {
     /// disclosure. Claude drops the blank rows between them in a short terminal.
     rows: Vec<String>,
     selected: usize,
+    // When the guide fixes the entire warning, rows must name only the folder.
+    fixed_warning: Option<&'static str>,
 }
 
 fn normalized(text: &str) -> String {
@@ -44,7 +49,7 @@ fn parse(screen: &str) -> Option<Panel> {
     }
     let rows = all.get(divider..)?;
     // Rule, title, folder, guide, two options and the hint.
-    if rows.len() < 7 || rows[0].chars().count() < 40 || !rows[0].chars().all(|c| c == '─') || rows[1] != TITLE {
+    if rows.len() < 7 || rows[0].chars().count() < 40 || !rows[0].chars().all(|c| c == '─') || !matches!(rows[1], TITLE | FOLDER_TITLE) {
         return None;
     }
     // From the end: the hint, the two options and the guide. Claude Code 2.1.341
@@ -64,6 +69,19 @@ fn parse(screen: &str) -> Option<Panel> {
         if label != *expected { return None; }
     }
     let guide = previous(rows, first).filter(|&i| i > 1)?;
+    if rows[1] == FOLDER_TITLE {
+        // Claude Code 2.1.353 shows the same warning with an inline link
+        // or a separate permissions URL. Never combine this title with the
+        // older guide. Keep the warning in the disclosure and its identity.
+        let warning = match rows[guide] {
+            PERMISSIONS_LINK => previous(rows, guide).filter(|&i| rows[i] == FOLDER_WARNING)?,
+            "Files here can run code without asking. Learn more" => guide,
+            _ => return None,
+        };
+        if warning <= 2 || rows[2..warning].iter().all(|row| row.is_empty()) { return None; }
+        let path = rows[2..warning].iter().map(|row| row.to_string()).collect();
+        return Some(Panel { rows: path, selected: selected?, fixed_warning: Some(FOLDER_WARNING) });
+    }
     // The folder and at least one row of disclosure stand under the title.
     if rows[2..guide].iter().filter(|row| !row.is_empty()).count() < 2 { return None; }
     let mut disclosure: Vec<_> = rows[2..guide].iter().map(|row| row.to_string()).collect();
@@ -75,7 +93,7 @@ fn parse(screen: &str) -> Option<Panel> {
         if warning != "Files here can run code and change settings without asking." { return None; }
         disclosure.push(warning.to_owned());
     }
-    Some(Panel { rows: disclosure, selected: selected? })
+    Some(Panel { rows: disclosure, selected: selected?, fixed_warning: None })
 }
 
 /// The disclosure, once the launch directory names the folder. The folder starts
@@ -88,6 +106,9 @@ fn disclosure(panel: &Panel, launch_dir: &str) -> Option<String> {
     let run = rows[start..].iter().take_while(|row| !row.is_empty()).count();
     let end = (1..=run).map(|len| start + len).find(|&end| shows(&panel.rows[start..end], launch_dir))?;
     let disclosure = rows[end..].join("\n").trim().to_owned();
+    if let Some(warning) = panel.fixed_warning {
+        return disclosure.is_empty().then(|| warning.to_owned());
+    }
     (!disclosure.is_empty()).then_some(disclosure)
 }
 
@@ -188,6 +209,7 @@ pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Resul
 fn acknowledged(screen: &str) -> bool {
     !screen.trim().is_empty()
         && !screen.contains(TITLE)
+        && !screen.contains(FOLDER_TITLE)
         && !key_hint::shows(screen, "Enter to confirm")
 }
 
@@ -261,6 +283,39 @@ mod tests {
             ] {
                 assert!(parse(&invalid).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn claude_2_1_353_binds_the_exact_folder_and_keeps_the_native_warning() {
+        let rule = "─".repeat(80);
+        let full = format!(
+            "{rule}\n Trust this folder?\n\n /work/example\n\n Files here can run code without asking.\n Learn more: https://code.claude.com/docs/en/permissions\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n"
+        );
+        let inline = full.replace(&format!("\n {PERMISSIONS_LINK}"), " Learn more");
+        let question = produced(&record(), &full).unwrap();
+        assert_eq!(question["questions"][0]["body"], "/work/example\n\nFiles here can run code without asking.");
+        assert_eq!(snapshot(&record(), &full), snapshot(&record(), &inline));
+        let compact = inline.replace("\n\n", "\n").replace("/work/example", "/work/\n example");
+        assert_eq!(snapshot(&record(), &full), snapshot(&record(), &compact));
+        let moved = full.replace("❯ No, exit", "  No, exit").replace("  Yes, I trust", "❯ Yes, I trust");
+        assert_eq!(snapshot(&record(), &moved), Some((question["question_hash"].clone(), 1)));
+        assert!(!acknowledged("Trust this folder?"));
+        for changed in [
+            full.replace("/work/example", "/work/other"),
+            full.replace("/work/example", "/work/example\n /other"),
+            full.replace(PERMISSIONS_LINK, LINKED_GUIDE),
+            full.replace("/permissions", "/security"),
+            full.replace(FOLDER_TITLE, TITLE),
+            full.replace("without asking.", "without asking?"),
+            inline.replace("Learn more", "Learn"),
+            inline.replace("enter to confirm", "enter to continue"),
+            inline.replace("Yes, I trust this folder", "Allow all"),
+            inline.replace("❯ No, exit", "  No, exit"),
+            format!("Example output\n{full}"),
+            format!("{full}\n❯ "),
+        ] {
+            assert!(produced(&record(), &changed).is_none(), "{changed}");
         }
     }
 

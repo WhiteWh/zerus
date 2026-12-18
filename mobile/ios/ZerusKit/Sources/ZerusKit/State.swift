@@ -53,6 +53,15 @@ public struct DisplayedAttachment: Codable, Hashable, Sendable {
 public enum AttachmentPolicy {
     public static let maxFiles = 32
     public static let maxTaskFiles = 8
+
+    // The local format accepts up to 32 files even when the selected relay
+    // accepts fewer. Preserve existing drafts and history across relay changes.
+    public static func messageLimit(_ capabilities: JSONObject?) -> Int {
+        guard let limits = capabilities?.object("attachment_limits"),
+              case .int(let count)? = limits["max_count"] else { return 8 }
+        return Int(min(Int64(maxFiles), max(0, count)))
+    }
+
     public static let fileLimitMessage = "Attach at most \(maxFiles) files."
     public static let maxFileBytes: Int64 = 10 * 1024 * 1024
     public static let maxTotalBytes: Int64 = 20 * 1024 * 1024

@@ -321,6 +321,22 @@ final class AttachmentViewTests: XCTestCase {
 
 /// Ported from Android AttachmentStoreTest; synthetic data and an injected software key.
 final class AttachmentStoreTests: XCTestCase {
+    func testMessageLimitFollowsTheRelayAndNeverExpandsTheLocalFormat() {
+        func limit(_ value: JSON) -> Int {
+            AttachmentPolicy.messageLimit(["attachment_limits": .object(["max_count": value])])
+        }
+        XCTAssertEqual(AttachmentPolicy.messageLimit(nil), 8)
+        XCTAssertEqual(AttachmentPolicy.messageLimit([:]), 8)
+        XCTAssertEqual(limit(.string("32")), 8)
+        XCTAssertEqual(limit(.int(-1)), 0)
+        XCTAssertEqual(limit(.int(0)), 0)
+        XCTAssertEqual(limit(.int(3)), 3)
+        XCTAssertEqual(limit(.int(8)), 8)
+        XCTAssertEqual(limit(.int(32)), 32)
+        XCTAssertEqual(limit(.int(.max)), 32)
+        XCTAssertEqual(AttachmentPolicy.maxTaskFiles, 8)
+    }
+
     private var temporary: URL!
     private var root: URL { temporary.appendingPathComponent("attachments") }
     private let key = StaticKeyProvider(SymmetricKey(size: .bits256))

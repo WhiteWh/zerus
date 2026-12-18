@@ -28,6 +28,7 @@ final class AppModel {
     private(set) var machines: [Machine] = []
     private(set) var relayOperations: [String: Set<String>] = [:]
     private(set) var relayFeatures: [String: Set<String>] = [:]
+    private(set) var relayAttachmentLimits: [String: Int] = [:]
     private(set) var machineOperations: [MachineKey: Set<String>] = [:]
     private(set) var machineFeatures: [MachineKey: Set<String>] = [:]
     /// Live catalog rows, before archive pages are merged.
@@ -419,6 +420,7 @@ final class AppModel {
             catalogFailures[connection.id] = nil
             relayOperations[connection.id] = nil
             relayFeatures[connection.id] = nil
+            relayAttachmentLimits[connection.id] = nil
             machineOperations = machineOperations.filter { $0.key.connectionId != connection.id }
             machineFeatures = machineFeatures.filter { $0.key.connectionId != connection.id }
             publishSessions()
@@ -555,6 +557,7 @@ final class AppModel {
             if let capabilities = result.capabilities {
                 relayOperations[connection.id] = Set(capabilities.strings("operations"))
                 relayFeatures[connection.id] = Set(capabilities.strings("features"))
+                relayAttachmentLimits[connection.id] = AttachmentPolicy.messageLimit(capabilities)
             }
             if connection.protocolVersion == 2 { pendingEncryptedPairings.remove(connection.id) }
             nextMachines += catalog.machines
