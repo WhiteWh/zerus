@@ -36,16 +36,16 @@ pub(crate) struct WatchWalk {
 }
 
 impl WatchWalk {
-    /// Recheck the bounded startup prefix without advancing this walk or
-    /// admitting a newer publication. The full walk must still finish.
-    pub(crate) fn verify_prefix(&self, root: &Path) -> anyhow::Result<()> {
+    /// Check new sources on the original cut for provisional display only.
+    /// The final check still covers every witness, starting at zero.
+    pub(crate) fn verify_prefix(&self, root: &Path, start: usize) -> anyhow::Result<usize> {
         let until = Instant::now() + Duration::from_millis(150);
         let scope = storage::listing_scope::Scope::enter(until);
-        self.witnesses.borrow().verify(root, self.reader.source_checks(true), until, false)?;
+        let end = self.witnesses.borrow().verify_from(start, root, self.reader.source_checks(true), until, false)?;
         self.original.reopen(root)?;
         scope.verify().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(Instant::now() < until, "Startup page timed out");
-        Ok(())
+        Ok(end)
     }
 
     pub(crate) fn admission_sleep(error: &anyhow::Error) -> Duration {

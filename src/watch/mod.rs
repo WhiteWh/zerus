@@ -528,26 +528,15 @@ impl Listing {
         prefix: &mut Prefix,
     ) -> anyhow::Result<Self> {
         let structure = source::structure_now().ok();
-        let mut saved = catalog::Builder::default();
         let (listing, cut, changes) = if indexed {
             let crate::cli::IndexedListing { listing, cut, changes } =
-                crate::cli::local_indexed_listing(config, initial, startup, prefix, |row, wire| {
-                    let marker = crate::state::WATCH_SAVED_SOURCE;
-                    let Some(source) = row[marker].as_str().map(str::to_owned) else {
-                        return Ok(());
-                    };
-                    row.as_object_mut().unwrap().remove(marker);
-                    let body = Packed::pack(row, Some(wire));
-                    saved.push(source.clone(), body)?;
-                    row[marker] = Value::String(source);
-                    Ok(())
-                })?;
+                crate::cli::local_indexed_listing(config, initial, startup, prefix)?;
             (listing, Some(cut), changes)
         } else {
             (crate::cli::local_listing(config)?, None, Vec::new())
         };
         let (mut rows, meta) = catalog::split(listing);
-        let mut saved = saved.finish()?;
+        let mut saved = std::mem::take(&mut prefix.saved).finish()?;
         // The builder sorts pages together. Bind bodies by source before
         // slots removes the private marker and disables duplicate keys.
         let mut packed: Vec<_> = rows

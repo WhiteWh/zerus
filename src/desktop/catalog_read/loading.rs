@@ -106,8 +106,14 @@ pub(super) fn read(
         "last_known":true,"display_only":true,"authority":false,"stale":false,
         "complete":false,"loading":true,"items":items,
     });
-    if next.is_some() {
+    if let Some(prefix) = &next {
         response["window_limit"] = json!(catalog::VIEWPORT_KEYS);
+        // A previous search could only see the old high water mark.
+        // Let the client try it again without polling on a stalled writer.
+        if window_more.is_none() && prior.is_some_and(|p| p.cursor.through < prefix.cursor.through)
+        {
+            response["loading_advanced"] = json!(true);
+        }
     }
     if let Some(more) = window_more {
         response["window_more"] = json!(more && next.is_some());

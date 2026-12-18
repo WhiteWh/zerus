@@ -3106,7 +3106,6 @@ pub(crate) fn local_indexed_listing(
     initial: bool,
     startup: &crate::watch::Startup,
     prefix: &mut crate::watch::Prefix,
-    mut save: impl FnMut(&mut Value, Box<serde_json::value::RawValue>) -> anyhow::Result<()>,
 ) -> anyhow::Result<IndexedListing> {
     const MAX_PAGES: usize = 4096;
     let root = state::watch_source::state_root();
@@ -3182,10 +3181,13 @@ pub(crate) fn local_indexed_listing(
         }
         for (row, wire) in rows.iter_mut().zip(wires) {
             if saved(row) {
-                save(row, wire.ok_or_else(|| anyhow::anyhow!("Missing indexed row body"))?)?;
+                prefix.save(row, wire.ok_or_else(|| anyhow::anyhow!("Missing indexed row body"))?)?;
             }
         }
         sessions.extend(rows);
+        if initial && next.is_some() {
+            prefix.advance(startup, &walk, &root, &sessions);
+        }
         if result.is_none() {
             result = Some(page);
         }

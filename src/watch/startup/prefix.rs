@@ -13,11 +13,27 @@ const ROWS: usize = 2048;
 const BYTES: usize = 6 << 20;
 const CURSOR: i64 = 1;
 
+// Extend only a full, contiguous prefix. The loading cursor retains its
+// original limits. Subsequent pages can already populate SQLite while the
+// listing thread builds the rest. No second queue or extra row bodies.
+const STAGE_ROWS: usize = 65_536;
+const STAGE_BYTES: usize = 192 << 20;
+const STAGE_FRAMES_PER_PAGE: usize = 4;
+
+struct Tail {
+    witnesses: usize,
+    through: usize,
+}
+
 pub(crate) struct Prefix {
+    pub(in crate::watch) saved: catalog::Builder,
     writer: Writer,
+    tail: Option<Tail>,
     reads: usize,
     bytes: usize,
-    seen: BTreeSet<String>,
+    // A repeated fingerprint only ends staging. Final frame verification
+    // still compares the full serialized keys and contents.
+    seen: BTreeSet<Digest32>,
     // End offset and fingerprint of each successfully queued frame.
     frames: Vec<(usize, Digest32)>,
 }
@@ -25,7 +41,9 @@ pub(crate) struct Prefix {
 impl Prefix {
     pub(in crate::watch) fn new(writer: Writer, enabled: bool) -> Self {
         Self {
+            saved: catalog::Builder::default(),
             writer,
+            tail: None,
             reads: if enabled { READS } else { 0 },
             bytes: 0,
             seen: BTreeSet::new(),
@@ -56,12 +74,107 @@ impl Prefix {
             || !startup.requested()
             || (!first && self.frames.is_empty())
             || self.writer.backlog() > DEFER_BYTES
-            || walk.verify_prefix(root).is_err()
         {
             self.reads = 0;
             return false;
         }
+        let Ok(witnesses) = walk.verify_prefix(root, 0) else {
+            self.reads = 0;
+            return false;
+        };
         self.reads -= 1;
+        if self.reads == 0 {
+            self.tail = Some(Tail {
+                witnesses,
+                through: 0,
+            });
+        }
+        true
+    }
+
+    pub(crate) fn save(&mut self, row: &mut Value, wire: Box<RawValue>) -> anyhow::Result<()> {
+        let marker = WATCH_SAVED_SOURCE;
+        let Some(source) = row[marker].as_str().map(str::to_owned) else {
+            return Ok(());
+        };
+        row.as_object_mut().unwrap().remove(marker);
+        let body = Packed::pack(row, Some(wire));
+        self.saved.push(source.clone(), body)?;
+        row[marker] = Value::String(source);
+        Ok(())
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        startup: &Startup,
+        walk: &WatchWalk,
+        root: &Path,
+        sessions: &[Value],
+    ) {
+        let Some(mut tail) = self.tail.take() else {
+            return;
+        };
+        let start = self.frames.last().map_or(0, |f| f.0);
+        if !startup.requested() || !(ROWS..STAGE_ROWS).contains(&start) {
+            return;
+        }
+        // The raw and public offsets must coincide before we can resume
+        // from the saved bodies. Stop on any ambiguous position.
+        if tail.through == 0 {
+            if sessions.len() != ROWS {
+                return;
+            }
+            tail.through = ROWS;
+        }
+        if tail.through < STAGE_ROWS && sessions.len() >= tail.through + ROWS {
+            let Ok(end) = walk.verify_prefix(root, tail.witnesses) else {
+                return;
+            };
+            tail.witnesses = end;
+            tail.through = sessions.len().min(STAGE_ROWS);
+        }
+        if self.stage(&sessions[..tail.through]) {
+            self.tail = Some(tail);
+        }
+    }
+
+    // Retry a busy FIFO on the next listing page. The sent offset is the
+    // only progress marker. The final snapshot resumes there if we stop.
+    fn stage(&mut self, checked: &[Value]) -> bool {
+        let mut reader = catalog::Reader::default();
+        let mut index = self.frames.last().map_or(0, |f| f.0);
+        for _ in 0..STAGE_FRAMES_PER_PAGE {
+            if index == checked.len() || self.writer.backlog() > DEFER_BYTES {
+                return true;
+            }
+            let mut items = Vec::new();
+            let mut bytes = 0;
+            for row in &checked[index..] {
+                let Some(packed) = row[WATCH_SAVED_SOURCE]
+                    .as_str()
+                    .and_then(|s| self.saved.packed(s))
+                else {
+                    return false;
+                };
+                let key = catalog::key(row);
+                let Ok(item) = reader.item(&key, row, Some(packed)) else {
+                    return false;
+                };
+                let size = item.get().len() + 1;
+                if bytes + size > PAGE_LIMIT {
+                    break;
+                }
+                if !self.seen.insert(Sha256::digest(key.as_bytes()).into()) {
+                    return false;
+                }
+                bytes += size;
+                items.push(item);
+                index += 1;
+            }
+            if items.is_empty() || !self.send(&items, STAGE_BYTES) {
+                return false;
+            }
+        }
         true
     }
 
@@ -115,7 +228,7 @@ impl Prefix {
             if row["parent"].is_object()
                 || row.get(UNCLAIMED_TERMINAL).is_some()
                 || self.seen.len() == ROWS
-                || !self.seen.insert(key.clone())
+                || !self.seen.insert(Sha256::digest(key.as_bytes()).into())
             {
                 self.reads = 0;
                 break;
@@ -148,7 +261,7 @@ impl Prefix {
                 break;
             }
             if bytes + size > PAGE_LIMIT {
-                if !self.send(&items) {
+                if !self.send(&items, BYTES) {
                     self.reads = 0;
                     return;
                 }
@@ -158,16 +271,16 @@ impl Prefix {
             bytes += size;
             items.push(item);
         }
-        if !items.is_empty() && !self.send(&items) {
+        if !items.is_empty() && !self.send(&items, BYTES) {
             self.reads = 0;
         }
     }
 
-    fn send(&mut self, items: &[Box<RawValue>]) -> bool {
+    fn send(&mut self, items: &[Box<RawValue>], limit: usize) -> bool {
         let Ok(body) = protocol::encode_catalog_snapshot(items, self.pages(), false, CURSOR) else {
             return false;
         };
-        if self.bytes + body.len() > BYTES || self.writer.backlog() > DEFER_BYTES {
+        if self.bytes + body.len() > limit || self.writer.backlog() > DEFER_BYTES {
             return false;
         }
         let end = self.frames.last().map_or(0, |f| f.0) + items.len();
@@ -258,6 +371,45 @@ mod tests {
             std::slice::from_ref(&saved),
         );
         check(&[json!({"name":"child","parent":{}}), saved], 0, &[]);
+    }
+
+    #[test]
+    fn extended_staging_uses_saved_bodies_and_rejects_late_changes() {
+        let writer = Writer::spawn(std::io::sink(), protocol::QUEUE_BYTES, PROBE, || {});
+        let mut prefix = Prefix::new(writer.clone(), true);
+        let mut rows = vec![json!({"name":"first"})];
+        prefix.page(&rows, &[None], 0);
+        let mut final_rows = vec![(catalog::key(&rows[0]), rows[0].clone())];
+        for i in 1..=64 {
+            let public = json!({
+                "name":format!("codex/example/{i}"), "run_id":format!("run-{i}"),
+                "cwd_source":"saved","state":"stopped","prompt":"z".repeat(4096)
+            });
+            let mut row = public.clone();
+            row[WATCH_SAVED_SOURCE] = json!(format!("source-{i}"));
+            prefix
+                .save(&mut row, serde_json::value::to_raw_value(&public).unwrap())
+                .unwrap();
+            assert!(row.get("prompt").is_none());
+            rows.push(row);
+            final_rows.push((catalog::key(&public), public));
+        }
+        assert!(prefix.stage(&rows));
+        assert_eq!(prefix.pages(), 2);
+        // Rechecking the same extent never sends the page twice.
+        assert!(prefix.stage(&rows));
+        assert_eq!(prefix.pages(), 2);
+        rows.push(rows[1].clone());
+        assert!(!prefix.stage(&rows));
+        assert_eq!(prefix.pages(), 2);
+        writer.halt();
+        let mut saved = std::mem::take(&mut prefix.saved).finish().unwrap();
+        let mut packed = vec![None];
+        packed.extend((1..=64).map(|i| saved.remove(&format!("source-{i}")).unwrap()));
+        assert_eq!(prefix.confirm(&final_rows, &packed), 65);
+        final_rows[60].1["prompt"] = json!("changed before commit");
+        packed[60] = Packed::new(&mut final_rows[60].1);
+        assert_eq!(prefix.confirm(&final_rows, &packed), 0);
     }
 
     #[test]

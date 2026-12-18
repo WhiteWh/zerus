@@ -11390,12 +11390,23 @@ and filtering. They remain outside action and notification lookups until
 the regular catalog supplies them. A retained list stays in place during
 later refreshes.
 
-On a multi-page indexed walk a preview subscriber can receive the first
-non-final `catalog` pages while Watch is still building the rest. The
-[startup measurements](benchmarks/2026-12-18-watch-prefix.md) cover this
-path. It checks up to four internal pages and sends at most 2,048 rows
-and 6 MiB of snapshot bodies. An unresolved terminal, parent, duplicate
-key, failed check or busy writer can shorten the prefix or suppress it.
+On a multi-page indexed walk a preview subscriber can receive non-final
+`catalog` pages while Watch is still building the rest. The
+[first four internal pages](benchmarks/2026-12-18-watch-prefix.md) can
+provide up to 2,048 rows and 6 MiB of snapshot bodies. An unresolved
+terminal, parent, duplicate key, failed check or busy writer can shorten
+this prefix or suppress it.
+
+When all 2,048 positions match, Watch can continue
+[staging saved rows](benchmarks/2026-12-19-catalog-pipeline.md) on the
+same snapshot. It checks new sources in groups against the original
+listing cut and queues up to four additional frames per internal page.
+The combined staging limit is 65,536 rows or 192 MiB of encoded frames,
+including the prefix. This measures cumulative traffic. The writer queue
+and the desktop loading cursor keep their own smaller limits. If the
+writer falls behind or a body cannot be reused, the verified snapshot
+can resume at the last queued position.
+
 Watch compares every staged frame with the final verified and ordered
 catalog before continuing the snapshot. A failed walk or mismatch after
 staging sends a `catalog` gap with reason `reset`. Discard that staging
@@ -11431,11 +11442,16 @@ An older actor receives only ordinary pages.
 The window accepts a status filter, case-insensitive substring query,
 account bindings, a folder scope and up to 48 ordered session names.
 Sessions derives the names from the saved project order on that computer.
-Without names the service orders by attention, current work, scheduled
-or waiting work, favorites and the remaining rows. Within each class it
-uses newest activity first and insertion ID for ties. A search examines
-up to 4,096 indexed candidates per request. A page may be empty while
-`window_more` is true. Repeating the window continues the search.
+Without a list of names, a new search first checks for a session whose
+full name or final tag exactly matches the trimmed query, including case.
+For a repeated tag the service checks one candidate in scope and insertion
+order. A match that passes every filter can arrive alone on the first
+page. The next request continues the case-insensitive substring search.
+Ranked results start with attention, then current work, scheduled or
+waiting work, favorites and the remaining rows. Within each class it uses
+newest activity first and insertion ID for ties. The exact lookup counts
+towards the limit of 4,096 indexed candidates per request. A page may be
+empty while `window_more` is true. Repeating the window continues the search.
 Changing it starts another search within the same baseline. A plain read
 continues sequential delivery. Only a null `next_cursor` ends the baseline.
 
