@@ -112,6 +112,44 @@ pub(super) struct Store {
     _gate: Option<storage::Guard>,
 }
 
+// Reuse the pager only across productive certified census slices. This
+// carries neither an admission decision, a transaction nor the writer gate.
+// Keep it private so the only way back to SQL is through open_for.
+#[cfg(unix)]
+pub(super) struct CensusPager {
+    db: Connection,
+    files: CensusFiles,
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+pub(super) struct CensusFiles {
+    root: (u64, u64),
+    dir: (u64, u64),
+    files: [crate::platform::PrivateFileVersion; 3],
+}
+
+#[cfg(unix)]
+impl CensusFiles {
+    fn observe(root: &Directory, dir: &Directory) -> Option<Self> {
+        // Opening and closing another descriptor can release SQLite's
+        // process-wide locks. Also check ctime for in-place restorations.
+        Some(Self {
+            root: root.object().ok()?,
+            dir: dir.object().ok()?,
+            files: [
+                dir.private_file_version("index.sqlite3").ok()??,
+                dir.private_file_version("index.sqlite3-wal").ok()??,
+                dir.private_file_version("index.sqlite3-shm").ok()??,
+            ],
+        })
+    }
+
+    fn objects(&self) -> [(u64, u64); 3] {
+        self.files.map(|file| (file.id.device, file.id.inode))
+    }
+}
+
 // An unrelated fork may retain a descriptor until exec. Only the publisher
 // owns this gate, so release it explicitly when its scope ends.
 fn writer_gate(file: File) -> std::io::Result<storage::Guard> {
@@ -179,9 +217,37 @@ impl Store {
         Self::open_index(path, Index::Shared)
     }
     pub fn open_index(path: &Path, index: Index) -> anyhow::Result<Self> {
-        Self::open_for(path, index, false)
+        Self::open_for(path, index, false, #[cfg(unix)] None)
     }
-    fn open_for(path: &Path, index: Index, checkpoint: bool) -> anyhow::Result<Self> {
+
+    #[cfg(unix)]
+    pub(super) fn census_files(&self) -> Option<CensusFiles> {
+        if self.index != Index::Certified || !self.db.is_autocommit() {
+            return None;
+        }
+        let files = CensusFiles::observe(&self.root, &self.dir)?;
+        (files.objects()[0] == self.object).then_some(files)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn park_census(self, before: &CensusFiles) -> Option<CensusPager> {
+        let files = self.census_files()?;
+        // Our commit can change lengths and timestamps, never the objects.
+        if before.objects() != files.objects() {
+            return None;
+        }
+        // Connection-local only. This cache disappears at the end of the
+        // census. Keep the usual settings for readers and point publishers.
+        self.db.execute_batch("PRAGMA cache_size=-8192").ok()?;
+        Some(CensusPager { db: self.db, files })
+    }
+
+    pub(super) fn open_for(
+        path: &Path,
+        index: Index,
+        checkpoint: bool,
+        #[cfg(unix)] pager: Option<CensusPager>,
+    ) -> anyhow::Result<Self> {
         let root = checked(Directory::open(&crate::platform::canonical(path)?))?;
         let dir = checked(root.ensure_listing_metadata_child("listing-metadata"))?;
         anyhow::ensure!(
@@ -240,13 +306,23 @@ impl Store {
                 (file, object, true)
             }
         };
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut db = Connection::open_with_flags(
+        let connect = || Connection::open_with_flags(
             dir.path.join("index.sqlite3"),
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        );
+        #[cfg(unix)]
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut db = match pager.filter(|saved| {
+            index == Index::Certified && !new && !checkpoint
+                && CensusFiles::observe(&root, &dir).as_ref() == Some(&saved.files)
+        }) {
+            Some(saved) => saved.db,
+            None => connect()?,
+        };
+        #[cfg(windows)]
+        let db = connect()?;
         // Concurrent Darwin WAL recovery can race the first schema read.
         // Only the background certified store waits. Shared publishers
         // still fail immediately and never hold up a canonical write.
@@ -630,7 +706,7 @@ impl Store {
         if error.to_string() == WAL_QUOTA {
             // Only the background owner may checkpoint. A pinned reader makes
             // this nonblocking attempt report busy; canonical writers do not wait.
-            let store = match Self::open_for(path, index, true) {
+            let store = match Self::open_for(path, index, true, #[cfg(unix)] None) {
                 Ok(store) => store,
                 Err(error)
                     if error.to_string() == "Display reader schema requires background rebuild" =>

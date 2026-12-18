@@ -1,5 +1,57 @@
 use super::*;
 
+fn park(store: Store) -> store::CensusPager {
+    let files = store.census_files().unwrap();
+    store.park_census(&files).unwrap()
+}
+
+#[test]
+fn census_pager_reopens_the_gate_and_rejects_an_intervening_commit() {
+    let root = fixture();
+    let root = root.path();
+    let index = store::Index::Certified;
+    let store = Store::open_index(root, index).unwrap();
+    // A connection-local value makes cache hits observable without
+    // materializing any rows in the durable index.
+    store.db.execute_batch("CREATE TEMP TABLE marker(value); INSERT INTO marker VALUES(1)").unwrap();
+    let hit = |store: &Store| -> bool {
+        store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE name='marker')",
+            [], |r| r.get(0)).unwrap()
+    };
+    let cached = park(store);
+    let store = Store::open_for(root, index, false, Some(cached)).unwrap();
+    assert!(hit(&store));
+    assert_eq!(store.db.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap(), -8192);
+    let cached = park(store);
+    let other = Store::open_index(root, index).unwrap();
+    assert_eq!(other.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    other.db.execute("UPDATE meta SET revision=71 WHERE id=1", []).unwrap();
+    drop(other);
+    let reopened = Store::open_for(root, index, false, Some(cached)).unwrap();
+    assert!(!hit(&reopened));
+    assert_eq!(reopened.db.query_row("SELECT revision FROM meta WHERE id=1", [], |r| r.get::<_, i64>(0)).unwrap(), 71);
+    let before = reopened.census_files().unwrap();
+    reopened.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(reopened.park_census(&before).is_none());
+    assert!(Store::open(root).unwrap().census_files().is_none());
+}
+
+#[test]
+fn census_pager_never_bypasses_the_writer_gate_or_disable_marker() {
+    let root = fixture();
+    let root = root.path();
+    let index = store::Index::Certified;
+    let cache = || park(Store::open_index(root, index).unwrap());
+    let cached = cache();
+    let guard = Store::open(root).unwrap();
+    let err = Store::open_for(root, index, false, Some(cached)).err().unwrap();
+    assert!(err.is::<store::PublisherBusy>());
+    drop(guard);
+    let cached = cache();
+    fs::write(root.join("listing-metadata/disabled"), b"1\n").unwrap();
+    assert!(Store::open_for(root, index, false, Some(cached)).is_err());
+}
+
 #[test]
 fn watch_checks_reopen_every_leaf_and_isolate_binding_folders() {
     let root = fixture();
