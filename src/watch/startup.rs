@@ -7,6 +7,7 @@ use std::path::Path;
 const REQUESTED: usize = 1;
 const FINISHED: usize = 2;
 const TRIED_COLD: usize = 4;
+const RETRY_COLD: usize = 8;
 
 #[derive(Clone, Default)]
 pub(crate) struct Startup(Arc<AtomicUsize>);
@@ -29,12 +30,32 @@ impl Startup {
     }
 
     pub(crate) fn sample(&self, root: &Path) -> Vec<Value> {
-        // Never repeat optional disk work on every admission retry. The
-        // certified first page remains available if this races enumeration.
-        if !self.pending() || self.0.fetch_or(TRIED_COLD, Ordering::Relaxed) != REQUESTED {
+        self.sample_with(|| WatchWalk::startup_rows(root))
+    }
+
+    fn sample_with(
+        &self,
+        sample: impl FnOnce() -> anyhow::Result<Option<Vec<Value>>>,
+    ) -> Vec<Value> {
+        // Claim the attempt before touching disk. Only an unavailable queue
+        // can rearm it, once, for the next ordinary admission timeout.
+        let Ok(prior) = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |flags| {
+                (flags & !RETRY_COLD == REQUESTED).then_some(flags | TRIED_COLD)
+            })
+        else {
             return vec![];
+        };
+        match sample() {
+            Ok(Some(rows)) => rows,
+            Ok(None) if prior & RETRY_COLD == 0 => {
+                self.0.fetch_or(RETRY_COLD, Ordering::Relaxed);
+                self.0.fetch_and(!TRIED_COLD, Ordering::Relaxed);
+                vec![]
+            }
+            _ => vec![],
         }
-        WatchWalk::startup_rows(root).unwrap_or_default()
     }
 
     pub(crate) fn publish(&self, rows: Vec<Value>, send: impl FnOnce(String)) {
@@ -80,5 +101,35 @@ impl Startup {
         if let Ok(body) = protocol::encode_body(&snapshot) {
             send(body);
         }
+    }
+}
+
+#[test]
+fn cold_preview_retries_only_an_unavailable_queue_once() {
+    let startup = Startup::default();
+    assert!(startup.sample_with(|| panic!("unsubscribed")).is_empty());
+    startup.subscribe(true);
+    assert!(startup.sample_with(|| Ok(None)).is_empty());
+    assert_eq!(
+        startup.sample_with(|| Ok(Some(vec![json!(1)]))),
+        vec![json!(1)]
+    );
+    assert!(startup.sample_with(|| panic!("already sampled")).is_empty());
+
+    for stop in [
+        Ok(None),
+        Ok(Some(vec![])),
+        Err(anyhow::anyhow!("source changed")),
+    ] {
+        let startup = Startup::default();
+        startup.subscribe(true);
+        let unavailable = matches!(stop, Ok(None));
+        assert!(startup.sample_with(|| stop).is_empty());
+        if unavailable {
+            assert!(startup.sample_with(|| Ok(None)).is_empty());
+        }
+        assert!(startup
+            .sample_with(|| panic!("unexpected retry"))
+            .is_empty());
     }
 }

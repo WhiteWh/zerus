@@ -163,6 +163,7 @@ pub(in crate::state) fn entry() -> Result<i32> {
         let mut work = None;
         let mut compatibility = None;
         let mut reconciliation = reconcile::Reconcile::default();
+        let mut census_pause = Instant::now();
         let mut last_state = String::new();
         let mut cloned_rows = std::env::var_os("ZERUS_WATCH_PROFILE").map(|_| {
             eprintln!(r#"ZERUS_LISTING_ACCOUNTING={{"cut":null,"cloned_rows":0}}"#);
@@ -219,6 +220,15 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     }
                     // A resident stream closes its gap before each new cut.
                     // Idle polling is fixed-size native metadata, never a census.
+                    if !stats.done && !stats.complete && stats.entries != 0
+                        && census_pause.elapsed() < Duration::from_millis(12)
+                    {
+                        // The slice already committed and released its writer
+                        // gate. Yield between short productive slices. Empty
+                        // slices (including contention) always back off.
+                        thread::yield_now();
+                        continue;
+                    }
                     thread::sleep(Duration::from_millis(if stats.complete {
                         200
                     } else if stats.done {
@@ -226,6 +236,7 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     } else {
                         1
                     }));
+                    census_pause = Instant::now();
                 }
                 Err(error) => {
                     // The writer gate can clear after maintain_shared tried

@@ -8,7 +8,7 @@ const MAX_BYTES: u64 = 1024;
 
 pub(super) fn directory(root: &Directory, create: bool) -> anyhow::Result<Directory> {
     if create {
-        checked(root.ensure_child(DIRECTORY))
+        checked(root.ensure_listing_metadata_child(DIRECTORY))
     } else {
         checked(root.child(DIRECTORY))
     }

@@ -46,11 +46,21 @@ pub(in crate::state) fn public(record: &Value) -> bool {
 pub(in crate::state) struct Scope(Option<Budget>);
 impl Scope {
     pub fn enter(until: Instant) -> Self {
+        Self::bounded(until, 16 << 20, ENTRY_LIMIT)
+    }
+
+    /// Helpers may format indexed rows but cannot spend a second canonical
+    /// observation budget. The owner retries any refusal under its real scope.
+    pub fn projection(until: Instant) -> Self {
+        Self::bounded(until, 0, 0)
+    }
+
+    fn bounded(until: Instant, bytes: usize, entries: usize) -> Self {
         Self(BUDGET.with(|budget| {
             budget.replace(Some(Budget {
                 until,
-                bytes: 16 << 20,
-                entries: ENTRY_LIMIT,
+                bytes,
+                entries,
                 failed: false,
             }))
         }))
@@ -230,6 +240,11 @@ mod tests {
         let path = directory.path().join("record.json");
         let file = fs::File::create(&path).unwrap();
         file.set_len(9 << 20).unwrap();
+        {
+            let scope = Scope::projection(Instant::now() + std::time::Duration::from_secs(2));
+            assert!(read(&path).unwrap().is_err());
+            assert!(scope.verify().is_err());
+        }
         {
             let scope = Scope::enter(Instant::now() + std::time::Duration::from_secs(2));
             assert!(read(&path).unwrap().is_ok());

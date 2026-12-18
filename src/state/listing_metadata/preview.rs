@@ -8,38 +8,19 @@ impl WatchWalk {
     /// Verify the actual binding on both sides of projecting it. Do not
     /// expose membership, terminal observations, child relationships or
     /// actionable state from this sample.
-    pub(crate) fn startup_rows(path: &Path) -> anyhow::Result<Vec<Value>> {
+    /// None means no paths were inspected and a later admission may try again.
+    pub(crate) fn startup_rows(path: &Path) -> anyhow::Result<Option<Vec<Value>>> {
         const LIMIT: usize = 32;
         let until = Instant::now() + BUDGET;
-        let store = Store::read_watch_index(path, None)?;
-        let root = &store.root.path;
-        let generation: Option<i64> = store
-            .db
-            .query_row(
-                "SELECT scan.generation FROM scan JOIN meta ON meta.id=scan.id
-             WHERE scan.id=1 AND meta.generation=0",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(generation) = generation else {
-            return Ok(Vec::new());
+        let (store, hints) = match startup_hints(path, LIMIT) {
+            Ok(pair) => pair,
+            Err(error) if publication_pending(&error) => return Ok(None),
+            Err(error) => return Err(error),
         };
-        if repair::rename_pending(root)? {
-            return Ok(Vec::new());
+        if hints.is_empty() {
+            return Ok(None);
         }
-        let mut statement = store.db.prepare(
-            "SELECT substr(q.source,1,257),substr(s.stamp,1,1025) FROM queue q
-             LEFT JOIN snapshots s ON s.generation=q.generation AND s.source=q.source
-             WHERE q.generation=?1 ORDER BY q.source LIMIT ?2",
-        )?;
-        let hints = statement
-            .query_map(params![generation, LIMIT], |row| {
-                Ok((Key(row.get(0)?), row.get::<_, Option<String>>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(statement);
-        store.db.execute_batch("ROLLBACK")?;
+        let root = &store.root.path;
         let (mut bytes, mut files) = (0, 0);
         let mut inputs = Vec::new();
         let scope = storage::listing_scope::Scope::enter(until);
@@ -80,7 +61,7 @@ impl WatchWalk {
         scope.verify().map_err(anyhow::Error::msg)?;
         drop(scope);
         if inputs.is_empty() || Instant::now() >= until {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         // The ordinary finish step can start Git for every distinct cwd.
         // Leave workspace metadata and cross-session decoration to the
@@ -98,8 +79,41 @@ impl WatchWalk {
         store.verify()?;
         watch::check_disable_marker(root)?;
         anyhow::ensure!(!repair::rename_pending(root)?, "Startup rename in progress");
-        Ok(rows)
+        Ok(Some(rows))
     }
+}
+
+type Hint = (Key, Option<String>);
+
+fn startup_hints(path: &Path, limit: usize) -> anyhow::Result<(Store, Vec<Hint>)> {
+    let store = Store::read_watch_index(path, None)?;
+    let root = &store.root.path;
+    let generation: Option<i64> = store
+        .db
+        .query_row(
+            "SELECT scan.generation FROM scan JOIN meta ON meta.id=scan.id
+         WHERE scan.id=1 AND meta.generation=0",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(generation) = generation else {
+        return Ok((store, Vec::new()));
+    };
+    anyhow::ensure!(!repair::rename_pending(root)?, "Startup rename in progress");
+    let mut statement = store.db.prepare(
+        "SELECT substr(q.source,1,257),substr(s.stamp,1,1025) FROM queue q
+         LEFT JOIN snapshots s ON s.generation=q.generation AND s.source=q.source
+         WHERE q.generation=?1 ORDER BY q.source LIMIT ?2",
+    )?;
+    let hints = statement
+        .query_map(params![generation, limit], |row| {
+            Ok((Key(row.get(0)?), row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    store.db.execute_batch("ROLLBACK")?;
+    Ok((store, hints))
 }
 
 const NAMES: usize = 8;
