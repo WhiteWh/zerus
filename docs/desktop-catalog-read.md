@@ -52,11 +52,20 @@ remains separate. A client must keep its existing list during a refresh.
 The one-use loading cursor pins the first SQLite staging generation. Each
 read can include newly committed rows of that same generation. It uses
 the normal page bounds, viewport hints and indexed selection. A selection
-leaves the sequential position intact. An empty page with a continuation
-can mean that the reader has caught up with the writer. The native client
-backs off on empty reads. A walk ends after at most 32 reads, 2,048 rows
-or 6 MiB of charged row data. A gap, replacement, disconnect or publication
-prevents the cursor from reaching another snapshot.
+leaves the sequential position intact. On empty sequential pages the
+native client backs off because it may have caught up with the writer.
+Empty search pages can continue immediately. A walk ends after at most
+32 reads, 2,048 rows or 6 MiB of charged row data. A gap, replacement,
+disconnect or publication prevents the cursor from reaching another
+snapshot.
+
+A sequential loading response with a continuation may include
+`loading_advanced:true` when the staged insertion fence has advanced
+since the previous read. The native client can retry an exhausted text
+search on the same cursor. It keeps both delivery limits and the skip
+set. Explicit project lists retain their own position. Older services
+omit the hint. After the loading walk ends, new searches use the next
+regular baseline. See the [staging and search measurements](benchmarks/2026-12-19-catalog-pipeline.md).
 
 Publication starts the ordinary baseline and change catch-up from scratch.
 Regular rows replace matching provisional keys individually. Only a

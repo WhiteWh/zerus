@@ -548,15 +548,27 @@ impl SourceWitnesses {
     pub(super) fn verify(
         &self,
         root: &Path,
-        mut checks: pages::SourceChecks<'_>,
+        checks: pages::SourceChecks<'_>,
         until: Instant,
         allow_newer: bool,
     ) -> anyhow::Result<()> {
+        self.verify_from(0, root, checks, until, allow_newer).map(|_| ())
+    }
+
+    pub(super) fn verify_from(
+        &self,
+        start: usize,
+        root: &Path,
+        mut checks: pages::SourceChecks<'_>,
+        until: Instant,
+        allow_newer: bool,
+    ) -> anyhow::Result<usize> {
+        let rows = self.rows.get(start..).ok_or_else(|| anyhow::anyhow!("Invalid source witness range"))?;
         let reader = checks.reader;
-        let namespace = self.rows.iter().any(|witness| witness.damaged)
+        let namespace = rows.iter().any(|witness| witness.damaged)
             .then(|| reader.namespace_witness()).transpose()?;
         let (mut bytes, mut files) = (0, 0);
-        for SourceWitness { source, stamp, identity, damaged, .. } in &self.rows {
+        for SourceWitness { source, stamp, identity, damaged, .. } in rows {
             anyhow::ensure!(Instant::now() < until, source!("Public listing verification deadline exceeded"));
             if let Some(identity) = identity {
                 if !checks.matches(source, stamp)? {
@@ -583,7 +595,7 @@ impl SourceWitnesses {
                 ).into());
             }
         }
-        Ok(())
+        Ok(self.rows.len())
     }
 }
 

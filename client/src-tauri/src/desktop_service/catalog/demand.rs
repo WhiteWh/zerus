@@ -60,6 +60,17 @@ impl Windows {
             self.exhausted = !more && self.pending_names < 48;
         } else {
             self.burst = 0;
+            // A miss on a growing prefix says nothing about later rows.
+            // Keep the walk and its budgets. Never rewind a project list.
+            if response["loading"] == true
+                && response["loading_advanced"] == true
+                && self
+                    .demand
+                    .as_ref()
+                    .is_some_and(|d| d.projects.is_empty() && !d.window.query.is_empty())
+            {
+                self.exhausted = false;
+            }
         }
     }
 }
@@ -78,6 +89,31 @@ mod tests {
             projects: Vec::new(),
             limit,
         }));
+    }
+
+    #[test]
+    fn a_search_miss_retries_only_after_loading_progress() {
+        let pump = Pump::default();
+        let mut windows = Windows::default();
+        set(&pump, "later", 48);
+        let searching = |w: &mut Windows| {
+            let mut r = json!({});
+            w.prepare(&pump, "peer", &mut r);
+            r["window"]["query"] == "later"
+        };
+        windows.observe(&json!({"loading":true,"window_limit":48}));
+        assert!(searching(&mut windows));
+        windows.observe(&json!({"loading":true,"window_limit":48,"window_more":false,"items":[]}));
+        assert!(!searching(&mut windows));
+        windows.observe(&json!({"loading":true,"window_limit":48,"items":[]}));
+        assert!(!searching(&mut windows));
+        windows.observe(&json!({"loading":true,"window_limit":48,"loading_advanced":true}));
+        assert!(searching(&mut windows));
+        windows.observe(
+            &json!({"loading":true,"window_limit":48,"window_more":false,"items":vec![0;48]}),
+        );
+        windows.observe(&json!({"loading":true,"window_limit":48,"loading_advanced":true}));
+        assert!(!searching(&mut windows));
     }
 
     #[test]

@@ -94,6 +94,17 @@ impl Builder {
         Ok(())
     }
 
+    pub(in crate::watch) fn packed(&self, source: &str) -> Option<&Packed> {
+        match self.by_source.get(source) {
+            Some(packed) => packed.as_ref(),
+            None => self
+                .pending
+                .iter()
+                .find(|(s, _)| s == source)
+                .map(|(_, p)| p),
+        }
+    }
+
     pub(in crate::watch) fn finish(mut self) -> anyhow::Result<BTreeMap<String, Option<Packed>>> {
         self.flush()?;
         Ok(self.by_source)

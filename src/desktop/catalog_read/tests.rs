@@ -696,14 +696,29 @@ fn startup_sample_is_ephemeral_and_yields_to_the_first_real_view() {
         assert_eq!(first["complete"], false);
         assert!(!f.feed.coverage("fresh"));
         assert_eq!(first["window_limit"], 48);
-        let mut next = query("catalog_page", "fresh", Some(&token(&first)));
-        next["window"] = json!({"query":"example/5"});
+        let mut probe = query("catalog_page", "fresh", Some(&token(&first)));
+        probe["window"] = json!({"query":"codex/example/5"});
+        let miss = reader.request(&f.store, &f.feed, &f.epoch, &probe);
+        assert_eq!(miss["items"], json!([]));
+        assert_eq!(miss["window_more"], false);
+        let mut next = query("catalog_page", "fresh", Some(&token(&miss)));
+        let query_text = if gap { "codex/example/5" } else { "example/5" };
+        next["window"] = json!({"query":query_text});
+        let other = reader.request(&f.store, &f.feed, &f.epoch, &progressive);
+        assert!(other.get("loading_advanced").is_none());
         let continued = snapshot(5, topic::CATALOG, 1, false, vec![3,4,5]);
         assert!(f.feed.apply(&mut f.store, &f.producer, &continued).unwrap().is_none());
+        // Observe growth on a second cursor, independent of the search.
+        let advanced = reader.request(&f.store, &f.feed, &f.epoch,
+            &query("catalog_page", "fresh", Some(&token(&other))));
+        assert_eq!(advanced["loading_advanced"], true);
+        let caught = reader.request(&f.store, &f.feed, &f.epoch,
+            &query("catalog_page", "fresh", Some(&token(&advanced))));
+        assert!(caught.get("loading_advanced").is_none());
         let second = reader.request(&f.store, &f.feed, &f.epoch, &next);
         assert_eq!(second["items"].as_array().unwrap().len(), 1);
         assert_eq!(second["items"][0]["key"], "run:run-5");
-        assert_eq!(second["window_more"], false);
+        assert_eq!(second["window_more"], gap);
         assert_eq!(reader.request(&f.store,&f.feed,&f.epoch,&next)["accepted"], false);
         let rest = reader.request(&f.store, &f.feed, &f.epoch,
             &query("catalog_page", "fresh", Some(&token(&second))));
@@ -733,6 +748,105 @@ fn startup_sample_is_ephemeral_and_yields_to_the_first_real_view() {
         assert_eq!(after["items"].as_array().unwrap().len(), if gap { 0 } else { 5 });
         assert!(!after.to_string().contains("run:run-1"));
     }
+}
+
+#[test]
+fn full_name_promotes_once_then_resumes_substrings_without_passing_the_fence() {
+    let (mut f, seq) = Fixture::watch(400);
+    let mut partial = item(200);
+    partial.row["name"] = json!("codex/example/399-extra");
+    f.delta(seq, 1, vec![partial], vec![]);
+    let mut reader = Reader::default();
+    let now = Instant::now();
+    let first = f.read(&mut reader, None, now);
+    let search = |reader: &mut Reader, f: &Fixture, previous: &Value, window: Value| {
+        let mut request = query("catalog_page", "peer", Some(&token(previous)));
+        request["window"] = window;
+        reader.at(&f.store, &f.feed, &f.epoch, &request, now)
+    };
+    let filtered = search(&mut reader, &f, &first,
+        json!({"query":"codex/example/399","filter":"paused"}));
+    assert_eq!(filtered["items"], json!([]));
+    let scoped = search(&mut reader, &f, &filtered,
+        json!({"query":"codex/example/399","names":["codex/example/399-extra"]}));
+    assert_eq!(scoped["items"][0]["key"], item(200).key);
+    let mut later = item(400);
+    later.row["name"] = json!("codex/example/399-new");
+    f.delta(seq + 1, 2, vec![later], vec![]);
+    let beyond = search(&mut reader, &f, &scoped, json!({"query":"codex/example/399-new"}));
+    assert_eq!(beyond["items"], json!([]));
+    let exact = json!({"query":" codex/example/399 "});
+    let hit = search(&mut reader, &f, &beyond, exact.clone());
+    assert_eq!(hit["items"].as_array().unwrap().len(), 1);
+    assert_eq!(hit["items"][0]["key"], item(399).key);
+    assert_eq!(hit["window_more"], true);
+    let rest = search(&mut reader, &f, &hit, exact);
+    assert_eq!(rest["items"], json!([]));
+    assert_eq!(rest["window_more"], false);
+    let mut page = first;
+    let mut keys = std::collections::BTreeSet::from([item(200).key, item(399).key]);
+    let mut next = Some(token(&rest));
+    loop {
+        for row in page["items"].as_array().unwrap() {
+            assert!(keys.insert(row["key"].as_str().unwrap().to_owned()));
+        }
+        let Some(cursor) = next else { break };
+        page = f.read(&mut reader, Some(&cursor), now);
+        next = page["next_cursor"].as_str().map(str::to_owned);
+    }
+    assert_eq!(keys.len(), 400);
+    assert!(!keys.contains(&item(400).key));
+}
+
+#[test]
+fn an_exact_match_does_not_exhaust_the_wider_query() {
+    let f = Fixture::new(200);
+    let mut reader = Reader::default();
+    let now = Instant::now();
+    let mut request = query("catalog_page", "peer", None);
+    request["window"] = json!({"query":"codex/example/1"});
+    let first = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["key"], item(1).key);
+    request["cursor"] = json!(token(&first));
+    let rest = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    assert_eq!(rest["items"].as_array().unwrap().len(), catalog::VIEWPORT_KEYS);
+    assert_eq!(rest["items"][0]["key"], item(10).key);
+    assert!(rest["items"].as_array().unwrap().iter().all(|i| i["key"] != item(1).key));
+}
+
+#[test]
+fn tag_probe_keeps_other_projects_and_exact_layout_names_distinct() {
+    let (mut f, seq) = Fixture::watch(320);
+    let renamed = ["codex/wood/sky", "claude/lake/sky", "codex/example/skyline", "/sky"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut entry = item(200 + i);
+            entry.row["name"] = json!(name);
+            entry
+        }).collect();
+    f.delta(seq, 1, renamed, vec![]);
+    let mut reader = Reader::default();
+    let now = Instant::now();
+    let mut request = query("catalog_page", "peer", None);
+    request["window"] = json!({"query":"sky"});
+    let first = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["key"], item(203).key);
+    request["cursor"] = json!(token(&first));
+    let rest = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    let keys: std::collections::BTreeSet<_> = rest["items"].as_array().unwrap().iter()
+        .map(|i| i["key"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(keys, (200..203).map(|i| item(i).key).collect());
+    request["cursor"] = Value::Null;
+    request["window"] = json!({"names":["sky","codex/wood/sky"]});
+    let layout = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    assert_eq!(layout["items"].as_array().unwrap().len(), 1);
+    assert_eq!(layout["items"][0]["key"], item(200).key);
+    request["window"] = json!({"query":"SKY"});
+    let folded = reader.at(&f.store, &f.feed, &f.epoch, &request, now);
+    assert_eq!(folded["items"].as_array().unwrap().len(), 4);
 }
 
 #[test]

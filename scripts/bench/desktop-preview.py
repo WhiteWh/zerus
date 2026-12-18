@@ -17,7 +17,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def measure(fixture, size, search, progressive, trace_staging=False):
+def measure(fixture, size, search, progressive, trace_staging=False, variants=False, loading_search=False):
     fixture.setUp()
     fixture.env.update(HGS_PEERS="", XDG_RUNTIME_DIR=str(fixture.root), XDG_SESSION_TYPE="wayland",
                        DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(fixture.root / "no-bus"),
@@ -41,7 +41,10 @@ def measure(fixture, size, search, progressive, trace_staging=False):
         fixture.addCleanup(monitor.close)
         staging = dict(samples=0, busy=0, high_water=0, seconds={})
 
+    last_progress = None
+
     def observe():
+        nonlocal last_progress
         if not trace_staging:
             return
         try:
@@ -59,13 +62,26 @@ def measure(fixture, size, search, progressive, trace_staging=False):
             fixture.assertLessEqual(staging["high_water"], count)
             fixture.assertLessEqual(count, size)
             staging["samples"] += 1
-            staging["high_water"] = count
+            if count > staging["high_water"]:
+                if last_progress is not None:
+                    gap = round(elapsed - last_progress, 3)
+                    if gap > staging.get("max_pause_seconds", 0):
+                        staging.update(max_pause_seconds=gap, pause_after_rows=staging["high_water"])
+                if count > 2048:
+                    staging.setdefault("beyond_prefix_seconds", round(elapsed, 3))
+                last_progress = elapsed
+                staging["high_water"] = count
             for percent in (25, 50, 75, 95):
                 if count * 100 >= size * percent:
                     staging["seconds"].setdefault(str(percent), round(elapsed, 3))
 
-    def read(cursor=None, query=None, start=False):
+            if loading_search and "probe" not in staging and size // 4 <= count < size // 2:
+                probe_staged_name(count)
+
+    def read(cursor=None, query=None, start=False, close=False):
         request = dict(op="catalog_page", request_id=str(uuid.uuid4()), computer="", cursor=cursor)
+        if close:
+            request["op"] = "catalog_close"
         if start:
             request["progressive"] = True
         if query is not None:
@@ -75,6 +91,42 @@ def measure(fixture, size, search, progressive, trace_staging=False):
         result = replies.get(timeout=10)
         fixture.assertEqual(result["request_id"], request["request_id"])
         return result["value"]
+
+    def probe_staged_name(count):
+        # Independent display read. Do not spend the original walk's quota
+        # or keep a SQLite snapshot open during a relay call.
+        row = monitor.execute(
+            "SELECT json FROM desktop_catalog_rows WHERE generation="
+            "(SELECT staged FROM desktop_catalog_sources WHERE computer='') "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+        if not row:
+            return
+        name = json.loads(row[0])["name"]
+        staging["probe"] = dict(observed_rows=count, **probe_name(name, name, True))
+
+    def probe_name(name, text, staged):
+        # A fresh cursor isolates each query and its promoted IDs.
+        cursor = None if staged else read()["next_cursor"]
+        before = time.monotonic()
+        for n in range(1, 33):
+            window = n % 5 != 0
+            result = read(cursor, text if window else None, start=staged and n == 1)
+            fixture.assertTrue(result["accepted"] and not result["authority"])
+            fixture.assertEqual(bool(result.get("loading")), staged)
+            fixture.assertEqual(result["complete"], not staged)
+            if staged:
+                fixture.assertTrue(result["last_known"])
+            cursor = result["next_cursor"]
+            names = [item["row"]["name"] for item in result["items"]]
+            if window:
+                fixture.assertTrue(all(text in value for value in names))
+            if name in names:
+                stats = dict(reads=n, ms=round((time.monotonic() - before) * 1000, 2), via_window=window)
+                if cursor:
+                    fixture.assertTrue(read(cursor, close=True)["closed"])
+                return stats
+            fixture.assertTrue(cursor and (not window or result["window_more"]))
+        raise AssertionError("Indexed name not found")
 
     preview = {}
     preview_seconds = None
@@ -146,7 +198,7 @@ def measure(fixture, size, search, progressive, trace_staging=False):
             row, = db.execute("SELECT json FROM desktop_catalog_rows WHERE generation="
                               "(SELECT visible FROM desktop_catalog_sources WHERE computer='') "
                               "ORDER BY id DESC LIMIT 1").fetchone()
-        pending = json.loads(row)["name"]
+        name = pending = json.loads(row)["name"]
     query_started = time.monotonic()
     reads = burst = transferred = 0
     slowest = 0
@@ -180,13 +232,20 @@ def measure(fixture, size, search, progressive, trace_staging=False):
             reads += 1
     fixture.assertEqual(len(keys), size)
     fixture.assertIsNone(pending)
+    if loading_search:
+        fixture.assertIn("probe", staging)
     fixture.assertTrue(preview.keys() <= keys)
     fixture.assertTrue(loading.keys() <= keys)
+    elapsed = time.monotonic() - started
+    if variants:
+        tag = name.rsplit("/", 1)[-1]
+        stats["tag"] = probe_name(name, tag, False)
+        stats["substring"] = probe_name(name, tag[1:], False)
     print(json.dumps(dict(rows=size, preview_rows=len(preview), preview_seconds=preview_seconds,
                           loading_rows=len(loading), loading_seconds=loading_seconds, loading_last=loading_last,
                           loading_reads=loading_reads, loading_bytes=loading_bytes,
                           max_loading_read_ms=round(loading_slowest * 1000, 2),
-                          first_page_seconds=first, catalog_seconds=time.monotonic() - started, search=stats,
+                          first_page_seconds=first, catalog_seconds=elapsed, search=stats,
                           **({"staging": staging} if trace_staging else {}))), flush=True)
 
 
@@ -195,12 +254,16 @@ def main():
     parser.add_argument("--hgs", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=10_000)
     parser.add_argument("--search", action="store_true", help="Request the last stored name after page one")
+    parser.add_argument("--search-variants", action="store_true", help="Also test the tag and a substring on fresh cursors")
     parser.add_argument("--progressive", action="store_true", help="Read the first snapshot while it is being indexed")
     parser.add_argument("--trace-staging", action="store_true", help="Sample staged row counts between relay reads")
+    parser.add_argument("--loading-search", action="store_true", help="Probe a staged name at one quarter of the walk")
     parser.add_argument("--scratch-parent", type=Path, required=True)
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or not 1 <= args.rows <= 100_000:
         parser.error("Use Linux and 1 to 100,000 rows")
+    if (args.loading_search or args.search_variants) and args.rows < 10_000:
+        parser.error("Use at least 10,000 rows for the search probes")
     if shutil.disk_usage(args.scratch_parent).free < args.rows * 350_000 + (512 << 20):
         parser.error("Insufficient scratch space")
     os.umask(0o077)
@@ -210,7 +273,8 @@ def main():
     from test_desktop_catalog_relay import CatalogRelay
     fixture = CatalogRelay()
     try:
-        measure(fixture, args.rows, args.search, args.progressive, args.trace_staging)
+        measure(fixture, args.rows, args.search or args.search_variants, args.progressive,
+                args.trace_staging or args.loading_search, args.search_variants, args.loading_search)
     finally:
         if not fixture.doCleanups():
             raise RuntimeError("Private service cleanup failed")
