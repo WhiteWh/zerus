@@ -810,14 +810,6 @@ elif args == ['desktop', 'watch', '--json']:
         wait(root / 'initial-complete')
         wait(root / 'release-offline')
         hint(1, '0', online=False)
-    if config.get('online_resync'):
-        wait(root / 'initial-complete')
-        wait(root / 'release-staging')
-        hint(1, '1', staging=True)
-        wait(root / 'staging-page')
-        wait(root / 'release-resync')
-        (root / 'resynced').touch()
-        hint(2, '0', 'b' * 32)
     if config.get('resume_delta'):
         wait(root / 'initial-complete')
         hint(1, '1')
@@ -840,9 +832,20 @@ elif args == ['desktop', 'watch', '--json']:
     seq, seen = max(100, watch_seq), set()
     heartbeat = time.monotonic() + 1
     git_catalog_failure_sent = False
+    staging = False
     while not select.select([sys.stdin], [], [], .005 if config.get('details') else .1)[0]:
         if cycle == 1 and (root / 'restart-watch').exists():
             raise SystemExit(0)
+        # Keep delivering Git detail frames while the catalog is being rebuilt.
+        if config.get('online_resync'):
+            if not staging and (root / 'initial-complete').exists() and (root / 'release-staging').exists():
+                staging = True
+                seq += 1
+                hint(seq, '1', staging=True)
+            if staging and (root / 'staging-page').exists() and (root / 'release-resync').exists() and not (root / 'resynced').exists():
+                (root / 'resynced').touch()
+                seq += 1
+                hint(seq, '0', 'b' * 32)
         if config.get('catalog_git_delay') and not git_catalog_failure_sent and (root / 'fail-catalog').exists():
             git_catalog_failure_sent = True
             seq += 1
