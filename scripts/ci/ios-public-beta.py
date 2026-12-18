@@ -13,7 +13,6 @@ from pathlib import Path
 import re
 import tempfile
 import time
-from typing import NamedTuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -60,13 +59,10 @@ def related(row, name, kind, check):
     return identity(value, kind, check)
 
 
-class Request(NamedTuple):
-    method: str
-    path: str
-
-    @property
-    def scope(self):
-        return self.method + ' ' + self.path
+class HTTPRefusal(Refusal):
+    def __init__(self, method, status):
+        self.status = status if type(status) is int and 100 <= status <= 599 else 0
+        super().__init__(f'ASC {method} refused (HTTP {self.status}); no response details logged')
 
 
 class Client:
@@ -79,12 +75,21 @@ class Client:
             allowed = (method == 'POST' and (path in ('/v1/betaAppReviewSubmissions', '/v1/betaBuildLocalizations') or
                        re.fullmatch(r'/v1/betaGroups/[A-Za-z0-9-]+/relationships/builds', path))) or (
                        method == 'PATCH' and re.fullmatch(r'/v1/betaBuildLocalizations/[A-Za-z0-9-]+', path))
-            require(not self.readonly and allowed, 'ASC write refused')
+            require(not self.readonly and allowed and query is None and isinstance(body, dict), 'ASC write refused')
+        else:
+            require(body is None, 'Invalid ASC operation')
         if query:
             path += '?' + urllib.parse.urlencode(sorted(query.items()))
-        operation = Request(method, path)
         try:
-            bearer = ASC.token(self.key, os.environ['ASC_KEY_ID'], os.environ['ASC_ISSUER_ID'], int(time.time()), operation)
+            key_id, issuer = os.environ['ASC_KEY_ID'], os.environ['ASC_ISSUER_ID']
+            now = int(time.time())
+            if method == 'GET':
+                bearer = ASC.token(self.key, key_id, issuer, now, ASC.ReadRequest('beta', path))
+            else:
+                # Apple defines the scope claim for GET requests only. Mint a
+                # short-lived token here after checking the exact write route.
+                bearer = ASC.sign_claims(self.key, key_id, {
+                    'iss': issuer, 'iat': now, 'exp': now + 60, 'aud': 'appstoreconnect-v1'})
             request = urllib.request.Request(ORIGIN + path, method=method,
                 data=json.dumps(body).encode() if body is not None else None,
                 headers={'Authorization': 'Bearer ' + bearer, 'Content-Type': 'application/json'})
@@ -98,7 +103,7 @@ class Client:
             raise
         except urllib.error.HTTPError as error:
             status = error.code; error.close()
-            raise Refusal(f'ASC {method} refused (HTTP {status}); no response details logged') from None
+            raise HTTPRefusal(method, status) from None
         except Exception:
             raise Refusal(f'ASC {method} outcome unavailable; no response details logged') from None
 
@@ -233,7 +238,11 @@ class Monitor:
 
     def payload(self, action):
         if action == 'notes':
-            attrs = {'whatsNew': f'Zerus development build {self.version} ({self.number}). Try demo and report feedback.'}
+            attrs = {'whatsNew': (
+                f'Zerus {self.version} ({self.number}). Try switching between projects and favorite sessions, '
+                'then rotate your phone while reading a conversation. Check the sync indicator after reconnecting '
+                'and try editing a draft. You can also explore the app in Demo mode.'
+            )}
             if self.localization:
                 return 'PATCH', f'/v1/betaBuildLocalizations/{self.localization}', {
                     'data': {'type': 'betaBuildLocalizations', 'id': self.localization, 'attributes': attrs}}
@@ -314,8 +323,11 @@ def apply(monitor, action, path, artifact):
     except FileExistsError:
         raise Refusal('Original write already attempted; read-only recovery, no retry') from None
     # One mutation only. A timeout/error/invalid reply is resolved with GETs, never replayed.
+    diagnostic = ''
     try:
         monitor.client.request(method, endpoint, body=body)
+    except HTTPRefusal as error:
+        diagnostic = f' (HTTP {error.status})'
     except Refusal:
         pass
     end = time.monotonic() + 60
@@ -323,7 +335,7 @@ def apply(monitor, action, path, artifact):
         monitor.snapshot()
         if monitor.done(action):
             return
-        require(time.monotonic() < end, 'Write outcome not observed; intent retained, no retry')
+        require(time.monotonic() < end, f'Write outcome not observed{diagnostic}; intent retained, no retry')
         time.sleep(min(10, max(0, end - time.monotonic())))
 
 

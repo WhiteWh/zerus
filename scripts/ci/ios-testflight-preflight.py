@@ -70,9 +70,15 @@ def read_request(endpoint, query):
 
 
 def token(key, key_id, issuer, now, read):
+    if not read.scope.startswith('GET '):
+        raise ValueError('Exact ASC read required')
+    return sign_claims(key, key_id, {'iss': issuer, 'iat': now, 'exp': now + 120,
+                                     'aud': 'appstoreconnect-v1', 'scope': [read.scope]})
+
+
+def sign_claims(key, key_id, claims):
     header = encode({'alg': 'ES256', 'kid': key_id, 'typ': 'JWT'})
-    payload = encode({'iss': issuer, 'iat': now, 'exp': now + 120, 'aud': 'appstoreconnect-v1',
-                      'scope': [read.scope]})
+    payload = encode(claims)
     body = header + b'.' + payload
     signature = subprocess.check_output(['openssl', 'dgst', '-sha256', '-sign', str(key)],
                                         input=body, stderr=subprocess.PIPE, timeout=10)
