@@ -74,7 +74,7 @@ pub fn page(
         {
             let mut insert = tx.prepare_cached(INSERT_ROW)?;
             for item in items {
-                insert_row(&mut insert, stage, &item.key, &item.row)?;
+                insert_row(&mut insert, stage, &item.key, &item.row, &mut |_, _| {})?;
             }
         }
         let rows: i64 = tx.query_row(

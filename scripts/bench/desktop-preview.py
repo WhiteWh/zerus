@@ -17,7 +17,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def measure(fixture, size, search, progressive):
+def measure(fixture, size, search, progressive, trace_staging=False):
     fixture.setUp()
     fixture.env.update(HGS_PEERS="", XDG_RUNTIME_DIR=str(fixture.root), XDG_SESSION_TYPE="wayland",
                        DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(fixture.root / "no-bus"),
@@ -29,8 +29,40 @@ def measure(fixture, size, search, progressive):
     spec.loader.exec_module(generator)
     generator.generate(fixture.root, size, 0)
     started = time.monotonic()
-    fixture.serve(background=True)
+    service, _ = fixture.serve(background=True)
     child, _, replies = fixture.relay()
+
+    staging = {}
+    if trace_staging:
+        # Sample only maintained counters. A new read snapshot per observation
+        # avoids pinning the WAL during the rest of the walk.
+        monitor = sqlite3.connect((fixture.desktop / "state.sqlite3").as_uri() + "?mode=ro",
+                                  uri=True, timeout=0, isolation_level=None)
+        fixture.addCleanup(monitor.close)
+        staging = dict(samples=0, busy=0, high_water=0, seconds={})
+
+    def observe():
+        if not trace_staging:
+            return
+        try:
+            row = monitor.execute(
+                "SELECT g.rows FROM desktop_catalog_sources s "
+                "JOIN desktop_catalog_generations g ON g.id=s.staged WHERE s.computer=''").fetchone()
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            staging["busy"] += 1
+            return
+        if row:
+            count, = row
+            elapsed = time.monotonic() - started
+            fixture.assertLessEqual(staging["high_water"], count)
+            fixture.assertLessEqual(count, size)
+            staging["samples"] += 1
+            staging["high_water"] = count
+            for percent in (25, 50, 75, 95):
+                if count * 100 >= size * percent:
+                    staging["seconds"].setdefault(str(percent), round(elapsed, 3))
 
     def read(cursor=None, query=None, start=False):
         request = dict(op="catalog_page", request_id=str(uuid.uuid4()), computer="", cursor=cursor)
@@ -59,6 +91,7 @@ def measure(fixture, size, search, progressive):
             while True:
                 loading_reads += 1
                 loading_slowest = max(loading_slowest, time.monotonic() - before)
+                observe()
                 fixture.assertTrue(page["accepted"] and page["loading"] and page["online"]
                                    and page["last_known"] and not page["complete"] and not page["authority"]
                                    and page["projection"] is None and page["start_revision"] is None
@@ -89,10 +122,20 @@ def measure(fixture, size, search, progressive):
             fixture.assertEqual(len(preview), len(page["preview"]))
         if page.get("items"):
             break
+        observe()
         time.sleep(0.05)
     else:
         raise TimeoutError("No complete local catalog")
     first = time.monotonic() - started
+    if trace_staging:
+        # Process totals to the first regular page, including pipe traffic.
+        # These are logical bytes. They do not measure physical disk traffic.
+        proc = Path("/proc") / str(service.pid)
+        io = dict(line.split() for line in (proc / "io").read_text().splitlines())
+        staging["service_rchar"] = int(io["rchar:"])
+        staging["service_wchar"] = int(io["wchar:"])
+        status = (proc / "status").read_text().splitlines()
+        staging["service_peak_kib"] = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
     keys = set()
     stats = {}
     pending = None
@@ -143,7 +186,8 @@ def measure(fixture, size, search, progressive):
                           loading_rows=len(loading), loading_seconds=loading_seconds, loading_last=loading_last,
                           loading_reads=loading_reads, loading_bytes=loading_bytes,
                           max_loading_read_ms=round(loading_slowest * 1000, 2),
-                          first_page_seconds=first, catalog_seconds=time.monotonic() - started, search=stats)), flush=True)
+                          first_page_seconds=first, catalog_seconds=time.monotonic() - started, search=stats,
+                          **({"staging": staging} if trace_staging else {}))), flush=True)
 
 
 def main():
@@ -152,6 +196,7 @@ def main():
     parser.add_argument("--rows", type=int, default=10_000)
     parser.add_argument("--search", action="store_true", help="Request the last stored name after page one")
     parser.add_argument("--progressive", action="store_true", help="Read the first snapshot while it is being indexed")
+    parser.add_argument("--trace-staging", action="store_true", help="Sample staged row counts between relay reads")
     parser.add_argument("--scratch-parent", type=Path, required=True)
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or not 1 <= args.rows <= 100_000:
@@ -165,7 +210,7 @@ def main():
     from test_desktop_catalog_relay import CatalogRelay
     fixture = CatalogRelay()
     try:
-        measure(fixture, args.rows, args.search, args.progressive)
+        measure(fixture, args.rows, args.search, args.progressive, args.trace_staging)
     finally:
         if not fixture.doCleanups():
             raise RuntimeError("Private service cleanup failed")

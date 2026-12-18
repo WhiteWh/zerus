@@ -115,6 +115,43 @@ fn snapshot_keeps_unknown_fields_and_sequence_encoded_items_compatible() {
 }
 
 #[test]
+fn prepared_rows_match_sql_bytes_and_never_publish_a_rejected_page() {
+    let (mut db, source) = setup();
+    let mut first = item(1);
+    first.row["summary"] = json!("東京 \"quoted\"\n");
+    let mut page = snapshot(2, 0, true, 1, vec![first.clone(), item(2)]);
+    let Body::Snapshot(payload) = &mut page.body else {
+        unreachable!()
+    };
+    payload.items.as_mut().unwrap()[1] = json!([item(2).key, item(2).row]);
+    let mut prepared = Vec::new();
+    let mut record = |raw: &str, value: &Value| {
+        assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), *value);
+        prepared.push(raw.to_owned());
+    };
+    apply_with_rows(&mut db, &source, &page, &mut record).unwrap();
+    first.row["summary"] = json!("changed");
+    let update = delta(3, 2, vec![first.clone()], &[]);
+    apply_with_rows(&mut db, &source, &update, &mut record).unwrap();
+    let mut invalid = item(4);
+    invalid.key = item(5).key;
+    let rejected = snapshot(4, 0, true, 3, vec![item(3), invalid]);
+    assert!(apply_with_rows(&mut db, &source, &rejected, record).is_err());
+    assert_eq!(prepared.len(), 4);
+    assert_eq!(prepared[3], item(3).row.to_string());
+    let stored: Vec<String> = db
+        .prepare("SELECT json FROM desktop_catalog_rows ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stored, [prepared[2].clone(), prepared[1].clone()]);
+    assert_eq!(visible(&db), vec![first.row, item(2).row]);
+    assert!(!status(&db, "peer").unwrap().complete);
+}
+
+#[test]
 fn snapshot_swap_is_atomic_and_preserves_exact_private_rows() {
     let (mut db, source) = setup();
     assert_eq!(

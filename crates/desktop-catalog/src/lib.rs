@@ -287,7 +287,19 @@ fn replace_source(
 /// order. A rejected current frame invalidates coverage without deleting the
 /// visible generation. A stale callback cannot invalidate its replacement.
 pub fn apply(db: &mut Connection, source: &Source, frame: &Frame) -> Result<Applied> {
-    let result = apply_inner(db, source, frame);
+    apply_with_rows(db, source, frame, |_, _| {})
+}
+
+/// Like [`apply`], but let the owner of the connection prime its SQL functions
+/// with each validated row and the exact JSON about to be bound. The callback
+/// runs before the write and can see rows that will subsequently roll back.
+pub fn apply_with_rows(
+    db: &mut Connection,
+    source: &Source,
+    frame: &Frame,
+    mut prepare: impl FnMut(&str, &Value),
+) -> Result<Applied> {
+    let result = apply_inner(db, source, frame, &mut prepare);
     if result.is_err() {
         // If storage itself fails this can also fail: the actor must pause that
         // component on ANY error, rather than trust a previously complete row.
@@ -368,7 +380,12 @@ pub fn remove_source(db: &mut Connection, source: &Source) -> Result<()> {
     Ok(())
 }
 
-fn apply_inner(db: &mut Connection, source: &Source, frame: &Frame) -> Result<Applied> {
+fn apply_inner(
+    db: &mut Connection,
+    source: &Source,
+    frame: &Frame,
+    prepare: &mut dyn FnMut(&str, &Value),
+) -> Result<Applied> {
     check_frame(frame)?;
     let tx = db.transaction()?;
     let mut old = current(&tx, source)?;
@@ -424,10 +441,10 @@ fn apply_inner(db: &mut Connection, source: &Source, frame: &Frame) -> Result<Ap
                     if let (Some(key), Some(row)) =
                         (item.get("key").and_then(Value::as_str), item.get("row"))
                     {
-                        insert_row(&mut insert, stage, key, row)?;
+                        insert_row(&mut insert, stage, key, row, prepare)?;
                     } else {
                         let item: watch::CatalogItem = serde_json::from_value(item.clone())?;
-                        insert_row(&mut insert, stage, &item.key, &item.row)?;
+                        insert_row(&mut insert, stage, &item.key, &item.row, prepare)?;
                     }
                 }
             }
@@ -451,6 +468,7 @@ fn apply_inner(db: &mut Connection, source: &Source, frame: &Frame) -> Result<Ap
             let visible = old.visible.context("delta without visible generation")?;
             for item in &delta.upsert {
                 let json = row_json(item)?;
+                prepare(&json, &item.row);
                 tx.execute("INSERT INTO desktop_catalog_rows(generation,key,json,bytes,approval) VALUES(?1,?2,?3,?4,?5)
                     ON CONFLICT(generation,key) DO UPDATE SET json=excluded.json,bytes=excluded.bytes,approval=excluded.approval",
                     params![visible, item.key, json, charge(&item.key, &json), approvals::approval_phase(&item.row) as i64])?;
@@ -919,8 +937,10 @@ fn insert_row(
     stage: i64,
     key: &str,
     row: &Value,
+    prepare: &mut dyn FnMut(&str, &Value),
 ) -> Result<()> {
     let json = checked_row_json(key, row)?;
+    prepare(&json, row);
     insert.execute(params![
         stage,
         key,
