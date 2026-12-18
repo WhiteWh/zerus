@@ -767,7 +767,7 @@ impl Outcome {
     /// request ID alone and keeps an earlier `submitted` record when a later
     /// submit with other content or another session is refused, so the
     /// receipt proves this original only when its session (`name`), run,
-    /// conversation, stdin digest and terminal transport are all this
+    /// conversation, stdin digest and native transport are all this
     /// plan's and its status is `submitted`. `in_progress` and anything else
     /// is never an outcome.
     pub fn from_receipt(plan: &Plan, bytes: &[u8]) -> Result<Self, &'static str> {
@@ -775,17 +775,28 @@ impl Outcome {
             return Err(RECEIPT_INVALID);
         }
         let receipt: CliReceipt = serde_json::from_slice(bytes).map_err(|_| RECEIPT_INVALID)?;
+        // Teams also checks direct CLI sends here. A Cursor doorbell needs
+        // an ACP acknowledgement for an established conversation. This does
+        // not admit Cursor to the deferred terminal send path.
+        let transport_matches = if plan.session.starts_with("cursor/") {
+            receipt.transport == "cursor_acp"
+                && !plan.run_id.is_empty()
+                && !plan.conversation_id.is_empty()
+                && receipt.native_queued_message_id.is_none()
+        } else {
+            receipt.transport == "terminal"
+                || (receipt.transport == "codex_queue"
+                    && receipt
+                        .native_queued_message_id
+                        .as_deref()
+                        .is_some_and(uuid))
+        };
         let exact = receipt.request_id == plan.request_id
             && receipt.name == plan.session
             && receipt.run_id == plan.run_id
             && receipt.conversation_id == plan.conversation_id
             && receipt.digest == plan.input_sha256
-            && (receipt.transport == "terminal"
-                || (receipt.transport == "codex_queue"
-                    && receipt
-                        .native_queued_message_id
-                        .as_deref()
-                        .is_some_and(uuid)));
+            && transport_matches;
         if !exact || receipt.refusal_schema.is_some() {
             return Err(RECEIPT_MISMATCH);
         }

@@ -1339,7 +1339,18 @@ fn observed_summary(
             output["attention_id"] = question["question_id"].clone();
             output["status_detail"] = json!(startup_choice::detail(record, &question));
         }
-        if shown {
+        if !shown && codex_update::updating(record) {
+            output["activity"] = json!("busy");
+            output["phase"] = json!("working");
+            output["codex_updating"] = json!(true);
+            output["activity_detail"] = json!(codex_update::INSTALLING);
+        } else if !shown && codex_update::needs_unlock(record) {
+            output["activity"] = json!("busy");
+            output["phase"] = json!("input");
+            output["attention_id"] = json!(format!("codex-unlock:{}", string(record,"run_id")));
+            output["codex_project_unlock"] = json!(true);
+        }
+        if shown || output["codex_project_unlock"] == true {
             wait_for_chooser(&mut output);
         }
     }
@@ -1774,18 +1785,30 @@ pub(super) fn inspection_with(
             .unwrap()
             .extend(telemetry::unavailable().as_object().unwrap().clone());
         workspace::enrich(std::slice::from_mut(&mut value), &cwds);
-        match untracked_shell::capture(name) {
-            Ok(identity) => value["untracked_terminal"] = json!(identity),
-            Err(_) => {
-                value["untracked_terminal_reason"] =
-                    json!(zerus_client_core::untracked_shell::UNVERIFIED)
-            }
+        if let Ok(identity) = untracked_shell::capture(name) {
+            value[identity.field()] = json!(identity);
+        }
+        // Older desktops only accept the original shell proof.
+        if value.get("untracked_terminal").is_none() {
+            value["untracked_terminal_reason"] = json!(zerus_client_core::untracked_shell::UNVERIFIED);
         }
         value
     };
     if archive_id.is_none() && !record_path(name).exists() {
         session_id::verify_absent(name)?;
         drop(_guard);
+        if name.starts_with("sh/") {
+            if let Some(folder) = backend::current().shell_folder(name).filter(|folder| {
+                zerus_client_core::creation::canonical_uuid(&folder.launch_id)
+                    && folder.created > 0
+                    && std::path::Path::new(&folder.cwd).is_absolute()
+                    && !folder.cwd.chars().any(char::is_control)
+            }) {
+                let mut value = untracked(BTreeMap::from([(name.to_owned(), folder.cwd)]));
+                value["folder_launch"] = json!({"id": folder.launch_id, "created": folder.created});
+                return Ok(value);
+            }
+        }
         return Ok(untracked(workspace::pane_cwds()));
     }
     let mut record = if let Some(id) = archive_id {
@@ -1917,7 +1940,7 @@ pub(super) fn inspection_with(
             output["terminal_native_accept_supported"] = json!(true);
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if archive_id.is_none()
         && panes.is_some()
         && output["process_state"] == "exited"
@@ -2044,6 +2067,18 @@ pub(super) fn inspection_with(
     output["clear_context_dismiss"] = json!(archive_id.is_none() && output["clear_context_supported"] != true
         && clear_context::dismissable(&record,panes.is_some()) && !clear_context::startup_choice(&output["pending_questions"]));
     output["interrupt_supported"] = json!(archive_id.is_none() && interrupt::available(&record,panes.is_some()));
+    if record["agent"] == "cursor" {
+        output["cursor_transport"] = record["cursor_transport"].clone();
+        output["cursor_version"] = record["cursor_version"].clone();
+        output["cursor_reason"] = record["cursor_reason"].clone();
+        let reason = if archive_id.is_some() { "Resume this Cursor conversation before sending.".to_owned() }
+            else if panes.is_none() { "Cursor process state is unavailable. Refresh or open Terminal.".to_owned() }
+            else { cursor::ready(&record, true).err().unwrap_or_default() };
+        output["cursor_message_can_send"] = json!(reason.is_empty());
+        output["cursor_message_reason"] = json!(reason);
+        output["attachments_supported"] = json!(false);
+        output["attachments_reason"] = json!("Cursor attachments are available in the native terminal. Send a file path as text.");
+    }
     cache_hint::enrich(&record,&mut output,archive_id.is_none()&&panes.is_some());
     phases.mark("actions");
     #[cfg(test)]

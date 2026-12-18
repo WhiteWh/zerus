@@ -105,7 +105,6 @@ print(result.stdout, end="")
             "PATH": f"{self.tools}:/usr/bin:/bin",
             "ZERUS_TEST_LAUNCHCTL_LOG": str(self.log),
             "ZERUS_TEST_LAUNCHCTL_STATE": str(self.state),
-            "PYTHONDONTWRITEBYTECODE": "1",
         }
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                     "XDG_RUNTIME_DIR", "TMPDIR", "TMUX_TMPDIR"):
@@ -113,6 +112,7 @@ print(result.stdout, end="")
             environment[key] = str(directory)
         result = subprocess.run([sys.executable, str(self.app / "Contents/Resources/bin/zerus-setup"), *arguments],
                                 env=environment, capture_output=True, text=True, timeout=60)
+        self.assertEqual(list(self.app.rglob("__pycache__")), [], "setup modified the signed application")
         if check:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
@@ -122,6 +122,13 @@ print(result.stdout, end="")
 
     def launchctl_calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_direct_desktop_helper_probe_preserves_signed_resources(self):
+        # The GUI also probes this installer independently of zerus-setup.
+        helper = self.app / "Contents/Resources/setup/install-macos-desktop-service.py"
+        subprocess.run([sys.executable, str(helper), "--help"], check=True, capture_output=True,
+                       env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"}, timeout=20)
+        self.assertEqual(list(self.app.rglob("__pycache__")), [])
 
     def test_tray_agent_template_runs_as_an_interactive_job(self):
         # Without ProcessType launchd starts the GUI as a daemon and clamps all its

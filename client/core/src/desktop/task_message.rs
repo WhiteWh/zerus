@@ -612,7 +612,7 @@ impl Lookup {
 }
 
 /// The client's per-request staging of a reference original's attachments.
-#[cfg(unix)]
+#[cfg_attr(windows, path = "task_message/staging_windows.rs")]
 pub mod staging;
 
 /// The explicit review and release of charged custody inputs.

@@ -24,6 +24,31 @@ function harness() {
 }
 
 describe("the approval journal", () => {
+  it("keeps the page inert through debounce and discards a late answer for the old filter", async () => {
+    const h = harness();
+    h.journal.firstPage();
+    const page = { entries: [entry(9)], next: 9, previous: 0 };
+    h.lists[0].reply.resolve(page);
+    await settle();
+    h.journal.firstPage();
+    h.filters.host = "new-host";
+    h.journal.filterEdited();
+    h.lists[1].reply.resolve({ ...page, entries: [entry(8)] });
+    await settle();
+    expect(h.shown().loading).toBe(true);
+    expect(h.shown().page).toBe(page);
+    h.journal.older();
+    h.journal.select("9");
+    expect(h.lists).toHaveLength(2);
+    expect(h.details).toHaveLength(0);
+    h.journal.firstPage();
+    expect(h.lists[2].request.host).toBe("new-host");
+    h.lists[2].reply.resolve({ ...page, entries: [] });
+    await settle();
+    expect(h.shown().loading).toBe(false);
+    expect(h.shown().page.entries).toEqual([]);
+  });
+
   it("carries the selected service journal and fixed high water through pages and details", async () => {
     const h = harness();
     const scope: JournalScope = { configuration: "a".repeat(64), epoch: "epoch-a", generation: 1, journal: "journal-a", through: 53, host: "", session: "" };

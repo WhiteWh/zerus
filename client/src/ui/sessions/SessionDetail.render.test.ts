@@ -37,6 +37,7 @@ vi.mock("../../bridge", async (original) => {
   };
   return {
     ...bridge,
+    sessionFolderOpen: withDesktop(bridge.sessionFolderOpen), copyText: withDesktop(bridge.copyText),
     composerEdit: withDesktop(bridge.composerEdit), sendMessage: withDesktop(bridge.sendMessage),
     composerRemoveWaiting: withDesktop(bridge.composerRemoveWaiting),
     composerConfirmWaiting: withDesktop(bridge.composerConfirmWaiting),
@@ -148,6 +149,22 @@ async function open(row: ViewRow, tab: "activity" | "processes" | "terminal" = "
   activity.applyActivity([{ computer: "", key: key.slice(1), kind: "state", payload: { rev: 1, value: { run_id: row.run_id, conversation_id: row.conversation_id, activity: "idle", phase: "idle", activity_summary: "Ready" } } }]);
   return key;
 }
+
+it("keeps the Codex installer visible in Activity only while the same session is updating", async () => {
+  const row: ViewRow = { ...fixtureRow(), status: "working", caption: "Updating Codex", phase: "working", conversation_id: "" };
+  await open(row);
+  expect(host.querySelector(".act-scroll [role=status]")?.textContent).toContain("Updating Codex");
+  put({ ...row, status: "ready", caption: "Ready", phase: "idle" });
+  await flush();
+  expect(host.querySelector(".act-scroll")?.textContent).not.toContain("Updating Codex");
+  expect(detailTab()).toBe("activity");
+  put({ ...row, status: "attention", caption: "Unlock project", phase: "input" });
+  await flush();
+  expect(host.querySelector(".act-scroll .notice")?.textContent).toContain("Bitwarden");
+  host.querySelector<HTMLButtonElement>(".act-scroll .notice button")!.click();
+  await flush();
+  expect(detailTab()).toBe("terminal");
+});
 
 it("waits for fresh Claude loop state after reconnect before handing off to Terminal", async () => {
   const row: ViewRow = { ...fixtureRow(), name: "claude/example/loops", agent: "claude", status: "scheduled",
@@ -1102,6 +1119,83 @@ it.skip("keeps full cache and context controls independent and draft files outsi
   expect(host.querySelector(".cmp-actions .cmp-send")?.textContent).toBe("Send");
 });
 
+// WhiteWh fork: the fork's composer does not wire attachment mentions yet.
+it.skip("mentions the chosen draft file at a backwards selection and again by keyboard at the attachment limit", async () => {
+  const row = fixtureRow("Mention attached files");
+  const attachments = Array.from({ length: 8 }, (_, i) => ({
+    name: i === 7 ? "notes.txt" : "pasted-image.png", mime: i === 7 ? "text/plain" : "image/png",
+    path: `/example/${i}`, reference: i === 7 ? "[File #9]" : `[Image #${i + 1}]`, bytes: 42, excerpt: null,
+  }));
+  const text = "[Image #6] 👋replace!";
+  const view = { ...sessionComposer(row), handle: 806, available: true, unavailable_reason: "", attachments_available: true,
+    can_send: true, attachments, text, anchor: text.length, position: text.length };
+  vi.mocked(bridge.composerOpen).mockResolvedValue(view);
+  const calls: string[] = [], edits: Array<Record<string, unknown> | undefined> = [];
+  transport.composer = (name, args) => {
+    calls.push(name);
+    if (name === "composer_edit") edits.push(args);
+  };
+  await open(row);
+  const editor = host.querySelector<HTMLTextAreaElement>(".cmp-editor")!;
+  const chip = host.querySelector<HTMLButtonElement>(".cmp-attachments")!;
+  editor.focus();
+  editor.setSelectionRange(text.indexOf("replace"), text.length - 1, "backward");
+  editor.dispatchEvent(new Event("select", { bubbles: true }));
+  chip.click();
+  await flush();
+  const button = host.querySelector<HTMLButtonElement>('[aria-label="Mention [Image #6] in message"]')!;
+  button.focus();
+  button.click();
+  expect(host.querySelector(".att-pop")).toBeNull();
+  expect(editor.value).toBe("[Image #6] 👋 [Image #6] !");
+  expect(document.activeElement).toBe(editor);
+  expect([editor.selectionStart, editor.selectionEnd]).toEqual([editor.value.length - 1, editor.value.length - 1]);
+  editor.setSelectionRange(editor.value.length, editor.value.length);
+  editor.dispatchEvent(new Event("select", { bubbles: true }));
+  chip.click();
+  await flush();
+  const last = host.querySelectorAll<HTMLElement>(".att-row")[7];
+  last.focus();
+  last.dispatchEvent(new KeyboardEvent("keydown", { key: "@", bubbles: true, cancelable: true }));
+  expect(editor.value).toBe("[Image #6] 👋 [Image #6] ! [File #9] ");
+  expect(document.activeElement).toBe(editor);
+  expect(chip.textContent).toBe("8");
+  expect(composer.view()?.attachments).toEqual(attachments);
+  expect(composer.text()).toBe(editor.value);
+  await composer.flush();
+  expect(edits.at(-1)).toMatchObject({ handle: view.handle, text: editor.value, position: editor.value.length, anchor: editor.value.length });
+  expect(calls.some(name => /attach|remove|pick|send_message/.test(name))).toBe(false);
+});
+
+// WhiteWh fork: the fork's composer does not wire attachment mentions yet.
+it.skip("refuses a mention past the byte limit, while sending or after switching drafts", async () => {
+  const row = fixtureRow("Mention guards");
+  const text = "я".repeat(32768);
+  const view = { ...sessionComposer(row), handle: 807, available: true, unavailable_reason: "", attachments_available: true,
+    can_send: true, text, attachments: [
+      { mime: "text/plain", name: "example.txt", path: "/example/file", reference: "[File #1]", bytes: 42, excerpt: "Example text" },
+    ] };
+  vi.mocked(bridge.composerOpen).mockResolvedValue(view);
+  await open(row);
+  const chip = host.querySelector<HTMLButtonElement>(".cmp-attachments")!;
+  const button = () => host.querySelector<HTMLButtonElement>(".att-mention")!;
+  chip.click();
+  await flush();
+  expect(host.querySelector(".att-pop")).not.toBeNull();
+  button().click();
+  await flush();
+  expect(host.querySelector(".att-pop")).toBeNull();
+  expect(composer.text()).toBe(text);
+  chip.click();
+  await flush();
+  expect(host.querySelector(".att-pop")).not.toBeNull();
+  receive({ ...emptyBatch(), composer: { ...view, rev: 2, sending: true } });
+  expect(button().disabled).toBe(true);
+  composer.apply({ ...view, rev: 3, handle: view.handle + 1, text: "Other draft" });
+  expect(host.querySelector(".att-pop")).toBeNull();
+  expect(composer.text()).toBe("Other draft");
+});
+
 it.each(["en", "ru"] as const)("opens ordered OpenCode compaction reports in %s", async (lang) => {
   transport.language = lang;
   await setSetting("workspace/activityDetailedOutput", true, { persist: false });
@@ -1154,6 +1248,34 @@ function expectEmpty() {
   for (const selector of [".detail-head", ".detail-tabs", ".inspector"]) expect(host.querySelector(selector), selector).toBeNull();
   expect(bridge.reportDetailInvariant).not.toHaveBeenCalled();
 }
+
+it("opens a shell's actual folder and copies its launch ID from the untracked header and Details", async () => {
+  const name = "sh/sample/tools", key = "name:" + name;
+  const cwd = "/srv/sample/very-long-folder-name-without-whitespace/tools";
+  const row: ViewRow = { name, project: "sample", title: "Tools", agent: "sh", tracked: false, state: "running",
+    status: "untracked", caption: "Not tracked", launch_id: uuid(4321), created: 42, cwd };
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  transport.composer = (command, args) => { calls.push([command, args]); };
+  vi.mocked(bridge.sessionFolderStatus).mockResolvedValue({ folder: true, shell: true, folder_hint: "Open session folder in file manager\n" + cwd });
+  receive({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }], upserts: [{ computer: "", key, row }] });
+  setSelectedKey("\n" + key);
+  await setSetting("workspace/inspectorTab", "details", { persist: false });
+  await vi.dynamicImportSettled(); await flush();
+  const header = (label: string) => host.querySelector<HTMLButtonElement>(`.detail-head button[aria-label="${label}"]`)!;
+  const folder = header("Open session folder in file manager");
+  expect(folder.dataset.tip).toBe("Open session folder in file manager\n" + cwd);
+  const shell = header("Open shell in session folder");
+  const copy = header("Copy launch ID");
+  expect([folder.disabled, shell.disabled, copy.disabled]).toEqual([false, false, false]);
+  expect(host.querySelector(".insp-body")?.textContent).toContain(row.launch_id);
+  folder.click(); shell.click(); copy.click(); await flush();
+  const input = { target: { computer: "", name, conversation_id: "", run_id: "" }, directory: cwd,
+    agent_id: null, archive_id: null, folder_launch: { id: row.launch_id, created: 42 } };
+  expect(calls.filter(([cmd]) => cmd === "session_folder_open")).toEqual([
+    ["session_folder_open", { input, kind: "folder" }], ["session_folder_open", { input, kind: "shell" }],
+  ]);
+  expect(calls).toContainEqual(["copy_text", { text: row.launch_id }]);
+});
 
 it("offers a keyboard-accessible Show in session list button immediately after the conversation title", async () => {
   await open(fixtureRow());
@@ -1438,6 +1560,8 @@ it("shows a neutral Archive beside destructive Forget in a stopped session's hea
   const entries = [...host.querySelectorAll<HTMLButtonElement>(".menu-item")];
   const archive = entries.find((button) => button.textContent === "Archive");
   const forget = entries.find((button) => button.textContent === "Forget saved session…");
+  expect(entries.at(-1)?.textContent).toBe("Archive");
+  expect(entries.at(-2)?.textContent).toBe("Forget saved session…");
   expect(archive?.classList.contains("danger")).toBe(false);
   expect(forget?.classList.contains("danger")).toBe(true);
   expect(menu()!.items).toContainEqual(expect.objectContaining({ label: "Archive", icon: "archive" }));
@@ -2114,7 +2238,7 @@ describe.each(["in-window", "out-of-window", "returning"] as const)("settled Cla
         const expected = unchanged ? [view.article.id] : [view.article.id, `item-r${view.request}`];
         expect([...host.querySelectorAll(".act-msg.k-user")].map(row => row.id), label).toEqual(expected);
         if (conflict) {
-          expect(conflict.querySelector(".act-receipt")?.textContent).toBe("Sent");
+          expect(conflict.querySelector(".act-receipt")?.textContent).toBe("Sent to terminal");
           expect(conflict.querySelector(".act-receipt")?.getAttribute("title")).toBe("Submitted to terminal");
           expect(conflict.querySelector(".att-card")?.textContent).toContain(receipt.attachments[0].name);
         }

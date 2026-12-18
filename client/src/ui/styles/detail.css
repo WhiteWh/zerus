@@ -14,8 +14,18 @@
   .detail-empty .btn.primary { margin-top: 16px; }
 
   .detail-head { padding: 8px 12px 4px; display: flex; flex-direction: column; gap: 4px; }
-  .dh-row1 { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .dh-row1, .dh-name, .dh-actions { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .dh-row1 { position: relative; flex-wrap: wrap; }
+  .dh-name { flex: 1 1 220px; }
+  .dh-actions { margin-left: auto; }
   .dh-row1 h1 { font-size: calc(var(--fs-base) * 1.23); font-weight: 600; min-width: 0; }
+  /* The detail pane clips overflow. Anchor action hints to its header,
+     preserving the line break before the path even beside the right edge. */
+  .dh-actions > [data-tip] { position: static; }
+  .dh-actions > [data-tip]:hover::after {
+    left: auto; right: 0; translate: none; width: max-content; max-width: 100%;
+    text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45;
+  }
   .busy-arc { width: 14px; height: 14px; flex: none; margin-left: 6px; border-radius: 50%; border: 2px solid var(--z-color-warn); border-right-color: transparent; animation: spin 1s linear infinite; }
   /* Task 315 (F3): the host's state badge in the header, as the card draws it. */
   .dh-state { flex: none; display: inline-flex; align-items: center; margin-right: 4px; }
@@ -296,7 +306,8 @@
   /* Media tiles: 320 x 180, rounded, the name on a dark strip, a play mark on a video. */
   .media-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
   .media-tile { position: relative; flex: none; max-width: 100%; border-radius: 8px; overflow: hidden; background: #1b1f26; border: 1px solid #39404a; padding: 0; cursor: pointer; }
-  .media-tile img, .media-tile video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+  .media-tile img, .media-tile video, .media-tile canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+  .media-tile video { opacity: 0; }
   .media-tile:hover { border-color: var(--z-color-accent); }
   .media-tile:focus-visible { outline: 2px solid var(--z-color-accent); outline-offset: 2px; }
   .media-name { position: absolute; left: 0; right: 0; bottom: 0; height: 24px; line-height: 24px; padding: 0 9px; text-align: left; font-size: 11px; color: #e6e8eb; background: rgba(0, 0, 0, .59); }
@@ -330,6 +341,17 @@
   .act-tool-more { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-xs); }
   .act-tool-process, .act-tool-more .link { font-size: var(--fs-xs); }
   /* An empty Activity's guidance (ActivityView.cpp:1145-1150). */
+  /* The opening overlay has no transcript to scroll. Keep its controls
+     reachable when a short pane or larger text needs more room. */
+  .act-pending { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; container: pending / size; }
+  .act-pending .empty { margin-block: auto; padding-block: 12px; }
+  .act-pending .empty p { line-height: 1.45; text-wrap: balance; }
+  .act-pending .empty .btn { margin-top: 6px; }
+  @container pending (max-height: 142px) {
+    .act-pending .empty { padding-block: 0; gap: 4px; }
+    .act-pending .empty > svg { display: none; }
+    .act-pending .empty .btn { margin-top: 4px; }
+  }
   .act-empty { padding: 18px 2px 6px; font-size: var(--fs-sm); }
   .act-empty p { margin-top: 4px; }
   .act-live { display: flex; align-items: center; gap: 8px; padding: 6px 2px; font-size: var(--fs-sm); color: var(--z-color-muted); }
@@ -616,7 +638,10 @@
   .att-pop .att-row .att-thumb img { object-fit: contain; }
   .att-text { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 11px; line-height: 1.35; color: var(--z-color-text); }
   .att-ref { color: var(--z-color-muted); }
-  .att-remove { flex: none; width: 24px; height: 24px; color: var(--z-color-muted); }
+  .att-mention, .att-remove { flex: none; width: 24px; height: 24px; color: var(--z-color-muted); }
+  .att-mention { font-size: 15px; line-height: 1; margin-right: -4px; }
+  .att-mention:hover:not(:disabled),
+  :where(:root:not([data-pointer-focus])) .att-mention:focus-visible { color: var(--z-color-accent); background: var(--z-color-hover); }
   .att-remove:hover,
   :where(:root:not([data-pointer-focus])) .att-remove:focus-visible { color: var(--z-color-danger); background: var(--z-color-danger-bg); }
   .att-removed { display: flex; align-items: center; gap: 8px; padding: 4px 4px 2px 6px; font-size: var(--fs-xs); color: var(--z-color-muted); }
@@ -1043,6 +1068,10 @@
 .qcard-status { flex: 1 1 0; min-width: 0; color: var(--z-color-muted); font-size: 11.5px; margin: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qcard-status.error { color: var(--z-color-danger); white-space: normal; }
+/* Optional answers have no approval countdown. Keep routing instructions and
+   the Terminal shortcut readable even beside a translated queue button. */
+.qcard-actions.optional { flex-wrap: wrap; }
+.qcard-actions.optional > .qcard-status { flex-basis: 210px; white-space: normal; }
 .wrap-pre { white-space: pre-wrap; }
 dialog.session-file { width: min(520px, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
 .session-file .dlg-body { display: grid; gap: 10px; padding-top: 6px; padding-bottom: 16px; }

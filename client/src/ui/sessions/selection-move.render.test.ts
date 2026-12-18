@@ -13,6 +13,7 @@ vi.mock("../../bridge", async (original) => ({ ...await original<object>(), gitR
 import { useSessionViewport } from "./list-viewport.testing";
 useSessionViewport();
 import { SessionList } from "./SessionList";
+import { ActionDialogs } from "./ActionDialogs";
 import { OrganizationDialogs } from "./OrganizationDialogs";
 import { applyBatch } from "../../store/catalog";
 import { applyGrouping } from "../../store/organization";
@@ -31,17 +32,39 @@ const rows = () => ({ ...emptyBatch(), replaces: [{ computer: "", rows: [
   { computer: "", key: "run:move-1", row: { name: "claude/move/1", agent: "claude", status: "ready", state: "running", cwd: "/move/1", run_id: "move-1", conversation_id: "c1" } },
 ] }] });
 
-function mount(ready: boolean) {
+function mount(ready: boolean, stopped = false) {
   vi.stubGlobal("ResizeObserver", class { constructor(private run: () => void) {} observe() { this.run(); } disconnect() {} });
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1200);
   setPage("sessions"); setStripMode(false);
-  applyBatch(rows());
+  const data = rows();
+  if (stopped) for (const { row } of data.replaces[0].rows) Object.assign(row, { state: "stopped", git_worktree: true, git_root: row.cwd });
+  applyBatch(data);
   applyGrouping({ ...emptyBatch(), grouping: grouping(ready) });
   setMulti({ "\nrun:move-0": true, "\nrun:move-1": true });
   const host = document.createElement("div"); document.body.append(host);
-  dispose = render(() => [createComponent(SessionList, {}), createComponent(OrganizationDialogs, {})], host);
+  dispose = render(() => [createComponent(SessionList, {}), createComponent(OrganizationDialogs, {}), createComponent(ActionDialogs, {})], host);
   return { host, move: () => [...host.querySelectorAll<HTMLButtonElement>(".selection-bar button")].find((b) => b.dataset.text?.startsWith("Move to project")) };
 }
+
+it("emphasizes archive over deletion and offers working folder choices before starting a batch", async () => {
+  const { host } = mount(true, true);
+  await settle();
+  const bar = host.querySelector(".selection-bar")!;
+  expect(bar.querySelector(".danger")).toBeNull();
+  expect(bar.querySelector('button[data-text^="Forget"]')).toBeNull();
+  expect(bar.querySelector('[aria-haspopup="menu"]')).toBeTruthy();
+  const archive = bar.querySelector<HTMLButtonElement>(".sel-archive.primary")!;
+  expect(archive.textContent).toContain("Archive and clean up");
+  archive.click(); await settle();
+  const dialog = host.querySelector<HTMLDialogElement>("dialog[open]")!;
+  expect(dialog.textContent).toContain("Archive selected sessions?");
+  expect(dialog.textContent).toContain("/move/1");
+  expect(dialog.querySelector<HTMLInputElement>('input[value="cleanup"]')?.checked).toBe(true);
+  dialog.querySelector<HTMLInputElement>('input[value="keep"]')!.click();
+  expect(dialog.querySelector(".dlg-foot .primary")?.textContent).toBe("Archive and keep folders");
+  dialog.querySelector<HTMLButtonElement>("[data-initial]")!.click(); await settle();
+  expect(dialog.open).toBe(false);
+});
 
 it("moves the selected sessions with one call from the bar's Move to project", async () => {
   const t = mount(true);

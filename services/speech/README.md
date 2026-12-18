@@ -104,6 +104,45 @@ CLI or connector. The guide includes source checkout, foreground startup and the
 optional Linux user-service installer. Opening help or saving a profile performs
 none of these actions.
 
+## Windows local service
+
+Enable local sessions first. Use a matching installation whose `hgs.exe --help`
+includes `Mobile Windows speech ABI: local-speech-v1`. The session host starts
+one supervised voice worker on demand. The optional Python recognizer runs
+separately under the same Windows account. Start it explicitly in PowerShell
+from a Zerus checkout with Python 3.11 or newer.
+
+1. Add your profiles to `$HOME\.config\hgs\speech.json` or the matching
+   `HGS_CONFIG_DIR`. Save UTF-8 JSON. Preserve existing settings and restrict
+   access to the account running Zerus. The [profile example](#advanced-host-configuration)
+   needs a prepared model. An existing OpenAI-compatible endpoint can instead
+   use `adapter` set to `openai_http`, an HTTPS `base_url` ending in `/v1`,
+   and its model and language. The selected endpoint receives the audio.
+2. Keep the default private local state directory or choose a dedicated new
+   directory on a local drive. Leave `socket_path` unset. The CLI creates
+   private storage and rejects untrusted existing files and redirected folders.
+3. Run the following commands and keep the service terminal open.
+
+```powershell
+$cli = (Get-Command hgs.exe -CommandType Application).Source
+Set-Location services/speech
+python -m zerus_speech --windows-hgs $cli
+```
+
+From another PowerShell window, use
+`'{"action":"providers"}' | hgs.exe speech --json` to check availability.
+Restart the recognizer after editing profiles. Windows does not import a managed
+profile database or offer remote profile edits. A local processor can call an
+explicitly configured transcription API. Windows voice routing does not forward
+to another Zerus computer.
+
+The matching CLI child uses a protected named pipe and private standard streams.
+The Python process opens no listening TCP socket. An interrupted recognition
+remains uncertain under its original request ID. Repeating that request never
+starts a second recognition. The Windows integration suite uses synthetic PCM,
+a loopback HTTP endpoint and a fake agent in ConPTY. Model and microphone
+quality require a separate check on the chosen computer.
+
 ## Advanced host configuration
 
 Profiles saved through Zerus need no `speech.json` file. The service uses its

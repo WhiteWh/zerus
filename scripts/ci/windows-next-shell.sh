@@ -31,6 +31,12 @@ cargo test --locked desktop::windows_registration_policy::hold || native_status=
 cargo test --locked desktop::windows_registration::native::mode::tests || native_status=1
 # The debug-only held pause seam (its release absence is checked on the package).
 cargo test --locked desktop::windows_registration::native::mode::held_pause || native_status=1
+# The Windows shell runs selected tests. Keep the restart and editor exit
+# paths here so a Linux-only test run cannot stand in for native file handles.
+cargo test --locked --manifest-path client/src-tauri/Cargo.toml --lib -- \
+    desktop_service::mode_transition::refresh:: desktop_service::mode_transition::setup:: \
+    desktop_service::task_message platform::windows::restart:: exit_flush:: \
+    task_editor::tests::restart:: --test-threads=1 || native_status=1
 for selected in actions::local_read_capture:: actions::read_barrier:: desktop_service::termination_outcome::image:: desktop_service::cache::tests desktop_service::frontend::tests::cache_ windows_shell::tests instance::tests platform::windows::startup::tests platform::windows::drawing::tests cli::tests lifecycle::tests window_layer::tests; do
     cargo test --locked --manifest-path client/src-tauri/Cargo.toml --lib "$selected" || native_status=1
 done

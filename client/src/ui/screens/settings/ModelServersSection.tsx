@@ -31,6 +31,7 @@ export function ModelServersSection(): JSX.Element {
   const [raw, setRaw] = createSignal<string[]>([]);
   const [logs, setLogs] = createSignal<Result>();
   let nameField: HTMLInputElement | undefined;
+  let formFocused = false;
 
   const set = (patch: Partial<ModelServerForm>) => setForm({ ...form(), ...patch });
   const load = (server: ModelServer | undefined) => {
@@ -101,7 +102,7 @@ export function ModelServersSection(): JSX.Element {
             </li>
           )}</For>
         </ul>
-        <form class="ms-form" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+        <form class="ms-form" onFocusIn={() => { formFocused = true; }} onSubmit={(e) => { e.preventDefault(); void save(); }}>
           <div class="ms-field"><label for="msf-name">{tr("Name")}</label>
             <div class="ms-control"><TextInput id="msf-name" ref={nameField} class="field" placeholder={tr("lab")} value={form().name} onInput={(e) => set({ name: e.currentTarget.value })} /></div>
           </div>

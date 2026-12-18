@@ -87,6 +87,12 @@ pub(super) fn status(config: &Config, caller: &Caller, args: &[String]) -> Resul
         "key_refusals": store.key_refusal_page(&team)?,
         "cancel_refusals": cancel_refusals,
     });
+    if row.status == TeamStatus::Archived {
+        let db = store.db.as_ref().ok_or_else(|| not_found_team(&team))?;
+        if crate::teams::ops::deletion::pending(db, &team)? {
+            reply["archive_cleanup_pending"] = json!(true);
+        }
+    }
     if row.status == TeamStatus::Planning {
         reply["planning"] = serde_json::to_value(store.planning(&team)?).map_err(storage)?;
     }

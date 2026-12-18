@@ -1,19 +1,21 @@
 import { Show, createSignal, onCleanup, type JSX } from "solid-js";
 import { tr, trNoop } from "../../i18n";
-import { flag, num, setSetting } from "../../store/settings";
+import { DEFAULTS, flag, num, setSetting } from "../../store/settings";
 
 export const pageWidths = {
   overview: { width: "client/overviewWidth", full: "client/overviewFullWidth", label: trNoop("Overview width") },
   analytics: { width: "client/analyticsWidth", full: "client/analyticsFullWidth", label: trNoop("Analytics width") },
+  teams: { width: "client/teamsWidth", full: "client/teamsFullWidth", label: trNoop("Team list width") },
 } as const;
-export const columnSize = { min: 720, max: 2400, fallback: 1200 } as const;
+export const columnSize = { min: 720, max: 2400 } as const;
+export const defaultPageWidth = (page: keyof typeof pageWidths) => Number(DEFAULTS[pageWidths[page].width]);
 const clamp = (width: number) => Math.round(Math.max(columnSize.min, Math.min(columnSize.max, width)));
 
 // The scroller spans the pane. Only its centered column changes width, so
 // opening a narrow layout never moves the scrollbar or changes the saved width.
 export function CenteredPage(props: {
   page: keyof typeof pageWidths;
-  scroller: (element: HTMLDivElement) => void;
+  scroller?: (element: HTMLDivElement) => void;
   children: JSX.Element;
 }) {
   const keys = pageWidths[props.page];
@@ -63,14 +65,14 @@ export function CenteredPage(props: {
         }}
         onPointerCancel={cancel}
         onLostPointerCapture={cancel}
-        onDblClick={() => store(columnSize.fallback)}
+        onDblClick={() => store(defaultPageWidth(props.page))}
         onKeyDown={(e) => {
           if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
             e.preventDefault();
             store(width() + ((e.key === "ArrowRight") === !!p.right ? 40 : -40));
           } else if (e.key === "Home") {
             e.preventDefault();
-            store(columnSize.fallback);
+            store(defaultPageWidth(props.page));
           }
         }} />
     );
@@ -78,7 +80,7 @@ export function CenteredPage(props: {
 
   return (
     <div class="su-page centered-page" classList={{ "ov-page": props.page === "overview", "tu-page": props.page === "analytics" }}
-      ref={(el) => { scroller = el; props.scroller(el); }}>
+      ref={(el) => { scroller = el; props.scroller?.(el); }}>
       <div ref={column} class="page-column" classList={{ full: full(), "ov-content": props.page === "overview" }}
         style={{ "--page-width": `${width()}px` }}>
         <Show when={!full()}><Edge /><Edge right /></Show>

@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class UpdateProgressTest {
+    @Test fun updateChannelFollowsBuildUnlessAlreadySelected() {
+        assertEquals("stable", initialUpdateChannel(dev = false))
+        assertEquals("dev", initialUpdateChannel(dev = true))
+        assertEquals("stable", initialUpdateChannel("stable", dev = true))
+        assertEquals("dev", initialUpdateChannel("dev", dev = false))
+        assertThrows(IllegalStateException::class.java) { initialUpdateChannel("nightly") }
+        val expected = if (BuildConfig.DEV_UPDATE_CHANNEL) "dev" else "stable"
+        assertEquals(expected, UpdateState().channel)
+        assertEquals(expected, UpdateState("idle", error = "corrupt state").channel)
+    }
+
     @Test fun onlyUnopenedExactConfirmationCanLaunch() {
         assertTrue(UpdateInstallGuard.canOpenConfirmation(7,7,"confirmation",true))
         for(status in listOf("installing","awaiting_result","installed","downloaded"))

@@ -14,7 +14,7 @@ if sys.version_info < (3, 11):
     raise SystemExit(1)
 
 from dev_updates import DevGitHub, identity
-from update_feed import MIRROR_FAILURES, REPOSITORY, private_root, require
+from update_feed import MIRROR_BUDGET, MIRROR_FAILURES, REPOSITORY, private_root, require
 
 
 def publisher():
@@ -24,7 +24,7 @@ def publisher():
     return module
 
 
-def receive(raw, root, max_bytes=20*1024**3):
+def receive(raw, root, max_bytes=MIRROR_BUDGET):
     require(len(raw) <= 8192, 'Oversized publication request')
     request = json.loads(raw)
     require(isinstance(request, dict) and set(request) == {'runId', 'token', 'platforms'}, 'Invalid publication request')

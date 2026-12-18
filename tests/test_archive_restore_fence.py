@@ -397,9 +397,20 @@ class ArchiveRestoreSource(pause.Harness):
     def test_kimi_restore_retirement_waits_for_archive_catalog_contention(self):
         self.assert_restore_retirement_waits_for_archive_catalog_contention("kimi")
 
+    def save_archive_for_worker(self, agent="claude"):
+        # The bounded lookup in archived() can also launch a detached
+        # refresh. Keep that request from racing the worker under test:
+        # a second worker exits successfully if the first holds worker.lock.
+        auxiliary = self.root / "state/archive-catalog-v2"
+        auxiliary.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(auxiliary / "launch.lock", "a+b",
+                  opener=lambda path, flags: os.open(path, flags, 0o600)) as launch:
+            fcntl.flock(launch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.save_archive(agent)
+
     def assert_restore_retirement_waits_for_archive_catalog_contention(self, agent):
         state = self.root / "state"
-        name, original, selected = self.save_archive(agent)
+        name, original, selected = self.save_archive_for_worker(agent)
         archive_id = selected["archive_id"]
         archive = state / "archives" / (archive_id + ".json")
 
@@ -446,7 +457,7 @@ class ArchiveRestoreSource(pause.Harness):
         self.assertEqual(json.loads(listing.stdout)["sessions"], [])
 
     def test_archive_catalog_worker_refuses_if_startup_contention_persists(self):
-        _, _, selected = self.save_archive()
+        _, _, selected = self.save_archive_for_worker()
         state = self.root / "state"
         archive = state / "archives" / (selected["archive_id"] + ".json")
         original = archive.read_bytes()
@@ -575,8 +586,15 @@ class ArchiveRestoreSource(pause.Harness):
         replacement = json.dumps(dict(reversed(list(original.items()))), indent=3)
         self.replace_on_writer_read(archive, replacement, at=3)
         self.hgs("resume", name, "--archive", selected["archive_id"], "-d")
-        self.wait(lambda: self.binding(name).get("activity") == "idle" and
-                  self.binding(name).get("conversation_id") == original["conversation_id"])
+        # SessionStart writes the idle binding before confirm_restore retires
+        # the archive and clears its restore marker in a second write.
+        def confirmed():
+            record = self.binding(name)
+            return (record.get("activity") == "idle" and
+                    record.get("conversation_id") == original["conversation_id"] and
+                    "expected_id" not in record and "restore_archive_id" not in record)
+
+        self.wait(confirmed)
         restored = self.binding(name)
         self.assertEqual(restored["session_id"], original["session_id"])
         self.assertNotEqual(restored["run_id"], original["run_id"])

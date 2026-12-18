@@ -153,7 +153,7 @@ const ADAPTER_VERSION: &str = "0.2.1-rc.2";
 // Task #61 (team ede724c4): 0.2.2-rc.1 was reviewed upstream on 2026-11-05
 // (a27dd5141, with the bridge's native interfaces that are in this tree, and
 // scripts/ci/agent-compatibility.json); a fork merge kept the older list.
-const REVIEWED_VERSIONS: &[&str] = &["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1", "0.2.2-rc.5", "0.3.0-rc.1", "0.3.0-rc.2"];
+const REVIEWED_VERSIONS: &[&str] = &["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1", "0.2.2-rc.5", "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4"];
 /// The harness release recommended to install: the newest reviewed one.
 const VERSION: &str = "0.2.1-rc.5";
 fn reviewed_harness_version(version: &str) -> bool {
@@ -6451,7 +6451,9 @@ mod compatibility_tests {
         assert!(reviewed_harness_version("0.2.2-rc.5"));
         assert!(reviewed_harness_version("0.3.0-rc.1"));
         assert!(reviewed_harness_version("0.3.0-rc.2"));
-        assert!(!reviewed_harness_version("0.3.0-rc.3"));
+        assert!(reviewed_harness_version("0.3.0-rc.3"));
+        assert!(reviewed_harness_version("0.3.0-rc.4"));
+        assert!(!reviewed_harness_version("0.3.0-rc.5"));
         for unknown in ["0.2.1-rc.1", "0.2.1-rc.3", "0.2.1-rc.4", "0.2.1-rc.6",
             "0.2.1-rc.50", "0.2.1", "0.2.2", "0.2.2-rc.2", "0.3.0", "0.2.1-rc.5+unreviewed", "0.2.1-rc.5\nother"] {
             assert!(!reviewed_harness_version(unknown), "{unknown}");

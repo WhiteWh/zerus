@@ -318,6 +318,12 @@ the portable URI. Successful text copies use the window's status confirmation
 without a system notification on Linux or macOS. Before that ID is reported,
 **Run ID** identifies the current
 process run; it can change on resume. Child details also show their agent ID.
+For a running shell created with `hgs sh`, the desktop header, row menu and
+Details offer **Copy launch ID**. This UUID identifies the shell launch.
+The shell has no provider conversation. Opening its folder or starting a
+shell there checks the launch ID, creation time and active pane's current
+directory on the session's computer. A changed folder or an older host that
+cannot confirm the launch leaves the action unavailable until a fresh check.
 Search accepts complete IDs or
 parts of conversation, run, archive and reported child IDs; a child match
 identifies its parent conversation.
@@ -331,6 +337,11 @@ hides the Clear session icon and offers
 **Start fresh…** in the menu; an archived session shows **Restore session** in its
 place. **Restore session** follows the computer's restore decision, as batch
 Restore does; a computer that reports no actions keeps the earlier rule.
+
+[Cursor CLI and Grok Build](cursor-cli.md) share the `hgs cursor` command.
+Use `--account native-cursor` or `--account native-grok` to choose the program.
+ACP sessions support Activity messages and manual answers. Pass
+`-- --zerus-terminal` for the provider's own terminal interface.
 
 The old Google Antigravity ACP integration has been retired. Its sessions and
 archives remain readable, including saved Activity and identifiers.
@@ -371,7 +382,8 @@ menu to use the current row.
 Offline, paused, unidentified and unsupported adapters show a disabled reason;
 DeepSeek's Native UI remains in Session actions. Copy session ID copies the
 native conversation ID shown as Session ID in the header and Details, rather
-than its name or run ID. Rows without this identity show a disabled reason.
+than its name or run ID. Standalone Zerus shells offer **Copy launch ID**
+instead. Rows without either identity show a disabled reason.
 
 Desktop pop-up notices close automatically after 3 seconds for information
 and success, 5 seconds for warnings and 6 seconds for errors. Notices with
@@ -404,9 +416,10 @@ conversation, verified on interactive Kimi 2.5.3 launches, not the separate
 `--prompt` mode. DeepSeek hosts started by hgs register the same sentence for
 hgs-owned main agents; native subagents and sessions opened in the host's own
 UI receive no hint. An already-running host keeps its bridge until its next
-start and is never hot-reloaded. One effective copy means the latest prompt,
-not every hint retained in history: opting out does not remove old hint-bearing
-system messages, and re-enabling can retain them beside a new one. No channel
+start and is never hot-reloaded. On a host that tracks named prompt sections,
+opting out withdraws the Zerus section on the next turn with the new setting.
+Earlier system messages stay in history. Re-enabling the hint can leave older
+copies beside the single active one. No channel
 changes user instruction flags, project launchers or saved native arguments,
 and none is sent as a person's Activity message. New conversations and
 previously unmarked conversations receive an attempt; repeated resumes suppress
@@ -1375,14 +1388,18 @@ not ended. With `--dry-run` it validates the parent and lists the children it
 would end. A parent refused or unknown ends no child. An older peer without the
 flag refuses it as a usage error before acting.
 
-On the desktop, the Terminate confirmation of a session with live child
-sessions on its computer, and a Move to archive confirmation shown only for
-such a session, list them and offer **Also end N child sessions** (Archive:
-**Also archive N child sessions**), off by default. Children the action does
-not apply to now (Terminate takes running sessions, Archive stopped or paused
-ones; an offline computer or a write in flight leaves one out too) are listed
-as staying. The count and the list cover every level, not only the direct
-children, and the confirmation says so. As on the command line, a session whose
+On the desktop, **Archive** is the last item in the session row menu and
+the **Session actions** menu whenever it is available. To archive a branch,
+choose **Archive** on the parent and check **Also archive N child sessions**.
+The confirmation button shows the total including the parent. Leave the box
+unchecked to archive only the parent.
+
+Both Archive and Terminate list descendants on the same computer up to eight
+levels deep. Terminate offers **Also end N child sessions**. Both options are
+off by default. Archive can include stopped or paused sessions and Terminate
+can include running sessions. The dialog lists children that will stay,
+including any that are offline or have a write in progress.
+As on the command line, a session whose
 link its own listing marks `missing` (a link another computer forwarded is
 always `missing`) is never offered, although the list may still nest it. One
 deliberate difference remains: when a child's link falls back to its parent's
@@ -1609,8 +1626,8 @@ first question as one quoted line labelled as the child's data, `hgs inspect
 '<reference>'` for the full question, the exact `hgs answer CHILD --json`
 fields (run, conversation, question ID and hash) and "If only the person can
 decide, say so in your reply." It carries no ticket, wait or other authority.
-v1 routes on Linux only; macOS follows the deferred-send actor's macOS child
-seam and Windows keeps today's behaviour. The service advertises `Desktop
+Linux and macOS route through the local deferred-send actor. Windows keeps
+the question with the person. The service advertises `Desktop
 question route: route-questions-v1` in `hgs --help`; an older service does not
 route.
 
@@ -2168,6 +2185,17 @@ running. The executable, bundle path, bundle ID and service names remain `hgs-tr
 for compatibility. Windows, notifications, the tray, `--version` and the Linux launcher
 show Zerus. On macOS, a localized display name shows Zerus in the Dock, Finder,
 Spotlight and System Settings for the unchanged `hgs-tray.app` bundle.
+
+On an ordinary desktop start, Sessions remembers its filters, scroll anchor
+and selected session on this device. A link or user input takes precedence.
+Restoring selection waits for a current computer and a matching session,
+run and conversation. Search text, archive queries, messages and drafts
+are excluded from the navigation preference. The local preference is
+limited to 32 KiB and at most 48 priority keys. Recent Git counts can appear
+muted while the same checkout and branch are being checked. Only a fresh
+observation can show verified sync. The desktop service supplies the rows
+from its existing catalog. Its initial counts can grow as pages arrive.
+See the [catalog startup measurements](benchmarks/2026-12-17-catalog-startup.md).
 
 Settings → Mobile connection also lists and pairs [phones](#machines-and-accounts). Settings → Mobile connection → Phone notifications sets when the phone notifies: immediately, as soon as you are away from every Zerus computer, or after 5, 10, 15 or 30 minutes away. The choice is shared through the swarm catalog; computers this one synchronizes with directly whose hgs is too old to receive it are named there.
 
@@ -5460,7 +5488,7 @@ the job is on its conversation.
 
 ### Sending and attachments
 
-On Linux, `hgs send-verified SESSION --observe --json` checks whether a local,
+On Linux and macOS, `hgs send-verified SESSION --observe --json` checks whether a local,
 established single-conversation Codex session accepts ordinary terminal input.
 Use `hgs send-verified SESSION --json` to send the ordinary message request with
 its exact run and conversation. This route checks the selected private binding,
@@ -5476,10 +5504,12 @@ The direct command declines hosted calls and calls with unverified host ancestry
 
 Enter sends, Shift-Enter inserts a line and Escape releases focus while keeping
 the draft, unless a turn is working. Paste images, drag local files or use the
-attachment button. Attachments collect in one chip in the fixed-height toolbar
-above the message field, next to session notices (cache, account limit,
-recovery) and the context counter; its popover previews, opens and removes them. Labels such as `[Image #1]` and `[File #2]` preserve
-attachment placement within the text; removing one does not renumber the rest. Text, cursor/selection and attachment
+attachment button. Open the paperclip in the composer toolbar to preview,
+open or remove files. Click **@** beside a file or press **@** on its focused
+row to insert its label, such as `[Image #1]` or `[File #2]`, at the cursor
+or over the selection. You can mention the same file several times. It counts
+once toward the eight-file limit. Removing a file clears its mentions and
+keeps the other labels unchanged. Text, cursor/selection and attachment
 bytes are saved locally as they change, separately for each machine, session and
 subagent. They survive GUI crashes, restarts, unavailable machines and ended
 sessions, even if the original attachment file is gone. Storage is a private
@@ -5778,6 +5808,69 @@ offline or unidentified computers cannot admit an approval; each candidate is
 freshly inspected, and its exact identities are checked again before the
 existing native Answer lane runs under the journal's original request UUID.
 
+<a id="child-sessions"></a>
+
+**Child sessions.** On Linux and macOS open Settings > Automatic approvals >
+Child sessions on the computer where the new session will run.
+
+**Trust everything (dangerous)** is the default for child startup. It applies
+to new working folders without any setup. Project hooks can run code with
+the launching account’s permissions without asking you, including in a
+fresh checkout or a project chosen by a verified peer. Choose a narrower
+mode before starting a child in an unfamiliar project.
+
+| Startup trust | What Zerus can confirm |
+| --- | --- |
+| Manual | Nothing under this setting. |
+| Trusted folders | One recognized startup folder prompt for the exact selected directory in Claude Code, Codex or Kimi. |
+| Trusted startup | The same folder prompt plus the exact installed Zerus hooks reported by Codex for its account before launch. |
+| Trust everything (dangerous) | A working folder without a list, including a verified Git root disclosed by Codex. Also covers new and changed account and project command hooks in the Codex inventory for this launch. |
+
+In either selected-folder mode, use **Add folder** to pick each working
+directory. The native picker records the canonical path, device and inode
+for up to 64 folders. An empty list grants nothing in those modes. Switching
+to Trust everything keeps the saved list for later use. The system asks for
+confirmation when you increase access. Existing saved modes survive an
+upgrade. The tool approval switch and Teams policy are independent.
+
+A launch must be a direct agent's new detached `--new -d` session. A single
+initial message is supported. Native command flags, claimed or adopted
+parents, resumes and forks do not qualify. Only a live process-proven caller
+can originate a grant. For a Linux agent launching a child on a Mac,
+the Mac's policy applies. Both computers must run
+a compatible hgs, list one another as enabled peers under their own host
+names and allow a noninteractive SSH connection in both directions. The
+receiving hgs calls back to the sender with a three-second timeout. The
+sender must still hold the one-use launch proof for this peer, parent and
+command. The proof expires after a minute. A saved parent link or an
+environment-only peer list grants nothing. If verification fails the child
+can still start and the native prompt stays manual.
+
+Only the original launcher checks for the folder prompt during the first
+five seconds after launch. Codex can show an empty composer before its
+folder prompt. Zerus waits through the loading screen and checks twice
+more at 140 ms intervals before treating a composer as ready. A different
+question, replaced directory, unverified Git root, missing journal, changed
+policy or uncertain identity stops automatic confirmation. The launcher binds even an unlisted folder to
+its path, device and inode. The folder audit names the actual granted scope.
+Codex hook trust is recorded by key and hash against a specific version of
+the account configuration before launch. In Trust everything, the short-lived
+inventory process previews the project as trusted so Codex can list its
+hooks. This preview does not save folder trust. The interactive agent still
+handles the actual folder prompt. Managed and plugin hooks stay
+outside this grant. Zerus never answers a remaining hook review panel.
+Other prompts still require their usual decision. The CLI
+does not change account permission modes or enable automatic tool approvals.
+The private journal reserves `child_folder_trust` and `child_hook_trust`
+separately before delivery. An uncertain attempt cannot be replayed.
+
+Switching to Manual stops new grants. Agents may
+remember trust on the account, including subfolders and other sessions,
+even if a launch subsequently fails. Remove existing trust in the provider's
+own settings. The local policy file `child-startup-trust-v1.json` in the
+session state directory is private. A missing file selects the default.
+An unreadable, malformed or non-private file blocks automatic confirmation.
+
 The same Settings page contains this computer's private approval journal, naming
 the computer, session, time, question, approval categories, selected answer and
 confirmed outcome.
@@ -6060,8 +6153,9 @@ object must be reacquired within the original budget before the single Enter
 and before receipt publication. The request-bound typing marker blocks other
 input and Clear input meanwhile. Both waits share one eight-second window after
 paste, clamped to the original deadline. After Enter, transcript polling leaves
-up to one second of the original 25 seconds for checked lock reacquisition and
-receipt publication. An immediate proof can still be read. Only a new typed
+up to one second of the original 25 seconds for checked lock reacquisition,
+a single composer preview and receipt publication. Pending Send reads that
+preview after checking the original source again. An immediate proof can still be read. Only a new typed
 user row or queue enqueue with exactly the significant message lines, stamped
 no earlier than paste, proves submission. Missing proof keeps the original
 receipt uncertain, with a bounded composer preview when its source still permits
@@ -6216,8 +6310,10 @@ resolve against that session's folder. On Windows, references may also name a dr
 path (`C:\work\a.cpp:12`, `C:/work/a.cpp` or `file:///C:/work/a.cpp`); a share
 (`\\server\share\…`) never opens. The file dialog shows and copies a path on this
 Windows computer with backslashes (`C:\work\a.cpp`); remote machines keep their
-`/` separators. Local references can open the file or its parent folder; remote
-references identify the host and offer **Download…**, **Download and open** and
+`/` separators. For local references, **Open file** uses the default application.
+**Open folder** selects the file in its containing folder. If the file has
+moved or the file manager cannot select it, Zerus opens the folder when available.
+Remote references identify the host and offer **Download…**, **Download and open** and
 an SSH terminal. **Download…** asks where to save. **Download and open** saves
 automatically in the local Downloads folder under `Zerus Files`, then opens that
 copy. A completed, unchanged copy recorded for that exact machine and remote path
@@ -6237,6 +6333,15 @@ Set it to 0 for manual downloads only. Zerus checks the size over SFTP before
 reading remote content. A larger file or an unverified size offers **Download**.
 That action retrieves the complete file into the same cache and opens the viewer.
 An existing local copy needs no network transfer.
+
+On Linux the built-in viewer plays local and downloaded videos over 64 MiB
+too. Zerus streams from disk in 64 KiB blocks through a temporary address
+on `127.0.0.1` for each preview or player. The address grants access only to
+that open file from the app. A seek replaces the previous request, pausing
+stops read-ahead and closing the viewer revokes the address. This local
+playback does not change automatic download limits. If the local stream
+is unavailable, videos up to 64 MiB can still play from memory. For an
+unsupported format, choose **Open in default app**.
 
 Downloads use that machine's configured SSH profile and SFTP, stream directly to
 disk and publish the destination only after a successful transfer. Errors remain
@@ -6684,22 +6789,29 @@ For Codex hooks, **Review hooks** opens the native browser in Terminal;
 **Trust all and continue** and **Continue without trusting** are explicit choices.
 Review input with an uncertain result is never retried automatically.
 Codex's **Update available** picker shows both versions and the exact update
-command. **Update now** switches to Terminal while Codex runs that command; Codex
-then exits and the session needs an explicit resume. Codex leaves the picker and
-input mode at once and prints `Updating Codex via` with the command before running
-it. That announcement for the exact command, or Codex exiting, confirms the choice
-within 15 seconds, however long the installer takes. Zerus does not wait for the
-installer: the `hgs answer` receipt's `codex_update` is `installing` while Codex
-runs it, or `exited`. Without either confirmation, delivery stays uncertain and
-Enter is never sent again. **Skip** and **Skip until next version** continue
-startup, and Codex records the dismissal itself. Only reviewed npm, Bun, Vite+,
-pnpm, Homebrew and standalone Unix commands are recognized; other or clipped
-commands stay in Terminal.
+command. **Update now** lets Codex run that command in Terminal. Its matching
+announcement or an exit within 15 seconds confirms delivery of the choice.
+The `hgs answer` receipt carries `codex_update` as `installing` or `exited`.
+Neither proves success. Uncertain input is never replayed. **Skip** and **Skip
+until next version** continue startup and leave dismissal to Codex. Only
+reviewed npm, Bun, Vite+, pnpm, Homebrew and standalone Unix commands have
+cards. Unknown or clipped prompts stay in Terminal.
 
-After **Update now**, the desktop shows a notice for that state: Codex is still
-installing its update, or it has exited and the session needs a resume. An
-older host's receipt has no `codex_update`; the desktop then only switches to
-Terminal.
+On Linux and macOS, a fresh supervised Codex session with no prompt, input
+or conversation can stay in Activity throughout an update, including one
+longer than the startup diagnostic window. Selecting **Update now** in
+Activity or pressing Enter on it in Zerus Terminal records the selection.
+After a zero exit, the original supervisor checks the command announcement
+and Codex's final success message in the same pane. It can start Codex
+automatically once, keeping the session, run, account and working folder.
+The project launcher runs again and may ask you to unlock it. Zerus never
+replays a message or supplies a password.
+
+An unconfirmed result or a second update offers **Start again** and **Close**
+in Activity. Closing ends this launch and keeps the folder. A direct tmux
+attachment without a recorded selection can only offer a manual choice.
+Resumes, forks and launches with an initial message do not automatically
+restart. Older hosts still show the native installer in Terminal.
 
 Codex's **Approaching rate limits** chooser also appears in Activity and on the
 phone after a turn. Its reviewed **Switch to gpt-6-luna**, **Keep current model**
@@ -6725,9 +6837,20 @@ is interrupted, or accepts an ordinary follow-up. Zerus removes those cards
 and their question badge without recording a user answer. Continued tool work
 alone does not close a question. Questions belonging to a native child remain
 with that child's parent; they are not requests for the person.
-When Codex's own question panel is open, Zerus answers or skips there. Codex's
-animated working status above the panel does not block an answer; any change
-to the panel itself does. An open panel taller than its pane keeps its title
+
+When one Codex process hosts multiple conversations, **Queue answer** sends
+the reply to the conversation that asked the question. Codex can pick it up
+after the current turn. Zerus checks the account, running process, conversation
+history and pending question again before queueing. It never types into the
+shared terminal. **Skip** dismisses just this card in Zerus. If Zerus cannot
+verify the destination or an older host cannot queue answers, open **Terminal**,
+select the conversation that asked the question and press **Shift+←** while
+the question is still open.
+
+With one conversation, Zerus answers or skips in Codex's own panel when it
+is open. The animated working status above the panel can change while Zerus
+answers. A change to the panel itself blocks the answer. An open panel taller
+than its pane keeps its title
 and scrolls the answers, naming the visible row in its key hints (`option 1/6`).
 In a pane no client views, a question listing grows the pane as it does for
 Claude until the whole list shows; a title taller than the pane stays in
@@ -6739,11 +6862,10 @@ priority. Confirmed answers appear as **You (answer)** in Activity. Codex option
 question replies show the question and your answer in separate sections,
 preserving the literal answer text.
 
-If an optional answer enters Codex's native queue, the question stays visible as
-**Submitted / Awaiting agent** with the original answer locked. Submission means
-the verified terminal received the answer; it does not mean Codex has recorded
-it yet. This state survives polling and GUI restarts. The card disappears after
-the exact native question reply appears in the conversation. If Codex closes
+After verified terminal submission or confirmation from the native queue,
+Zerus locks the submitted answer and shows the next unanswered question or
+the composer. The submission survives polling and GUI restarts. Codex records
+the answer when the exact reply appears in its conversation. If Codex closes
 the question first, this exact submitted answer stays as a read-only delivery
 receipt until acknowledgement; it is not an outstanding request for input.
 Zerus never resends
@@ -6779,6 +6901,12 @@ Codex Ultra's double-chevron composer remains an ordinary input field: a
 confirmed session-only change permits another effort choice, messaging and
 context clearing with the same identity and draft checks. Earlier unconfirmed
 attempts retain their original receipts and are never replayed automatically.
+
+In the Codex reasoning and advanced reasoning panels, Zerus checks the selected
+row and the session-only key again before applying a choice. Codex 0.178.0
+shows `enter session · esc back`. Earlier pickers use `s` for the session
+and can save a shared default on Enter. An unrecognized action leaves the
+choice in Terminal.
 
 Codex model choices use the selected account's `models_cache.json` and sort by
 ascending signed 32-bit `priority`, preserving source order for ties, as in
@@ -7993,34 +8121,37 @@ On APFS, Zerus binds the worktree receipt store to its volume UUID and its
 persistent filesystem object. The old device-and-inode anchor is preserved.
 Zerus enrolls an existing store only while that old anchor still matches.
 
-If an older receipt store can no longer be verified, a new creation can stop
-before it starts. Check any destination and branch from an earlier attempt
-separately. To open a separate store for future requests, run
+If an older receipt store can no longer be verified, creation can stop
+before Git starts. Check the original directory, destination and branch on
+the computer that owns them. When only the old device number changed,
+**Open a separate store** on the failed creation card works both on that Mac
+and from a desktop connected to it. The native confirmation identifies the
+computer. Cancel writes nothing. Zerus checks the original refusal and the
+computer identity again before opening a separate store for future requests.
+A replaced directory or an unverifiable APFS identity still blocks recovery.
+
+The equivalent local command on the Mac is
 
 ```sh
 hgs worktrees recover-receipts --start-fresh --json
 ```
 
-from a terminal on that Mac. This does not adopt, move or rewrite the original
-receipt store. Earlier results stay unconfirmed. On the local Mac's refused
-creation card, the same command is shown with **Copy**. **Open a separate store**
-uses a native Tauri confirmation, then runs that unchanged command as the
-desktop's own child on the creation's computer. There is no peer, phone, task or
-generic CLI-request route to this action, and its agent and SSH guards still
-apply. Cancel writes no recovery or history record. A confirmed failure keeps
-the refusal and its diagnostic; success records **Store ready** in the creation
-journal and enables **Recreate…**, never **Continue setup** for the refused
-request. A new **Start session** gets a new request ID from the Mac. For a
-standalone CLI creation, obtain that ID
-with `hgs worktrees issue-request --json`, then pass it to `worktrees create`
-with `--request-id UUID --receipt --json`. Keep older IDs for their original
-result only. If the separate store or its identity files become unavailable,
-Zerus keeps both receipt lanes closed until the original files are available.
+For remote or agent operation, explicitly select the original Mac's UUID.
+Use the identity recorded for the creation. A changed SSH alias must not
+redirect this action to another computer.
 
-A refused peer creation identifies the computer that owns the worktree records
-and shows the earlier destination and branch. Check those details on that
-computer before creating again. For an older Mac store with a changed device
-number, run the recovery command from a local terminal on that Mac.
+```sh
+hgs @host --expect-machine ID worktrees recover-receipts --start-fresh --json
+```
+
+This one-time action leaves the original store intact. Earlier results stay
+unconfirmed. **Store ready** enables **Recreate…** to review new choices.
+Recovery never repeats the original request or starts a session. A new
+**Start session** gets a fresh request ID from the Mac. For standalone CLI
+creation, obtain it with `hgs [@host] worktrees issue-request --json`, then
+pass it to `worktrees create` with `--request-id UUID --receipt --json`.
+If the separate store or its identity files become unavailable, Zerus keeps
+both stores closed until the original files are available.
 
 **Check result** observes the original clone/worktree request, reads the original
 service launch receipt, or refreshes session evidence. An unknown outcome never
@@ -8437,26 +8568,8 @@ request-bound outcome (`worktree-leftover-keep-v1`): `kept` before the record is
 touched, `unconfirmed` once forgetting it may have started. A client reports
 **Nothing changed** only for `kept`; an unreachable computer, a crash or any
 other reply is **Result unknown**. **Delete remaining files**
-(`hgs worktrees delete-leftover`, `worktree-leftover-delete-v1`) is disabled on
-macOS pending a verified native guard: XNU may unlink ordinary `._*` files while
-retrying directory removal after an unreviewed folder replaces the checked name.
-A fresh `._*` listing cannot close that race. Review and **Keep folder** remain
-available. The desktop explains the refusal and offers **Open in Finder** for a
-local folder; for a remote Mac, open the displayed folder in Finder on that Mac.
-The CLI refuses before changing permissions, unlinking files or reserving an
-attempt and returns the existing request-bound `kept` / outcome-version 1 reply.
-The shared directory-removal wrapper also refuses both nested and root removals
-on macOS. A future authorized native window must run the ignored
-`state::worktree_cleanup::tests::macos_late_swap_preserves_appledouble_payload_at_root_and_nested_names`
-probe with `--exact --ignored` before re-enablement is considered.
-It is a containment probe: it requires an `Unsupported` refusal and intact
-payloads, and does not call raw XNU directory removal. The separate ignored
-`state::worktree_cleanup::tests::macos_raw_appledouble_observations_do_not_qualify_deletion`
-probe observes raw syscalls on fresh synthetic directories; its passing result
-does not authorize deletion. The [native qualification](native-macos-leftover-qualification.md)
-records the verified late-swap data loss and the unsuccessful held-fd candidates.
-
-On Linux, deleting the remaining files needs an
+(`hgs worktrees delete-leftover`, `worktree-leftover-delete-v1`) on Linux,
+macOS and Windows needs an
 explicit confirmation and the fingerprint of the fresh review the owner saw. It
 checks everything again under the repository and session locks and refuses
 saved or running sessions, other running programs, nested Git repositories,
@@ -8469,7 +8582,19 @@ cannot be read works as it does for worktree removal: it is bound to the exact
 leftover path and its fresh-review fingerprint and expires after five minutes,
 the known-use, session, ownership and file protections still apply, and
 automatic cleanup never uses it. Deletion never follows links and never leaves
-the reviewed mount. Each folder is opened without following links and checked
+the reviewed mount.
+
+On Windows the entire tree must fit within 4,096 entries on a fixed local
+drive. The review requires private, single-link regular files and plain
+directories without reparse points, extra data streams or Git metadata.
+An open file that prevents exclusive modification or an incomplete walk
+blocks deletion. The second walk pins all objects before the first deletion.
+It checks names, full file IDs, sizes, creation times and change stamps
+against the reviewed manifest. Only the held handles receive delete
+disposition, children first. A new entry prevents its parent from being
+deleted. An interrupted attempt always needs another explicit review.
+
+On Linux and macOS each folder is opened without following links and checked
 through its open descriptor for owner, device and mount (the Linux mount ID, or
 the macOS filesystem ID and mount point), so a link, a mount or a same-device bind
 mount that appears after the review stops the deletion before anything in it
@@ -8485,13 +8610,15 @@ nor [macOS `unlinkat`](https://github.com/apple-oss-distributions/xnu/blob/main/
 provides an expected-inode argument or directory removal through the open root
 itself. An empty directory swapped into the name between the check and removal
 can still be removed. No userspace traversal enters that replacement. On Linux,
-directory removal refuses a nonempty replacement. On macOS, [XNU may clean up AppleDouble entries and retry directory removal](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/vfs_syscalls.c#L10670)
-after `ENOTEMPTY`: its cleanup
-can unlink ordinary files whose names start with `._`, such as `._payload`.
-A late macOS replacement therefore has no empty-only guarantee; its unreviewed
-`._*` files may be removed by the kernel. Renaming the path into quarantine
-would instead move an unreviewed folder and cannot guarantee race-free
-restoration, so it does not supply the missing inode-bound primitive. Only after those checks does deletion grant the
+directory removal refuses a nonempty replacement. On macOS, [XNU can retry directory removal](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/vfs_syscalls.c#L10670)
+by removing ordinary files with names beginning with `._`. Both root and
+nested directory removal use a separate sandboxed system utility with file
+unlinking denied. Before spending a confirmation the CLI checks an empty
+directory and an AppleDouble canary in a private temporary directory.
+A missing tool or failed check keeps the folder and the removal record.
+Use **Keep folder** or inspect the folder in Finder on that Mac. See the
+[native qualification](native-macos-leftover-qualification.md).
+Only after those checks does deletion grant the
 owner write access to their own folders inside the reviewed tree, which is what
 blocked Git; it never touches the branch. If it
 stops partway, the record stays with the reason and the deletion is never
@@ -8499,8 +8626,7 @@ retried; review the folder again. Each confirmation is consumed by a durable,
 unique attempt reference before filesystem changes begin. If that reference
 cannot be saved, deletion refuses without changing files. Even if no file
 changed and saving the stopped outcome fails, the old confirmation is no longer
-valid; another attempt needs a fresh review. Deleting leftover files is currently
-available on Linux only. A record resolves by itself once its
+valid; another attempt needs a fresh review. A record resolves by itself once its
 folder is gone, or once a fresh worktree list taken under the repository lock shows
 that Git tracks the worktree again. On Linux and macOS the Git that removes a
 worktree inherits the repository lock (an flock belongs to the open file, and only
@@ -8660,6 +8786,30 @@ confirmation before removal. Archives keep the exact branch/head needed to
 recreate an automatically removed checkout on explicit **Restore**; a changed
 branch or occupied destination is refused. Browsing and dry runs never recreate
 a folder. Plain Pause never cleans up.
+
+### Archiving working folders
+
+When you select stopped or paused sessions, **Archive and clean up** opens
+a confirmation. **More actions** contains Forget and Terminate. The dialog
+shows how many selected sessions can be archived and lists their computers
+and working folders under **Show details**. Archiving one session with a
+potential worktree offers the same folder choices.
+
+- **Clean up working folders** applies each computer's normal after-session
+  rule. Zerus keeps branches, conversations and folders that need review.
+  Archiving never stops programs to make a folder eligible.
+- **Keep working folders** protects each verified launch checkout against
+  automatic removal, including later sweeps. The guarded Archive request
+  carries this choice. If the host cannot honor it, that request fails.
+
+The selection has one Undo window. Each session is checked again before
+its own action. Preparing Restore for a removed worktree can change the
+archive index between sessions. A scoped archive briefly waits for background
+indexing outside the state lock and repeats the identity and process checks
+before any write. If the index remains unavailable, the session stays in
+place. Completed or unconfirmed writes are never replayed.
+
+### Terminating sessions
 
 Desktop **Terminate** shows **Keep working folder** and **Remove working
 folder** as soon as the dialog opens for a potential worktree. The initial
@@ -12475,17 +12625,27 @@ stopped (`opencode service stop`) and Zerus starts it again, and a launch on an
 ## Official DeepSeek Harness
 
 The native adapter starts every `@deepseek-ai/dsh` release (owner, 2026-11-04).
-Zerus reviewed `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.5`, `0.3.0-rc.1`
-and `0.3.0-rc.2`; any other release starts with a note naming them and
+Zerus reviewed `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.5`, `0.3.0-rc.1`,
+`0.3.0-rc.2`, `0.3.0-rc.3` and `0.3.0-rc.4`; any other release starts with a note naming them and
 `harness-unreviewed` in the host's folder, since the bridge uses harness internals
 and a feature may fail there. Only a harness that reports no version is refused,
-before any session exists. Both 0.3 releases expose the model catalog through the
+before any session exists. The reviewed 0.3 releases expose the model catalog through the
 model controller. Existing session controllers keep their original read path.
 Neither path initializes or saves the account default when listing models.
 Version `0.3.0-rc.2` migrates the retired computer-use bundle in profiles
 that reference it and ignores the deprecated agent-loop startup list.
-Both reviewed 0.3 releases can return a failed input claim to the native
+The reviewed 0.3 releases can return a failed input claim to the native
 queue. Zerus keeps tracking the original message without resending it.
+
+[Version `0.3.0-rc.3`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.3)
+enables the Computer Use plugin by default. This version also supports
+questions with a host deadline independent of the foreground wait. Zerus
+keeps these questions manual and lets the host expire them. Only ordinary
+questions with no time limit can route to the parent session.
+
+[Version `0.3.0-rc.4`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)
+accepts Bash calls without a description. The same question routing and
+input tracking rules apply.
 
 The Accounts installer still selects `0.2.2-rc.5`. To install the same release
 on the agent host, apply its reviewed overrides (docs/installation.md#agents) and
@@ -13615,11 +13775,32 @@ and non-POSIX peer paths are unsupported. The quoted image path uses the same
 literal-paste framing as POSIX file drops. Existing text paste, native Ctrl+V
 keys and the text-only application Paste menu are unchanged.
 
-On Unix, **Terminate** can close an untracked Shell row after confirmation. The
+The desktop lists discovered tmux sessions as individual rows with a **tmux**
+badge. A single pane with a recognized foreground program shows its icon.
+Multiple panes or windows and unknown programs show a question mark. The name
+does not identify the program. Selecting the row opens Terminal. A program
+change updates the icon in place without turning the terminal into a managed
+agent.
+
+An explicit project assignment takes precedence. A shell launched via
+`hgs sh` from an identified local agent can also report its creator for display.
+Without a known creator the closest unambiguous project folder on that machine
+determines the initial project, falling back to Inbox (or the configured default).
+A plain external tmux launch often carries no creator identity. Use **Set parent…**
+or **Detach** to change the grouping on this device. These links never forward
+messages or permissions, and ending the parent leaves the terminal running.
+**Hide from list** leaves it running too. Use **Show hidden terminals** in the
+Sessions actions menu to bring hidden rows back. The last 256 terminal choices
+are stored on this device by machine, tmux server, session number and creation
+time.
+
+On Unix, **Terminate** can close an untracked shell or a discovered program
+after confirmation. The
 confirmation captures the tmux socket and server, session ID and creation time,
 and the sole pane's ID, PID and process birth identity. The owning CLI rechecks
 those facts under its state lock and closes only that terminal, then verifies the
-original shell process exited. Tracked agent rows keep their separate verified
+original pane process exited. A change of foreground program invalidates
+the confirmation. Tracked agent rows keep their separate verified
 termination path. An untracked shell creates no archive and never offers worktree
 or cache removal; its working folder stays, and detached jobs may continue. If
 the terminal changed or cannot be verified (including multiple panes, grouped
@@ -13884,7 +14065,12 @@ No reverse connection is created by default. Explicit peer setup uses
 | `--selftest` | Headless hgs connectivity check |
 | `--sessions` | Open the workspace; on Windows also the default |
 | `--desktop-target JSON` | Zerus Next on Linux and Windows: open the exact `computer`, `run` and `conversation`; implies `--sessions`. Navigation data only, with no notification or writer authority |
-| `--background` | Start in the tray only; the default on Linux and macOS. Not together with `--sessions` |
+| `--background` | Start in the tray only, the default on Linux. Mutually exclusive with `--sessions` |
+
+On macOS, opening Zerus from Finder or running the application without
+arguments opens the workspace. The login LaunchAgent passes `--hgs` and
+continues to start in the menu bar. Add `--sessions` to an explicit `--hgs`
+launch to open a window.
 
 A single-instance socket forwards repeated launches to the running GUI: one that
 would open the workspace opens it there.
@@ -13981,8 +14167,9 @@ hgs: Local sessions are not enabled on this computer; enable them on the Machine
 
 With local sessions enabled, local session commands run this computer's sessions
 in the session host. `paste`, `clip` and `notify` still exit with code 2
-(`hgs: clip is not supported on Windows`). Voice messages and OpenCode are
-unavailable locally. DeepSeek runs in a separate local host. The DeepSeek
+(`hgs: clip is not supported on Windows`). Local voice messages to Codex,
+Claude and Kimi require the [Windows speech service](../services/speech/README.md#windows-local-service).
+OpenCode remains unavailable locally. DeepSeek runs in a separate local host. The DeepSeek
 Native UI commands (`native-ui`, `account login native-dsh`, `a dsh/…`) can open
 the local UI. A remote UI requires SSH connection sharing and is unavailable
 from Windows. Mobile-peer commands exit with code 2 in both cases.
@@ -14106,13 +14293,13 @@ Machines offers **Enable local sessions**, to enable them. New session then has
 settings of a control console are saved to the first reachable remote machine, and
 it is listed at most once every 15 seconds. With local sessions enabled, New
 session and Accounts offer this computer without DeepSeek and OpenCode, the shell
-entry is **Run PowerShell**, voice messages to its sessions are disabled with the
-reason as the tooltip, and it is listed at most once every 5 seconds. In both modes,
+entry is **Run PowerShell** and the computer is listed at most every 5 seconds. In both modes,
 Settings → Mobile connection configures the bundled outbound Rust connector on
 Windows, including before local sessions are enabled. Start and Stop are explicit;
 closing the GUI preserves the connector, session host and native agents. The
-first Windows transport controls existing local Codex/Claude/Kimi sessions and
-refuses mobile creation, path/worktree/Git/file operations, peers and voice/speech.
+Windows gateway supports local Codex, Claude and Kimi sessions and checks the
+installed CLI for local file reads, drive folders, launches, Git worktrees and
+voice support. Peer routing stays disabled.
 Windows desktop presence is not recorded, so desktop activity does not delay
 phone alerts. See [Windows gateway setup](mobile-deployment.md#windows-gateway).
 Attention notices are tray notifications with the Zerus icon and a taskbar
@@ -14445,7 +14632,7 @@ the fleet read.
 <a id="bounded-ordinary-listing"></a>
 
 Ordinary listing automatically initializes its internal display cache on qualified
-Linux computers with no existing policy. No cache switch is needed for normal
+Linux and macOS computers with no existing policy. No cache switch is needed for normal
 use. `hgs listing-index disable --json` remains an explicit kill switch;
 `enable --json` and `status --json` remain available for diagnostics. Existing
 disabled, malformed or unreadable policy is preserved. A coalesced background
@@ -14458,8 +14645,10 @@ first pending Shared fence starts a two-second retry window within the same
 deadline. Explicit pages still refuse a pending Shared fence.
 If coverage stays pending, the command refuses without a listing body. Opening
 the index allows up to 100 ms for SQLite contention. Status distinguishes disabled,
-building, ready and unavailable. macOS/Windows activation remains separate;
-their existing paths remain in use.
+building, ready and unavailable. On macOS, FSEvents supply bounded change
+candidates. A private marker records delivery progress. Dropped events, overflow
+or replaced namespaces require fresh coverage. Local status reduces the same
+verified inventory to counts. Windows retains its native host inventory.
 
 A filename-valid binding with completely read, stable malformed JSON is a
 display diagnostic, not an unknown census gap. Other session rows remain
@@ -14478,7 +14667,7 @@ whole cut. An ordinary listing with more than 16 diagnostics sets
 `session_issues_truncated`; a canonical watch census exceeding its 16-file
 diagnostic read bound refuses instead of claiming complete coverage.
 
-When explicitly disabled or policy is unavailable, ordinary Linux `ls` accepts only a completely preflighted
+When explicitly disabled or policy is unavailable, ordinary Linux and macOS `ls` accepts only a completely preflighted
 small inventory: at most 256 directory entries and 16 MiB of canonical record
 bodies, with 250-ms preflight/verification checks. Larger, changing or unsupported
 input refuses with a nonzero exit and no partial JSON. With the cache active,
@@ -14949,7 +15138,9 @@ status confirms an owned registration. Otherwise startup stays guarded Native;
 app/cask or AUR installation alone does not register a service. Run
 `zerus-setup --desktop-service` on Linux, or plain `zerus-setup` on macOS,
 first. Explicit `=1` selects Service on all supported
-desktop platforms; Windows keeps that opt-in until its PC acceptance. Explicit
+desktop platforms. Windows also accepts a configuration-specific opt-in under
+**Settings > Background service > [Windows integration](desktop-windows-mode.md#windows-integration)**.
+An explicit environment selection takes precedence. Explicit
 `=0` requests the guarded Native/rollback path, which still needs a verified
 takeover and drain. It never forces a writer or starts the Qt rollback directly.
 An already-background installation is unchanged. Explicit passive choices and
@@ -15473,6 +15664,74 @@ array when no launch has ended; its newest-first, 32-entry shape is the same as
 an older peer as a reason to retain its bounded `ls --json` binding poll, and an
 explicit empty array as supported with no results.
 
+When `hello.topics` advertises `catalog.preview`, a client may send
+`{"op":"subscribe","topic":"catalog.preview"}` before the initial catalog.
+An indexed source can emit one optional single-page snapshot on that topic
+with `page: 0`, `last: true`, `cursor: 0` and up to 48 saved stopped or paused
+rows keyed by run. The item budget is 192 KiB. This snapshot consumes a
+normal stream sequence number. It establishes no revision, membership,
+freshness, count, notification or action authority. Never wait for it.
+The regular `catalog` snapshot still starts at page zero.
+
+The desktop service requests a preview only when the computer has no
+retained projection. An online, incomplete `catalog_page` may then carry
+a separate `preview` array with empty `items`, no cursor, projection or
+revision, and `last_known: true`. Preferred keys already present in the
+sample come first. The desktop keeps those rows out of its action lookups.
+Real upserts supersede them individually. Source invalidation or a completed
+baseline and catch-up discard any remainder. The sample never enters the
+desktop database or change journal.
+
+During a cold start, the desktop can also
+[read incoming catalog pages](desktop-catalog-read.md#reading-the-first-snapshot-during-startup)
+while the service indexes the first snapshot. These rows support browsing
+and filtering. They remain outside action and notification lookups until
+the regular catalog supplies them. A retained list stays in place during
+later refreshes.
+
+Watch publishes session rows without waiting for Git to locate a checkout
+or name its branch. A row can initially have `git_metadata_state` set to
+`unavailable`. Watch reuses a result younger than 15 seconds for the same
+path, canonical folder and native directory identity. While refreshing,
+it can show a previous positive observation less than an hour old. An
+expired negative result never hides a newly initialized repository.
+Cache entries without directory identity are ignored.
+
+Two background workers share checks across sessions in a folder and
+prioritize paths with active Git subscriptions. After the snapshot, changed
+rows arrive as ordinary catalog upserts on the same cursor sequence. A
+late observation cannot replace a newer session state or follow a row to
+another folder. These fields are display hints only. The separate `git`
+subscription supplies current file counts and remote verification. When a
+subscription moves from a subfolder to its checkout root, the desktop can
+keep counts for the same root and named branch until fresh evidence arrives.
+
+On a complete projection, a baseline response with `window_limit: 48`
+allows a subsequent `catalog_page` to include a `window` on the same
+one-use cursor. A window returns ordinary rows ahead of the sequential
+read. It keeps the original insertion fence and start revision. Each
+promoted ID is skipped on later pages. The cursor holds at most 2,048
+such IDs including startup keys. Never combine `window` with `preferred`.
+An older actor receives only ordinary pages.
+
+The window accepts a status filter, case-insensitive substring query,
+account bindings, a folder scope and up to 48 ordered session names.
+Sessions derives the names from the saved project order on that computer.
+Without names the service orders by attention, current work, scheduled
+or waiting work, favorites and the remaining rows. Within each class it
+uses newest activity first and insertion ID for ties. A search examines
+up to 4,096 indexed candidates per request. A page may be empty while
+`window_more` is true. Repeating the window continues the search.
+Changing it starts another search within the same baseline. A plain read
+continues sequential delivery. Only a null `next_cursor` ends the baseline.
+
+These are delivery hints. Local marks, drafts, project assignment, final
+order and visibility remain client decisions. A missing match cannot
+establish absence. The desktop alternates up to four demand reads with a
+sequential page and still reconciles the complete baseline and journal
+before declaring the source current. See the
+[catalog window measurements](benchmarks/2026-12-18-catalog-windows.md).
+
 On the existing watch stream, `{"op":"subscribe","topic":"catalog.meta","interval_ms":2000}`
 requests fast machine readings for 30 seconds. Overview renews every ten
 seconds. The matching `unsubscribe` releases the request immediately.
@@ -15606,13 +15865,15 @@ a stat of `HEAD`, `index`, `packed-refs`, `FETCH_HEAD`, the reftable list, the
 current branch's ref or its upstream's tracking ref changes in the folder's Git
 and common directories; when a session working in the folder (its `cwd`,
 `cwd_canonical` or `git_root`) records a finished `Edit`, `Write`, `MultiEdit`,
-`NotebookEdit`, `apply_patch` or `Bash` call; when its remote check expires; and
+`NotebookEdit`, `apply_patch` or `Bash` call; when its remote check needs renewal; and
 at least every 30 s. Checks of one folder start at least 1 s apart. Streams
 on one computer share checks: each check is kept in the private `watch-git`
 folder of the state directory, and a stream takes a kept check instead of
 running Git when that check started after the change that made the folder
 due (the journal row's time for a session's call; for the 30 s check, at most
-30 s earlier) and the stat of the folder's Git metadata is unchanged. A stream
+30 s earlier) and the stat of the folder's Git metadata is unchanged. A
+cached inventory cannot delay a remote renewal. Verified results are due
+after 55 s, other remote results after 60 s. A stream
 that needs a folder while another stream checks it waits for that check, at
 most 4 s. A stream that took a kept check checks again a second after the
 stream that ran it, so several clients check each folder about as often as

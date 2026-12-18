@@ -24,5 +24,11 @@ export async function loadMarkCatalogs(hosts: string[]) {
 }
 /** The machine the Accounts list shows: a computer id, or "*" for all machines. */
 export const [accountMachine, setAccountMachine] = createSignal("*");
+/** An explicit destination clears the saved search even for the same host. */
+export let accountDestination = 0;
+export function targetAccountMachine(host: string) {
+  accountDestination++;
+  setAccountMachine(host);
+}
 /** The profile key an Overview card asks Accounts to select. */
 export const [requestedProfile, setRequestedProfile] = createSignal<string | undefined>();

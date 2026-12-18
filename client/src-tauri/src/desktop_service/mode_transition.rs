@@ -19,6 +19,8 @@ mod first;
 pub(super) mod refresh;
 mod repair;
 mod review;
+#[cfg(any(windows, test))]
+pub(crate) mod setup;
 pub(super) use first::{Prepared as FirstPrepared, View as FirstView};
 pub(super) use review::{Action as ReviewAction, Prepared, View as ReviewView};
 type Resources = Arc<dyn Send + Sync>;

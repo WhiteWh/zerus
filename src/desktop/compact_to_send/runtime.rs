@@ -5,20 +5,17 @@
 //! same live operation waits, off the actor and within one never-renewed
 //! budget, for the session's slot to show it completed, and only then
 //! prepares, reserves and spawns the send. A restart never resumes a wait.
-// Only the Linux runner starts an original child; macOS refuses every
-// original at admission.
-#[cfg(target_os = "linux")]
 use super::child;
 use super::child::Ended;
 use super::consent::Consent;
 use super::ledger::{self, Child};
 use super::receipt::{self, Evidence, Observed, Roots};
 use super::slot::{self, Slot};
-#[cfg(any(test, target_os = "linux"))]
 use super::target;
 use crate::desktop::creation_clone::lease::{Lease, Machine};
 use crate::desktop::custody::Observation;
 use crate::desktop::not_admitted;
+use crate::desktop::original_child::Pin;
 use crate::{
     config::Config,
     desktop::{
@@ -37,8 +34,6 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
-use zerus_client_core::image::linux::Pin;
 use zerus_client_core::{
     desktop::compact_to_send::{self as wire, Scope, Step},
     run::custody::InheritedLock,
@@ -48,7 +43,7 @@ use zerus_desktop_ledger::operations::{
     Ticket,
 };
 
-/// The refusal of every macOS original until a qualified child seam exists.
+/// The service could not select its own native image.
 pub(super) const MAC_UNAVAILABLE: &str = "compact_to_send_native_image_unavailable";
 /// The conservative refusal: the request may have been admitted.
 const UNAVAILABLE: &str = "compact_to_send_unavailable";
@@ -67,7 +62,6 @@ enum Proof {
     Admitting,
 }
 /// Each whole child, the CLI's own lock wait included.
-#[cfg(target_os = "linux")]
 pub(super) const DEADLINE: Duration = Duration::from_secs(30);
 /// The one bounded deadline of the receipt read after the physical drain,
 /// never renewed: a later result is Unknown.
@@ -181,15 +175,12 @@ pub(in crate::desktop) struct Runtime {
     stopping: bool,
     failed: bool,
     charges: Option<u64>,
-    /// macOS refuses every original (see [`MAC_UNAVAILABLE`]).
-    mac_fence: bool,
+    /// Fail closed when the native service image is unavailable.
+    image_unavailable: bool,
     /// This epoch's sealed negatives: they outlive this runtime
     /// ([`crate::desktop::not_admitted`], zerus-tlb9q).
     fences: Arc<crate::desktop::not_admitted::Fences>,
-    /// This service's own running image, pinned once from the kernel's
-    /// `/proc/self/exe`. Each child executes that pinned image; without it (a
-    /// test image, or an image already gone) no child starts.
-    #[cfg(target_os = "linux")]
+    /// Native identity of the running service, checked again for each child.
     image: Option<Arc<Pin>>,
     /// The receipt read's deadline after the drain ([`READ_WAIT`]).
     read_wait: Duration,
@@ -219,6 +210,7 @@ impl Runtime {
         fences: Arc<crate::desktop::not_admitted::Fences>,
     ) -> Result<Self> {
         let location = Location::new(config)?;
+        let image = crate::desktop::original_child::service_image();
         Ok(Self {
             #[cfg(test)]
             executor: None,
@@ -236,13 +228,9 @@ impl Runtime {
             stopping: false,
             failed: false,
             charges: None,
-            mac_fence: cfg!(target_os = "macos"),
+            image_unavailable: cfg!(any(target_os = "macos", windows)) && image.is_none(),
             fences,
-            #[cfg(target_os = "linux")]
-            image: crate::self_exec::ensure()
-                .and_then(|()| Pin::open(std::path::Path::new("/proc/self/exe")))
-                .ok()
-                .map(Arc::new),
+            image,
             read_wait: READ_WAIT,
             wait: WAIT,
             poll_every: POLL_EVERY,
@@ -343,9 +331,7 @@ impl Runtime {
         if ours && self.fences.compact_to_send.sealed(&id) {
             return self.refusal(id, wire::NOT_ADMITTED);
         }
-        // No qualified seam yet attests the code a macOS child runs before it
-        // receives private input: refuse before any row or child.
-        if self.mac_fence {
+        if self.image_unavailable {
             return self.refusal(id, MAC_UNAVAILABLE);
         }
         self.refresh(store, exclusion);
@@ -559,7 +545,6 @@ impl Runtime {
                     let executor = self.executor.clone();
                     #[cfg(test)]
                     let hook = self.spawn_hook.clone();
-                    #[cfg(target_os = "linux")]
                     let image = self.image.clone();
                     let name = match child {
                         Child::Compaction => "compact-to-send-compaction",
@@ -575,7 +560,6 @@ impl Runtime {
                             &store_roots,
                             &lock,
                             &guard,
-                            #[cfg(target_os = "linux")]
                             image,
                             #[cfg(test)]
                             executor,
@@ -1114,30 +1098,30 @@ impl Runtime {
             "code":if self.failed {"compact_to_send_owner_unavailable"}else if self.drained(){"drained"}else if self.stopping{"draining"}else if self.lease.is_some(){"running"}else{"awaiting_handoff"},
             "drained":self.drained(),"admitted":self.admitted.len(),"working":self.work.is_some(),"undrained":self.charges})
     }
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_executor(&mut self, machine: &str, executor: Executor) {
         self.machine = Some(Machine::fixture(machine));
         self.executor = Some(executor);
     }
     /// The fixture source without an executor: the original path runs, and a
     /// test image's own-image refusal stops it before any child.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_machine(&mut self, machine: &str) {
         self.machine = Some(Machine::fixture(machine));
     }
     /// Runs `hook` first in each read of the waiting operation's slot.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_slot_hook(&mut self, hook: Hook) {
         self.slot_hook = Some(hook);
     }
     /// Runs `hook` first in each preparation worker.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_prepare_hook(&mut self, hook: Hook) {
         self.prepare_hook = Some(hook);
     }
     /// Sets the wait's budget, its read interval and the operation's bound
     /// from its first turn.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_wait(&mut self, wait: Duration, every: Duration, chain: Duration) {
         self.wait = wait;
         self.poll_every = every;
@@ -1151,19 +1135,19 @@ impl Runtime {
             .get(id)
             .map(|consent| consent.fixture_chain_started())
     }
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_mac_fence(&mut self, on: bool) {
-        self.mac_fence = on;
+        self.image_unavailable = on;
     }
     /// Runs `hook` in the final spawn turn, after the worker's own checks and
     /// before the consent veto and the spawn.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_spawn_hook(&mut self, hook: Hook) {
         self.spawn_hook = Some(hook);
     }
     /// Runs `hook` in the drain worker after the receipt bytes are read, and
     /// sets the read's deadline.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_read(&mut self, hook: Option<Hook>, wait: Duration) {
         self.read_hook = hook;
         self.read_wait = wait;
@@ -1183,7 +1167,7 @@ fn original(
     roots: &Roots,
     lock: &Arc<InheritedLock>,
     resources: &Arc<dyn Send + Sync>,
-    #[cfg(target_os = "linux")] image: Option<Arc<Pin>>,
+    image: Option<Arc<Pin>>,
     #[cfg(test)] executor: Option<Executor>,
     #[cfg(test)] hook: Option<Hook>,
 ) -> Ended {
@@ -1215,7 +1199,6 @@ fn original(
         }
         return executor(plan, &args, input, lock, resources);
     }
-    #[cfg(target_os = "linux")]
     if let Some(image) = image {
         let deadline = (Instant::now() + DEADLINE).min(consent.chain());
         return child::run(
@@ -1247,8 +1230,7 @@ fn original(
             },
         );
     }
-    // No pinned image (a unit-test image, or one already gone), and macOS,
-    // whose admission refuses first: nothing starts.
+    // A missing image cannot start a child.
     let _ = (roots, args, input, lock, resources, child);
     #[cfg(test)]
     let _ = hook;

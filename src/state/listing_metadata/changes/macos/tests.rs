@@ -52,7 +52,7 @@ fn actual_directory_events_are_bounded_candidates_through_the_delivery_barrier()
 fn a_stale_sentinel_cannot_complete_a_later_barrier() {
     let root = scratch();
     let mut feed = Changes::new(root.path()).unwrap().unwrap();
-    let marker = feed.sentinels[root.path()].clone();
+    let marker = feed.marker.clone();
     feed.after = 100;
     feed.pending.insert(marker.clone());
     feed.barrier_started = Some(Instant::now());
@@ -171,10 +171,10 @@ fn namespace_moves_and_rename_controls_restart_the_feed() {
 }
 
 #[test]
-fn macos_qualification_does_not_activate_the_consumer() {
+fn macos_qualification_uses_the_native_consumer() {
     let root = scratch();
-    assert!(!super::super::qualified());
-    assert!(super::super::Changes::new(root.path()).unwrap().is_none());
+    assert!(super::super::qualified());
+    assert!(super::super::Changes::new(root.path()).unwrap().is_some());
 }
 
 #[test]

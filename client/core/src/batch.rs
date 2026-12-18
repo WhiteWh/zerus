@@ -278,6 +278,8 @@ pub struct Coalescer {
     machines: BTreeMap<ComputerId, MachineMeta>,
     replaces: BTreeMap<ComputerId, BTreeMap<String, ViewRow>>,
     rows: BTreeMap<SessionKey, RowChange>,
+    row_barrier: bool,
+    clustered: Option<std::collections::VecDeque<SessionKey>>,
     activity: BTreeMap<SessionKey, Vec<ActivityUpdate>>,
     /// Activity keys in the order they first changed.
     order: Vec<SessionKey>,
@@ -306,6 +308,11 @@ impl Coalescer {
     }
 
     pub fn push(&mut self, change: Change) {
+        self.row_barrier |= match &change {
+            Change::Remove { .. } | Change::Replace { .. } | Change::Organization { .. } => true,
+            Change::Computer { status, .. } => *status != ComputerStatus::Live,
+            _ => false,
+        };
         match change {
             Change::Git {
                 computer,
@@ -448,7 +455,107 @@ impl Coalescer {
         }
     }
 
+    /// An empty webview will rebuild from the authoritative mirror. Detach
+    /// redundant row payloads for disposal outside the pump lock, preserving
+    /// every other pending event.
+    pub fn detach_rows(&mut self) -> impl Sized + use<> {
+        self.row_barrier = false;
+        self.clustered = None;
+        (
+            std::mem::take(&mut self.rows),
+            std::mem::take(&mut self.replaces),
+        )
+    }
+
+    pub fn pending_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Only split independent upserts. Destructive changes, generation
+    /// boundaries and organization changes travel atomically. Keep deferred
+    /// rows in the original map so later corrections or removals still win.
+    pub fn take_window(
+        &mut self,
+        limit: usize,
+        viewport: &[crate::git::RowInterest],
+        grouping: &crate::swarm::grouping::Grouping,
+    ) -> (Batch, bool) {
+        let limit = limit.clamp(128, 1024);
+        if self.row_barrier || self.rows.len() <= limit {
+            return (self.take(), false);
+        }
+        let mut rows = std::mem::take(&mut self.rows);
+        // First pull goes straight to the window. Later pulls can afford
+        // one small key index to reduce reactive invalidation per frame.
+        let mut clustered = self.clustered.take();
+        // A completed walk must not turn its entire insert backlog into
+        // one giant frame. Publish Live after that host's last insert. A
+        // subsequent disconnect supersedes it and remains an atomic barrier.
+        let live = std::mem::take(&mut self.computers);
+        let mut batch = self.take();
+        let mut add = |(computer, key), value| {
+            let RowChange::Upsert(row) = value else {
+                unreachable!("removals are atomic")
+            };
+            batch.upserts.push(RowOut { computer, key, row });
+        };
+        for interest in viewport.iter().take(48) {
+            let id = (ComputerId(interest.computer.clone()), interest.key.clone());
+            if let Some(value) = rows.remove(&id) {
+                add(id, value);
+            }
+        }
+        if let Some(keys) = &mut clustered {
+            if keys.is_empty() && rows.len() > 256 && grouping.can_cluster() {
+                let mut bytes = 0;
+                keys.extend(
+                    rows.keys()
+                        .take(crate::swarm::grouping::WINDOW_KEYS)
+                        .take_while(|(computer, key)| {
+                            bytes += computer.0.len() + key.len();
+                            bytes <= 512 * 1024
+                        })
+                        .cloned(),
+                );
+                grouping.cluster(keys.make_contiguous(), viewport, Clone::clone);
+            }
+        }
+        let mut keys = clustered.unwrap_or_default();
+        for _ in 0..limit.saturating_sub(batch.upserts.len()) {
+            if let Some(((computer, key), RowChange::Upsert(row))) =
+                std::iter::from_fn(|| keys.pop_front()).find_map(|key| rows.remove_entry(&key))
+            {
+                batch.upserts.push(RowOut { computer, key, row });
+                continue;
+            }
+            let Some(((computer, key), RowChange::Upsert(row))) = rows.pop_first() else {
+                unreachable!("upsert backlog")
+            };
+            batch.upserts.push(RowOut { computer, key, row });
+        }
+        for (computer, status) in live {
+            if rows
+                .range((computer.clone(), String::new())..)
+                .next()
+                .is_some_and(|((host, _), _)| *host == computer)
+            {
+                self.computers.insert(computer, status);
+            } else {
+                batch.computers.push(ComputerOut {
+                    computer,
+                    status: status.name().to_owned(),
+                    attempt: status.attempt(),
+                });
+            }
+        }
+        self.rows = rows;
+        self.clustered = Some(keys);
+        (batch, true)
+    }
+
     pub fn take(&mut self) -> Batch {
+        self.row_barrier = false;
+        self.clustered = None;
         let mut batch = Batch::default();
         for ((computer, key), update) in std::mem::take(&mut self.git) {
             let (kind, payload) = match update {
@@ -827,6 +934,75 @@ mod tests {
             key: key.to_owned(),
             reason: reason.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn window_pages_bypass_backlog_for_visible_rows_and_fold_deferred_changes() {
+        let mut c = Coalescer::new();
+        for i in 0..600 {
+            c.push(upsert(&local(), &format!("r{i:03}"), 1.));
+        }
+        let visible = crate::git::RowInterest {
+            computer: String::new(),
+            key: "r599".into(),
+        };
+        let (first, more) = c.take_window(1, &[visible], &Default::default());
+        assert!(more);
+        assert_eq!(first.upserts.len(), 128);
+        assert_eq!(first.upserts[0].key, "r599");
+        c.push(upsert(&local(), "r500", 2.));
+        c.push(remove(&local(), "r499", Some("replaced")));
+        let (last, more) = c.take_window(128, &[], &Default::default());
+        assert!(!more);
+        assert_eq!(last.upserts.len(), 471);
+        assert_eq!(last.removes[0].key, "r499");
+        assert!(!last
+            .upserts
+            .iter()
+            .any(|r| r.key == "r599" || r.key == "r499"));
+        assert_eq!(
+            last.upserts
+                .iter()
+                .find(|r| r.key == "r500")
+                .unwrap()
+                .row
+                .updated_at,
+            Some(2.)
+        );
+        assert!(c.take().is_empty());
+    }
+
+    #[test]
+    fn window_priority_keeps_replacements_atomic_and_holds_live_until_its_last_row() {
+        let mut c = Coalescer::new();
+        c.push(Change::Replace {
+            computer: local(),
+            rows: (0..256).map(|i| (i.to_string(), row("a", 1.))).collect(),
+        });
+        let (batch, more) = c.take_window(128, &[], &Default::default());
+        assert!(!more);
+        assert_eq!(batch.replaces[0].rows.len(), 256);
+        for i in 0..256 {
+            c.push(upsert(&local(), &i.to_string(), 1.));
+        }
+        c.push(Change::Computer {
+            computer: local(),
+            status: ComputerStatus::Live,
+        });
+        c.push(Change::Computer {
+            computer: ComputerId("other".into()),
+            status: ComputerStatus::Live,
+        });
+        let (batch, more) = c.take_window(128, &[], &Default::default());
+        assert!(more);
+        assert_eq!(batch.upserts.len(), 128);
+        assert_eq!(batch.computers.len(), 1);
+        assert_eq!(batch.computers[0].computer.0, "other");
+        let (batch, more) = c.take_window(128, &[], &Default::default());
+        assert!(!more);
+        assert_eq!(batch.upserts.len(), 128);
+        assert_eq!(batch.computers.len(), 1);
+        assert_eq!(batch.computers[0].computer, local());
     }
 
     fn activity(key: &str, update: ActivityUpdate) -> Change {

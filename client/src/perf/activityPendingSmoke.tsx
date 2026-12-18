@@ -58,7 +58,7 @@ function mount(view: () => ReturnType<typeof ActivityView>) {
   return { host, done: () => { dispose(); host.remove(); } };
 }
 
-const text = (host: HTMLElement, wanted: string) => [...host.querySelectorAll<HTMLElement>("b, p, .hint")].find((node) => node.textContent === wanted);
+const text = (host: HTMLElement, wanted: string) => [...host.querySelectorAll<HTMLElement>("h3, p, .hint")].find((node) => node.textContent === wanted);
 const button = (host: HTMLElement, label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent === label && shown(node));
 function shown(node: Element | undefined | null): boolean {
   if (!node) return false;
@@ -84,13 +84,17 @@ async function run() {
   // A shell row through the real global live source, which reads nothing.
   select("sh", false);
   const shell = mount(() => <ActivityView />);
-  await until(() => !!text(shell.host, "Activity is not recorded for shell sessions. Use Terminal to work in this shell."), "the shell note");
+  await until(() => !!text(shell.host, "Use the terminal to view output and enter commands."), "the shell note");
   await sleep(200);
   const terminal = button(shell.host, "Open Terminal");
-  results.shell = { note: shown(text(shell.host, "No recorded activity")), reading: reading(shell.host), terminal: reachable(terminal) };
-  check(shown(text(shell.host, "No recorded activity")), "the shell note is not visible");
+  results.shell = { note: shown(text(shell.host, "Activity isn’t recorded")), reading: reading(shell.host), terminal: reachable(terminal) };
+  check(shown(text(shell.host, "Activity isn’t recorded")), "the shell note is not visible");
   check(!reading(shell.host), "a shell session still shows Reading activity…");
   check(reachable(terminal), "Open Terminal is not visible and clickable");
+  check(![...shell.host.querySelectorAll(".act-label")].some(shown), "a terminal still has a visible history label");
+  const description = shell.host.querySelector(".act-pending p")?.getBoundingClientRect();
+  check(terminal && description && terminal.getBoundingClientRect().top - description.bottom >= 8,
+    "Open Terminal touches the description");
   terminal?.click();
   check(detailTab() === "terminal", "Open Terminal did not open the Terminal tab");
   shell.done();
@@ -109,7 +113,7 @@ async function run() {
   };
   const agent = mount(() => <ActivityView source={live} />);
   await until(() => reading(agent.host), "Reading activity…");
-  check(!text(agent.host, "No recorded activity"), "a tracked sh row was treated as a shell session");
+  check(!text(agent.host, "Activity isn’t recorded"), "a tracked sh row was treated as a shell session");
 
   // Its first page does not come: Retry shows and reads again.
   setStalled(true);

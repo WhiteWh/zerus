@@ -8,6 +8,7 @@ use std::{ffi::OsString, os::windows::ffi::OsStringExt, time::Duration};
 use zerus_client_core::actions::{Exit, Invocation};
 
 mod native;
+pub(in crate::desktop) use native::mode::boot_id;
 const CAP: usize = super::windows_registration_policy::CAP;
 const ENTRY: &str = "__desktop-registration-native";
 const ABI: &str = "desktop-native-registration-v1";

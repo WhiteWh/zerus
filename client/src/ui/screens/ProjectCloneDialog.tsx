@@ -16,7 +16,7 @@ export interface CloneView { id: string; url: string; parent: string; name: stri
 const NEW = "__new__";
 /** setup-clone-computer / setup-clone. The native adapter owns the operation. */
 export default function ProjectCloneDialog(props: { project: string; preferred?: string; projects: Project[]; origin: HTMLElement; close(): void; placed(project: string, folder: string): void }) {
-  const places: Place[] = Object.entries(machineCards).filter(([id, m]) => m.ok && m.host && m.machine_id && (id !== "" || (m.local_sessions !== false && m.platform !== "windows"))).map(([computer, m]) => ({ computer, host: m.host!, machine_id: m.machine_id!, label: computer || `${m.host} (this computer)`, style: selectedStyle(m.platform, computer === "", "posix") }));
+  const places: Place[] = Object.entries(machineCards).filter(([id, m]) => m.ok && m.host && m.machine_id && (id !== "" || m.local_sessions !== false)).map(([computer, m]) => ({ computer, host: m.host!, machine_id: m.machine_id!, label: computer || `${m.host} (this computer)`, style: selectedStyle(m.platform, computer === "", "posix") }));
   const [computer, setComputer] = createSignal(places.find((x) => (x.computer || x.host) === props.preferred)?.computer ?? places[0]?.computer ?? "");
   const [place, setPlace] = createSignal<Place>();
   const [view, setView] = createSignal<CloneView>();
@@ -32,7 +32,8 @@ export default function ProjectCloneDialog(props: { project: string; preferred?:
   const sync = (v: CloneView) => { if (!gone) { setView(v); setUrl(v.url); setParent(v.parent); setName(v.name); } };
   const locked = () => busy() || !!view()?.locked;
   const destination = () => name() ? `${parent().replace(/\/$/u, "")}/${name()}` : "";
-  const validProject = () => project() === NEW ? !!newName().trim() : props.projects.some((p) => p.id === project() && p.accessible);
+  const localWindows = () => place()?.computer === "" && place()?.style === "windows";
+  const validProject = () => project() === NEW ? !localWindows() && !!newName().trim() : props.projects.some((p) => p.id === project() && p.accessible);
   const valid = () => !!url().trim() && !!parent().trim() && !!name() && name() !== "." && name() !== ".." && !/[\u0000-\u001f\u007f/\\:*?"<>|]/u.test(name()) && validProject();
   const close = async () => {
     if (view()?.cloning && view()?.busy) return;
@@ -86,8 +87,8 @@ export default function ProjectCloneDialog(props: { project: string; preferred?:
           <div class="form-row"><label for="cl-parent">{tr("Parent folder")}</label><div class="row"><TextInput id="cl-parent" class="field mono grow" maxLength={32768} disabled={locked()} value={parent()} onInput={(e) => setParent(e.currentTarget.value)} /><button class="btn" disabled={locked()} onClick={() => void browse()}>{tr("Browse…")}</button></div></div>
           <div class="form-row"><label for="cl-name">{tr("Folder name")}</label><TextInput id="cl-name" class="field mono" maxLength={80} disabled={locked()} value={name()} onInput={(e) => {nameEdited = true; setName(e.currentTarget.value);}} /></div>
           <div class="form-row"><label>{tr("Destination")}</label><span class="mono ell" title={destination()}>{destination() || "—"}</span></div>
-          <div class="form-row"><label for="cl-proj">{tr("Project")}</label><Dropdown id="cl-proj" class="field su-rsel" value={project()} disabled={locked()} onChange={(value) => setProject(value)} options={[...((props.projects.filter((p) => p.accessible)) ?? []).map((p) => ({ value: p.id, label: p.name })), { value: NEW, label: tr("New project…") }]} /></div>
-          <Show when={project() === NEW}><div class="form-row"><label for="cl-newp">{tr("New project name")}</label><TextInput id="cl-newp" class="field" maxLength={80} disabled={locked()} value={newName()} onInput={(e) => setNewName(e.currentTarget.value)} /></div></Show>
+          <div class="form-row"><label for="cl-proj">{tr("Project")}</label><Dropdown id="cl-proj" class="field su-rsel" value={project()} disabled={locked()} onChange={(value) => setProject(value)} options={[...((props.projects.filter((p) => p.accessible)) ?? []).map((p) => ({ value: p.id, label: p.name })), ...(localWindows() ? [] : [{ value: NEW, label: tr("New project…") }])]} /></div>
+          <Show when={!localWindows() && project() === NEW}><div class="form-row"><label for="cl-newp">{tr("New project name")}</label><TextInput id="cl-newp" class="field" maxLength={80} disabled={locked()} value={newName()} onInput={(e) => setNewName(e.currentTarget.value)} /></div></Show>
           <p class="hint">{tr("Uses Git access configured on this computer. The checkout remains available if the session cannot start.")}</p>
           <Show when={error() || view()?.status}><div class="clone-state" classList={{warn: view()?.uncertain, danger: !!error() || (!view()?.busy && !view()?.ready && !view()?.uncertain)}} role="status">{error() || view()?.status}</div></Show>
           <Show when={view()?.busy}><div class="su-progress su-indet" role="progressbar" aria-label={view()?.status} aria-valuemin={0} aria-valuemax={100}><i /></div></Show>

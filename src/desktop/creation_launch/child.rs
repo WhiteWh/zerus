@@ -1,14 +1,10 @@
 //! The one original launch child and the custody it holds.
 //!
-//! The child is this computer's own `hgs` with the plan's exact arguments, in
-//! its own process group, with closed input and drained output. It inherits
-//! the effect's close-only custody lock and, before anything else, marks it
-//! close-on-exec ([`adopt_custody`]): the lock lives exactly as long as the
-//! child, and nothing it starts (tmux, its server or the agent) inherits it.
-//! Only that child is ever signalled, and only at the deadline; its process
-//! group, tmux and agents never are. The runner itself is shared
-//! ([`crate::desktop::original_child`]); this kind closes its input, keeps a
-//! bounded prefix of stderr and closes its pipes on return.
+//! The original child runs this computer's own `hgs` with closed input and
+//! bounded stderr. Unix passes a close-on-exec custody descriptor. Windows
+//! duplicates a non-inheritable handle into the suspended verified child.
+//! Custody ends with that child. The deadline never targets its descendants.
+//! See [`crate::desktop::original_child`].
 use crate::desktop::original_child::{self, Codes, Input, Output, Spec};
 use std::path::Path;
 use std::sync::Arc;
@@ -56,7 +52,7 @@ pub(super) enum Ended {
     Unknown(&'static str),
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) use original_child::{READ_ERROR, REFUSE_PRE_EXEC, SPAWNED, WAIT_ERROR};
 
 /// Runs `program args` as the original launch child under `custody`.

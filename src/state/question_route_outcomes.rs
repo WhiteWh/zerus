@@ -10,9 +10,9 @@ pub(crate) struct Reader {
 }
 impl Reader {
     pub(crate) fn at(state: &Path) -> Option<Self> {
-        // v1 routes on Linux only. Never create a database or migrate from a
+        // v1 routes on Linux and macOS. Never create a database or migrate from a
         // listing. A missing/older/unreadable service remains unavailable.
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return None;
         }
         let path = state.join("desktop/state.sqlite3");

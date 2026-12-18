@@ -40,9 +40,12 @@ export function createMobile(io: MobileIo, show: (state: MobileState) => void) {
   let state: MobileState = {};
   const update = (change: Partial<MobileState>) => { state = { ...state, ...change }; show(state); };
   // A reply can arrive after a newer view (an answer's event was quicker).
-  const take = (view: View) => { if (!state.view || view.version >= state.view.version) update({ view, error: undefined }); };
+  const take = (view: View) => {
+    if (!state.view || view.version > state.view.version) update({ view, error: undefined });
+    else if (view.version === state.view.version && state.error) update({ error: undefined });
+  };
   const fail = (error: unknown) => update({ error: String(error) });
-  const call = (run: () => Promise<View>) => { run().then(take, fail); };
+  const call = (run: () => Promise<View>) => run().then(take, fail);
   return {
     state: () => state,
     /** Opening the section: the app reads what is not being read already. */
@@ -52,7 +55,7 @@ export function createMobile(io: MobileIo, show: (state: MobileState) => void) {
     // An effect receipt may beat its busy=false event. The native lane remains
     // authoritative; an explicit post-receipt read must not use that stale flag.
     refreshWorkspace(afterAction = false) { if (afterAction || !state.view?.workspace_busy) call(() => io.refreshWorkspace()); },
-    refreshPhones() { if (!state.view?.phones_busy) call(() => io.refreshPhones()); },
+    async refreshPhones() { if (!state.view?.phones_busy) await call(() => io.refreshPhones()); },
     setDelivery(value: string) {
       const view = state.view;
       if (!view || view.delivery_busy || view.delivery_failed || view.delivery === value) return;

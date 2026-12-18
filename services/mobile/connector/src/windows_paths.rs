@@ -182,6 +182,49 @@ pub fn add_local_folders(swarm: &mut Value, local: &Value) {
     }
 }
 
+/// Upstream's connector routes (launch, folders, worktrees, file reads)
+/// call these. In the fork the runtime boundary above already translates
+/// whole folder values both ways, so they only validate and pass through.
+fn invalid() -> crate::execute::Failure {
+    crate::execute::Failure::text("Choose a local Windows drive folder without links or device names")
+}
+
+/// A phone folder (`/D:/x`) or an already translated one (`D:\x`) as hgs's.
+pub(crate) fn native_path(path: &str) -> Result<String, crate::execute::Failure> {
+    if path.len() > 4096 {
+        return Err(invalid());
+    }
+    if let Some(native) = to_native(path) {
+        return Ok(native);
+    }
+    to_phone(path)
+        .and_then(|phone| to_native(&phone))
+        .ok_or_else(invalid)
+}
+
+/// A file-read result's `path` in the phone's spelling.
+pub(crate) fn document_path(result: &mut Value) -> Result<(), crate::execute::Failure> {
+    let path = result.get_mut("path").ok_or_else(invalid)?;
+    let raw = path.as_str().ok_or_else(invalid)?;
+    if raw.starts_with('/') && to_native(raw).is_some() {
+        return Ok(());
+    }
+    let phone = to_phone(raw).ok_or_else(invalid)?;
+    *path = Value::String(phone);
+    Ok(())
+}
+
+impl<N: crate::native::Native + 'static> crate::runtime::Connector<N> {
+    /// Upstream converts folder arguments here; the fork's runtime already
+    /// does it for every call, so this is the ordinary call.
+    pub(crate) async fn folder_call(
+        &self,
+        call: crate::native::Call,
+    ) -> Result<Value, crate::execute::Failure> {
+        self.call(call).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

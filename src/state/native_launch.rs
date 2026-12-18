@@ -1,4 +1,4 @@
-//! Read-only Linux proof of the exact original Codex launch and terminal.
+//! Read-only Linux and macOS proof of the exact original Codex launch and terminal.
 use super::*;
 use crate::platform::{self, FileIdentity, ProcessState};
 use crate::state::{
@@ -6,9 +6,12 @@ use crate::state::{
     repositories::directory::Directory,
 };
 use backend::PaneField::{Dead, PaneId, PanePid, RunMarker, SessionId, SessionName};
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::io::Read;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
 use zerus_client_core::desktop::verified_send::{Readiness, VERSION};
 
 #[derive(PartialEq, Eq)]
@@ -20,12 +23,14 @@ pub(super) struct Witness {
     tmux_session: String,
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn catalog_deadline() -> Instant {
     Instant::now() + Duration::from_millis(250)
 }
 
 /// A compact row chooses only the metadata to corroborate. Its pins and
 /// policy fields never substitute for the current owner-private record.
+#[cfg(target_os = "linux")]
 pub(super) fn catalog_readiness(hint: &Value, until: Instant) -> Option<Readiness> {
     if Instant::now() >= until || !established_identity(hint) {
         return None;
@@ -115,10 +120,12 @@ fn established_identity(record: &Value) -> bool {
 /// owned by our effective UID. process_identity also verifies the child still
 /// belongs to its original supervisor.
 pub(super) fn live_birth(process: &Process) -> Option<platform::ProcessIdentity> {
+    #[cfg(target_os = "linux")]
     let Birth::Linux(ticks) = process.birth else {
         return None;
     };
     i32::try_from(process.pid).ok()?;
+    #[cfg(target_os = "linux")]
     for namespace in ["pid", "user"] {
         if fs::read_link(format!("/proc/{}/ns/{namespace}", process.pid)).ok()?
             != fs::read_link(format!("/proc/self/ns/{namespace}")).ok()?
@@ -126,7 +133,15 @@ pub(super) fn live_birth(process: &Process) -> Option<platform::ProcessIdentity>
             return None;
         }
     }
+    #[cfg(target_os = "linux")]
     let birth = ticks.to_string();
+    // Darwin has no Linux PID or user namespaces. proc_pidinfo returns the
+    // effective UID, parent, state and exact start time for this local PID.
+    #[cfg(target_os = "macos")]
+    let birth = match process.birth {
+        Birth::Mac { seconds, micros } if seconds > 0 && micros < 1_000_000 => format!("{seconds}:{micros}"),
+        _ => return None,
+    };
     let identity = platform::process_identity(process.pid)?;
     (identity.birth == birth
         && platform::process_state(process.pid, Some(&birth)).ok()? == ProcessState::Running)

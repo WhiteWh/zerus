@@ -169,6 +169,14 @@ impl Plan {
         }
         match &self.action {
             Action::Team { change } => {
+                if let TeamAction::DeleteArchived { targets } = change.as_ref() {
+                    if !targets
+                        .first()
+                        .is_some_and(|t| t.id == self.team && t.revision == self.expected_revision)
+                    {
+                        return false;
+                    }
+                }
                 // The existing CLI reserves Ask for a proved member session.
                 // A new native Person lane must preserve that restriction.
                 !matches!(change.as_ref(), TeamAction::Ask { .. })

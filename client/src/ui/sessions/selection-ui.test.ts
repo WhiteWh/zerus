@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ARCHIVE_ACTIONS_BOUND, barTools, countable, selectionMenu, splitTools, SELECTION_ICONS } from "./selection-ui";
+import { ARCHIVE_ACTIONS_BOUND, barTools, countable, selectionMenu, toolMenuEntries, splitTools, SELECTION_ICONS } from "./selection-ui";
 import { SELECTION_ACTIONS, type SelectionAction } from "./selection";
 import { resolveIcon } from "../lib/icons";
 
@@ -126,6 +126,16 @@ describe("selectionMenu", () => {
     expect(run).toHaveBeenCalledWith("pause");
     (items[5] as { action(): void }).action();
     expect(deselect).toHaveBeenCalled();
+  });
+  it("keeps the archive action last in both selection popups", () => {
+    const run = vi.fn(), count = counts({ archive: 2, forget: 2, terminate: 1 });
+    for (const entries of [selectionMenu(count, 3, false, run, vi.fn()), toolMenuEntries(barTools(count, 3, false), run)]) {
+      const last = entries.at(-1)!;
+      expect(last).toMatchObject({ label: "Move to archive (2)", danger: false });
+      if ("label" in last) last.action?.();
+      expect(run).toHaveBeenCalledWith("archive");
+      run.mockClear();
+    }
   });
   it("disables writes while a batch runs", () => {
     const items = selectionMenu(counts({ compact: 1, pause: 1 }), 2, true, () => {}, () => {});

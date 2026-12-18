@@ -48,7 +48,7 @@ pub(super) struct Defaults {
     effort: String,
 }
 fn supported(provider: &str) -> bool {
-    ["codex", "claude", "kimi", "dsh", "agy"].contains(&provider)
+    ["codex", "claude", "kimi", "dsh", "agy", "cursor"].contains(&provider)
 }
 /// DeepSeek's native reasoning efforts. Saving narrows them to the chosen
 /// model's catalog entry; an unknown stored value fails closed.
@@ -80,6 +80,7 @@ fn safe(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 fn provider_for<'a>(catalog: &'a Catalog, id: &'a str) -> Option<&'a str> {
+    if id == crate::cursor::GROK { return Some("cursor"); }
     if native_id(id) {
         id.strip_prefix("native-")
     } else {
@@ -196,7 +197,9 @@ pub(super) fn inspect(config: &Config, id: &str) -> Result<Value> {
             "This agent manages model defaults in its native settings.",
         ));
     }
-    let mut result = if profile.provider == "agy" {
+    let mut result = if profile.provider == "cursor" {
+        crate::state::cursor_account_models(&config.state, id)
+    } else if profile.provider == "agy" {
         super::agy_catalog::models(config)
     } else {
         models(&profile.provider, &home)
@@ -212,7 +215,9 @@ pub(super) fn inspect(config: &Config, id: &str) -> Result<Value> {
         }
     }
     // DeepSeek reports its native default (agent-default-model) with its catalog.
-    let provider_defaults = if profile.provider == "dsh" {
+    let provider_defaults = if profile.provider == "cursor" {
+        json!(Defaults::default())
+    } else if profile.provider == "dsh" {
         result["provider_defaults"].take()
     } else {
         json!(native(&profile.provider, &home))
@@ -242,7 +247,7 @@ pub(super) fn set(config: &Config, args: &[String], dry: bool) -> Result<Value> 
     if !supported(&profile.provider) || catalog.hidden_profiles.contains(id) {
         return Err(Error::new(
             1,
-            "Choose an available Codex, Claude, Kimi or DeepSeek account.",
+            "Choose an available account with model defaults.",
         ));
     }
     if model.is_empty() {
@@ -255,7 +260,9 @@ pub(super) fn set(config: &Config, args: &[String], dry: bool) -> Result<Value> 
         validate(&profile.provider, &defaults)?;
         // Reject an uneditable catalog before starting an on-demand native refresh.
         let entries = catalog.model_defaults.editable()?;
-        let mut models = if profile.provider == "agy" {
+        let mut models = if profile.provider == "cursor" {
+            crate::state::cursor_account_models(&config.state, id)
+        } else if profile.provider == "agy" {
             super::agy_catalog::models(config)
         } else {
             models(&profile.provider, &home)

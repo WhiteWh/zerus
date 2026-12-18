@@ -167,12 +167,12 @@ struct Registry {
     supervisors: HashMap<u64, Arc<SupervisorChannel>>,
 }
 
-/// Starts the supervision of the recovery worker (D14).
+/// Starts one fixed worker of the staged CLI.
 type StartWorker = Box<dyn Fn() -> Result<Worker, String> + Send + Sync>;
 
-/// The recovery worker that the host supervises once a client asks (D14).
+/// The host supervises each kind independently once a client asks.
 #[derive(Default)]
-struct Recovery {
+struct Supervision {
     /// None where the host supervises no worker.
     start: Option<StartWorker>,
     running: Option<Worker>,
@@ -201,7 +201,8 @@ pub(crate) struct Host<L: Launcher> {
     structure: std::sync::atomic::AtomicU64,
     /// Creates run one at a time, so names and launch IDs are checked once.
     creating: Mutex<()>,
-    recovery: Mutex<Recovery>,
+    recovery: Mutex<Supervision>,
+    voice: Mutex<Supervision>,
     /// Where the launches of the host's state directory keep their evidence;
     /// unset, the host completes no launch report.
     launch_reports: OnceLock<PathBuf>,
@@ -294,6 +295,7 @@ impl<L: Launcher> Host<L> {
             structure: std::sync::atomic::AtomicU64::new(0),
             creating: Mutex::new(()),
             recovery: Mutex::default(),
+            voice: Mutex::default(),
             launch_reports: OnceLock::new(),
         })
     }
@@ -311,43 +313,51 @@ impl<L: Launcher> Host<L> {
         lock(&self.recovery).start = Some(Box::new(start));
     }
 
+    pub(crate) fn supervise_voice_with(
+        &self,
+        start: impl Fn() -> Result<Worker, String> + Send + Sync + 'static,
+    ) {
+        lock(&self.voice).start = Some(Box::new(start));
+    }
+
     /// Stop the supervised workers for good; the host is exiting.
     pub(crate) fn stop_workers(&self) {
-        let running = {
-            let mut recovery = lock(&self.recovery);
-            recovery.stopped = true;
-            recovery.running.take()
-        };
-        if let Some(worker) = running {
-            worker.stop();
+        for slot in [&self.recovery, &self.voice] {
+            let running = {
+                let mut worker = lock(slot);
+                worker.stopped = true;
+                worker.running.take()
+            };
+            if let Some(worker) = running {
+                worker.stop();
+            }
         }
     }
 
-    /// D14: supervise the recovery worker from now on, unless the host does.
-    fn recovery_worker(&self) -> Result<(), ErrorBody> {
-        let mut recovery = lock(&self.recovery);
-        if recovery.stopped {
+    fn ensure_worker(slot: &Mutex<Supervision>, name: &str) -> Result<(), ErrorBody> {
+        let mut entry = lock(slot);
+        if entry.stopped {
             return Err(error(
                 ErrorCode::Busy,
                 "the session host is exiting; start it again",
             ));
         }
-        if recovery.running.is_some() {
+        if entry.running.is_some() {
             return Ok(());
         }
-        let Some(start) = &recovery.start else {
+        let Some(start) = &entry.start else {
             return Err(error(
                 ErrorCode::Unsupported,
-                "this session host supervises no recovery worker",
+                format!("this session host supervises no {name} worker"),
             ));
         };
         let worker = start().map_err(|message| {
             error(
                 ErrorCode::Internal,
-                format!("cannot supervise the recovery worker: {message}"),
+                format!("cannot supervise the {name} worker: {message}"),
             )
         })?;
-        recovery.running = Some(worker);
+        entry.running = Some(worker);
         Ok(())
     }
 
@@ -524,7 +534,11 @@ impl<L: Launcher> Host<L> {
                 payload(&Done {})
             }
             Op::RecoveryWorker => {
-                self.recovery_worker()?;
+                Self::ensure_worker(&self.recovery, "recovery")?;
+                payload(&Done {})
+            }
+            Op::VoiceWorker => {
+                Self::ensure_worker(&self.voice, "voice")?;
                 payload(&Done {})
             }
             Op::Attach(_) | Op::SupervisorRegister(_) => Err(error(

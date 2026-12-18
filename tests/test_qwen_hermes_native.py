@@ -17,6 +17,7 @@ import uuid
 
 QWEN = os.environ.get("ZERUS_TEST_QWEN_BIN")
 HERMES = os.environ.get("ZERUS_TEST_HERMES_BIN")
+DRAFT = "keep this draft"
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -171,7 +172,7 @@ class PreviewAgents(unittest.TestCase):
     def screen(self):
         return self.tmux("capture-pane", "-p")
 
-    def ready(self, provider, initial=True):
+    def ready(self, provider):
         deadline = time.monotonic() + 55
         consent = set()
         while time.monotonic() < deadline:
@@ -191,11 +192,28 @@ class PreviewAgents(unittest.TestCase):
                 self.tmux("send-keys", "Escape")
             elif ((provider == "qwen" and "Type your message" in screen)
                   or (provider == "hermes" and "❯ " in screen)):
-                if provider == "hermes" and initial:
+                if provider == "hermes":
                     self.assertTrue(consent, "Hermes never asked for native hook consent")
                 return
             time.sleep(.15)
         self.fail(f"{provider} did not reach a verified composer\n{self.screen()}")
+
+    def wait_for_clear(self, provider):
+        # send-keys returns before the application repaints. In Hermes the
+        # same prompt glyph is present even while the draft is still there.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            screen = self.screen()
+            if DRAFT not in screen:
+                if provider == "qwen" and "Type your message" in screen:
+                    return
+                if provider == "hermes":
+                    x, y = map(int, self.tmux("display-message", "-p", "#{cursor_x} #{cursor_y}").split())
+                    rows = screen.splitlines()
+                    if x == 2 and 0 <= y < len(rows) and rows[y].startswith("❯ "):
+                        return
+            time.sleep(.05)
+        self.fail(f"{provider} did not clear the draft\n{self.screen()}")
 
     def contract(self, provider):
         off = dict(self.env, HGS_PROVIDER_PREVIEW="")
@@ -213,19 +231,19 @@ class PreviewAgents(unittest.TestCase):
         self.assertTrue(snapshot.get("run_id"))
         body = dict(request_id=str(uuid.uuid4()), expected_run_id=snapshot["run_id"],
                     expected_conversation_id=snapshot.get("conversation_id") or "", text="ZERUS_PING")
-        stale = json.dumps(dict(body, expected_run_id=str(uuid.uuid4())))
+        stale = json.dumps(dict(body, request_id=str(uuid.uuid4()), expected_run_id=str(uuid.uuid4())))
         self.cli("send", name, "--json", data=stale, ok=False)
         self.assertFalse(self.received.is_set())
-        self.tmux("send-keys", "-l", "keep this draft")
+        self.tmux("send-keys", "-l", DRAFT)
         deadline = time.monotonic() + 5
-        while "keep this draft" not in self.screen() and time.monotonic() < deadline:
+        while DRAFT not in self.screen() and time.monotonic() < deadline:
             time.sleep(.1)
-        self.assertIn("keep this draft", self.screen())
+        self.assertIn(DRAFT, self.screen())
         self.cli("send", name, "--json", data=json.dumps(dict(body, request_id=str(uuid.uuid4()))), ok=False)
-        self.assertIn("keep this draft", self.screen())
+        self.assertIn(DRAFT, self.screen())
         self.assertFalse(self.received.is_set())
         self.tmux("send-keys", "C-u")
-        self.ready(provider, initial=False)
+        self.wait_for_clear(provider)
         message = json.dumps(body)
         first = json.loads(self.cli("send", name, "--json", data=message))
         self.assertTrue(self.received.wait(25), self.screen())

@@ -5998,7 +5998,9 @@ dependencies = [
  "chrono",
  "dunce",
  "embed-resource",
+ "flate2",
  "gtk",
+ "httparse",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -6006,6 +6008,7 @@ dependencies = [
  "objc2-user-notifications",
  "objc2-web-kit",
  "qrcodegen",
+ "rfd",
  "semver",
  "serde",
  "serde_json",
@@ -6054,6 +6057,7 @@ dependencies = [
  "zerus-file-lock",
  "zerus-team-plan",
  "zerus-watch-protocol",
+ "zerus-windows-private",
 ]
 
 [[package]]
@@ -6122,6 +6126,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "zerus-windows-private"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

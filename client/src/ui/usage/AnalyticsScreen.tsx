@@ -1,4 +1,5 @@
-import { For, Show, createSignal, onMount, type Component } from "solid-js";
+import { viewSlot } from "../view-memory";
+import { For, Show, createSignal, onCleanup, onMount, type Component } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { tr } from "../../i18n";
 import { inTauri } from "../../bridge";
@@ -14,11 +15,22 @@ export interface TokenProps {
   profile?: UsageProfile;
   page: () => HTMLElement;
   hosts: string[];
+  scope: string;
+  profileVisit: boolean;
 }
+const tabs = ["tokens", "activity", "reliability", "voice"] as const;
+const useAnalyticsView = viewSlot(() => ({ tab: "tokens" as (typeof tabs)[number], scope: "" }));
+
 export function AnalyticsScreen(props: { profile?: UsageProfile; tokens: Component<TokenProps> }) {
-  const tabs = ["tokens", "activity", "reliability", "voice"] as const;
-  const [tab, setTab] = createSignal<(typeof tabs)[number]>("tokens");
-  const [scope, setScope] = createSignal(props.profile?.host || "");
+  const saved = useAnalyticsView();
+  const direct = !!props.profile;
+  const [tab, setTab] = createSignal(direct ? "tokens" : saved.tab);
+  const [scope, setScope] = createSignal(direct ? props.profile?.host ?? "" : saved.scope);
+  // Check a restored SSH selection against the current configuration before loading it.
+  const [ready, setReady] = createSignal(direct || !scope() || !inTauri());
+  onCleanup(() => {
+    if (!direct && ready()) { saved.tab = tab(); saved.scope = scope(); }
+  });
   const [profile, setProfile] = createSignal(props.profile);
   const [sources, setSources] = createSignal<{ peers: string[]; peer_limit: boolean }>({
     peers: [],
@@ -39,7 +51,11 @@ export function AnalyticsScreen(props: { profile?: UsageProfile; tokens: Compone
     );
   const close = () => setAnchor(undefined);
   const sync = () => {
-    if (inTauri()) void invoke<{ peers: string[]; peer_limit: boolean }>("analytics_view").then(setSources, () => {});
+    if (!inTauri()) return;
+    void invoke<{ peers: string[]; peer_limit: boolean }>("analytics_view").then(setSources, () => {}).then(() => {
+      if (!ready() && !choices().includes(scope())) setScope("");
+      setReady(true);
+    });
   };
   onMount(sync);
   return (
@@ -102,15 +118,19 @@ export function AnalyticsScreen(props: { profile?: UsageProfile; tokens: Compone
           </AnchoredPanel>
         )}
       </Show>
-      <Show when={tab() === "tokens"} fallback={<AnalyticsSection tab={tab()} selection={scope()} />}>
-        <Show keyed when={scope() || "@local"}>
-          {(_scope) => (
-            <props.tokens
-              profile={profile()}
-              hosts={scope() === "*" ? ["", ...sources().peers] : [scope()]}
-              page={() => page}
-            />
-          )}
+      <Show when={ready()}>
+        <Show when={tab() === "tokens"} fallback={<AnalyticsSection tab={tab()} selection={scope()} profileVisit={direct} />}>
+          <Show keyed when={scope() || "@local"}>
+            {(_scope) => (
+              <props.tokens
+                profile={profile()}
+                scope={scope()}
+                profileVisit={direct}
+                hosts={scope() === "*" ? ["", ...sources().peers] : [scope()]}
+                page={() => page}
+              />
+            )}
+          </Show>
         </Show>
       </Show>
     </CenteredPage>

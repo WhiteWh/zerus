@@ -1,4 +1,4 @@
-"""Linux Codex ordinary input with real product launch pins and a private PTY."""
+"""Linux and macOS Codex ordinary input with real product launch pins and a private PTY."""
 import copy
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -12,6 +12,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import unittest
 import uuid
 
@@ -21,7 +22,15 @@ from test_pause import HGS, Harness, TMUX
 @unittest.skipUnless(sys.platform.startswith('linux') and TMUX, 'private Linux tmux and kernel births')
 class NativeReadiness(Harness):
     def setUp(self):
-        super().setUp()
+        # Directory admission requires canonical parents. Darwin aliases
+        # /tmp and /var via symlinks even for a private fixture.
+        previous = tempfile.tempdir
+        try:
+            if sys.platform == "darwin":
+                tempfile.tempdir = str(Path(tempfile.gettempdir()).resolve())
+            super().setUp()
+        finally:
+            tempfile.tempdir = previous
         self.env.update({f'XDG_{name}_HOME': str(self.root / name.lower())
                          for name in ('CONFIG', 'STATE', 'DATA', 'CACHE')})
         producer = self.bin / 'codex'
@@ -64,9 +73,17 @@ with (home / "native-input").open("ab", buffering=0) as log:
         self.original = record
         self.drifted = copy.deepcopy(record)
         pin = self.drifted['process_index_pin']
-        self.assertEqual(self.stat(pin['child']['pid'])[1], str(pin['supervisor']['pid']))
-        for role in ('child', 'supervisor'):
-            self.assertEqual(int(self.stat(pin[role]['pid'])[19]), pin[role]['birth']['Linux'])
+        if sys.platform == "darwin":
+            parent = subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pin["child"]["pid"])])
+            self.assertEqual(int(parent), pin["supervisor"]["pid"])
+            for role in ("child", "supervisor"):
+                birth = pin[role]["birth"]["Mac"]
+                self.assertGreater(birth["seconds"], 0)
+                self.assertIn(birth["micros"], range(1_000_000))
+        else:
+            self.assertEqual(self.stat(pin['child']['pid'])[1], str(pin['supervisor']['pid']))
+            for role in ('child', 'supervisor'):
+                self.assertEqual(int(self.stat(pin[role]['pid'])[19]), pin[role]['birth']['Linux'])
         for role, place, key in (('child_start', self.drifted, 'process_start'),
                                  ('supervisor_start', self.drifted['supervisor'], 'start')):
             start = datetime.strptime(place[key], '%a %b %d %H:%M:%S %Y')
@@ -182,7 +199,11 @@ with (home / "native-input").open("ab", buffering=0) as log:
                 changed = copy.deepcopy(self.drifted)
                 pin = changed['process_index_pin']
                 if case in ('child-birth', 'supervisor-birth'):
-                    pin[case.split('-')[0]]['birth']['Linux'] += 1
+                    birth = pin[case.split('-')[0]]['birth']
+                    if sys.platform == "darwin":
+                        birth["Mac"]["seconds"] += 1
+                    else:
+                        birth["Linux"] += 1
                 if case == 'boot':
                     pin['boot'] = 'different boot or namespace'
                 if case == 'missing-pin':
@@ -605,3 +626,19 @@ os.execv(tmux[0], [*tmux, *args])
         self.assertNotEqual(int(pane_pid), supervisor)
         self.assertEqual(dead, "0")
         self.assertEqual(self.bytes_received(), b"")
+
+# Only direct input uses the Darwin launch proof. The lifecycle controls
+# below NativeReadiness still depend on Linux pidfds and namespaces.
+@unittest.skipUnless(sys.platform == "darwin" and TMUX, "private Darwin tmux and kernel births")
+class MacNativeReadiness(NativeReadiness):
+    __unittest_skip__ = sys.platform != "darwin" or not TMUX
+    for _case in dir(NativeReadiness):
+        if _case.startswith("test_") and _case not in {
+            "test_original_launch_recovers_ordinary_send_and_observe_writes_nothing",
+            "test_identity_changes_and_unavailable_proof_refuse_without_bytes",
+            "test_verified_route_refuses_aliases_and_mobile_envelope",
+            "test_verified_observation_preserves_the_targets_cold_scan_cache",
+            "test_binding_loss_after_final_capture_refuses_paste_and_replay",
+            "test_binding_loss_after_paste_never_presses_or_replays_enter",
+        }:
+            locals()[_case] = None

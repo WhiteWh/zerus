@@ -66,11 +66,15 @@ fn every_key_has_qt_s_default_and_range() {
     assert_eq!(default("client/analyticsFullWidth"), false);
     assert_eq!(default("client/overviewWidth"), 1200);
     assert_eq!(default("client/overviewFullWidth"), false);
+    assert_eq!(default("client/teamsWidth"), 1440);
+    assert_eq!(default("client/teamsFullWidth"), false);
     let clamp = |name: &str, value: Value| effective(find(name).unwrap().kind, Some(&value));
     assert_eq!(clamp("workspace/contentScale", json!(5)), 2.0);
     assert_eq!(clamp("workspace/activityWidth", json!(100)), 480);
     assert_eq!(clamp("client/analyticsWidth", json!(100)), 720);
     assert_eq!(clamp("client/analyticsWidth", json!(3000)), 2400);
+    assert_eq!(clamp("client/teamsWidth", json!(100)), 720);
+    assert_eq!(clamp("client/teamsWidth", json!(3000)), 2400);
     assert_eq!(clamp("processes/loadingSeconds", json!(-1)), 0.0);
     assert_eq!(clamp("workspace/theme", json!("sepia")), "system");
     assert_eq!(clamp("workspace/language", json!("de")), "en");
@@ -370,14 +374,14 @@ fn new_task_preferences_survive_restart_until_switched_off() {
     let path = scratch.0.join("settings.json");
     let keys = ["tasks/reviewBeforeClosing", "tasks/assignToActivity"];
     for (before, after) in [(false, true), (true, false)] {
-        let settings = Settings::open(path.clone(), None);
+        let settings = Settings::open(path.clone());
         for key in keys {
             assert_eq!(settings.flag(key), before);
             assert_eq!(settings.set(key, json!(after)).unwrap(), json!(after));
         }
         assert!(settings.flush_within(FLUSH));
     }
-    let reopened = Settings::open(path, None);
+    let reopened = Settings::open(path);
     for key in keys {
         assert!(!reopened.flag(key));
     }

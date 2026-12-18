@@ -1,6 +1,6 @@
 # Service-owned creation worktree
 
-The second creation effect owned by the desktop actor is the local Linux
+The second creation effect owned by the desktop actor is the local
 worktree checkout that the native creation reducer requests after its catalog
 step. It follows the [creation clone](desktop-creation-clone.md) leaf. Its own
 kind, binding, ledger and result stay separate from clone and from task-start
@@ -11,14 +11,11 @@ reconciliation. G1 agreed this per-kind split on 2026-11-03.
 The closed `CreationWorktree` frontend request and its wire types live in
 `client/core/src/desktop/creation_worktree.rs`. As for clone, native Service
 mode and the exact configuration authenticate it. Generic `into_request`
-refuses it, and it has its own ordering lane. On Linux the service advertises
+refuses it, and it has its own ordering lane. On Linux, macOS and Windows the service advertises
 `Desktop creation worktree ABI: desktop-creation-worktree-v1`, and the
-admitted desktop actor executes it. The owned checkout binds Git to the pinned
-common directory through `/proc/self/fd`, which macOS lacks, so macOS and
-Windows answer `creation_worktree_unsupported` before admission and advertise
-nothing.
+admitted desktop actor executes it.
 
-On Linux in desktop-service mode only (default-off), the native creation host
+In desktop-service mode the native creation host
 routes a local, receipt-backed `CreateWorktree` and its `status` reads to the
 service
 (`client/src-tauri/src/desktop_service/creation_worktree.rs`):
@@ -50,8 +47,9 @@ service
   a definitely effect-free failure is recorded as Failed and its UUID retired.
   The original create still answers it as an error.
 
-Cancel, remote creations, macOS and every creation outside desktop-service
-mode keep the existing direct `worktrees` calls.
+The local cancellation request follows the same service selection as creation.
+Remote creations and creations outside desktop-service mode keep the existing
+direct `worktrees` calls.
 
 ## Actor
 
@@ -98,7 +96,7 @@ local, unambiguous checkpoint that meets all of these:
 
 The fixed plan is the checkpoint's working folder (`target`), `worktree_common`,
 `branch`, `destination`, request UUID and expected machine. All paths are
-absolute POSIX paths without control characters. The branch is non-empty, at
+absolute native paths without control characters. Windows accepts drive paths here. UNC shares use the direct route. The branch is non-empty, at
 most 1024 bytes, has no whitespace or control characters and does not start
 with `-`. The base is always `HEAD`, as on the direct path.
 
@@ -112,9 +110,7 @@ nor a physical repository or destination identity.
 
 ## Owned effect
 
-`worktree_requests::create_owned` is the only owned entry. It is Linux-only:
-elsewhere it is refused with `creation_worktree_unsupported` before any
-reservation, receipt or effect (see Git binding below). The actor's Reserve
+`worktree_requests::create_owned` is the only owned entry. The actor's Reserve
 check runs before the original receipt is reserved. The same receipt store as
 the direct path (request UUID plus argument fingerprint) keeps an original
 from ever being replayed. The direct CLI path keeps its behavior.
@@ -126,15 +122,14 @@ a pinned directory object.
 - **Pins.** The repository folder, the destination's parent and the
   repository's common Git directory are pinned by identity (no-follow
   component walks). Each pin is re-verified around every Git command and step.
-- **Git binding.** Git never receives a pathname for an object it writes. The
+- **Linux binding.** Git never receives a pathname for an object it writes. The
   checkout runs with the pinned destination as its working directory (path
   `.`) and the pinned common directory as Git's own inherited descriptor,
   `--git-dir=/proc/self/fd/N`. The descriptor stays open only after the
   custody whitelist, through the worker into Git. A swap of either pathname
   after the final identity checks therefore cannot redirect Git; the checks
-  after the command then leave the result unconfirmed. macOS has no such
-  descriptor link, so the owned path refuses there and the direct path keeps
-  serving it. `worktree add` would start its own checkout child (`reset
+  after the command then leave the result unconfirmed. `worktree add` would
+  start its own checkout child (`reset
   --hard`) with an absolute `GIT_DIR`, so the owned path runs it with
   `--no-checkout`, which creates only the branch, the metadata entry and the
   gitfile. After pinning that entry, it checks the tree out itself: `read-tree
@@ -154,15 +149,41 @@ a pinned directory object.
   links Own checks are absolute. Because the path is `.`, Git names the
   linked-worktree metadata entry `-` (then `-1`, ...); nothing derives meaning
   from that name.
+- **Windows binding.** Git starts suspended inside a job. Before resuming it,
+  the service gives the process a non-inheritable custody handle and checks
+  cancellation. It retains the source, destination parent, reserved checkout
+  and metadata directories without delete sharing. Git for Windows needs
+  write sharing on the Git directories to publish the index and config.
+  Their regular HEAD files remain pinned through this interval. The service
+  verifies the gitfile, backlink, common directory and branch before checkout
+  and checks the metadata again before publishing the ownership record.
+- **macOS binding.** Darwin cannot walk a directory through `/dev/fd/N`.
+  Each Git write runs in one directory selected by `fchdir`. Git creates a
+  non-tracking branch from the resolved commit in the pinned common directory.
+  Zerus publishes only new files for the linked entry and its backlink through
+  the held directories. It checks both directions, the HEAD reference and the
+  identity of the entry. Git builds the index in that entry using `read-tree`
+  without a working-tree update. [checkout-index](https://git-scm.com/docs/git-checkout-index)
+  without `-u` then writes the files in the pinned destination. The normal
+  post-checkout hook runs once. Hooks and filters are repository code on both
+  systems. This is a directory binding for Zerus writes, not hook isolation.
+  The Mac path requires the [files layout](https://git-scm.com/docs/gitrepository-layout)
+  and Git that reports the ref format. It refuses incompatible formats,
+  active sparse checkouts, unsupported per-checkout settings and a registered
+  missing destination before publishing a directory or creating a branch.
+  Repositories using relative worktree links can use an absolute new backlink.
+  The new entry copies only validated line-ending, file mode, symlink, case,
+  Unicode and inactive sparse settings. It never inherits a source worktree
+  path or includes. Existing worktrees remain selectable.
 - **Destination.** A private staging folder is published with a no-replace
   rename; Git then creates the checkout inside that published object.
 - **Steps.** Destination, Checkout, Verify, Track and Own are separate actor
-  checks, so no write after `worktree add` goes unchecked.
+  checks, with checks around each Git operation.
 - **Track.** Always a checked step. With a safe inherited upstream, its
   writes run inside the pinned common directory (`--git-dir=.`, so Git
   resolves the held object's own path), with no checkout or path indirection.
   Without one it writes nothing, so every repository passes the same six steps.
-- **Metadata entry.** Right after `worktree add --no-checkout`, the entry Git made is pinned
+- **Metadata entry.** The new entry is pinned
   by descriptor: named by the gitfile read through the pinned destination,
   opened through the pinned common directory's `worktrees`, and accepted only
   when its `gitdir` backlink, `HEAD` branch and `commondir` link, read through

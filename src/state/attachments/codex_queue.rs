@@ -32,6 +32,14 @@ fn codex_queue_receipt(record: &Value, agent: &str, receipt: &Value) -> Option<V
         "native_queued_message_id":receipt["native_queued_message_id"],"at":receipt["submitted_at"],
         "run_id":receipt["run_id"],"conversation_id":receipt["conversation_id"],"detail":message_text(receipt),
         "attachments":public_files(receipt)});
+    // Keep the original text for identity and expose the parsed answer for
+    // display only on a receipt the question writer marked.
+    if receipt["codex_answer"] == true {
+        let replies = zerus_client_core::questions::replies(string(&row, "detail"));
+        if replies.len() == 1 {
+            row["question_replies"] = json!(replies);
+        }
+    }
     if uuid(string(receipt, "codex_client_id")) {
         row["codex_client_id"] = receipt["codex_client_id"].clone();
     }

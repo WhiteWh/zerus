@@ -92,9 +92,8 @@ describe("a parent's live descendants (zerus-sa9qn.17)", () => {
   });
 
   it("say that the count covers every level, not only the direct children (#2086 review)", () => {
-    for (const a of ["terminate", "archive"] as const) {
-      expect(childHintText(a)).toContain(`The count and the list include child sessions of child sessions, up to ${CHILD_DEPTH} levels deep.`);
-    }
+    expect(childHintText("terminate")).toContain(`The count and the list include child sessions of child sessions, up to ${CHILD_DEPTH} levels deep.`);
+    expect(childHintText("archive")).toContain(`nested sessions up to ${CHILD_DEPTH} levels deep`);
     expect(childHintText("terminate")).toContain("Their working folders are kept.");
   });
 

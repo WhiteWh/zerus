@@ -1,5 +1,7 @@
 """Windows local planning must not turn unexecuted checks green."""
 import importlib.util
+import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -22,6 +24,47 @@ def rows(steps, **fields):
 
 
 class WorkflowBodies(unittest.TestCase):
+    def test_consecutive_success_only_for_same_source_controller_and_compiler(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'src'
+            target = root / 'target'
+            target.mkdir()
+            (source/'.git').mkdir(parents=True)
+            sha = 'a' * 40
+            (source/'.git/HEAD').write_text(sha)
+            file = source / 'fixture.rs'
+            file.touch()
+            report = dict(commit=sha, diagnostic_only=True, runner_sha256='runner',
+                          harness_files={}, tool_versions={}, compiler_identity='compiler')
+            job = {}
+            def use(receipt):
+                return WINDOWS.reuse_checkout(source, target, receipt, report, job)
+            record = use(io.BytesIO())
+            self.assertFalse(job['same_source_mtimes'])
+            previous = json.dumps(record).encode()
+            lease = io.BytesIO(previous)
+            os.utime(file, (12345, 12345))
+            self.assertEqual(use(lease), record)
+            self.assertTrue(job['same_source_mtimes'])
+            self.assertAlmostEqual(file.stat().st_mtime_ns, record['timestamp'], delta=1000)
+            use(lease)  # No success after consuming the receipt.
+            self.assertFalse(job['same_source_mtimes'])
+            for key in ('commit', 'compiler_identity', 'runner_sha256', 'harness_files', 'tool_versions'):
+                with patch.dict(report, {key: 'changed'}):
+                    use(io.BytesIO(previous))
+                    self.assertFalse(job['same_source_mtimes'], key)
+
+    def test_batch_is_bounded_and_gives_each_group_its_own_workspace(self):
+        report = {}
+        WINDOWS.focus_jobs(report, ['first', 'second'])
+        self.assertEqual([j['id'] for j in report['jobs']], ['focus','focus1'])
+        self.assertNotEqual(*[j['steps'][0]['body_sha256'] for j in report['jobs']])
+        self.assertTrue(report['diagnostic_only'])
+        for invalid in (['x']*17, ['x'*60000, 'x'], ['']):
+            with self.assertRaises(ValueError):
+                WINDOWS.focus_jobs({}, invalid)
+
     def test_mixed_infrastructure_keeps_its_actual_body(self):
         body = WINDOWS.CI.RUST_CACHE.format(toolchain='') + '\nexit 19\n'
         result = rows([{'name': 'Rust cache identity', 'run': body}])[0]
@@ -128,6 +171,23 @@ class WorkflowBodies(unittest.TestCase):
             finally:
                 if process.poll() is None:
                     process.kill(); process.wait(timeout=5)
+
+    def test_worker_image_uses_the_physical_build_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            physical = root/'build-volume'
+            physical.mkdir()
+            if sys.platform == 'win32':
+                subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J',
+                                str(root/'target'), str(physical)], check=True)
+            else:
+                (root/'target').symlink_to(physical, target_is_directory=True)
+            args = SimpleNamespace(root=root, output=root/'output', repo=root/'repo',
+                                   node_directory='node', until='2030-01-01T00:00:00Z')
+            runner = WINDOWS.Runner(args, {})
+            runner.sdk = {'VCTOOLSINSTALLDIR': str(root/'tools')}
+            self.assertEqual(runner.target, physical.resolve())
+            self.assertEqual(runner.environment(root/'home')['CARGO_TARGET_DIR'], str(physical.resolve()))
 
     def test_successful_wrong_node_major_refuses_before_source_or_checks(self):
         with tempfile.TemporaryDirectory() as directory:

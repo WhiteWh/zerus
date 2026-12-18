@@ -27,7 +27,7 @@ pub(crate) mod task_refusal;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::state) mod native_send;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) mod native_readiness;
 
 /// Only this module's public dispatch constructs this provenance. Internal
@@ -344,7 +344,7 @@ impl SendMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum InputAdmission {
+pub(super) enum InputAdmission {
     Working,
     Ready,
     Fork,
@@ -490,7 +490,6 @@ pub(super) fn attention_message_summary(record: &Value, output: &mut Value, live
 /// first message shows its readiness only on its terminal, so it is never
 /// ready here: the service asks `hgs send <session> --observe --json` for it
 /// (zerus-5wmh.66.4.10).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Readiness {
     /// The record shows the agent takes a message now.
@@ -500,7 +499,6 @@ pub(crate) enum Readiness {
     /// The resumed session failed, ends or left its conversation: no send.
     Ended,
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn resumed_readiness(record: &Value) -> Readiness {
     if terminating::check_mutation(record).is_err()
         || !string(record, "error").is_empty()
@@ -531,7 +529,6 @@ pub(crate) fn resumed_readiness(record: &Value) -> Readiness {
 /// process can show another start later. A different start alone therefore
 /// proves nothing; only the kernel birth (start ticks on Linux, the stored
 /// start on macOS) tells another process at the pid from the same one.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResumedSupervisor {
     pid: u32,
@@ -539,7 +536,6 @@ pub(crate) struct ResumedSupervisor {
     birth: Option<String>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ResumedSupervisor {
     /// The supervisor `record` names, when it names both its pid and start.
     pub(crate) fn of(record: &Value) -> Option<Self> {
@@ -573,6 +569,14 @@ impl ResumedSupervisor {
     /// whose start cannot be read, proves nothing. A live process whose start
     /// matches the record has its birth pinned, read before and after the
     /// start so that both describe one process.
+    #[cfg(windows)]
+    pub(crate) fn exited(&mut self) -> bool {
+        // The Windows record stores the kernel birth itself, in 100 ns ticks.
+        // A missing process returns an empty start, access denial returns None.
+        crate::platform::process_start_time(self.pid).is_some_and(|start| start != self.start)
+    }
+
+    #[cfg(unix)]
     pub(crate) fn exited(&mut self) -> bool {
         self.exited_by(
             |pid, birth| crate::platform::process_state(pid, birth).ok(),
@@ -583,6 +587,7 @@ impl ResumedSupervisor {
 
     /// [`Self::exited`] by `state` (the pid's state against a birth),
     /// `birth` (the pid's kernel birth) and `start` (its wall-clock start).
+    #[cfg(unix)]
     fn exited_by(
         &mut self,
         state: impl Fn(u32, Option<&str>) -> Option<crate::platform::ProcessState>,
@@ -696,9 +701,9 @@ fn in_flight(record: &Value, at: f64, receipt: impl FnOnce(&str) -> Option<Value
 enum ProcessCheck {
     Legacy,
     Namespace(dsh::PidNamespace, Option<(u32, String)>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Verify,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Pinned(Box<native_readiness::Witness>),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Fresh(Box<FreshInput>),
@@ -761,7 +766,7 @@ impl ProcessCheck {
             *pin = Self::namespace_process(*namespace, record);
             return pin.is_some();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if matches!(self, Self::Verify) {
             let Some(witness) = native_readiness::witness(record) else {
                 return false;
@@ -779,9 +784,9 @@ impl ProcessCheck {
                 pin.is_some()
                     && Self::namespace_process(*namespace, record).as_ref() == pin.as_ref()
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Verify => false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Pinned(witness) => native_readiness::witness(record).as_ref() == Some(witness.as_ref()),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Fresh(input) => input.matches(record),
@@ -810,9 +815,9 @@ impl ProcessCheck {
         match self {
             Self::Legacy => false,
             Self::Namespace(..) => true,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Verify => false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Pinned(_) => true,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Fresh(_) => true,
@@ -820,7 +825,7 @@ impl ProcessCheck {
     }
 }
 
-fn checked_input(
+pub(super) fn checked_input(
     name: &str,
     run_id: &str,
     conversation_id: &str,
@@ -902,6 +907,9 @@ fn checked_bound_record_gate(
     }
     if codex_hooks_trust::current(&record).is_some() {
         return Err(Gate::Waiting { reason: "Codex is waiting for hook trust review. Choose an option in Activity or Terminal before sending a message.".into(), dialog: Some(Dialog::CodexHooksTrust) });
+    }
+    if codex_update::updating(&record) {
+        return Err(Gate::Waiting { reason: codex_update::INSTALLING.into(), dialog: Some(Dialog::CodexUpdate) });
     }
     if codex_update::current(&record).is_some() {
         return Err(Gate::Waiting { reason: "Codex is waiting for an update choice. Choose an option in Activity or Terminal before sending a message.".into(), dialog: Some(Dialog::CodexUpdate) });
@@ -1565,10 +1573,15 @@ fn codex_model_footer(footer: &str, model: Option<&str>) -> bool {
 /// Codex's one-line model/folder status: this session's exact model or a GPT
 /// label, then a folder.
 fn codex_status_row(plain: &str, model: Option<&str>) -> bool {
+    codex_draft_status(plain, model, false)
+}
+
+fn codex_draft_status(plain: &str, model: Option<&str>, allow_home: bool) -> bool {
     let footer = plain.to_ascii_lowercase();
     (codex_model_footer(plain, model) || footer.trim_start().starts_with("gpt-"))
         && footer.split_once(" · ").is_some_and(|(_, path)| {
-            shown_path::status_folder(path, crate::platform::home().as_deref())
+            (allow_home && path.split(" · ").next() == Some("~"))
+                || shown_path::status_folder(path, crate::platform::home().as_deref())
         })
 }
 
@@ -2068,6 +2081,7 @@ fn codex_framed_footer(following: &[&str]) -> bool {
 }
 
 pub(super) fn checked_terminal(record: &Value, empty: bool) -> Result<()> {
+    if record["agent"] == "cursor" { return cursor::ready(record, empty); }
     terminal_check(record, empty, false)
 }
 
@@ -2451,11 +2465,17 @@ pub(crate) const DRAFT: &str = "terminal has a draft, dialog, or unrecognized pr
 const RETURNED_FOLLOW_UPS: &str =
     "The queued follow-ups are back in Codex's input as an unsent draft. Submit or clear them in Terminal.";
 
+pub(super) enum CodexRead {
+    Listing,
+    AfterStop,
+    Interactive(usize),
+}
+
 /// Plain captures used for listing and recognizing follow-ups returned by Stop.
 /// The interactive reader separately checks the original terminal styles.
-pub(super) fn codex_draft(record: &Value, screen: &str, cursor_y: usize) -> Option<String> {
+pub(super) fn codex_draft(record: &Value, screen: &str, cursor_y: usize, mode: CodexRead) -> Option<String> {
     codex_blank_draft(record, screen, cursor_y)
-        .or_else(|| composer::codex_bordered_text(record, screen, None, cursor_y))
+        .or_else(|| composer::codex_bordered_text(record, screen, mode, cursor_y))
 }
 
 /// The whole draft in Codex's input: its composer and indented continuation rows,
@@ -2581,7 +2601,7 @@ pub(super) fn kimi_draft(screen: &str, cursor_y: usize) -> Option<String> {
 pub(super) fn native_draft(record: &Value, styled: &str, plain: &str, cursor_y: usize) -> Option<String> {
     match string(record, "agent") {
         "claude" => claude_draft(styled, cursor_y),
-        "codex" => codex_draft(record, plain, cursor_y)
+        "codex" => codex_draft(record, plain, cursor_y, CodexRead::Listing)
             .filter(|draft| !draft.trim().is_empty() && !codex_placeholder_only(styled, draft)),
         "kimi" => kimi_draft(plain, cursor_y),
         "qwen" => qwen_draft(styled, cursor_y),
@@ -2711,7 +2731,7 @@ fn dispatch_with(args: &[String], process: ProcessCheck) -> Result<i32> {
     dispatch_send(&args[0], mode, process)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn dispatch_verified(
     _entry: &crate::cli::VerifiedCodexInput, name: &str, observe: bool,
 ) -> Result<i32> {
@@ -3053,11 +3073,11 @@ fn observe(name: &str, request: &ObserveRequest, mut process: ProcessCheck) -> R
 }
 
 fn observe_record(name: &str, run: &str, conversation: &str, process: &ProcessCheck) -> Result<Value> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(process, ProcessCheck::Verify) {
         return exact_verified_send_record(name, run, conversation);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = process;
     super::resolve_label_unrepaired(name)?;
     expect_or(name, run, conversation, SEND_TARGET_CHANGED)?;
@@ -3315,6 +3335,17 @@ pub(super) fn submit_answer(name: &str, input: &[u8]) -> Result<Value> {
     submit_with(name, input, Origin::Answer, false)
 }
 
+pub(super) fn codex_queue_target(record: &Value) -> bool {
+    codex_queue::verified_history(record).and_then(|account| account.verify()).is_ok()
+}
+
+/// Only the exact question reply can use the native queue while its own
+/// question is pending. Ordinary queued messages still wait for it to close.
+pub(super) fn queue_answer(name: &str, input: &[u8], check: &dyn Fn() -> Result<()>) -> Result<Value> {
+    submit_core(name, input, Origin::Answer, false, SendMode::CodexQueue, Some(check), ProcessCheck::Legacy)
+        .map_err(submit_error)
+}
+
 fn submit_with(name: &str, input: &[u8], origin: Origin, retain_refusal: bool) -> Result<Value> {
     submit_admitted(name, input, origin, retain_refusal, None)
 }
@@ -3326,15 +3357,16 @@ fn submit_admitted(
     retain_refusal: bool,
     admit: Option<&dyn Fn() -> std::result::Result<(), String>>,
 ) -> Result<Value> {
-    submit_core(name, input, origin, retain_refusal, SendMode::Ordinary, admit, ProcessCheck::Legacy).map_err(
-        |failure| match failure {
-            Failure::NotOffered(witness) => witness.reason.clone(),
-            Failure::Unknown(error) => error,
-            Failure::TerminalRefusal(_) => {
-                "Terminal refusal is unavailable to internal callers".into()
-            }
-        },
-    )
+    submit_core(name, input, origin, retain_refusal, SendMode::Ordinary, admit, ProcessCheck::Legacy)
+        .map_err(submit_error)
+}
+
+fn submit_error(failure: Failure) -> String {
+    match failure {
+        Failure::NotOffered(witness) => witness.reason.clone(),
+        Failure::Unknown(error) => error,
+        Failure::TerminalRefusal(_) => "Terminal refusal is unavailable to internal callers".into(),
+    }
 }
 
 /// A live, closed witness that ONE exact request's payload was never offered
@@ -3742,7 +3774,7 @@ fn submit_core(
         witness.idle_refusal |= native_wait;
         remember_send_refusal(typed, witness, retain_refusal, terminal_outcome)
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(process, ProcessCheck::Verify)
         && (request.only_when_idle || !request.expected_compaction_id.is_empty())
     {
@@ -3778,6 +3810,27 @@ fn submit_core(
         }
         checked => checked.map_err(|gate| gated(typed, gate))?,
     };
+    let record = checked_record_gate(name, &request, &mut process, mode).map_err(|gate| gated(typed, gate))?;
+    // A shared label is resolved by the request's exact identities in the
+    // input gate. Probing metadata earlier records a final ambiguity even
+    // when the gate can select one holder or return a stale-send receipt.
+    // Cursor still rechecks the target under its own lock before enqueueing.
+    if record["agent"] == "cursor" {
+        drop(guard.take());
+        let mut admission = || {
+            check_namespace_request(name, &request, &mut process)?;
+            let record = checked_record_gate(name, &request, &mut process, mode)
+                .map_err(|gate| gate.reason())?;
+            match origin {
+                Origin::Recovery(id) => recovery::check_submission(&record, id)?,
+                Origin::KeepWarm(id) => keep_warm::check_submission(&record, id)?,
+                _ => {}
+            }
+            if let Some(admit) = admit { admit()?; }
+            Ok(())
+        };
+        return cursor::send(name, input, &mut admission).map_err(unknown);
+    }
     // A writer acting at the person's request checks it here, under Root and
     // before anything is typed (zerus-46l1q, review D2): every revocation
     // comes before this send's admission (nothing is sent) or after it.
@@ -3934,14 +3987,19 @@ fn submit_core(
         }
     } else { mode };
     let mut queue = if mode == SendMode::CodexQueue || codex_tasks::multiple(&record) {
-        if !matches!(origin, Origin::Person) {
+        let answer = admit.filter(|_| matches!(origin, Origin::Answer) && mode == SendMode::CodexQueue);
+        if !matches!(origin, Origin::Person) && answer.is_none() {
             return Err(refused(
                 typed,
                 "This Codex native-task operation needs its exact native input route".into(),
             ));
         }
-        Some(codex_queue::Queue::prepare(&record, &text, mode == SendMode::CodexQueue)
-            .map_err(|e| if mode == SendMode::CodexQueue { gated(typed, Gate::NotIdle) } else { refused(typed, e) })?)
+        let prepared = codex_queue::Queue::prepare(&record, &text, mode == SendMode::CodexQueue)
+            .map_err(|e| if mode == SendMode::CodexQueue && answer.is_none() { gated(typed, Gate::NotIdle) } else { refused(typed, e) })?;
+        if let Some(check) = answer {
+            check().map_err(|e| refused(typed, e))?;
+        }
+        Some(prepared)
     } else {
         None
     };
@@ -4004,6 +4062,9 @@ fn submit_core(
     }
     if queued {
         receipt["transport"] = json!("codex_queue");
+        if matches!(origin, Origin::Answer) {
+            receipt["codex_answer"] = json!(true);
+        }
     }
     if mode == SendMode::CodexQueue { receipt["codex_outbox"] = json!(true); }
     if agent == "claude" && request.only_when_idle {
@@ -5015,7 +5076,7 @@ mod tests {
         let plain_footer = "\n\n  GPT-6.1-Sol high · /fixture · Session title\n  ← for agents · ? for shortcuts";
         let placeholder = format!("\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m{footer}");
         let plain = format!("› Ask Codex to do anything{plain_footer}");
-        assert_eq!(codex_draft(&record, &plain, 0).as_deref(), Some("Ask Codex to do anything"));
+        assert_eq!(codex_draft(&record, &plain, 0, CodexRead::Listing).as_deref(), Some("Ask Codex to do anything"));
         assert_eq!(native_draft(&record, &placeholder, &plain, 0), None);
         let typed = format!("\x1b[1m›\x1b[0m Ask Codex to do anything{footer}");
         assert_eq!(native_draft(&record, &typed, &plain, 0).as_deref(), Some("Ask Codex to do anything"));
@@ -5697,7 +5758,7 @@ and then stop"));
         assert!(!composer_empty("codex", &screen.replace("? for shortcuts", "Approve command?"), 2, 0));
         assert!(!composer_empty("claude", screen, 2, 0));
         let record = json!({"model":"gpt-6.1-sol"});
-        assert_eq!(codex_draft(&record, "» retained draft\n\n  GPT-6.1-Sol ultra · /fixture\n  ? for shortcuts", 0).as_deref(), Some("retained draft"));
+        assert_eq!(codex_draft(&record, "» retained draft\n\n  GPT-6.1-Sol ultra · /fixture\n  ? for shortcuts", 0, CodexRead::AfterStop).as_deref(), Some("retained draft"));
     }
     #[test]
     fn codex_unshaded_single_line_model_footer() {

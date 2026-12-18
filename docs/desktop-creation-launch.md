@@ -9,9 +9,10 @@ reconciliation. G1 agreed this per-kind split on 2026-11-03 (zerus-5wmh.66.4.3.8
 
 ## Scope
 
-Only a local, detached launch belongs to this leaf: the reducer's `Launch`
-effect for an empty host, without `terminal`, for an agent in the closed set
-`codex`, `claude` and `kimi`, each of which `launch::detached` starts with
+The service handles the reducer's local `Launch` effect when the host is empty,
+`terminal` is absent and the agent is listed in
+[the launch plan](../client/core/src/desktop/creation_launch.rs).
+`launch::detached` starts each supported agent with
 `-d`. DeepSeek hosts (`dsh`), OpenCode, external-terminal launches, remote
 hosts and every launch outside desktop-service mode keep the GUI-direct path.
 
@@ -20,12 +21,14 @@ hosts and every launch outside desktop-service mode keep the GUI-direct path.
 The closed `CreationLaunch` frontend request and its wire types live in
 `client/core/src/desktop/creation_launch.rs`. As for clone and worktree,
 native Service mode and the exact configuration authenticate it. Generic
-`into_request` refuses it, and it has its own ordering lane. On Linux and
-macOS the service advertises `Desktop creation launch ABI:
+`into_request` refuses it, and it has its own ordering lane. On Linux, macOS
+and Windows the service advertises `Desktop creation launch ABI:
 desktop-creation-launch-v1`, and the admitted desktop actor executes it.
-Windows answers `creation_launch_unsupported` and advertises nothing.
+Windows local sessions must already be enabled. A UNC target uses the direct
+path. A launch on a local drive uses the same machine and launch identifiers
+as a direct invocation.
 
-On Linux and macOS in desktop-service mode only (default-off), the native
+In the selected desktop-service mode on these platforms, the native
 creation host sends a local detached launch of the closed agent set to the
 service (`client/src-tauri/src/desktop_service/creation_launch.rs`):
 - **Fresh intent.** Only native consent in the current host sends a fresh
@@ -80,7 +83,10 @@ ticket and result are launch-specific.
   (`launch::launch_invocation`), in its own process group, with closed input,
   drained output and the direct path's 90-second deadline. An exit counts only
   after the child exits and both of its output pipes end within the deadline.
-- **Custody.** The child inherits the effect's close-only custody lock, and
+- **Custody.** Windows verifies the suspended child against the running
+  service image, then gives it a non-inheritable copy of the operation lock.
+  A timeout can end only that original CLI process. The session host and
+  agents keep their independent lifetimes. On Unix the child inherits the effect's close-only custody lock, and
   its `main` first marks that descriptor close-on-exec
   (`HGS_CREATION_LAUNCH_CUSTODY_FD`, then removed). The lock lives exactly as
   long as the launch child, and nothing it starts (tmux, its server or the

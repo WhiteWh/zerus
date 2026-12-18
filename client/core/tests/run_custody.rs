@@ -246,17 +246,22 @@ fn isolated_worker() {
         "failed" => {
             let mut command = Command::new(temp.0.join("absent-executable"));
             lock.inherit(&mut command).unwrap();
+            let owner = std::sync::Arc::downgrade(&lock);
             assert_eq!(
                 command.spawn().unwrap_err().kind(),
                 std::io::ErrorKind::NotFound
             );
             drop(lock);
+            assert!(owner.upgrade().is_some(), "Command lost the parent lock");
             assert!(
                 held(&temp.file()),
                 "hook retains its descriptor until Command drops"
             );
             drop(command);
-            assert!(!held(&temp.file()));
+            // Check the parent immediately. On macOS flock can still contend
+            // briefly after failed exec even with the parent descriptor closed.
+            assert!(owner.upgrade().is_none(), "Command leaked the parent lock");
+            released(&temp.file());
         }
         "child" => {
             let mut command = Command::new("python3");

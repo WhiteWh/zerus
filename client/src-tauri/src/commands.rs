@@ -572,11 +572,16 @@ mod live {
         /// The hub asks without its own lock held, and its source is set
         /// here before `source` is taken, so the two locks never nest.
         pub fn start(self: &Arc<Self>) -> Result<String, String> {
-            self.start_from(
+            self.start_client(false)
+        }
+
+        pub fn start_client(self: &Arc<Self>, empty_window: bool) -> Result<String, String> {
+            self.start_source(
                 default_hgs,
                 std::env::var_os("ZERUS_CLIENT_REPLAY")
                     .filter(|list| !list.is_empty())
                     .map(std::path::PathBuf::from),
+                empty_window,
             )
         }
 
@@ -603,10 +608,20 @@ mod live {
             )
         }
 
+        #[cfg(all(test, unix))]
         fn start_from(
             self: &Arc<Self>,
             hgs: impl FnOnce() -> std::path::PathBuf,
             replay: Option<std::path::PathBuf>,
+        ) -> Result<String, String> {
+            self.start_source(hgs, replay, false)
+        }
+
+        fn start_source(
+            self: &Arc<Self>,
+            hgs: impl FnOnce() -> std::path::PathBuf,
+            replay: Option<std::path::PathBuf>,
+            empty_window: bool,
         ) -> Result<String, String> {
             let _admission = self.admit()?;
             let organization = self.organization.get().cloned();
@@ -621,7 +636,11 @@ mod live {
             }
             let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(running) = source.as_ref() {
-                self.pump.resend();
+                if empty_window && matches!(running, Source::Service(_)) {
+                    self.pump.replay_window();
+                } else {
+                    self.pump.resend();
+                }
                 return Ok(match running {
                     Source::Fleet(_) => "live",
                     Source::Replay(_) => "replay",
@@ -1082,6 +1101,26 @@ const NO_LIVE: &str = "this build has no live data source (cargo feature `live` 
 
 #[cfg(feature = "live")]
 #[tauri::command]
+pub(crate) async fn catalog_demand(
+    state: State<'_, AppState>,
+    demand: Option<crate::pump::CatalogDemand>,
+) -> Result<(), String> {
+    let live = Arc::clone(&state.live);
+    blocking(move || {
+        live.pump.set_demand(demand);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(not(feature = "live"))]
+#[tauri::command]
+pub(crate) fn catalog_demand(demand: Option<Value>) {
+    let _ = demand;
+}
+
+#[cfg(feature = "live")]
+#[tauri::command]
 pub async fn git_rows(
     state: State<'_, AppState>,
     rows: Vec<zerus_client_core::git::RowInterest>,
@@ -1090,7 +1129,13 @@ pub async fn git_rows(
         return Err("Invalid visible Git rows.".into());
     }
     let live = Arc::clone(&state.live);
-    blocking(move || live.git_rows(rows)).await
+    blocking(move || {
+        if !rows.is_empty() {
+            live.pump.set_viewport(rows.clone());
+        }
+        live.git_rows(rows)
+    })
+    .await
 }
 #[cfg(not(feature = "live"))]
 #[tauri::command]
@@ -1118,15 +1163,20 @@ pub async fn start(
     state: State<'_, AppState>,
     composers: State<'_, crate::composer::Composers>,
     processes: State<'_, crate::processes::ProcessHub>,
+    viewport: Option<Vec<zerus_client_core::git::RowInterest>>,
 ) -> Result<String, String> {
     // Task 235: when the webview asks for its data source.
     crate::startup_log::phase("webview_start", None);
     let live = Arc::clone(&state.live);
+    let empty_window = viewport.is_some();
+    if let Some(rows) = viewport {
+        live.pump.start_viewport(rows);
+    }
     composers.resend();
     processes.resend();
     // A reloaded webview shows no attachment yet.
     composers.cache().clear_pins();
-    blocking(move || live.start()).await
+    blocking(move || live.start_client(empty_window)).await
 }
 
 #[cfg(not(feature = "live"))]
@@ -1204,14 +1254,65 @@ fn preview_accepts_only_short_display_names() {
     assert!(preview_names(br#"{"preview":["ok"],"other":"unexpected"}"#).is_empty());
 }
 
-/// Everything pending since the last call; parks up to 250 ms while nothing is.
+/// Compress only bounded bulk catalog traffic, on the blocking worker.
+/// Preserve the complete ViewRow wire contract including false vs absent.
+#[cfg(feature = "live")]
+fn catalog_bytes(bytes: Vec<u8>, enabled: bool) -> Vec<u8> {
+    use std::io::Write;
+    if enabled && (128 << 10..=4 << 20).contains(&bytes.len()) {
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        if writer.write_all(&bytes).is_ok() {
+            if let Ok(packed) = writer.finish() {
+                if packed.len() < bytes.len() {
+                    return packed;
+                }
+            }
+        }
+    }
+    bytes
+}
+
+#[cfg(all(test, feature = "live"))]
+#[test]
+fn bulk_frames_are_lossless_and_require_renderer_support() {
+    use std::io::Read;
+    let rows: Vec<_> = (0..512)
+        .map(|i| zerus_client_core::RowOut {
+            key: format!("run:{i}"),
+            row: zerus_client_core::ViewRow {
+                name: format!("codex/project-{}/session-{i}", i % 50),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&rows).unwrap();
+    assert_eq!(catalog_bytes(bytes.clone(), false), bytes);
+    assert_eq!(catalog_bytes(b"{}".to_vec(), true), b"{}");
+    let packed = catalog_bytes(bytes.clone(), true);
+    eprintln!(
+        "512 summary rows: {} JSON bytes, {} gzip bytes",
+        bytes.len(),
+        packed.len()
+    );
+    assert!(packed.len() < bytes.len() / 4);
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(packed.as_slice())
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, bytes);
+}
+
+/// One window of pending rows; parks up to 250 ms while nothing is.
 /// The frontend keeps one call in flight and applies one batch per frame.
-/// The batch goes as raw JSON bytes: a first catalog batch is tens of KiB,
-/// beyond what the evaluated-script path should carry.
+/// The response carries JSON bytes or negotiated gzip, never a large
+/// evaluated script.
 #[cfg(feature = "live")]
 #[tauri::command]
 pub async fn next_batch(
     state: State<'_, AppState>,
+    row_limit: Option<usize>,
+    gzip: Option<bool>,
     actions: State<'_, crate::actions::Actions>,
     composers: State<'_, crate::composer::Composers>,
     processes: State<'_, crate::processes::ProcessHub>,
@@ -1221,7 +1322,11 @@ pub async fn next_batch(
     let composers = composers.inner().clone();
     let processes = processes.inner().clone();
     let bytes = blocking(move || {
-        let mut batch = live.pump.take(crate::pump::PARK);
+        let mut batch = live.pump.take_window(
+            crate::pump::PARK,
+            row_limit.unwrap_or(512),
+            std::time::Instant::now,
+        );
         // Codex's question replies are parsed here, never in the webview.
         annotate(&mut batch);
         // The followed processes go to the Processes hub, not to the webview.
@@ -1245,7 +1350,14 @@ pub async fn next_batch(
             processes_view: processes.take_view(),
             composer_events: composers.take_events(),
         };
-        serde_json::to_vec(&envelope).map_err(|error| error.to_string())
+        let compact = gzip == Some(true)
+            && batch.upserts.len() >= 128
+            && batch.activity.is_empty()
+            && envelope.composer.is_none()
+            && envelope.composer_events.is_empty();
+        serde_json::to_vec(&envelope)
+            .map(|bytes| catalog_bytes(bytes, compact))
+            .map_err(|error| error.to_string())
     })
     .await?;
     Ok(tauri::ipc::Response::new(bytes))

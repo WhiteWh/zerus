@@ -1,31 +1,29 @@
 //! The actor owns deferred send admission, the fixed plan, the original
 //! `hgs send` child and its actual custody (zerus-5wmh.66.4.4, slice 3, its
 //! first kind). Its records stay separate from every other leaf.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod admitted;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod child;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod receipt;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod recovery;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod runtime;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use child::adopt_custody;
-// Only the Linux question route tests drive this actor's fixture child.
-#[cfg(all(test, target_os = "linux"))]
+// Only the question route tests drive this actor's fixture child.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(in crate::desktop) use child::Ended;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) use recovery::{Owned, Recovery};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod target;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) use runtime::Routed;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) use runtime::Runtime;
-#[cfg_attr(windows, allow(dead_code))]
-// Windows keeps bounded receipts; this executor is POSIX-only, like clone.
 mod ledger;
 
 use anyhow::{ensure, Context};

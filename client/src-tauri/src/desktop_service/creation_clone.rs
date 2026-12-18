@@ -299,6 +299,16 @@ pub(crate) fn call(
     wait: bool,
     shutdown: &AtomicBool,
 ) -> Option<creation::Answer> {
+    // Network shares keep their existing direct path. They cannot have
+    // service receipts, even if a service is currently selected.
+    #[cfg(windows)]
+    if ["parent", "target"].iter().any(|key| {
+        operation[*key].as_str().is_some_and(|path| {
+            path.starts_with(r"\\") || path.starts_with("//")
+        })
+    }) {
+        return None;
+    }
     let sent = std::cell::Cell::new(false);
     let result = (|| -> Result<Option<Value>, String> {
         let read = Read::new(service)?;

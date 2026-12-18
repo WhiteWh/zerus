@@ -23,12 +23,19 @@ const CODES: Codes = Codes {
 /// The doorbell keeps this much of the send's stderr, its refusal.
 const REFUSAL_BYTES: usize = 8 << 10;
 /// Agents whose `hgs send` writes `input_receipts` before the first byte.
-const RECEIPTED: [&str; 4] = ["claude", "codex", "kimi", "qwen"];
+const RECEIPTED: [&str; 5] = ["claude", "codex", "kimi", "qwen", "cursor"];
 
 pub(super) fn deliver(n: &Native<'_>, store: &Store, ring: &Ring) -> Rung {
     let Some(db) = store.db.as_ref() else {
         return Rung::NotStarted("The team store is unavailable".into());
     };
+    if (ring.agent == "cursor") != ring.name.starts_with("cursor/")
+        || (ring.agent == "cursor" && (ring.run.is_empty() || ring.conversation.is_empty()))
+    {
+        return Rung::NotStarted(
+            "The Cursor doorbell needs its exact session and conversation".into(),
+        );
+    }
     let mut input = serde_json::json!({"request_id":ring.id,"expected_run_id":ring.run,
         "expected_conversation_id":ring.conversation,"text":ring.text});
     if ring.only_when_idle {

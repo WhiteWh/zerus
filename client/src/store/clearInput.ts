@@ -3,7 +3,7 @@ import * as bridge from "../bridge";
 import type { AcknowledgmentOutcome, ClearOutcome, ComposerState, PendingInput } from "../bridge";
 import type { ComposerView, Target } from "../types";
 import type { Session } from "../ui/sessions/types";
-import { draftKey } from "./draftKeys";
+import { delivering } from "./draftKeys";
 
 /**
  * Terminal's Clear input (zerus-wkj9l): the native composer of the session the
@@ -29,17 +29,6 @@ const READABLE = new Set(["claude", "codex", "kimi", "qwen", "hermes", "agy"]);
 export function composerTarget(s: (Pick<Session, "computer" | "name" | "runId" | "conversationId" | "state" | "cmd"> & Partial<Pick<Session, "backend">>) | undefined): Target | undefined {
   if (!s || !s.runId || s.state === "archived" || s.backend === "agy" || !READABLE.has(s.cmd)) return undefined;
   return { computer: s.computer, name: s.name, run_id: s.runId, conversation_id: s.conversationId ?? "" };
-}
-
-/**
- * Whether the composer is delivering to session `s`: sending, waiting, a
- * desktop-service delivery pending or a local row still sending. The composer
- * names its session by draft key, not by the list row's key (G1 of #2094).
- */
-export function delivering(view: ComposerView | undefined, s: Shown): boolean {
-  if (!view) return false;
-  const key = draftKey({ computer: s.computer, key: s.catalogKey, name: s.name, archive_id: null, session_id: s.sessionId ?? null });
-  return view.key === key && (view.sending || !!view.delivery_pending || !!view.waiting || view.local.some((m) => m.status === "sending"));
 }
 
 /** The text Clear input may offer for `s` now: read as clearable for it, with its agent not working and nothing being sent. */

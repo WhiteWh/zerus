@@ -2,6 +2,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createComponent, createSignal } from "solid-js";
 import { render } from "solid-js/web";
+import { ViewMemory } from "../view-memory";
 import { accountEditApply, accountEditOpen } from "../../bridge";
 import * as accounts from "../../store/accounts";
 import { accountManagement } from "../../store/accountManagement";
@@ -50,10 +51,12 @@ it("binds removal to the clicked profile, requires confirmation, then keeps succ
   expect(buttons).toHaveLength(2);
   expect(buttons[1].getAttribute("aria-label")).toContain("Desk second");
   buttons[1].click();
-  await vi.waitFor(() => expect(document.querySelector(".acct-confirm-name")?.textContent).toContain("Desk second"));
+  await vi.waitFor(() => expect(document.querySelector("#account-catalog-title")?.textContent).toBe("Remove profile “Work” from Desk second?"));
   expect(accountEditOpen).toHaveBeenCalledExactlyOnceWith("work", b.key, "remove");
   expect(accountEditApply).not.toHaveBeenCalled();
   expect(document.activeElement?.textContent).toBe("Cancel");
+  expect(document.activeElement).toBe(document.querySelector(".dlg-foot button:last-child"));
+  expect(document.querySelector(".dlg-foot button:first-of-type")?.textContent).toBe("Remove from Desk");
   document.querySelector<HTMLButtonElement>(".solid-danger")!.click();
   update([makeAccount([a])]);
   await vi.waitFor(() => expect(toast).toHaveBeenCalledWith("Agent accounts", "Removed fixture"));
@@ -75,4 +78,43 @@ it("has one default action per eligible profile and no detached removal button",
   expect(document.querySelectorAll<HTMLButtonElement>(".acct-remove")[1].disabled).toBe(true);
   update([]);
   expect(document.querySelector(".acct-empty .primary")?.textContent).toContain("Add account");
+});
+
+it("does not retarget the selected profile when it vanishes from a shared account", async () => {
+  const update = mount();
+  accounts.setRequestedProfile(b.key);
+  await Promise.resolve();
+  update([makeAccount([a])]);
+  expect(document.querySelector(".acct-empty")?.textContent).toContain("Profile unavailable");
+  expect(document.querySelector(".acct-remove")).toBeNull();
+  document.querySelector<HTMLButtonElement>(".acct-row")!.click();
+  expect(document.querySelectorAll(".acct-remove")).toHaveLength(1);
+});
+
+it("restores the saved query and viewport after a summary snapshot followed by the full catalog", async () => {
+  const full = { ...emptyAccounts(), snapshot: true, accounts: [makeAccount([a, b])] };
+  const [view, update] = createSignal(full);
+  vi.spyOn(accounts, "accountsPage").mockImplementation(view);
+  const memory = new Map<symbol, unknown>();
+  const open = () => {
+    dispose = render(() => createComponent(ViewMemory.Provider, {
+      value: memory, get children() { return createComponent(AccountsScreen, {}); },
+    }), document.body.appendChild(document.createElement("div")));
+  };
+  const input = () => document.querySelector<HTMLInputElement>(".catalog-search input")!;
+  const list = () => document.querySelector<HTMLElement>(".acct-scroll")!;
+  open();
+  input().value = "Work";
+  input().dispatchEvent(new Event("input", { bubbles: true }));
+  list().scrollTop = 320;
+  dispose();
+  update({ ...full, accounts: [] });
+  open();
+  await Promise.resolve();
+  expect(input().value).toBe("Work");
+  expect(list().scrollTop).toBe(0);
+  update(full);
+  await Promise.resolve();
+  expect(list().scrollTop).toBe(320);
+  expect(document.activeElement).not.toBe(input());
 });

@@ -139,7 +139,35 @@ pub(super) fn trust(b: &Binding, s: &Snapshot) -> Result<Value, String> {
         s.conversation.is_empty(),
         "The folder prompt is not a startup prompt",
     )?;
-    let expected = provider(&b.agent)?;
+    checked_folder(q, &b.agent, &b.folder, b.agent == "codex")?;
+    Ok(q.clone())
+}
+
+/// Return the actual scope for the audit. Only Trust everything can
+/// follow a Codex disclosure to an independently verified Git root.
+pub(crate) fn child_folder(
+    q: &Value,
+    agent: &str,
+    folder: &str,
+    run: &str,
+    all: bool,
+) -> Result<String, String> {
+    need(
+        q["can_answer"] == true
+            && q["run_id"] == run
+            && crate::state::native_identity(q, "conversation_id") == Some(""),
+        "The startup prompt changed",
+    )?;
+    checked_folder(q, agent, folder, all && agent == "codex")
+}
+
+fn checked_folder(
+    q: &Value,
+    agent: &str,
+    folder: &str,
+    repository_ok: bool,
+) -> Result<String, String> {
+    let expected = provider(agent)?;
     need(
         q["source"] == expected.0 && q["answer_transport"] == expected.1,
         "This prompt needs a person",
@@ -162,13 +190,12 @@ pub(super) fn trust(b: &Binding, s: &Snapshot) -> Result<Value, String> {
     need(items.len() == 1, "The prompt contains multiple questions")?;
     folder_item(
         &items[0],
-        &b.folder,
+        folder,
         expected.2,
         expected.3,
-        b.agent == "kimi",
-        b.agent == "codex",
-    )?;
-    Ok(q.clone())
+        agent == "kimi",
+        repository_ok,
+    )
 }
 
 fn provider(
@@ -217,7 +244,12 @@ pub(super) fn main_checkout(folder: &str) -> Option<String> {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(at)
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false"])
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+            ])
             .args(args)
             .output()
             .ok()?;
@@ -226,7 +258,10 @@ pub(super) fn main_checkout(folder: &str) -> Option<String> {
             .then(|| String::from_utf8(out.stdout).ok())
             .flatten()
     };
-    let common = git(folder, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = git(
+        folder,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
     let common = common.trim();
     if common == ".git" {
         // The folder is its own repository: a main checkout only when the
@@ -251,7 +286,12 @@ fn non_bare(at: &str) -> bool {
     std::process::Command::new("git")
         .arg("-C")
         .arg(at)
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false"])
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+        ])
         .args(["rev-parse", "--is-bare-repository"])
         .output()
         .map(|o| o.status.success() && o.stdout.starts_with(b"false"))
@@ -277,7 +317,7 @@ fn folder_item(
     label: &str,
     kimi: bool,
     repository_ok: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let repository = item["question"] == "Trust this Git repository?";
     need(
         item["id"] == "trust"
@@ -291,9 +331,7 @@ fn folder_item(
     let body = item["body"].as_str().ok_or("The prompt names no folder")?;
     let mut paragraphs = body.split("\n\n");
     need(
-        paragraphs
-            .next()
-            .is_some_and(|path| path == folder),
+        paragraphs.next().is_some_and(|path| path == folder),
         "The prompt names a different folder",
     )?;
     need(
@@ -303,7 +341,7 @@ fn folder_item(
     // The repository card names the root it would grant, in the note its
     // producer writes: the member's folder itself, or the repository's main
     // checkout as Git resolves it. Anything else stays the person's.
-    if repository {
+    let scope = if repository {
         // The producer emits the note and its root on one line, the root as
         // the note's last words after its colon (state::codex_trust parse
         // and card). The root is required, and it must canonicalize to the
@@ -324,7 +362,10 @@ fn folder_item(
             same_checkout(&root, &checkout),
             "The prompt grants a different repository",
         )?;
-    }
+        checkout
+    } else {
+        folder.to_owned()
+    };
     let choices = item["options"]
         .as_array()
         .ok_or("The prompt has no choices")?;
@@ -339,7 +380,8 @@ fn folder_item(
             o["id"] == option && (o["label"] == label || kimi && o["label"] == "Trust and continue")
         })
         .count();
-    need(count == 1, "The reviewed folder-trust choice changed")
+    need(count == 1, "The reviewed folder-trust choice changed")?;
+    Ok(scope)
 }
 
 #[cfg(test)]

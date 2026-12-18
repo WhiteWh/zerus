@@ -11,17 +11,17 @@ pub(super) struct Batch {
 }
 
 pub(super) fn qualified() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 #[cfg(target_os = "linux")]
 pub(super) use linux::Changes;
 
 // Repair can run with a pre-existing activation marker even on an unqualified
-// computer. Keep the prototype out of that path until it is qualified.
-#[cfg(not(target_os = "linux"))]
+// computer. A marker alone never enables native coverage.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) struct Changes;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Changes {
     pub fn new(_: &Path) -> anyhow::Result<Option<Self>> {
         Ok(None)
@@ -202,5 +202,7 @@ mod linux {
     mod tests;
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(super) use macos::Changes;

@@ -1,4 +1,4 @@
-import type { ComputerId, MachineMeta, ProjectedWindow, RowOut, Usage, ViewRow } from "../types";
+import type { ComposerView, ComputerId, MachineMeta, ProjectedWindow, RowOut, Usage, ViewRow } from "../types";
 
 // Synthetic data for the store and screen tests.
 
@@ -21,6 +21,17 @@ export const rowOut = (computer: ComputerId, i: number, extra: Partial<ViewRow> 
   computer, key: `run:${i}`,
   row: { name: `claude/sample-project/t${i}`, agent: "claude", status: "ready", phase: "idle", unread: false,
          machine: computer || "workstation", project: "sample-project", updated_at: NOW + i, ...extra },
+});
+
+export const composerView = (key: string, question: ComposerView["question"] = null): ComposerView => ({
+  handle: 1, key, loaded: true, rev: 0, text_epoch: 1, text: "", position: 0, anchor: 0, queue: null, question, input_visible: question === null,
+  attachments: [], removed: null, attaching: false, sending: false, waiting: null, uncertain: false, status: "", status_error: false,
+  can_send: false, send_label: { source: "Send" }, available: true, unavailable_reason: "", block_reason: null, attachments_available: true,
+  attachments_reason: "", session_status: "", session_status_error: false, session_blocks_input: false, inspect_error: false,
+  cache: { visible: false, tone: "quiet", label: "", short_label: "" }, cache_warning: "", cache_details: "",
+  context: { visible: false, text: "", tooltip: "", warning: false, tone: "quiet", percent: null, accessible_name: "" }, local: [],
+  cancel_send: false, compacting: false,
+  clear: { enabled: false, dismiss: false, title: "", text: "", confirm: "", run: "", conversation: "", cache_enabled: false, running: false, reason: "", cache_reason: "" },
 });
 
 export const projected = (extra: Partial<ProjectedWindow> = {}): ProjectedWindow =>

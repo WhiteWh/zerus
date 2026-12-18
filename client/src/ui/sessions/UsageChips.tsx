@@ -7,7 +7,7 @@ import { ChipPopover } from "./ChipPopover";
 import { UsageMeters, type UsageIndicator } from "../components/UsageMeter";
 import { useNow } from "../../store/latest";
 import { followSessionUsage, footerUsage, refreshSessionUsage, sessionUsage, startSessionUsage, stopSessionUsage } from "../../store/sessionUsage";
-import { accountsPage, setAccountMachine, setRequestedProfile, loadAccounts } from "../../store/accounts";
+import { accountsPage, targetAccountMachine, setRequestedProfile, loadAccounts } from "../../store/accounts";
 import { requestAccountSwitch, switchable } from "../../store/accountSwitch";
 import { accountNameForId } from "../provider-selection";
 import { setPage } from "../../store/ui";
@@ -75,7 +75,7 @@ export function AccountUsageChip(props: { session: Session }) {
   const openAccount = () => {
     setOpen(false);
     const s = props.session;
-    setAccountMachine(s.computer);
+    targetAccountMachine(s.computer);
     setRequestedProfile(u().id ? `${s.computer}\u001f${u().id}` : undefined);
     setPage("accounts");
     void loadAccounts();

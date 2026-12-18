@@ -1019,7 +1019,7 @@ fn the_actor_admits_a_route_only_with_its_own_reservation() {
     let exclusion = Some(f.exclusion.clone());
     let scope = f.send.scope().clone();
     let called = std::cell::Cell::new(0);
-    // macOS refuses every original: nothing is reserved or admitted.
+    // A missing Mac image prevents reservation and admission.
     f.send.fixture_mac_fence(true);
     let routed = f.send.route(
         &mut f.store,

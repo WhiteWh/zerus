@@ -70,11 +70,41 @@ fn view(id: String, model: &repo::Clone) -> View {
         cancelled: false,
     }
 }
+fn local_windows(org: &Organization, place: &Place) -> bool {
+    place.computer.is_empty()
+        && org
+            .0
+            .pump
+            .machine(&ComputerId::local())
+            .is_some_and(|m| m.platform.as_deref() == Some("windows"))
+}
+
+fn clone_style(org: &Organization, place: &Place) -> Style {
+    if local_windows(org, place) {
+        Style::Windows
+    } else {
+        Style::Posix
+    }
+}
+
 fn proof(org: &Organization, place: &Place) -> Result<(), String> {
     if !org.0.allowed {
         return Err(REPLAY_NEEDS_HGS.into());
     }
-    folders::machine(&org.0.pump, place)?;
+    if local_windows(org, place) {
+        let hub = org.lock();
+        if org.windows_read_node(&hub).as_deref() != place.machine_id.as_deref()
+            || !org
+                .0
+                .pump
+                .machine(&ComputerId::local())
+                .is_some_and(|m| m.host.as_deref() == Some(&place.host))
+        {
+            return Err("The selected computer changed. Select it again.".into());
+        }
+    } else {
+        folders::machine(&org.0.pump, place)?;
+    }
     let meta = org
         .0
         .pump
@@ -142,7 +172,7 @@ impl Clones {
         }
         let checkpoint = settings.repository_checkpoint(&key)?;
         let model = repo::Clone::new(
-            Style::Posix,
+            clone_style(org, &place),
             checkpoint.parent.as_deref(),
             checkpoint.pending.clone(),
         );
@@ -234,7 +264,7 @@ fn execute(
     loop {
         if !publish(session, &work.model)? {
             work.model = repo::Clone::new(
-                Style::Posix,
+                clone_style(org, &session.place),
                 work.checkpoint.parent.as_deref(),
                 work.checkpoint.pending.clone(),
             );
@@ -390,30 +420,49 @@ pub async fn project_clone_use(
             work.model.created_path().to_owned(),
             session.place.clone(),
         );
-        let outcome = org.submit_checked(move |pump| {
-            let change = zerus_client_core::swarm::folder_edit::Change::Set {
-                original: None,
-                id: folder_id,
-                machine: folders::machine(pump, &place)?,
+        let outcome = if local_windows(&org, &place) {
+            // The clone is already confirmed. Only the local folder link
+            // remains. It must never enter a shared CreateFolder request.
+            let destination = project
+                .as_deref()
+                .ok_or("Choose an existing project for this local Windows folder.")?;
+            let edit = folders::Change::Add {
+                place,
                 path,
                 name: String::new(),
             };
-            Ok(if project.is_some() {
-                Intent::Folder {
-                    project: id,
-                    change,
-                }
-            } else {
-                Intent::CreateFolder {
-                    id,
-                    name,
-                    folder: change,
-                }
+            folders::local_edit(&org, destination, &edit, &folder_id)
+                .ok_or("The selected computer changed. Select it again.")?
+        } else {
+            org.submit_checked(move |pump| {
+                let change = zerus_client_core::swarm::folder_edit::Change::Set {
+                    original: None,
+                    id: folder_id,
+                    machine: folders::machine(pump, &place)?,
+                    path,
+                    name: String::new(),
+                };
+                Ok(if project.is_some() {
+                    Intent::Folder {
+                        project: id,
+                        change,
+                    }
+                } else {
+                    Intent::CreateFolder {
+                        id,
+                        name,
+                        folder: change,
+                    }
+                })
             })
-        });
+        };
         // The exact created/link identity is returned, never found by its name.
         if !matches!(outcome, EditOutcome::Refused { .. }) {
-            work.model = repo::Clone::new(Style::Posix, work.checkpoint.parent.as_deref(), None);
+            work.model = repo::Clone::new(
+                clone_style(&org, &session.place),
+                work.checkpoint.parent.as_deref(),
+                None,
+            );
             let dialog_id = lock(&session.view)?.id.clone();
             *lock(&session.view)? = view(dialog_id, &work.model);
         }

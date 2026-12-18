@@ -308,6 +308,66 @@ fn catalog_pages_bind_the_request_and_epoch_without_inventing_completeness() {
     }
 }
 #[test]
+fn startup_sample_requires_an_empty_unpublished_online_view() {
+    let mut value = page();
+    value["online"] = json!(true);
+    value["revision"] = Value::Null;
+    value["projection"] = Value::Null;
+    value["items"] = json!([]);
+    let item = json!({"key":"run:example","row":{"name":"claude/example/session",
+        "state":"stopped","cwd_source":"saved","run_id":"example"}});
+    value["preview"] = json!([item]);
+    let checked = |v| CatalogPage::checked(v, REQUEST, EPOCH, "peer");
+    assert_eq!(checked(value.clone()).unwrap().preview.len(), 1);
+    for (field, invalid) in [
+        ("online", json!(false)),
+        ("complete", json!(true)),
+        ("revision", json!("1")),
+        ("projection", page()["projection"].clone()),
+        ("items", json!([item])),
+        ("next_cursor", json!(REQUEST)),
+        ("preview", json!([item, item])),
+    ] {
+        let mut bad = value.clone();
+        bad[field] = invalid;
+        assert!(checked(bad).is_err(), "{field}");
+    }
+    value["preview"][0]["row"]["state"] = json!("running");
+    assert!(checked(value).is_err());
+}
+
+#[test]
+fn progressive_pages_do_not_claim_membership_or_mix_with_a_preview() {
+    let mut value = page();
+    value["online"] = json!(true);
+    value["loading"] = json!(true);
+    value["revision"] = Value::Null;
+    value["projection"] = Value::Null;
+    value["next_cursor"] = json!(REQUEST);
+    value["items"][0]["row"]["run_id"] = json!("example");
+    let checked = |v| CatalogPage::checked(v, REQUEST, EPOCH, "peer");
+    assert!(checked(value.clone()).unwrap().loading);
+    let item = &value["items"][0];
+    for (field, invalid) in [
+        ("complete", json!(true)),
+        ("online", json!(false)),
+        ("last_known", json!(false)),
+        ("stale", json!(true)),
+        ("start_revision", json!("0")),
+        ("revision", json!("1")),
+        ("projection", page()["projection"].clone()),
+        ("preview", json!([item])),
+        ("items", json!([item, item])),
+    ] {
+        let mut bad = value.clone();
+        bad[field] = invalid;
+        assert!(checked(bad).is_err(), "{field}");
+    }
+    value["items"][0]["row"]["run_id"] = json!("another");
+    assert!(checked(value).is_err());
+}
+
+#[test]
 fn oversized_or_authoritative_catalog_pages_are_refused() {
     let mut value = page();
     value["items"] = json!(vec![json!({"key":"example","row":{}}); CATALOG_ROWS + 1]);
@@ -564,4 +624,21 @@ fn an_early_connection_frame_updates_only_the_display_roster() {
         state.snapshot().fleet_computers.as_ref().unwrap()[0].status,
         "reconnecting"
     );
+}
+
+#[test]
+fn cli_installation_keeps_unknown_or_malformed_status_out_of_the_projection() {
+    use super::CliInstallation;
+    use serde_json::json;
+    assert!(CliInstallation::parse(&json!(null)).is_none());
+    let mut value = json!({"version":"1.0.0", "source":"a".repeat(40), "disk":"current"});
+    for disk in ["current", "replaced", "unavailable"] {
+        value["disk"] = json!(disk);
+        assert_eq!(CliInstallation::parse(&value).unwrap().disk, disk);
+    }
+    value["source"] = json!("invalid");
+    assert!(CliInstallation::parse(&value).is_none());
+    value["source"] = json!("");
+    value["disk"] = json!("restart");
+    assert!(CliInstallation::parse(&value).is_none());
 }

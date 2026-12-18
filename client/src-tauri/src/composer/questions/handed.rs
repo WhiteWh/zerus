@@ -107,9 +107,8 @@ fn recorded(
 }
 
 impl Composers {
-    /// Sets the route (the app, at start): Linux and macOS in
+    /// Sets the route at startup in
     /// desktop-service mode. Without one every answer goes direct.
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub fn set_answer_route(&self, route: AnswerRoute) {
         *super::super::lock(&self.0.answer_route) = Some(Arc::new(route));
     }

@@ -8,7 +8,7 @@ const MAX_BYTES: u64 = 1024;
 
 pub(super) fn directory(root: &Directory, create: bool) -> anyhow::Result<Directory> {
     if create {
-        checked(root.ensure_child(DIRECTORY))
+        checked(root.ensure_listing_metadata_child(DIRECTORY))
     } else {
         checked(root.child(DIRECTORY))
     }
@@ -258,6 +258,21 @@ impl Store {
                 && witness.canonical.as_ref().is_none_or(|state| !state.pending)
                 && self.canonical_writes().is_ok_and(|state| state == witness.canonical)
         })
+    }
+
+    /// Preserve SQLite contention on both Shared reads. Ordinary listings
+    /// can recheck the same certified cut while a rename holds the writer.
+    pub(super) fn covers_rename(
+        &self,
+        cut: &Cut,
+        pinned: &Option<CanonicalWrites>,
+    ) -> anyhow::Result<bool> {
+        if self.index != store::Index::Certified || &self.read_canonical_writes()? != pinned {
+            return Ok(false);
+        }
+        let covered = self.covers_watch(cut, None)?;
+        self.verify()?;
+        Ok(covered)
     }
 
     #[cfg(target_os = "linux")]

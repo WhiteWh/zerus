@@ -148,9 +148,9 @@ function checkGeometry(details, baseline, label) {
     throw new Error(`${label}: horizontal overflow ${details.mainScrollWidth} > ${details.mainClientWidth}`);
   }
   if (details.actions.length !== 2) throw new Error(`${label}: title actions missing`);
-  closeTo(details.provider.left - details.accountLabel.right, 10, `${label}: provider follows the title`);
+  closeTo(details.mark.left - details.provider.right, 10, `${label}: provider precedes the account mark`);
   closeTo(details.accountLabel.left - details.mark.right, 10, `${label}: one title gap after the mark`);
-  if (details.provider.right > details.titleMain.right + 0.02) throw new Error(`${label}: provider overlaps actions`);
+  if (details.accountLabel.right > details.titleMain.right + 0.02) throw new Error(`${label}: account title overlaps actions`);
   if (baseline) {
     for (const key of ["machines", "usage"]) closeTo(details[key].top, baseline[key].top, `${label}: ${key} top`);
     for (const key of ["title", "identity"]) closeTo(details[key].height, baseline[key].height, `${label}: ${key} height`);

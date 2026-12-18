@@ -5,6 +5,7 @@ import { machineCards } from "../../store/machines";
 import { groupOf, grouping } from "../../store/organization";
 import { accountFiltersView } from "../../bridge";
 import { accountsPage } from "../../store/accounts";
+import { limitProfile, type LimitProfile } from "./forecast";
 import { accountMark } from "../../store/accountMarks";
 import { settings } from "../../store/settings";
 import type { Label, Query, Result, Coverage, Source, Outcome } from "./report";
@@ -13,9 +14,11 @@ import UsageWorker from "./usage.worker?worker";
 // A direct visit need not have mounted Accounts. Request only selected catalogs, without starting quota checks or subscribing to the Accounts screen.
 async function scopedAccounts(hosts: string[], stopped: () => boolean) {
   const cached = accountsPage().accounts;
-  if (hosts.every((h) => cached.some((a) => a.members.some((m) => m.host === h)))) return cached;
+  const warm = hosts.every((h) => cached.some((a) => a.members.some((m) => m.host === h)));
   try {
-    let view = await accountFiltersView(true, hosts);
+    // Read the hub's current limits even if a previous screen left behind
+    // an older snapshot. A warm catalog never triggers a provider inspect.
+    let view = await accountFiltersView(!warm, hosts);
     for (let i = 0; i < 8 && view.catalog_loading; i++) {
       if (stopped() || hosts.every((h) => view.accounts.some((a) => a.members.some((m) => m.host === h)))) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -93,8 +96,6 @@ export function loader(onResult: (r: Result, q: Query) => void, failed: () => vo
     });
   }
   async function load(time: number[], machine: string, hosts = [""]): Promise<Coverage> {
-    const from = time[0],
-      until = time[time.length - 1];
     let remaining = 0;
     const sources: Source[] = [];
     const good: Coverage[] = [];
@@ -104,19 +105,29 @@ export function loader(onResult: (r: Result, q: Query) => void, failed: () => vo
       const expected = machineCards[host]?.machine_id || undefined;
       const label = host || machineCards[host]?.host || machine;
       let cursor: unknown;
+      // token-report-v1 accepts up to 32 intervals. Windows share only
+      // their boundary. Stage all pages and windows as one machine.
+      let start = 0;
       const source: Source = { host: label, state: "unavailable" };
       sources.push(source);
       try {
         for (let i = 0; i < 1024; i++) {
           if (stopped || performance.now() > deadline) throw Error();
-          const page = await report(host, { action: "read", from, until, bins: time, cursor }, () => stopped);
-          const part = await send({ page, host, machine: label, expected, bins: time });
+          const bins = time.slice(start, start + 33);
+          const from = bins[0], until = bins[bins.length - 1];
+          const more = start + bins.length < time.length;
+          const page = await report(host, { action: "read", from, until, bins, cursor }, () => stopped);
+          const part = await send({ page, host, machine: label, expected, bins, more });
           if (!part.meta) {
             source.state = part.state;
             break;
           }
           cursor = part.meta.next;
           if (cursor) continue;
+          if (more) {
+            start += bins.length - 1;
+            continue;
+          }
           const { enabled, days, trimmed, entries } = part.meta;
           Object.assign(source, { state: "ok", enabled, days, trimmed, entries });
           remaining = part.remaining;
@@ -129,10 +140,12 @@ export function loader(onResult: (r: Result, q: Query) => void, failed: () => vo
       }
       if (source.state === "unavailable") await send({ discard: true });
     }
+    const limits: LimitProfile[] = [];
     const meta: Coverage = {
       epoch: "",
       now: Date.now(),
       ...(good.length === 1 ? good[0] : {}),
+      limits,
       sources,
       enabled: good.some((x) => x.enabled),
       days: Math.min(30, ...good.map((x) => x.days)),
@@ -146,6 +159,7 @@ export function loader(onResult: (r: Result, q: Query) => void, failed: () => vo
         .filter(Boolean)
         .sort((a, b) => b! - a!)[0],
       trimmed: Math.max(0, ...good.map((x) => x.trimmed || 0)),
+      since: Math.max(0, ...good.map((x) => x.since || 0)),
     };
     if (!remaining) return meta;
     const accounts: (Label & { host: string })[] = [];
@@ -154,6 +168,7 @@ export function loader(onResult: (r: Result, q: Query) => void, failed: () => vo
         if (!included.has(m.host) || !m.id) continue;
         const mark = accountMark(a, settings, m.machine);
         accounts.push({
+          slot: limits.length,
           host: m.host,
           id: m.id,
           name: m.label || m.id,
@@ -162,6 +177,7 @@ export function loader(onResult: (r: Result, q: Query) => void, failed: () => vo
           mark: mark.emoji || mark.glyph,
           color: mark.color,
         });
+        limits.push(limitProfile(a, m));
       }
     for (let i = 0; i < accounts.length; i += 256) await send({ accounts: accounts.slice(i, i + 256) });
     const seen = new Set<string>();

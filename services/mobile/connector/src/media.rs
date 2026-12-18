@@ -336,6 +336,22 @@ impl<N: Native + 'static> Connector<N> {
         let session = validated.session.as_str();
         let payload = validated.payload.as_ref().expect("validated payload");
         gate(operation, self.flags.get())?;
+        // Media has its own dispatch route. Check the original Windows
+        // provider and identity even when a later range is already cached.
+        if self.flags.get().windows_gateway
+            && (READS.contains(&operation) || VOICE.contains(&operation))
+        {
+            if !self.flags.get().windows_accepts(operation) {
+                return Err(Failure::text(
+                    "operation is unavailable on a Windows local gateway",
+                ));
+            }
+            if payload.get("archive_id").is_some() {
+                self.archive_preflight(session, payload).await?;
+            } else {
+                self.windows_target(&validated).await?;
+            }
+        }
         if operation == "voice_submit"
             && payload.get("video").is_some()
             && !self.flags.get().voice_video
@@ -547,13 +563,16 @@ impl<N: Native + 'static> Connector<N> {
                 let mut call = Call::new(["file-read", session, "--json"])
                     .payload(files::file_native_payload(payload));
                 call.max_output_bytes = Some(files::NATIVE_OUTPUT_BYTES);
-                let raw = match self.native(call).await {
+                let mut raw = match self.native(call).await {
                     Ok(raw) => raw.json(),
                     Err(NativeError::Failed(native::FAILED)) => {
                         return Err(Failure::text(files::FILE_UNREADABLE))
                     }
                     Err(error) => return Err(error.into()),
                 };
+                if self.flags.get().windows_gateway {
+                    crate::windows_paths::document_path(&mut raw)?;
+                }
                 let (owned, name) = (payload.clone(), session.to_owned());
                 let entry =
                     Arc::new(blocking(move || files::decode_file(&raw, &name, &owned)).await?);

@@ -55,7 +55,7 @@ impl Identity {
 
 /// Whether the plan's session is a terminal agent's, running the plan's run
 /// and conversation, with no native binding.
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(super) fn current(roots: &Roots, plan: &Plan) -> bool {
     record(roots, plan).is_some()
 }

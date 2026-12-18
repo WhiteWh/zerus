@@ -514,7 +514,25 @@ fn a_generated_worktree_is_created_once_under_a_saved_id_then_verified() {
     driver.answer(flight, identity("/srv/repo-work-1"));
     let (flight, _) = driver.call();
     driver.answer(flight, ok(catalog("/srv/repo-work-1")));
-    // The prepared worktree's own receipt confirms it before the launch.
+    // Check the original CLI arguments directly. A POSIX receipt can be
+    // verified on Windows even though it cannot be a local service plan.
+    use sha2::{Digest, Sha256};
+    let original = serde_json::to_vec(&[
+        "--path",
+        "/srv/repo",
+        "--common-dir",
+        "/srv/repo/.git",
+        "--branch",
+        "work-1",
+        "--base",
+        "HEAD",
+        "--destination",
+        "/srv/repo-work-1",
+        "--request-id",
+        worktree.as_str(),
+        "--json",
+    ])
+    .unwrap();
     let (flight, call) = driver.call();
     assert_eq!(
         call,
@@ -523,13 +541,7 @@ fn a_generated_worktree_is_created_once_under_a_saved_id_then_verified() {
             action: "status".into(),
             request_id: worktree.clone(),
             expected_machine: MACHINE.into(),
-            fingerprint: zerus_client_core::desktop::creation_worktree::Plan::from_operation(
-                &id,
-                &driver.op(&id)
-            )
-            .unwrap()
-            .request_fingerprint()
-            .unwrap(),
+            fingerprint: format!("{:x}", Sha256::digest(original)),
         }
     );
     driver.answer(
@@ -897,9 +909,11 @@ fn store_recovery_records_failure_and_ready_state_without_ever_resuming_the_refu
 
 #[test]
 fn a_fresh_lane_uses_the_host_issued_id_and_persists_it_before_creating() {
-    for stopped in [false, true] {
+    for (peer, stopped) in [("", false), ("", true), ("studio", false), ("studio", true)] {
         let mut driver = Driver::loaded();
-        let id = driver.submit(plan(&auto_choices()));
+        let mut request = plan(&auto_choices());
+        request["host"] = json!(peer);
+        let id = driver.submit(request);
         driver.flush();
         let (flight, _) = driver.call();
         driver.answer(flight, identity("/srv/repo"));
@@ -911,7 +925,7 @@ fn a_fresh_lane_uses_the_host_issued_id_and_persists_it_before_creating() {
         assert_eq!(
             call,
             Call::IssueWorktree {
-                host: String::new(),
+                host: peer.into(),
                 expected_machine: MACHINE.into()
             }
         );
@@ -937,7 +951,8 @@ fn a_fresh_lane_uses_the_host_issued_id_and_persists_it_before_creating() {
         } else {
             let (_, call) = driver.call();
             assert!(
-                matches!(call, Call::CreateWorktree { request_id, receipt: true, .. } if request_id == issued)
+                matches!(call, Call::CreateWorktree { request_id, receipt: true, host, expected_machine, .. }
+                    if request_id == issued && host == peer && expected_machine == MACHINE)
             );
             let journal: Value = serde_json::from_slice(&driver.journal).unwrap();
             assert_eq!(journal["operations"][id]["worktree_id"], issued);

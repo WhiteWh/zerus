@@ -1,6 +1,7 @@
 //! Exact input for the service-owned creation worktree effect. These closed
 //! values carry no current writer, frontend, profile, exclusion or execution
 //! authority. Clone and task-start records stay separate.
+use super::local_creation_path as local_path;
 use crate::{
     creation,
     paths::{self, Style},
@@ -53,12 +54,6 @@ pub struct Plan {
     pub common_dir: String,
     pub branch: String,
     pub destination: String,
-}
-fn posix_path(path: &str) -> bool {
-    paths::absolute(path, Style::Posix)
-        && !paths::windows_shaped(path)
-        && path.len() <= PATH_BYTES
-        && !path.chars().any(char::is_control)
 }
 fn branch(name: &str) -> bool {
     !name.is_empty()
@@ -129,7 +124,7 @@ impl Plan {
             && uuid(&self.expected_machine)
             && [&self.path, &self.common_dir, &self.destination]
                 .iter()
-                .all(|path| posix_path(path))
+                .all(|path| local_path(path))
             && branch(&self.branch)
     }
     pub fn fingerprint(&self) -> Option<String> {
@@ -584,7 +579,7 @@ impl Receipt {
             (Phase::Created, Ok(created))
                 if created["path"]
                     .as_str()
-                    .is_some_and(|path| paths::same(path, &plan.destination, Style::Posix)) =>
+                    .is_some_and(|path| paths::same(path, &plan.destination, paths::build())) =>
             {
                 Some(Ok(created))
             }
@@ -745,6 +740,31 @@ mod tests {
             Ok(())
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn only_drive_paths_can_enter_windows_service_creation() {
+        for path in [r"C:\folder", "D:/checkout"] {
+            assert!(local_path(path));
+        }
+        for path in [
+            r"\\host\share",
+            r"C:relative",
+            r"C:\a\..\b",
+            "C:/file:extra",
+            "/posix",
+        ] {
+            assert!(!local_path(path), "{path}");
+        }
+    }
+
+    fn local(path: &str) -> String {
+        if cfg!(windows) {
+            format!("C:{path}")
+        } else {
+            path.to_owned()
+        }
+    }
+
     /// The real reducer's durable checkpoint, written just before it would
     /// start the direct `worktrees create --receipt` call.
     pub(super) fn checkpoint() -> Intent {
@@ -759,7 +779,7 @@ mod tests {
         reducer.load(Journal::Missing);
         let (admitted, effects) = reducer.submit_reserved(
             json!({
-                "cmd":"codex", "tag":"example", "target":"/srv/repo", "parent":"/srv",
+                "cmd":"codex", "tag":"example", "target":local("/srv/repo"), "parent":local("/srv"),
                 "host":"", "auto":true, "branch":"zerus-example"
             }),
             ID,
@@ -781,7 +801,7 @@ mod tests {
                         flight,
                         Answer {
                             ok: true,
-                            data: json!({"creation_identity_v1":true,"computer_id":MACHINE,"path":"/srv/repo"}),
+                            data: json!({"creation_identity_v1":true,"computer_id":MACHINE,"path":local("/srv/repo")}),
                             error: String::new(),
                         },
                         &mut NeverPlace,
@@ -792,8 +812,8 @@ mod tests {
                     call: Call::Catalog { .. },
                 } => {
                     effects.extend(reducer.answered(flight, Answer {
-                        ok:true, data:json!({"state":"ok","stale":false,"common_dir":"/srv/repo/.git",
-                            "selected_root":"/srv/repo","selected_branch":"main","creation_receipts_v1":true,"worktrees":[]}),
+                        ok:true, data:json!({"state":"ok","stale":false,"common_dir":local("/srv/repo/.git"),
+                            "selected_root":local("/srv/repo"),"selected_branch":"main","creation_receipts_v1":true,"worktrees":[]}),
                         error:String::new()
                     }, &mut NeverPlace));
                 }
@@ -841,7 +861,7 @@ mod tests {
                 })
             })
             .collect();
-        value["catalog"] = json!({"common_dir":"/srv/repo/.git","state":"ok",
+        value["catalog"] = json!({"common_dir":local("/srv/repo/.git"),"state":"ok",
             "worktrees":worktrees});
         value["opaque_future"] = json!({"keep":"original fields remain bound"});
         let saved = value.clone();
@@ -901,10 +921,10 @@ mod tests {
         assert!(Plan::from_operation(ID, &remote).is_none());
         assert_eq!(verified.intent.original, original);
         assert_eq!(verified.binding.source_sha256, hash(original.as_bytes()));
-        assert_eq!(verified.plan.path, "/srv/repo");
-        assert_eq!(verified.plan.common_dir, "/srv/repo/.git");
+        assert_eq!(verified.plan.path, local("/srv/repo"));
+        assert_eq!(verified.plan.common_dir, local("/srv/repo/.git"));
         assert_eq!(verified.plan.branch, "zerus-example");
-        assert_eq!(verified.plan.destination, "/srv/repo-zerus-example");
+        assert_eq!(verified.plan.destination, local("/srv/repo-zerus-example"));
         assert_eq!(verified.plan.expected_machine, MACHINE);
         // The same argument recipe as the direct `worktrees create` call,
         // whose reducer path always passes the literal base HEAD.
@@ -1006,7 +1026,10 @@ mod tests {
         };
         let mut intent = checkpoint();
         let mut raw: Value = serde_json::from_str(&intent.original).unwrap();
-        let (target, destination) = (long("/srv/repo"), long("/srv/repo-zerus-example"));
+        let (target, destination) = (
+            long(&local("/srv/repo")),
+            long(&local("/srv/repo-zerus-example")),
+        );
         let common = format!("{target}/.git");
         raw["target"] = json!(target);
         raw["worktree_source"] = json!(target);
@@ -1043,8 +1066,8 @@ mod tests {
         // anything starts; one that fits is admitted.
         let mut intent = checkpoint();
         let mut raw: Value = serde_json::from_str(&intent.original).unwrap();
-        raw["destination"] = json!(format!("/srv/{}", "\"".repeat(4000)));
-        raw["worktree_common"] = json!(format!("/srv/repo/{}", "\\".repeat(4000)));
+        raw["destination"] = json!(local(&format!("/srv/{}", "\"".repeat(4000))));
+        raw["worktree_common"] = json!(local(&format!("/srv/repo/{}", "\\".repeat(4000))));
         intent.original = serde_json::to_string(&raw).unwrap();
         assert_eq!(
             intent.verify().err(),
@@ -1057,7 +1080,7 @@ mod tests {
     fn the_admitted_plan_survives_preparation_moving_the_target() {
         let verified = checkpoint().verify().unwrap();
         let mut operation: Value = serde_json::from_str(&verified.intent.original).unwrap();
-        assert_eq!(operation["worktree_source"], json!("/srv/repo"));
+        assert_eq!(operation["worktree_source"], json!(local("/srv/repo")));
         // What prepared() leaves behind: the target is now the checkout.
         operation["worktree_done"] = json!(true);
         operation["target"] = json!(verified.plan.destination);
@@ -1148,7 +1171,14 @@ mod tests {
             ("revision", json!(0)),
             ("worktree_id", json!("44444444-4444-4444-8444-444444444444")),
             ("destination", json!("relative/checkout")),
-            ("destination", json!("C:\\checkout")),
+            (
+                "destination",
+                json!(if cfg!(windows) {
+                    "/foreign"
+                } else {
+                    "C:\\checkout"
+                }),
+            ),
             ("worktree_common", json!("")),
             ("branch", json!("-x")),
             ("branch", json!("two words")),

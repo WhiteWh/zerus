@@ -81,10 +81,24 @@ supported Start can still restart the connector after a Stop.
 
 Supported scope is existing local Codex, Claude and Kimi sessions and their
 native inspection, history, messages, questions, Terminal and allowed session
-controls. Mobile session/folder/worktree creation, Git/file operations, one-hop
-peers, DeepSeek/OpenCode and speech/voice are unavailable. Capability publication
-and request dispatch both enforce this restriction; existing durable UUID and
-uncertain-delivery handling still applies. No live gateway migration is implied.
+controls. A matching Rust connector and CLI with the local-files-v1 marker
+also support file and attachment reads. A drive path travels as `/C:/folder/file`.
+Local document reads reject network shares, reparse points, device names and
+alternate streams. Older CLIs retain the original scope.
+
+The [Windows CLI](windows-project-folders.md#native-pc-qualification)
+advertises the drive-folders-v1 marker for account selection, local directory browsing
+and creation, direct launches, Git status and worktree listing and creation.
+The mobile adapter accepts only drive-rooted folders or the home shortcut in
+the picker. Each creation retains the original durable UUID and verifies its
+native result. Uncertain delivery never triggers another write.
+
+The local-speech-v1 marker and matching native commands enable speech jobs and
+voice messages with a [local speech service](../services/speech/README.md#windows-local-service).
+A voice operation rechecks the local session, provider, run and conversation.
+The session host supervises delivery even if the desktop closes. The connector
+does not edit speech profiles, assign projects or route through a peer.
+DeepSeek and OpenCode remain outside this gateway's scope.
 
 The connector is not the relay server. To self-host the relay on a Windows PC,
 use the existing Linux image through Docker Desktop's Linux containers; see

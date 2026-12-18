@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { closeMediaViewer, mediaTile, mediaUrl, mediaViewer, openMedia, openMediaExternally, previewMedia, type MediaScope, type MediaViewerFile } from "../../store/media";
-import { MEDIA_TILE, mediaClock, mediaKind, mediaName, mediaNote } from "./media";
+import { MEDIA_TILE, mediaClock, mediaFailure, mediaKind, mediaName, mediaNote } from "./media";
+import { attachVideo, previewFrame, type VideoSource } from "./activity-video";
 import { Icon } from "../lib/icons";
 import { tr } from "../../i18n";
 
@@ -9,6 +10,12 @@ import { tr } from "../../i18n";
 // viewer (a picture or animation at
 // up to 1280 x 860, or a player with Pause/Play, a position slider and the
 // time; Open in default app; Close). The viewer is an in-app dialog.
+
+function VideoFrame(props: VideoSource & { failed: () => void }) {
+  let canvas!: HTMLCanvasElement;
+  onMount(() => onCleanup(previewFrame(canvas, props, props.failed)));
+  return <canvas ref={canvas} aria-hidden="true" />;
+}
 
 function MediaTile(props: { scope: MediaScope; href: string; quiet?: boolean }) {
   const [broken, setBroken] = createSignal(false);
@@ -30,7 +37,8 @@ function MediaTile(props: { scope: MediaScope; href: string; quiet?: boolean }) 
   const tile = () => mediaTile(props.scope, props.href);
   const kind = () => tile()?.kind && tile()!.kind !== "none" ? tile()!.kind! : mediaKind(props.href);
   const url = () => tile()?.state === "ready" && tile()?.token ? mediaUrl(tile()!.token!) : "";
-  const note = () => broken() ? tr("This picture cannot be shown.") : mediaNote(tile(), props.scope.machine);
+  createEffect(() => { url(); setBroken(false); });
+  const note = () => broken() ? mediaFailure(kind()) : mediaNote(tile(), props.scope.machine);
   const manual = () => tile()?.state === "click";
   const name = () => tile()?.name || mediaName(props.href);
   // A guessed picture (a tool group's) that is not on this computer is not
@@ -43,7 +51,9 @@ function MediaTile(props: { scope: MediaScope; href: string; quiet?: boolean }) 
       aria-label={manual() ? tr("Download %1", name()) : kind() === "video" ? tr("Play %1", name()) : tr("Open %1", name())} onClick={() => openMedia(props.scope, props.href)}>
       <Show when={url() && !broken()}>
         <Show when={kind() === "video"} fallback={<img src={url()} alt="" draggable={false} onError={() => setBroken(true)} />}>
-          <video src={`${url()}#t=0.1`} muted playsinline preload="metadata" onError={() => setBroken(true)} />
+          <Show when={visible() && url()} keyed>
+            {(src) => <VideoFrame url={src} token={tile()!.token!} size={tile()?.size ?? 0} failed={() => setBroken(true)} />}
+          </Show>
         </Show>
       </Show>
       <Show when={manual()}><span class="media-download"><Icon name="download" size={16} />{tr("Download")}</span></Show>
@@ -65,25 +75,32 @@ export function MediaStrip(props: { scope: MediaScope | undefined; refs: readonl
 }
 
 function Player(props: { file: MediaViewerFile }) {
-  let video: HTMLVideoElement | undefined;
+  let video!: HTMLVideoElement;
   const [playing, setPlaying] = createSignal(false);
   const [position, setPosition] = createSignal(0);
   const [duration, setDuration] = createSignal(0);
-  const [error, setError] = createSignal("");
-  onCleanup(() => { video?.pause(); video?.removeAttribute("src"); video?.load(); });
+  const [error, setError] = createSignal(false);
+  onMount(() => {
+    const detach = attachVideo(video, props.file, () => {
+      detach();
+      setError(true);
+    });
+    onCleanup(detach);
+  });
   return (
     <div class="media-player">
-      <video ref={video} class="media-video" src={props.file.url} autoplay playsinline
-        onPlaying={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
-        onLoadedMetadata={(e) => setDuration(Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration * 1000 : 0)}
-        onTimeUpdate={(e) => setPosition(e.currentTarget.currentTime * 1000)}
-        onError={(e) => setError(e.currentTarget.error?.message || tr("This video cannot be played."))} />
-      <div class="media-controls">
-        <button class="btn small" data-media-play onClick={() => { if (!video) return; if (video.paused) void video.play().catch(() => {}); else video.pause(); }}>{playing() ? tr("Pause") : tr("Play")}</button>
-        <input type="range" class="media-position" aria-label={tr("Seek")} min={0} max={Math.max(1, Math.round(duration()))} value={Math.round(position())}
-          onInput={(e) => { if (video) video.currentTime = Number(e.currentTarget.value) / 1000; }} />
-        <span class="media-time tabular">{error() || `${mediaClock(position())} / ${mediaClock(duration())}`}</span>
-      </div>
+      <Show when={!error()} fallback={<div class="media-broken" role="status">{tr("This video cannot be played.")}</div>}>
+        <video ref={video} class="media-video" playsinline
+          onPlaying={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
+          onLoadedMetadata={(e) => setDuration(Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration * 1000 : 0)}
+          onTimeUpdate={(e) => setPosition(e.currentTarget.currentTime * 1000)} />
+        <div class="media-controls">
+          <button class="btn small" data-media-play disabled={!duration()} onClick={() => { if (video.paused) void video.play().catch(() => {}); else video.pause(); }}>{playing() ? tr("Pause") : tr("Play")}</button>
+          <input type="range" class="media-position" aria-label={tr("Seek")} disabled={!duration()} min={0} max={Math.max(1, Math.round(duration()))} value={Math.round(position())}
+            onInput={(e) => { video.currentTime = Number(e.currentTarget.value) / 1000; }} />
+          <span class="media-time tabular">{mediaClock(position())} / {mediaClock(duration())}</span>
+        </div>
+      </Show>
     </div>
   );
 }

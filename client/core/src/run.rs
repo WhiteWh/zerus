@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod custody;
+#[cfg(windows)]
+#[path = "run/custody_windows.rs"]
+pub mod custody;
 // Original helper I/O custody; it supplies no native-operation authority.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod joined;

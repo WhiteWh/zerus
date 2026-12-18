@@ -172,7 +172,10 @@ pub(super) fn prepare(witness: &NotOffered) -> Result<()> {
 }
 
 pub(super) fn remember(witness: &NotOffered) -> Result<()> {
-    let mut value = value(witness)?;
+    // A live desktop response can be a proof even before anyone reads the
+    // journal. Only publish such evidence for the original desktop providers.
+    let desktop = witness.native_accept || witness.waits_for_idle_send();
+    let mut value = value(witness, desktop)?;
     value["outbox_waiting"] = json!(witness.waits_for_idle_send());
     if witness.waits_for_idle_send() && !witness.conversation_id.is_empty() {
         if let Some(binding) = current_binding(
@@ -188,7 +191,7 @@ pub(super) fn remember(witness: &NotOffered) -> Result<()> {
     publish(witness, &value)
 }
 
-fn value(witness: &NotOffered) -> Result<Value> {
+fn value(witness: &NotOffered, desktop: bool) -> Result<Value> {
     let value = Refusal::new(
         &witness.request_id,
         &witness.name,
@@ -197,6 +200,7 @@ fn value(witness: &NotOffered) -> Result<Value> {
         &witness.digest,
         &witness.reason,
     )
+    .filter(|value| !desktop || value.valid_for_desktop())
     .and_then(|value| value.cli_record())
     .ok_or("Invalid pre-input refusal binding")?;
     Ok(value)
@@ -205,7 +209,7 @@ fn value(witness: &NotOffered) -> Result<Value> {
 /// Only the original live, untyped witness may mint the opted-in terminal form.
 /// Missing identity still spends the UUID, but never yields a positive proof.
 pub(super) fn remember_terminal(witness: &NotOffered) -> Result<Value> {
-    let mut value = value(witness)?;
+    let mut value = value(witness, true)?;
     value["refusal_schema"] = json!(2);
     value["status"] = json!("not_offered");
     if let Some(binding) = outcome::binding(witness) { value["delivery_binding"] = binding; }

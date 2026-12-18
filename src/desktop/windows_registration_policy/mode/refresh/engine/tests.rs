@@ -40,6 +40,9 @@ struct Schedule {
     stop_ms: u64,
     exit_polls: usize,
     stopped_fence_ms: u64,
+    start_intent_ms: u64,
+    runex_ms: u64,
+    guid_save_ms: u64,
 }
 impl Model {
     fn new() -> Self {
@@ -121,6 +124,14 @@ impl Session for Model {
             &root,
             &mut || {
                 calls += 1;
+                if calls == 2 && matches!(self.phase, Budget::Start) {
+                    let schedule = self.schedule.unwrap_or_default();
+                    self.elapsed += Duration::from_millis(if self.starts == 0 {
+                        schedule.start_intent_ms
+                    } else {
+                        schedule.guid_save_ms
+                    });
+                }
                 if stopped_save {
                     self.elapsed +=
                         Duration::from_millis(self.schedule.unwrap_or_default().stopped_fence_ms);
@@ -179,7 +190,10 @@ impl Session for Model {
         Ok(self.exited)
     }
     fn start(&mut self) -> Result<Self::Started> {
+        self.deadlines.limit_runex(self.now())?;
         self.starts += 1;
+        self.elapsed += Duration::from_millis(self.schedule.unwrap_or_default().runex_ms);
+        self.check()?;
         ensure!(!self.fail_start, "modeled original RunEx reply lost");
         Ok(self.started.clone())
     }
@@ -487,5 +501,55 @@ fn the_same_stop_deadline_covers_pause_checks_exit_polls_and_stopped_publication
                 super::super::tests::consumer()
             )
             .is_err());
+    }
+}
+
+#[test]
+fn slow_start_intent_still_allows_one_bounded_runex() {
+    let mut model = Model::new();
+    let (mut record, token) = reserved(&mut model);
+    // Hosted refresh spent 7,425 ms between the first two StartOffered fences.
+    model.schedule = Some(Schedule {
+        start_intent_ms: 7425,
+        runex_ms: 400,
+        guid_save_ms: 174,
+        ..Default::default()
+    });
+    run(&mut model, &mut record, token).unwrap();
+    assert_eq!((model.stops, model.starts, model.released), (1, 1, true));
+    assert_eq!(model.durable().refreshes[0].phase, ChoicePhase::Settled);
+}
+
+#[test]
+fn start_intent_manager_and_guid_save_cannot_renew_expired_time() {
+    for (start_intent_ms, runex_ms, guid_save_ms, starts, phase) in [
+        (8000, 0, 0, 0, Phase::Stopped),
+        (7425, 575, 0, 1, Phase::StartOffered),
+        (7425, 400, 175, 1, Phase::StartOffered),
+        (0, 2000, 0, 1, Phase::StartOffered),
+        (100, 1500, 500, 1, Phase::StartOffered),
+    ] {
+        let mut model = Model::new();
+        let (mut record, token) = reserved(&mut model);
+        let id = record.pending.as_ref().unwrap().request_id.clone();
+        model.schedule = Some(Schedule {
+            start_intent_ms,
+            runex_ms,
+            guid_save_ms,
+            ..Default::default()
+        });
+        let error = run(&mut model, &mut record, token).unwrap_err();
+        assert!(error.to_string().contains("deadline expired"), "{error:#}");
+        assert_eq!(
+            (model.stops, model.starts, model.released),
+            (1, starts, false)
+        );
+        let durable = model.durable();
+        let pending = durable.pending.as_ref().unwrap();
+        assert_eq!(pending.request_id, id);
+        assert_eq!(pending.phase, phase);
+        assert!(pending.started.is_none());
+        assert_eq!(durable.refreshes[0].phase, ChoicePhase::Unknown);
+        assert_eq!(model.trace, ["Hold", "Stop", "Start"]);
     }
 }

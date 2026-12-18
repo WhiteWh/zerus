@@ -51,6 +51,70 @@ def field(text, name):
     return match[1]
 
 
+class StablePreflight(unittest.TestCase):
+    def setUp(self):
+        path = ROOT / "scripts/ci/release-preflight.py"
+        spec = importlib.util.spec_from_file_location("release_preflight", path)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    def test_preflight_covers_the_hosted_format_checks_with_the_same_toolchain(self):
+        workflow = (ROOT / ".github/workflows/checks.yml").read_text()
+        parts = workflow.split("\n      - ")
+        parts.extend((ROOT / "scripts/ci" / name).read_text()
+                     for name in ("client-core.sh", "client-native.sh", "replica.sh"))
+        expected = set()
+        for part in parts:
+            cwd = re.search(r"(?m)^\s*working-directory: (\S+)$", part)
+            for pin, args in re.findall(r"(?m)^ *cargo \+(\S+) fmt (.+)$", part):
+                self.assertIn("--check", args.split())
+                path = re.search(r"--manifest-path (\S+)", args)
+                manifest = path[1] if path else cwd[1] + "/Cargo.toml"
+                expected.add(("+" + pin, manifest))
+        commands = list(self.module.checks())
+        self.assertEqual({cmd[-1] for cmd in commands if cmd[0] == sys.executable},
+                         {"scripts/ci/check-source.py", "scripts/check-ui-separators.py"})
+        self.assertCountEqual([cmd for cmd in commands if cmd[0] == "cargo"],
+                              [["cargo", pin, "fmt", "--check", "--manifest-path", path]
+                               for pin, path in expected])
+
+    def test_preflight_prints_the_checked_commit_without_dispatching(self):
+        commit = "b" * 40
+        version = (ROOT / "VERSION").read_text().strip()
+        with patch.object(self.module, "source", return_value=commit), \
+                patch.object(self.module, "run", return_value=None), \
+                patch.object(subprocess, "run") as dispatch, patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(self.module.main(), 0)
+        dispatch.assert_not_called()
+        self.assertIn(f"gh workflow run release.yml --ref main -f version={version} -f expected_commit={commit}",
+                      out.getvalue())
+
+    def test_preflight_reports_every_failure_and_never_uses_a_build_command(self):
+        def fake(command, **kwargs):
+            self.assertEqual(kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+            return subprocess.CompletedProcess(command, int(command[-1] in {
+                "scripts/ci/check-source.py", "client/core/Cargo.toml",
+            }), stdout=b"")
+        with patch.object(self.module, "source", return_value="a" * 40), \
+                patch.object(subprocess, "run", side_effect=fake) as run, \
+                patch("sys.stderr", new_callable=io.StringIO) as errors, patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(self.module.main(), 1)
+            self.assertNotIn("gh workflow run", out.getvalue())
+            self.assertEqual(run.call_count, len(list(self.module.checks())))
+            self.assertIn("scripts/ci/check-source.py", errors.getvalue())
+            self.assertIn("fmt --check --manifest-path client/core/Cargo.toml", errors.getvalue())
+            self.assertNotIn("scripts/check-ui-separators.py", errors.getvalue())
+
+    def test_preflight_rejects_dirty_or_changed_source(self):
+        with patch.object(subprocess, "check_output", return_value=" M VERSION\n"), \
+                self.assertRaisesRegex(SystemExit, "clean checkout"):
+            self.module.main()
+        with patch.object(self.module, "source", side_effect=["a" * 40, "b" * 40]), \
+                patch.object(self.module, "run", return_value=None), patch("sys.stdout", io.StringIO()), \
+                self.assertRaisesRegex(SystemExit, "changed during"):
+            self.module.main()
+
+
 class WorkflowSecurityTests(unittest.TestCase):
     def setUp(self):
         self.ci = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -452,7 +516,7 @@ class WorkflowSecurityTests(unittest.TestCase):
         for line in (f"cargo test --locked -- --skip desktop::notifications::windows::native::tests --skip {legacy} </dev/null",
                      f"cargo test --locked --bin hgs {legacy} -- --test-threads=1 </dev/null",
                      "test_windows_client.py -v </dev/null",
-                     "test_windows_lifecycle test_windows_hooks test_backend_contract </dev/null",
+                     "test_windows_lifecycle test_windows_hooks test_windows_speech test_backend_contract </dev/null",
                      "test_windows_mobile_gateway.py -v </dev/null",
                      "--output artifacts/zerus-windows-x86_64.zip </dev/null",
                      "--run --selftest \\\n            </dev/null"):
@@ -844,7 +908,8 @@ class WorkflowSecurityTests(unittest.TestCase):
         for name in ("fast", "quick", "client-core", "client-frontend", "relay", "connector", "connector-macos", "android", "client-native-linux", "client-native-macos-core",
                      "client-native-macos-tauri", "client-native-windows", "cli", "cli-macos-debug", "arch-package", "windows-desktop", "windows-host"):
             with self.subTest(job=name):
-                self.assertEqual(field(job(checks, name), "needs"), "source")
+                self.assertEqual(field(job(checks, name), "needs"),
+                                 "[source, fast]" if name == "connector-macos" else "source")
                 self.assertIn("ref: ${{ needs.source.outputs.commit }}", job(checks, name))
         for name in ('cli-macos-core', 'cli-macos-native'):
             self.assertEqual(field(job(checks, name), 'needs'), '[source, cli-macos-debug]')
@@ -988,7 +1053,8 @@ class WorkflowSecurityTests(unittest.TestCase):
         checks = (ROOT / ".github/workflows/checks.yml").read_text()
         smoke = job(checks, "connector-macos")
         self.assertEqual(field(smoke, "runs-on"), "macos-15")
-        self.assertEqual(field(smoke, "if"), "needs.source.outputs.run_macos == 'true'")
+        self.assertEqual(field(smoke, "needs"), "[source, fast]")
+        self.assertEqual(field(smoke, "if"), "!cancelled() && needs.source.result == 'success' && needs.source.outputs.run_macos == 'true'")
         for text in ("secrets", "vars.", "environment:", "permissions", "github.token", "continue-on-error", "cache"):
             with self.subTest(forbidden=text):
                 self.assertNotIn(text, smoke)
@@ -1029,8 +1095,11 @@ class WorkflowSecurityTests(unittest.TestCase):
     def test_ios_job_is_a_selected_credential_free_macos_suite(self):
         checks = (ROOT / ".github/workflows/checks.yml").read_text()
         ios = job(checks, "ios")
-        self.assertEqual(field(ios, "runs-on"), "macos-15")
-        self.assertEqual(field(ios, "if"), "needs.source.outputs.run_ios == 'true'")
+        self.assertEqual(field(ios, "runs-on"), "xcode-27")
+        self.assertLess(ios.index("bash mobile/ios/scripts/select-xcode.sh"),
+                        ios.index("bash mobile/ios/scripts/build-replica.sh"))
+        self.assertEqual(field(ios, "needs"), "[source, fast]")
+        self.assertEqual(field(ios, "if"), "!cancelled() && needs.source.result == 'success' && needs.source.outputs.run_ios == 'true'")
         self.assertRegex(field(ios, "timeout-minutes"), r"^\d+$")
         for text in ("secrets", "vars.", "environment:", "permissions", "github.token", "continue-on-error", "cache",
                      "allowProvisioningUpdates", "DEVELOPMENT_TEAM"):
@@ -1393,7 +1462,7 @@ class WorkflowSecurityTests(unittest.TestCase):
         modules = [word for word in re.search(r"python -m unittest -v ([\w \\\n]+?)</dev/null", host)[1].split()
                    if word != "\\"]
         self.assertEqual(modules, ["test_windows_host", "test_windows_host_conpty", "test_windows_host_survival",
-                                   "test_windows_lifecycle", "test_windows_hooks", "test_backend_contract"])
+                                   "test_windows_lifecycle", "test_windows_hooks", "test_windows_speech", "test_backend_contract"])
         connector = next(step for step in steps if "Release CLI and connector for host and package checks" in step)
         unit_connector = next(step for step in self.checks_steps("windows-tests") if "Windows connector filesystem contracts" in step)
         self.assertIn("--test windows_gateway </dev/null", unit_connector)
@@ -1627,7 +1696,7 @@ class WorkflowSecurityTests(unittest.TestCase):
 
     def test_actions_are_pinned_and_runners_are_standard(self):
         # Standard runners are free for this public repository; larger ones are not.
-        labels = {"ubuntu-24.04", "macos-15", "windows-2025"}
+        labels = {"ubuntu-24.04", "macos-15", "xcode-27", "windows-2025"}
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             text = path.read_text()
             with self.subTest(workflow=path.name):
@@ -1637,7 +1706,7 @@ class WorkflowSecurityTests(unittest.TestCase):
                 for runner in re.findall(r"(?m)^\s*runs-on: (.+)$", text):
                     if runner != "${{ matrix.os }}":
                         self.assertIn(runner, labels)
-                for runner in re.findall(r'"((?:ubuntu|macos|windows)-[^"]+)"', text):
+                for runner in re.findall(r'"((?:ubuntu|macos|xcode|windows)-[^"]+)"', text):
                     self.assertIn(runner, labels)
 
     def test_dev_candidates_require_arch_mac_android_builds(self):
@@ -1861,7 +1930,9 @@ class WorkflowSecurityTests(unittest.TestCase):
         self.assertNotRegex(text, r"actions/cache[@/]")
         upload = job(text, "upload")
         self.assertRegex(upload, r"(?m)^    environment: ios-testflight$")
-        self.assertEqual(field(upload, "runs-on"), "macos-15")
+        self.assertEqual(field(upload, "runs-on"), "xcode-27")
+        self.assertLess(upload.index("bash mobile/ios/scripts/select-xcode.sh"),
+                        upload.index("bash mobile/ios/scripts/build-replica.sh"))
         self.assertRegex(field(upload, "timeout-minutes"), r"^\d+$")
         self.assertIn('test "$WORKFLOW_REF" = refs/heads/main', upload)
         self.assertIn('test "$WORKFLOW_REPOSITORY" = ufna/zerus', upload)
@@ -1921,14 +1992,49 @@ class WorkflowSecurityTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertFalse(runs(**change))
 
-    def assemble_runs(self, workflow, verify, macos, enabled, requested=True, source="success"):
+    def test_testflight_only_keeps_verification_and_excludes_desktop_publication(self):
+        nightly = (ROOT / '.github/workflows/nightly.yml').read_text()
+        publisher = (ROOT / '.github/workflows/publish-nightly.yml').read_text()
+        guard = steps(job(nightly, 'version'))[0]
+        self.assertIn("if: inputs.ios_only_commit != ''", guard)
+        self.assertIn('EXPECTED_COMMIT: ${{ inputs.ios_only_commit }}', guard)
+        self.assertIn('TESTFLIGHT_ENABLED: ${{ vars.IOS_TESTFLIGHT_ENABLED }}', guard)
+        command = textwrap.dedent(guard.split('run: |\n', 1)[1])
+        sha = 'a' * 40
+        for expected, enabled, ok in ((sha, 'true', True), ('b' * 40, 'true', False), (sha, 'false', False)):
+            result = subprocess.run(['bash', '-e', '-c', command],
+                                    env=dict(os.environ, GITHUB_SHA=sha, EXPECTED_COMMIT=expected,
+                                             TESTFLIGHT_ENABLED=enabled))
+            self.assertEqual(result.returncode == 0, ok)
+        for key in ('verify', 'review', 'gate', 'ios'):
+            self.assertNotIn('ios_only_commit', job(nightly, key))
+        for key in ('verify', 'review'):
+            for platform in ('linux', 'arch', 'macos', 'windows', 'ios'):
+                self.assertIn(f'run_{platform}: true', job(nightly, key))
+        self.assertIn('!inputs.ios_only_commit', field(job(nightly, 'macos'), 'if'))
+        for enabled in (False, True):
+            for result in ('success', 'skipped'):
+                self.assertFalse(self.assemble_runs(nightly, 'success', result, enabled, ios_only=sha))
+
+        title = re.search(r'(?m)^run-name: (.+)$', nightly)[1]
+        publish = field(job(publisher, 'publish'), 'if')
+        for pin in ('', None, sha):
+            name = rendered(title, Null(run_number=83), inputs=Null(ios_only_commit=pin))
+            event = Null(repository=Null(private=False), workflow_run=Null(
+                conclusion='success', head_repository=Null(full_name='ufna/zerus'), display_title=name))
+            github = Null(repository='ufna/zerus', ref='refs/heads/main', event_name='workflow_run', event=event)
+            self.assertEqual(bool(github_expression(publish, github)), not pin)
+            event.workflow_run.conclusion = 'failure'
+            self.assertFalse(github_expression(publish, github))
+
+    def assemble_runs(self, workflow, verify, macos, enabled, requested=True, source="success", ios_only=""):
         expression = field(job(workflow, "assemble"), "if")
         self.assertIn("!cancelled()", expression)
         expression = expression.replace("&&", " and ").replace("||", " or ")
         expression = re.sub(r"!(?!=)", "not ", expression)
         expression = re.sub(r"(?<!')\btrue\b(?!')", "True", expression)
         return bool(eval(expression, {"__builtins__": {}}, {
-            "cancelled": lambda: False, "inputs": SimpleNamespace(macos_cask=requested),
+            "cancelled": lambda: False, "inputs": SimpleNamespace(macos_cask=requested, ios_only_commit=ios_only),
             "vars": SimpleNamespace(MACOS_CASKS_ENABLED="true" if enabled else ""),
             "needs": SimpleNamespace(verify=SimpleNamespace(result=verify), gate=SimpleNamespace(result=verify), macos=SimpleNamespace(result=macos), source=SimpleNamespace(result=source)),
         }))
@@ -2120,6 +2226,36 @@ done
 """
 
 
+class IosToolchain(unittest.TestCase):
+    def test_only_the_pinned_release_and_device_sdk_reach_later_steps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / 'github-env'
+            developer = '/Applications/Xcode_27.2.app/Contents/Developer'
+            for command, body in (
+                ('xcodebuild', 'test "$*" = "-version"\necho "Xcode $VERSION"\necho "Build version $BUILD"'),
+                ('xcrun', 'test "$*" = "--sdk iphoneos --show-sdk-version"\necho "$SDK"'),
+            ):
+                path = root / command
+                path.write_text(f'#!/bin/bash -e\ntest "$DEVELOPER_DIR" = "{developer}"\n{body}\n')
+                path.chmod(0o755)
+            for version, build, sdk, accepted in (
+                ('26.3', '17C529', '26.2', False),
+                ('27.2', '27B52', '26.2', False),
+                ('27.2', '27B52', '', False),
+                ('27.2', '27B51', '27.2', False),
+                ('27.3', '27C47', '27.3', False),
+                ('27.2', '27B52', '27.2', True),
+            ):
+                with self.subTest(version=version, build=build, sdk=sdk):
+                    out.write_text('')
+                    result = subprocess.run(['/bin/bash', ROOT / 'mobile/ios/scripts/select-xcode.sh'],
+                                            env=dict(PATH=folder, VERSION=version, BUILD=build, SDK=sdk,
+                                                     GITHUB_ENV=str(out)), capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                    self.assertEqual(out.read_text(), f'DEVELOPER_DIR={developer}\n' if accepted else '')
+
+
 class TestflightUploadSigningTests(unittest.TestCase):
     """The upload script with stand-ins for security, xcodebuild and codesign."""
 
@@ -2141,6 +2277,7 @@ class TestflightUploadSigningTests(unittest.TestCase):
         info = self.temp / "Info.plist"
         info.write_bytes(plistlib.dumps({
             "CFBundleIdentifier": "app.zerus.mobile", "CFBundleShortVersionString": version,
+            "DTSDKName": "iphoneos27.2",
             "CFBundleVersion": "948", "ZerusBuildChannel": "dev", "ZerusApnsEnvironment": "production"}))
         self.work = self.temp / "runner/app-store-connect"
         self.log = self.temp / "calls.log"
@@ -2238,6 +2375,23 @@ class TestflightUploadSigningTests(unittest.TestCase):
                 self.assertNotIn("archive", calls)
                 self.assert_cleaned(calls)
 
+    @unittest.skipUnless(sys.platform == "darwin", "Archive metadata checks use PlistBuddy")
+    def test_wrong_device_sdk_prevents_export_and_cleans_up(self):
+        info = Path(self.env["FAKE_INFO_PLIST"])
+        original = plistlib.loads(info.read_bytes())
+        for sdk in ("iphoneos26.2", "iphonesimulator27.2", "iphoneos27.bad", None):
+            with self.subTest(sdk=sdk):
+                self.log.unlink(missing_ok=True)
+                metadata = dict(original, DTSDKName=sdk)
+                if sdk is None:
+                    del metadata["DTSDKName"]
+                info.write_bytes(plistlib.dumps(metadata))
+                result, calls = self.run_upload()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("archive", calls)
+                self.assertNotIn("export", calls)
+                self.assert_cleaned(calls)
+
     def test_archive_signed_by_the_imported_identity_continues_to_the_upload(self):
         result, calls = self.run_upload()
         self.assertNotIn("unexpected identity", result.stderr)
@@ -2294,7 +2448,8 @@ def github_expression(text, github, inputs=None, variables=None):
     python = re.sub(r"\bfalse\b", "False", re.sub(r"\btrue\b", "True", python))
     python = python.replace("format(", "fmt(")
     return eval(python, {"__builtins__": {}}, {
-        "fmt": fmt, "github": github, "inputs": inputs or Null(), "vars": variables or Null()})
+        "fmt": fmt, "endsWith": lambda s, suffix: s.lower().endswith(suffix.lower()),
+        "github": github, "inputs": inputs or Null(), "vars": variables or Null()})
 
 
 def rendered(value, github, **context):

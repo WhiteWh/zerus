@@ -63,10 +63,10 @@ export function sinceText(seconds: number, now: Date = new Date()): string {
 
 /** How this server is read, in its footer. */
 export function footText(server: ModelServer): string {
-  if (server.read_only) return tr("No control commands: the models come from the API's model list. No Up, Down or Logs here.");
+  if (server.read_only) return tr("No control commands: the models come from the API's model list. No Start, Stop or Logs here.");
   return server.ssh
-    ? tr("Status, Up, Down and Logs run your commands over hgs's SSH to %1, once each; nothing retries on its own.", server.ssh)
-    : tr("Status, Up, Down and Logs run your commands on this computer, once each; nothing retries on its own.");
+    ? tr("Status, Start, Stop and Logs run your commands once over hgs's SSH to %1. There are no automatic retries.", server.ssh)
+    : tr("Status, Start, Stop and Logs run your commands once on this computer. There are no automatic retries.");
 }
 
 /** Which of your sessions use a model, by name. */

@@ -41,12 +41,13 @@ fn capture_locked(name: &str) -> Result<Identity> {
                 ServerPid,
                 CurrentCommand,
                 Dead,
+                ManagedTerminal,
                 RunMarker,
             ],
         )
         .map_err(|_| UNVERIFIED)?;
     let fields = info.fields();
-    let [session, actual_name, socket, created, windows, grouped, panes, linked, pane, pid, server, command, dead, marker] =
+    let [session, actual_name, socket, created, windows, grouped, panes, linked, pane, pid, server, command, dead, managed, marker] =
         fields.as_slice()
     else {
         return Err(UNVERIFIED.into());
@@ -67,8 +68,15 @@ fn capture_locked(name: &str) -> Result<Identity> {
     }
     let pid = pid.parse().map_err(|_| UNVERIFIED)?;
     let server_pid = server.parse().map_err(|_| UNVERIFIED)?;
+    let version = if zerus_client_core::untracked_shell::shell(command) {
+        1
+    } else if *managed == "0" {
+        2
+    } else {
+        return Err(UNVERIFIED.into());
+    };
     let identity = Identity {
-        version: 1,
+        version,
         socket: socket.to_string(),
         socket_dev: metadata.dev().to_string(),
         socket_ino: metadata.ino().to_string(),
@@ -169,6 +177,11 @@ pub(super) fn terminate(
                 .fold("1".to_owned(), |rest, (key, value)| {
                     format!("#{{&&:#{{==:#{{{key}}},{value}}},{rest}}}")
                 });
+            let condition = if expected.version == 2 {
+                format!("#{{?HGS_LAUNCH_ID,0,#{{?HGS_SESSION,0,{condition}}}}}")
+            } else {
+                condition
+            };
             scope.changing();
             let output = platform::output_until(std::process::Command::new("tmux")
                 .args(["-S", &expected.socket, "if-shell", "-F", "-t", &expected.session_id,

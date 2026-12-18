@@ -23,9 +23,12 @@ pub const TASK_UPLOAD_FEATURE: &str = "task_media_upload_v1";
 pub const TASK_EDIT_HELP_MARKER: &str = "Mobile task edit ABI: task-admitted-edit-v1";
 pub const TASK_EDIT_FEATURE: &str = "task_admitted_edit_v1";
 /// Windows v1 deliberately excludes POSIX paths, one-hop routing, native
-/// providers absent from the host, speech and voice. Same table drives
+/// providers absent from the host and profile management. Same table drives
 /// advertisement and dispatch refusal, after durable duplicate handling.
 pub const WINDOWS_HELP_MARKER: &str = "Mobile gateway ABI: windows-local-v1";
+pub const WINDOWS_FOLDERS: &str = "Mobile Windows folders ABI: drive-folders-v1";
+pub const WINDOWS_SPEECH: &str = "Mobile Windows speech ABI: local-speech-v1";
+pub const WINDOWS_READS: &str = "Mobile Windows reads ABI: local-files-v1";
 pub const WINDOWS_PROVIDER_REFUSAL: &str = "provider is unavailable on a Windows local gateway";
 pub fn windows_provider(provider: &Value) -> bool {
     matches!(provider.as_str(), Some("codex" | "claude" | "kimi"))
@@ -394,6 +397,9 @@ pub struct Flags {
     pub send_outcome: bool,
     pub send_receipt: bool,
     pub windows_gateway: bool,
+    pub windows_reads: bool,
+    pub windows_folders: bool,
+    pub windows_speech: bool,
     pub analytics: bool,
     pub archive: bool,
     pub lifecycle: bool,
@@ -470,6 +476,9 @@ impl Flags {
             send_receipt: help
                 .lines()
                 .any(|line| line.trim() == crate::send_receipt::HELP_MARKER),
+            windows_speech: help.lines().any(|line| line.trim() == WINDOWS_SPEECH),
+            windows_folders: help.lines().any(|line| line.trim() == WINDOWS_FOLDERS),
+            windows_reads: help.lines().any(|line| line.trim() == WINDOWS_READS),
             windows_gateway: help.lines().any(|line| line.trim() == WINDOWS_HELP_MARKER),
             analytics: has("hgs [@host] analytics --json"),
             archive: has("archives --json"),
@@ -558,13 +567,33 @@ impl Flags {
             self
         }
     }
+    pub fn windows_accepts(&self, operation: &str) -> bool {
+        WINDOWS_OPERATIONS.contains(&operation)
+            || self.windows_folders
+                && match operation {
+                    "dirs" | "catalog" | "launch" => self.launch,
+                    "directory_create" => self.launch && self.directory_create,
+                    "worktrees" | "worktree_create" => self.launch && self.worktree,
+                    "git_status" => self.git_status,
+                    _ => false,
+                }
+            || self.windows_speech
+                && ((self.voice && VOICE.contains(&operation))
+                    || (self.speech && SPEECH.contains(&operation)))
+            || self.windows_reads
+                && match operation {
+                    "file_read" => self.file_read,
+                    "attachment_read" => self.attachment_read,
+                    _ => false,
+                }
+    }
     pub fn windows_local(mut self) -> Self {
         self.windows_gateway = true;
         self.task_admitted_edit = false;
         self.peers = false;
-        self.voice = false;
-        self.voice_video = false;
-        self.speech = false;
+        self.speech &= self.windows_speech;
+        self.voice &= self.speech;
+        self.voice_video &= self.voice;
         self.speech_config = false;
         // WhiteWh fork: launch and project placement stay as the native CLI
         // offers them; worktrees still need Windows Git paths, and folders are
@@ -631,7 +660,7 @@ impl Flags {
             .iter()
             .copied()
             .filter(|operation| !removed.contains(operation))
-            .filter(|operation| !self.windows_gateway || WINDOWS_OPERATIONS.contains(operation))
+            .filter(|operation| !self.windows_gateway || self.windows_accepts(operation))
             .collect()
     }
 

@@ -20,7 +20,7 @@ pub(super) fn confirmed_conversation(record: &Value, live_pane: bool) -> bool {
 }
 
 fn unavailable(record: &Value, live_pane: bool) -> Option<&'static str> {
-    if !AGENTS.contains(&string(record, "agent")) || matches!(string(record, "agent"), "qwen" | "hermes") {
+    if !AGENTS.contains(&string(record, "agent")) || matches!(string(record, "agent"), "qwen" | "hermes" | "cursor") {
         return Some("This provider does not support session forks");
     }
     if string(record, "agent") == "agy" {

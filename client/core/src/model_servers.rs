@@ -315,7 +315,7 @@ pub struct Server {
     /// The catalog API's root and whether its key is set (never the key).
     pub api_url: String,
     pub has_api_key: bool,
-    /// Without control commands: read only, no Up, Down or Logs.
+    /// Without control commands: read only, no Start, Stop or Logs.
     pub read_only: bool,
     pub agent_url: String,
     pub models_url: String,
@@ -806,7 +806,7 @@ pub fn up_poll(
 fn failed_up(server: &str, model: &str, why: Text) -> UpOutcome {
     UpOutcome {
         text: crate::text!(
-            "Up %1 on %2 failed: %3",
+            "Could not start %1 on %2. %3",
             model.to_owned(),
             server.to_owned(),
             why
@@ -864,7 +864,7 @@ pub fn up_outcome(server: &str, model: &str, reply: Result<&Value, &str>) -> UpO
     match why {
         None => UpOutcome {
             text: crate::text!(
-                "Up %1 on %2 finished: exit 0. Nothing starts it again on its own.",
+                "The start command for %1 on %2 finished with exit code 0. It will not run again automatically.",
                 model.to_owned(),
                 server.to_owned()
             ),

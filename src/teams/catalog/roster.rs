@@ -8,7 +8,7 @@ use zerus_team_plan::{
 /// The exact agent kind names a team seat may be launched with in this
 /// milestone. A name is matched exactly: another spelling of a known kind
 /// would save a seat that can never launch, so it is refused here.
-const KNOWN_AGENTS: [&str; 5] = ["claude", "codex", "kimi", "qwen", "dsh"];
+const KNOWN_AGENTS: [&str; 6] = ["claude", "codex", "kimi", "qwen", "dsh", "cursor"];
 
 pub(crate) fn validate_member_agent(agent: &str) -> Result<(), Problem> {
     agent_of(None, "member.agent", agent)
@@ -63,7 +63,7 @@ fn agent_of(template: Option<&str>, field: &str, agent: &str) -> Result<(), Prob
     }
     Err(Problem::new(
         code::INVALID_STATE,
-        format!("The agent field '{field}'{of_template} names '{agent}', which is not a known agent kind; a team seat's agent must be exactly claude, codex, kimi or dsh."),
+        format!("The agent field '{field}'{of_template} names '{agent}', which is not a known agent kind; a team seat's agent must be exactly claude, codex, kimi, dsh or cursor."),
     )
     .with_refs([agent, field]))
 }
@@ -187,7 +187,7 @@ mod tests {
     }
     #[test]
     fn every_exact_known_agent_kind_is_saved_and_imported() {
-        for agent in ["claude", "codex", "kimi", "dsh"] {
+        for agent in ["claude", "codex", "kimi", "dsh", "cursor"] {
             for lead in [true, false] {
                 let dir = tempfile::tempdir().unwrap();
                 save(dir.path(), &catalog_with(agent, lead)).unwrap();

@@ -55,6 +55,7 @@ impl<T: Copy + Eq> Stable<T> {
 pub(super) struct Upgrade {
     executable: Option<Executable>,
     stable: Stable<Replacement>,
+    installed: Option<&'static str>,
     next: Instant,
     supervised: bool,
 }
@@ -62,6 +63,7 @@ impl Upgrade {
     pub fn new() -> Self {
         Self {
             executable: Executable::current(),
+            installed: None,
             stable: Stable {
                 candidate: None,
                 requested: false,
@@ -73,8 +75,13 @@ impl Upgrade {
     pub fn poll(&mut self, now: Instant) -> bool {
         if !self.requested() && now >= self.next {
             self.next = now + CHECK;
-            self.stable
-                .observe(self.executable.as_ref().and_then(Executable::replacement));
+            let installed = self.executable.as_ref().and_then(Executable::installed);
+            self.installed = Some(match installed {
+                None => "unavailable",
+                Some(None) => "current",
+                Some(Some(_)) => "replaced",
+            });
+            self.stable.observe(installed.flatten());
         }
         self.requested()
     }
@@ -118,6 +125,11 @@ impl Upgrade {
         });
     }
     pub fn decorate(&self, value: &mut Value) {
+        value["cli_installation"] = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "source": env!("ZERUS_CLI_REVISION"),
+            "disk": self.installed,
+        });
         if self.requested() {
             value["executable_upgrade"] = json!({"code":"hgs_replaced",
                 "state":if self.supervised(){"draining"}else{"manual_refresh_required"},

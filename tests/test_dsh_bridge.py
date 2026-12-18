@@ -82,6 +82,11 @@ const agent = {}, request = {agent, questions:[{id:'q',question:'Pick one'}]};
 assert.equal(blockingQuestion(request,agent),true);
 assert.equal(blockingQuestion({...request,wait:{callId:'tool-1'}},agent),true);
 assert.equal(blockingQuestion({...request,wait:{callId:'tool-1',timed:false}},agent),true);
+for(const timeout of [{id:'deadline'},null,{},false]) {
+  assert.equal(blockingQuestion({...request,timeout},agent),false);
+  assert.equal(blockingQuestion({...request,timeout,wait:{callId:'tool-1',timed:false}},agent),false);
+}
+assert.equal(blockingQuestion({...request,timeoutMs:10000},agent),false);
 assert.equal(blockingQuestion(request,{}),false);
 assert.equal(blockingQuestion({...request,agent:undefined},undefined),false);
 for(const wait of [null,{},[],{callId:''},{callId:'tool-1',timed:true},{callId:'tool-1',timed:null},{callId:'tool-1',timed:'false'}]) {

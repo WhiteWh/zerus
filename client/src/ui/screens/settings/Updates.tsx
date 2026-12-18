@@ -1,4 +1,5 @@
-import { Show, createEffect, createSignal, onMount } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onMount } from "solid-js";
+import { copyText } from "../../../bridge";
 import { refreshUpdates, updateCommands, updates } from "../../../store/updates";
 import { toast } from "../../../store/ui";
 import type { UpdateChannel } from "../../../types";
@@ -7,8 +8,10 @@ import { Actions, Group, Lines, Row, SectionHead, Select, Status, ToggleRow } fr
 import { lastCheckedText } from "./updates-time";
 import { tr, trNoop } from "../../../i18n";
 import { trText } from "../../../text";
-import { desktopService } from "../../../store/desktopService";
+import { RepairServiceButton } from "../../components/DesktopServiceStatus";
+import { desktopService, serviceStatus, serviceRepairAvailable } from "../../../store/desktopService";
 import { maintenanceIntent } from "../../../store/maintenance";
+import { installationState } from "./update-installation";
 import { MaintenanceStatus } from "./MaintenanceStatus";
 import { forkActions, forkInstalled } from "./forkUpdates";
 import { forkUpdatesCheck, forkUpdatesConfirm } from "../../../bridge";
@@ -23,9 +26,9 @@ function LoginItemDialog() {
   let dialog!: HTMLDialogElement;
   createEffect(() => {
     if (open()) {
-      if (!dialog.open) dialog.showModal();
-      queueMicrotask(() => dialog.querySelector<HTMLElement>("[data-initial]")?.focus());
-    } else if (dialog.open) dialog.close();
+      if (dialog && !dialog.open) dialog.showModal();
+      queueMicrotask(() => dialog?.querySelector<HTMLElement>("[data-initial]")?.focus());
+    } else if (dialog?.open) dialog.close();
   });
   const fix = (restart: boolean) => {
     setBusy(true);
@@ -80,9 +83,9 @@ function ForkUpdates() {
   let dialog!: HTMLDialogElement;
   createEffect(() => {
     if (asking()) {
-      if (!dialog.open) dialog.showModal();
-      queueMicrotask(() => dialog.querySelector<HTMLElement>("[data-initial]")?.focus());
-    } else if (dialog.open) dialog.close();
+      if (dialog && !dialog.open) dialog.showModal();
+      queueMicrotask(() => dialog?.querySelector<HTMLElement>("[data-initial]")?.focus());
+    } else if (dialog?.open) dialog.close();
   });
   const fork = () => updates().fork;
   const actions = () => forkActions(fork());
@@ -130,8 +133,90 @@ function ForkUpdates() {
   );
 }
 
+function installationProblem() {
+  switch (updates().disk_problem) {
+    case "app": return tr("The app executable is missing or unusable. Keep Zerus open while you restore the app.");
+    case "cli": return tr("The bundled CLI is missing or unusable. Restore the app package before restarting the service.");
+    case "metadata": return tr("Zerus cannot verify the installed version. Restore the complete app package before restarting.");
+    default: return tr("The app or its CLI is missing or incomplete. Let installation finish or reinstall the same package before quitting.");
+  }
+}
+
+function InstallationStatus() {
+  const service = () => desktopService.enabled() ? desktopService.state() : undefined;
+  const state = createMemo(() => installationState(updates(), service()));
+  const backend = createMemo(() => serviceStatus(service()));
+  const showService = () => void import("./sections").then(({ openSettings }) => openSettings("service"));
+  return <>
+    <Show when={updates().disk_release != null}>
+      <Row label={trNoop("App on disk")}><span>{updates().disk_release || tr("Incomplete installation")}</span></Row>
+    </Show>
+    <Show when={state().incomplete}>
+      <Status kind="warn">{installationProblem()}</Status>
+      <Show when={state().recovery}>{command => <>
+        <Status kind="warn">{tr("If Homebrew stopped during the update, run this in Terminal to restore the previous cask. Wait for any installation in progress to finish first.")}</Status>
+        <Lines class="mono updates-command" text={command()} />
+        <Actions>
+          <button type="button" class="btn small" onClick={() => void copyText(command()).catch(failed)}>
+            {tr("Copy recovery command")}
+          </button>
+        </Actions>
+      </>}</Show>
+      <Actions>
+        <button type="button" class="btn small" onClick={() => void refreshUpdates()}>
+          {tr("Check installation again")}
+        </button>
+      </Actions>
+    </Show>
+    <Show when={state().restart}>
+      <Actions>
+        <button type="button" class="btn primary" onClick={() => void updateCommands.restart().catch(failed)}>
+          {tr("Restart to finish update")}
+        </button>
+      </Actions>
+    </Show>
+    <Show when={state().cli}>{cli => <>
+      <Row label={trNoop("Service CLI")}>
+        <span>{cli().version}{cli().source && " (" + cli().source.slice(0, 7) + ")"}</span>
+      </Row>
+      <Show when={cli().disk === "current"}>
+        <Row label={trNoop("CLI on disk")}><span>{tr("Matches the running service")}</span></Row>
+      </Show>
+      <Show when={cli().disk === "unavailable" && !state().incomplete}>
+        <Status kind="warn">{tr("The service cannot find its installed CLI. Restore the CLI with the original installer.")}</Status>
+      </Show>
+    </>}</Show>
+    <Show when={!state().incomplete && state().changing && service()?.executable_upgrade?.state !== "manual_refresh_required"}>
+      <Status kind="busy">{tr("CLI replaced. Waiting for the service to finish its work and reconnect.")}</Status>
+    </Show>
+    <Show when={state().mismatch}>
+      <Status kind="warn">{tr("The app and the service CLI are from different builds. Finish updating both from the same package or source revision.")}</Status>
+    </Show>
+    <Show when={state().incomplete || state().mismatch || state().cli?.disk === "unavailable"}>
+      <Actions>
+        <button type="button" class="btn small" onClick={() => void updateCommands.open("instructions").catch(failed)}>
+          {tr("Installation instructions")}
+        </button>
+      </Actions>
+    </Show>
+    <Show when={backend()}>{status =>
+      <Row label={trNoop("Background service")}>
+        <span title={status().details}>{status().healthy ? tr("Connected") : status().label}</span>
+        <Show when={!state().incomplete && serviceRepairAvailable(service())}><RepairServiceButton /></Show>
+        <Show when={!status().healthy || state().changing || state().mismatch}>
+          <button type="button" class="btn small" onClick={showService}>{tr("Service settings")}</button>
+        </Show>
+      </Row>}
+    </Show>
+  </>;
+}
+
 export function UpdatesSection() {
   const [details, setDetails] = createSignal(false);
+  const comparison = () => {
+    const text = updates().comparison;
+    return text ? trText(text) : "";
+  };
   onMount(() => { void refreshUpdates(); });
   const open = (target: "release" | "download" | "instructions") => {
     void updateCommands.open(target).catch(failed);
@@ -143,10 +228,11 @@ export function UpdatesSection() {
       <SectionHead title={trNoop("Updates")} />
       <Group title={trText(updates().heading)}>
         <div class="updates-card" data-available={updates().available ? "1" : "0"}>
-          <Row label={trNoop("Installed")}><span>{trText(updates().installed)}</span></Row>
+          <Row label={trNoop("Running app")}><span>{trText(updates().installed)}</span></Row>
+          <InstallationStatus />
           <Row label={trNoop("Latest release")}><span>{trText(updates().latest)}</span></Row>
-          <Show when={!updates().busy && updates().comparison}>{(comparison) =>
-            <p class="set-group-hint updates-comparison">{trText(comparison())}</p>}
+          <Show when={!updates().restart_required}>
+            <p class="set-group-hint updates-comparison" role="status">{comparison()}</p>
           </Show>
           <p class="set-group-hint">{tr("Last successful check: %1", lastCheckedText(updates().last_checked))}</p>
           <Show when={updates().cached}><p class="set-group-hint">{tr("Showing the last verified catalog.")}</p></Show>

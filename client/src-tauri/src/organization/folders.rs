@@ -402,6 +402,123 @@ pub struct Changed {
     #[serde(skip_serializing_if = "Option::is_none")]
     folder: Option<String>,
 }
+
+// A local Windows association lives only in this node's Layout. The live
+// source and machine proof are checked again after acquiring the writer.
+pub(super) fn local_edit(
+    org: &Organization,
+    project: &str,
+    change: &Change,
+    id: &str,
+) -> Option<EditOutcome> {
+    let local = org
+        .0
+        .pump
+        .machine(&zerus_client_core::ComputerId::local())?;
+    if local.platform.as_deref() != Some("windows") {
+        return None;
+    }
+    let place = match change {
+        Change::Add { place, .. } | Change::Edit { place, .. } => Some(place),
+        _ => None,
+    };
+    let original = match change {
+        Change::Add { .. } => None,
+        Change::Edit { original, .. }
+        | Change::Remove { original }
+        | Change::Transfer { original, .. } => Some(original),
+    };
+    if !place.is_some_and(|p| p.computer.is_empty())
+        && !original.is_some_and(|f| {
+            local.machine_id.as_deref() == Some(&f.machine_id)
+                || local.host.as_deref() == Some(&f.machine)
+        })
+    {
+        return None;
+    }
+
+    let apply = || -> Result<EditOutcome, String> {
+        let changed = "The selected computer changed. Select it again.";
+        let host = local
+            .host
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .ok_or(changed)?;
+        let node = local.machine_id.as_deref().ok_or(changed)?;
+        if place.is_some_and(|p| {
+            !p.computer.is_empty() || p.machine_id.as_deref() != Some(node) || p.host != host
+        }) || original.is_some_and(|f| f.machine_id != node)
+        {
+            return Err(changed.into());
+        }
+        let edit = match change {
+            Change::Add { path, name, .. } | Change::Edit { path, name, .. } => {
+                folder_edit::Change::Set {
+                    original: original.cloned(),
+                    id: id.into(),
+                    machine: host.into(),
+                    path: path.clone(),
+                    name: name.clone(),
+                }
+            }
+            Change::Remove { original } => folder_edit::Change::Remove {
+                original: original.clone(),
+            },
+            Change::Transfer {
+                original,
+                destination,
+                copy,
+            } => folder_edit::Change::Transfer {
+                original: original.clone(),
+                destination: destination.clone(),
+                copy: *copy,
+                id: id.into(),
+            },
+        };
+        let (source, generation) = {
+            let hub = org.lock();
+            (hub.source.clone().ok_or(changed)?, hub.source_generation)
+        };
+        let snapshot = source().ok_or(changed)?;
+        let mut writer = org.writer();
+        let mut hub = org.lock();
+        if org.windows_read_node(&hub).as_deref() != Some(node)
+            || generation != hub.source_generation
+        {
+            return Err(changed.into());
+        }
+        let catalog = hub.sync.observed_value().ok_or(changed)?;
+        if snapshot.node_id != node
+            || snapshot.digest != catalog["digest"].as_str().unwrap_or_default()
+            || snapshot.swarm_id != catalog["swarm_id"].as_str().unwrap_or_default()
+            || snapshot.base != catalog["organization"]
+        {
+            return Err(changed.into());
+        }
+        org.0
+            .pump
+            .edit_local_windows_folder(&snapshot.base, node, host, project, &edit)?;
+        hub.shown = None;
+        org.publish(&mut hub);
+        drop(hub);
+        writer.save_layout(&org.0.pump, &org.0.layout, org.0.layout_writable);
+        let saved = writer.layout.is_none();
+        drop(writer);
+        org.release(org.lock());
+        Ok(if saved {
+            EditOutcome::Done { conflicts: 0 }
+        } else {
+            EditOutcome::Kept {
+                detail: zerus_client_core::text!(
+                    "The project layout could not be saved. Check the folder list before retrying."
+                )
+                .english(),
+            }
+        })
+    };
+    Some(apply().unwrap_or_else(|detail| EditOutcome::Refused { detail }))
+}
+
 pub(super) fn change(org: Organization, project: String, change: Change, id: String) -> Changed {
     let mut folder = match &change {
         Change::Add { .. } => Some(id.clone()),
@@ -425,6 +542,9 @@ pub(super) fn change(org: Organization, project: String, change: Change, id: Str
         }),
         _ => None,
     };
+    if let Some(outcome) = local_edit(&org, &project, &change, &id) {
+        return Changed { outcome, folder };
+    }
     if drive_path(&change) {
         return drive_change(org, project, change, id, folder);
     }
@@ -482,13 +602,25 @@ pub async fn project_folder_open(
         {
             let hub = org.lock();
             let (current, _) = hub.sync.presented().ok_or(folder_edit::CHANGED)?;
-            folder_edit::original(current, &project, &original)?;
             let local = org
                 .0
                 .pump
                 .machine(&zerus_client_core::ComputerId::local())
                 .ok_or("Waiting for this computer's identity.")?;
-            // N6: a local Windows folder opens from this computer like a peer's.
+            if local.platform.as_deref() == Some("windows") {
+                let node = org.windows_read_node(&hub).ok_or(folder_edit::CHANGED)?;
+                if original.machine_id != node || !paths::absolute(&original.path, Style::Windows) {
+                    return Err(folder_edit::CHANGED.into());
+                }
+                let overlay = org
+                    .0
+                    .pump
+                    .local_windows_projects(current, &node)
+                    .ok_or(folder_edit::CHANGED)?;
+                folder_edit::original(&overlay, &project, &original)?;
+            } else {
+                folder_edit::original(current, &project, &original)?;
+            }
             if local.host.as_deref() != Some(&original.machine)
                 || (!original.machine_id.is_empty()
                     && local.machine_id.as_deref() != Some(&original.machine_id))

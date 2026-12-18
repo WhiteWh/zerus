@@ -171,7 +171,7 @@ pub(crate) fn send_origin() -> Option<Value> {
 
 /// Check the native caller using bounded saved identity reads. The direct CLI
 /// has already excluded hosted ancestry. No presentation or graph refresh.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn has_proven_send_origin() -> Result<bool> {
     if let (Some(name), Some(run)) = (nonempty_env("HGS_SESSION"), nonempty_env("HGS_RUN_ID")) {
         let by_name = storage::read_metadata(&name).ok()

@@ -8,6 +8,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod creation_cli;
+#[cfg(target_os = "macos")]
+mod macos;
 
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_TREES: usize = 512;
@@ -30,8 +32,7 @@ impl MobileSignals {
 impl Drop for MobileSignals {
     fn drop(&mut self) { for (signal, old) in &self.0 { unsafe { libc::signal(*signal, *old); } } }
 }
-/// Windows is no mobile gateway in Phase 2 (the mobile connector is Unix-only),
-/// so nothing cancels a mobile creation there; every Git call keeps its deadline.
+/// Windows uses request cancellation and Git deadlines without Unix signals.
 #[cfg(not(unix))]
 struct MobileSignals;
 #[cfg(not(unix))]
@@ -820,7 +821,6 @@ fn unfinished_clone(destination: &Path, source: &Path, reference: &str, deadline
 /// New external steps of an owned (service) worktree creation, each checked
 /// by the admitted desktop actor. The direct CLI path has no such checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))] // The owned executor is POSIX-only.
 pub(crate) enum Step {
     Reserve,
     Destination,
@@ -848,21 +848,17 @@ impl Step {
 #[cfg_attr(not(all(test, target_os = "linux")), allow(dead_code))] // Built by the worktree actor.
 pub(crate) struct Control<'a> {
     pub before: &'a dyn Fn(Step) -> Result<()>,
-    #[cfg(unix)]
     pub cancelled: &'a std::sync::atomic::AtomicBool,
-    #[cfg(unix)]
     pub custody: &'a std::sync::Arc<zerus_client_core::run::custody::InheritedLock>,
 }
 
 /// Pinned directories and checks of an owned creation; Git runs in the
 /// deadline-owning worker under the effect's custody.
-#[cfg(unix)]
 struct Owned<'a> {
     control: &'a Control<'a>,
     source: super::repositories::directory::Directory,
     parent: super::repositories::directory::Directory,
 }
-#[cfg(unix)]
 impl Owned<'_> {
     fn before(&self, step: Step) -> Result<()> {
         if self
@@ -874,6 +870,25 @@ impl Owned<'_> {
         }
         (self.control.before)(step)
     }
+    #[cfg(windows)]
+    fn git(
+        &self,
+        directory: &super::repositories::directory::Directory,
+        args: &[&str],
+        seconds: u64,
+    ) -> Result<Vec<u8>> {
+        self.source.verify()?;
+        self.parent.verify()?;
+        directory.verify()?;
+        let result = super::repositories::run_git(
+            Some(directory), &[], Default::default(), args, seconds,
+            &|| self.control.cancelled.load(std::sync::atomic::Ordering::Acquire),
+            Some(self.control.custody),
+        );
+        directory.verify()?;
+        result
+    }
+    #[cfg(unix)]
     fn git(
         &self,
         directory: &super::repositories::directory::Directory,
@@ -884,6 +899,7 @@ impl Owned<'_> {
     }
     /// Git in `directory` that also holds each `share` as its own descriptor,
     /// with `bind` naming them as its `GIT_DIR` and `GIT_COMMON_DIR`.
+    #[cfg(unix)]
     fn git_sharing(
         &self,
         directory: &super::repositories::directory::Directory,
@@ -928,7 +944,6 @@ fn hook(slot: &'static std::thread::LocalKey<Hook>) {
 /// later check or write: named by the gitfile read through the pinned
 /// destination, opened through the pinned common directory, and accepted only
 /// when its own backlink, branch and common link are that checkout's.
-#[cfg(unix)]
 fn owned_metadata(
     destination: &super::repositories::directory::Directory,
     common: &super::repositories::directory::Directory,
@@ -958,7 +973,6 @@ fn owned_metadata(
 /// --no-checkout` starts no child through an absolute Git directory: from
 /// 2.44 it creates the new worktree's HEAD in-process (2.36-2.43 run `git
 /// symbolic-ref` with the gitfile's real path). It also has `git hook run`.
-#[cfg(unix)]
 fn owns_checkouts(version: &str) -> bool {
     let mut parts = version
         .strip_prefix("git version ")
@@ -986,7 +1000,6 @@ fn only_git_that_adds_worktrees_in_process_owns_a_checkout() {
 }
 
 /// The pinned entry's own backlink, branch and common link, read through it.
-#[cfg(unix)]
 fn check_metadata(
     entry: &super::repositories::directory::Directory,
     destination: &super::repositories::directory::Directory,
@@ -998,7 +1011,10 @@ fn check_metadata(
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
     };
-    if read("gitdir") != Some(format!("{}\n", destination.path.join(".git").display()))
+    let expected = format!("{}\n", destination.path.join(".git").display());
+    #[cfg(windows)]
+    let expected = expected.replace('\\', "/");
+    if read("gitdir") != Some(expected)
         || read("HEAD") != Some(format!("ref: refs/heads/{branch}\n"))
         || read("commondir").as_deref() != Some("../..\n")
     {
@@ -1017,12 +1033,7 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
     if mobile && control.is_some() {
         return Err("An owned worktree creation has no mobile form".into());
     }
-    // Git binds the pinned common directory through its own descriptor
-    // (/proc/self/fd), which only Linux offers: elsewhere the owned effect is
-    // refused before anything starts.
-    if control.is_some() && !cfg!(target_os = "linux") {
-        return Err("creation_worktree_unsupported".into());
-    }
+
     let _signals = mobile.then(MobileSignals::install);
     let total_deadline = Instant::now() + Duration::from_secs(if mobile { 25 } else { 315 });
     // A step's own deadline: a desktop clone's steps each get theirs; a phone
@@ -1065,6 +1076,13 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
     if !source.is_absolute() || !destination.is_absolute() {
         return Err("Repository and destination must be absolute folder paths".into());
     }
+    #[cfg(windows)]
+    let admitted_paths = if control.is_some() {
+        use super::repositories::directory::Directory;
+        let parent = destination.parent().ok_or("Choose a destination folder")?;
+        super::repositories::validate_name(destination.file_name().and_then(|n| n.to_str()).ok_or("Invalid folder name")?)?;
+        Some((Directory::open(source)?, Directory::open(parent)?, Directory::open(Path::new(required("--common-dir")?))?))
+    } else { None };
     let source = crate::platform::canonical(source).map_err(|e| format!("Repository: {e}"))?;
     let parent =
         crate::platform::canonical(destination.parent().ok_or("Choose a destination folder")?)
@@ -1080,7 +1098,6 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
     }
     // The owned path pins the repository and the destination's parent now and
     // rechecks both around every Git command and step.
-    #[cfg(unix)]
     let owned = match control {
         Some(control) => Some(Owned {
             control,
@@ -1097,13 +1114,10 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
         let deadline = total_deadline.min(Instant::now() + window);
         #[cfg(test)]
         if let Some(delay) = BEFORE_CREATE_READ.with(std::cell::Cell::get) { delay(); }
-        #[cfg(unix)]
         let bytes = match &owned {
             Some(owned) => owned.git(&owned.source, args, window.as_secs())?,
             None => git(&source, args, deadline).map_err(|e| e.detail)?,
         };
-        #[cfg(not(unix))]
-        let bytes = git(&source, args, deadline).map_err(|e| e.detail)?;
         String::from_utf8(bytes)
             .map(|s| s.trim_end_matches('\n').to_owned())
             .map_err(|e| e.to_string())
@@ -1124,15 +1138,23 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
     }
     // The owned path also pins the repository's common Git directory. Every
     // later Git write runs inside it or is verified against it.
-    #[cfg(unix)]
     let common_pin = match &owned {
         Some(_) => Some(super::repositories::directory::Directory::open(&common)?),
         None => None,
     };
+    #[cfg(windows)]
+    let (common_pin, _common_head) = match common_pin {
+        Some(pin) => {
+            let (writer, head) = pin.git_writer(&common)?;
+            (Some(writer), Some(head))
+        }
+        None => (None, None),
+    };
+    #[cfg(windows)]
+    drop(admitted_paths); // Replaced by the matching canonical pins above.
     // Before Git 2.44, `worktree add --no-checkout` still starts a child
     // through the gitfile's absolute real path; older Git is refused here,
     // before any effect.
-    #[cfg(unix)]
     if owned.is_some() && !owns_checkouts(&read(&["version"])?) {
         return Err("Owned worktree creation needs Git 2.44 or later.".into());
     }
@@ -1186,12 +1208,17 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
         std::thread::sleep(Duration::from_millis(10));
     }
     let _lock = crate::platform::FileLock::held(guard);
+    #[cfg(target_os = "macos")]
+    let checkout_config = if owned.is_some() {
+        macos::check(&read, &destination)?
+    } else {
+        String::new()
+    };
     // Atomic reservation rejects simultaneous creators and existing/symlinked
     // destinations. Git accepts this empty directory but never overwrites files.
     if mobile_stopped() || Instant::now() >= total_deadline {
         return Err("Worktree creation cancelled before checkout".into());
     }
-    #[cfg(unix)]
     if let Some(owned) = &owned {
         owned.before(Step::Destination)?;
     }
@@ -1244,7 +1271,6 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
             "upstream":upstream, "clone":true, "resumed":existing, "request_id":options.get("--request-id"),
             "machine":crate::config::Config::load().map_err(|e|e.to_string())?.host()}));
     }
-    #[cfg(unix)]
     let pinned = match &owned {
         // A private staging folder is published with no-replace rename; a
         // failed publication keeps it beside the destination for review.
@@ -1262,8 +1288,6 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
             None
         }
     };
-    #[cfg(not(unix))]
-    fs::create_dir(&destination).map_err(|e| format!("Cannot reserve destination: {e}"))?;
     let destination_text = destination.to_string_lossy().into_owned();
     let add = [
         "worktree",
@@ -1275,35 +1299,39 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
         destination_text.as_str(),
         head.as_str(),
     ];
-    #[cfg(unix)]
     let outcome = match &owned {
         Some(owned) => owned.before(Step::Checkout).and_then(|()| {
             let (Some(pinned), Some(common_pin)) = (&pinned, &common_pin) else {
                 return Err("Owned worktree pins are missing".into());
             };
-            // Git is bound to every object it writes. The admitted destination
-            // is its working directory (path "."), and the pinned common
-            // directory is its own inherited descriptor; neither is a pathname
-            // a later swap can redirect. `worktree add` would start its own
-            // checkout child with an absolute GIT_DIR, so it only creates the
-            // branch, entry and gitfile here (--no-checkout). Absolute links
-            // keep the backlinks that Own checks exact.
-            let left = || {
-                total_deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    .max(1)
-            };
-            let git_dir = format!("--git-dir=/proc/self/fd/{}", common_pin.descriptor());
-            common_pin.verify()?;
-            pinned.verify()?;
-            #[cfg(test)]
-            hook(&BEFORE_OWNED_CHECKOUT);
-            owned.git_sharing(
-                pinned,
-                &[common_pin],
-                Default::default(),
-                &[
+            #[cfg(target_os = "macos")]
+            {
+                macos::checkout(owned, pinned, common_pin, branch, &head, total_deadline, &checkout_config)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // Git is bound to every object it writes. The admitted destination
+                // is its working directory (path "."), and the pinned common
+                // directory is inherited on Linux or held against replacement
+                // on Windows. `worktree add` would start its own
+                // checkout child with an absolute GIT_DIR, so it only creates the
+                // branch, entry and gitfile here (--no-checkout). Absolute links
+                // keep the backlinks that Own checks exact.
+                let left = || {
+                    total_deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                        .max(1)
+                };
+                #[cfg(windows)]
+                let git_dir = format!("--git-dir={}", common_pin.path.display());
+                #[cfg(unix)]
+                let git_dir = format!("--git-dir=/proc/self/fd/{}", common_pin.descriptor());
+                common_pin.verify()?;
+                pinned.verify()?;
+                #[cfg(all(test, unix))]
+                hook(&BEFORE_OWNED_CHECKOUT);
+                let args = [
                     "-c",
                     "worktree.useRelativePaths=false",
                     git_dir.as_str(),
@@ -1316,61 +1344,87 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
                     "--",
                     ".",
                     head.as_str(),
-                ],
-                left(),
-            )?;
-            common_pin.verify()?;
-            pinned.verify()?;
-            // Pin the metadata entry `worktree add` just made, by descriptor;
-            // the checkout and Own write only through this pinned object.
-            let entry = owned_metadata(pinned, common_pin, branch)?;
-            // The checkout `worktree add` itself would run, with GIT_DIR and
-            // GIT_COMMON_DIR bound to the pinned entry and common directory.
-            // Git's files ref backend ignores that binding for a linked
-            // worktree (it re-reads the entry's `commondir` and takes its real
-            // path), so the tree is read with `read-tree`, which updates no
-            // ref: only the index (through the entry) and the work tree. The
-            // new branch already names `head`, which HEAD follows.
-            let bind = super::repositories::Bind {
-                git_dir: Some(entry.descriptor()),
-                common_dir: Some(common_pin.descriptor()),
-            };
-            let zero = "0".repeat(head.len());
-            for args in [
-                &[
-                    "--work-tree=.",
-                    "read-tree",
-                    "--reset",
-                    "-u",
-                    "--no-recurse-submodules",
-                    "--quiet",
-                    head.as_str(),
-                ][..],
-                &[
-                    "--work-tree=.",
-                    "hook",
-                    "run",
-                    "--ignore-missing",
-                    "post-checkout",
-                    "--",
-                    zero.as_str(),
-                    head.as_str(),
-                    "1",
-                ][..],
-            ] {
+                ];
+                #[cfg(windows)]
+                let _worktrees = common_pin.ensure_child("worktrees")?;
+                #[cfg(windows)]
+                owned.git(pinned, &args, left())?;
+                #[cfg(unix)]
+                owned.git_sharing(pinned, &[common_pin], Default::default(), &args, left())?;
+                common_pin.verify()?;
+                pinned.verify()?;
+                // Pin the metadata entry `worktree add` just made, by descriptor;
+                // the checkout and Own write only through this pinned object.
+                let entry = owned_metadata(pinned, common_pin, branch)?;
+                // The checkout `worktree add` itself would run, with GIT_DIR and
+                // GIT_COMMON_DIR bound to the pinned entry and common directory.
+                // Git's files ref backend ignores that binding for a linked
+                // worktree (it re-reads the entry's `commondir` and takes its real
+                // path), so the tree is read with `read-tree`, which updates no
+                // ref: only the index (through the entry) and the work tree. The
+                // new branch already names `head`, which HEAD follows.
+                #[cfg(windows)]
+                let (entry, _entry_head) = entry.git_writer(&common_pin.path)?;
+                #[cfg(windows)]
+                let _links = (
+                    pinned.hold_file(".git")?,
+                    entry.hold_file("commondir")?,
+                    entry.hold_file("gitdir")?,
+                );
+                #[cfg(windows)]
+                if owned_metadata(pinned, common_pin, branch)?.object()? != entry.object()? {
+                    return Err("Worktree entry changed before checkout".into());
+                }
+                #[cfg(unix)]
+                let bind = super::repositories::Bind {
+                    git_dir: Some(entry.descriptor()),
+                    common_dir: Some(common_pin.descriptor()),
+                };
+                let zero = "0".repeat(head.len());
+                for args in [
+                    &[
+                        "--work-tree=.",
+                        "read-tree",
+                        "--reset",
+                        "-u",
+                        "--no-recurse-submodules",
+                        "--quiet",
+                        head.as_str(),
+                    ][..],
+                    &[
+                        "--work-tree=.",
+                        "hook",
+                        "run",
+                        "--ignore-missing",
+                        "post-checkout",
+                        "--",
+                        zero.as_str(),
+                        head.as_str(),
+                        "1",
+                    ][..],
+                ] {
+                    entry.verify()?;
+                    common_pin.verify()?;
+                    pinned.verify()?;
+                    #[cfg(all(test, unix))]
+                    if args.contains(&"read-tree") {
+                        hook(&BEFORE_OWNED_TREE);
+                    }
+                    #[cfg(windows)]
+                    {
+                        let git_dir = format!("--git-dir={}", entry.path.display());
+                        let mut bound = vec![git_dir.as_str()];
+                        bound.extend_from_slice(args);
+                        owned.git(pinned, &bound, left())?;
+                    }
+                    #[cfg(unix)]
+                    owned.git_sharing(pinned, &[common_pin, &entry], bind, args, left())?;
+                }
                 entry.verify()?;
                 common_pin.verify()?;
                 pinned.verify()?;
-                #[cfg(test)]
-                if args.contains(&"read-tree") {
-                    hook(&BEFORE_OWNED_TREE);
-                }
-                owned.git_sharing(pinned, &[common_pin, &entry], bind, args, left())?;
+                Ok(Some(entry))
             }
-            entry.verify()?;
-            common_pin.verify()?;
-            pinned.verify()?;
-            Ok(Some(entry))
         }),
         None => git(
             &source,
@@ -1380,25 +1434,13 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
         .map(|_| None)
         .map_err(|e| e.detail),
     };
-    #[cfg(not(unix))]
-    let outcome = git(
-        &source,
-        &add,
-        total_deadline.min(Instant::now() + Duration::from_secs(if mobile { 15 } else { 300 })),
-    )
-    .map(drop)
-    .map_err(|e| e.detail);
     let _ = fs::remove_file(cache);
     let failed = |e: String| format!("{e}\nCheck {} and branch '{branch}' before retrying. Any created files and branch have been kept.", destination.display());
-    #[cfg(unix)]
     let entry = outcome.map_err(failed)?;
-    #[cfg(not(unix))]
-    outcome.map_err(failed)?;
     // Confirm the resulting checkout, not merely the exit code (hooks may fail
     // after creation, or another process may have changed the destination).
     let deadline = total_deadline.min(Instant::now() + Duration::from_secs(5));
     let in_checkout = |args: &[&str]| -> Result<Vec<u8>> {
-        #[cfg(unix)]
         if let (Some(owned), Some(pinned), Some(common_pin)) = (&owned, &pinned, &common_pin) {
             common_pin.verify()?;
             pinned.verify()?;
@@ -1409,7 +1451,6 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
         }
         git(&destination, args, deadline).map_err(|e| e.detail)
     };
-    #[cfg(unix)]
     if let Some(owned) = &owned {
         owned.before(Step::Verify)?;
     }
@@ -1444,7 +1485,6 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
     // An owned creation checks this write as its own step and runs it inside
     // the pinned common directory, with no checkout or path indirection; any
     // failure leaves it unconfirmed instead of a silent best effort.
-    #[cfg(unix)]
     let upstream = match (&owned, &common_pin, upstream) {
         (Some(owned), Some(common_pin), Some((remote, merge))) => {
             owned.before(Step::Track)?;
@@ -1466,15 +1506,12 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
         (None, _, upstream) => direct_track(upstream),
         (Some(_), None, Some(_)) => return Err("Owned worktree pins are missing".into()),
     };
-    #[cfg(not(unix))]
-    let upstream = direct_track(upstream);
     let upstream = upstream.map(|(remote, merge)| {
         format!(
             "{remote}/{}",
             merge.strip_prefix("refs/heads/").unwrap_or(&merge)
         )
     });
-    #[cfg(unix)]
     let managed = match &owned {
         Some(owned) => {
             owned.before(Step::Own)?;
@@ -1511,9 +1548,6 @@ pub(super) fn create_with(args: &[String], control: Option<&Control<'_>>) -> Res
         None => super::worktree_lifecycle::created(&common, &destination, branch, &head)
             .map(|()| Value::Null),
     };
-    #[cfg(not(unix))]
-    let managed = super::worktree_lifecycle::created(&common, &destination, branch, &head)
-        .map(|()| Value::Null);
     // An owned failure above has already returned: the owned path never
     // reports Created without its ownership evidence.
     let owned_evidence = control.is_some();

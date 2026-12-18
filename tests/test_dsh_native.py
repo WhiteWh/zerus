@@ -29,7 +29,8 @@ import helper_custody
 
 REPO = Path(__file__).resolve().parents[1]
 DSH = shutil.which('dsh')
-REVIEWED_03 = ('0.3.0-rc.1', '0.3.0-rc.2')
+DEADLINE_QUESTIONS = ('0.3.0-rc.3', '0.3.0-rc.4')
+REVIEWED_03 = ('0.3.0-rc.1', '0.3.0-rc.2', *DEADLINE_QUESTIONS)
 HGS = Path(os.environ.get('HGS_TEST_BIN', REPO / 'target/debug/hgs'))
 _fixture_spec = importlib.util.spec_from_file_location('ci_dsh_fixture', REPO / 'scripts/ci/dsh_fixture.py')
 fixture = importlib.util.module_from_spec(_fixture_spec)
@@ -2462,13 +2463,18 @@ class NativeQuestionRouteModes(unittest.TestCase):
     hgs = NativeHarness.hgs
 
     def test_timed_question_never_grants_parent_route_authority(self):
-        b=self.create()
-        self.cli('send',b,self.payload(b,text='QUESTION_TIMED',attachments=[]))
-        data=self.wait(lambda:d if (d:=self.cli('inspect',b))['pending_questions'] else None)
-        [card]=data['pending_questions']
-        self.assertIs(card.get('blocking'),False)
-        self.assertTrue(card['can_answer'])
-        self.assertFalse(card['approval'])
+        modes = ['TIMED']
+        if self.harness_version in DEADLINE_QUESTIONS:
+            modes.append('DEADLINE')
+        for mode in modes:
+            with self.subTest(mode=mode):
+                b=self.create()
+                self.cli('send',b,self.payload(b,text='QUESTION_'+mode,attachments=[]))
+                data=self.wait(lambda:d if (d:=self.cli('inspect',b))['pending_questions'] else None)
+                [card]=data['pending_questions']
+                self.assertIs(card.get('blocking'),False)
+                self.assertTrue(card['can_answer'])
+                self.assertFalse(card['approval'])
 
     def test_typed_approval_and_plan_questions_stay_person_only(self):
         for mode in ('APPROVAL','PLAN'):

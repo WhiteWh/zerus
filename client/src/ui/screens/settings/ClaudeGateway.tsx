@@ -66,7 +66,6 @@ export function ClaudeGatewaySection() {
     }
   };
   const refresh = () => void perform(async () => {
-    setView(undefined);
     const next = await claudeGateway({ op: "status" });
     if (active) show(next);
   });

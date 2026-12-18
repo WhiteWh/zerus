@@ -121,7 +121,7 @@ buffer after scrolling to the end of the list.
 
 ### Session catalog pages
 
-Use the same entry point and set `VITE_BENCH_PAGES=2000`, `50000` or
+Use the same entry point and set `VITE_BENCH_PAGES=2000`, `10000`, `50000` or
 `100000` on the **build** command. This replaces the filter sequence with
 1,000-row upsert batches across 500 projects. Allow a 300-second timeout
 when testing a previous build. The default order fills one project at a
@@ -129,6 +129,16 @@ time. Set `VITE_BENCH_SCATTER=1` to cycle through the projects in
 round-robin order. `VITE_BENCH_PAGE_SIZE` selects the number of new
 sessions per page (default 1,000). `VITE_BENCH_LIVE=1` also alternates
 the first mounted card between working and idle on each subsequent page.
+Set `VITE_BENCH_ADAPTIVE=1` to use the renderer's feedback controller
+instead of a fixed page size. `samples.pageRows` counts newly admitted rows.
+With `VITE_BENCH_LOOKAHEAD=8192`, keep the first 128 scattered rows, then
+group successive windows of keys by project. This models the order of a
+resident replay and excludes native sorting, serialization and IPC.
+With `VITE_BENCH_GIT=1` the completed list receives 1,000 Git updates,
+one per animation callback. Every frame must show the expected file count
+and retain the original incoming-commits node and verified colors.
+`gitApply` measures synchronous application. `gitFirstFrame` includes the
+wait for the next animation callback. Both exclude native IPC and Git.
 Set `VITE_BENCH_EMPTY_HOST=1` to add a second live computer with no rows
 on any page. This exercises the missing-label fallback used by the
 machine menu, search and archive. Use the same row count with the option

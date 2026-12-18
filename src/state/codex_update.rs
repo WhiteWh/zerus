@@ -1,8 +1,12 @@
 //! Codex's startup update picker precedes SessionStart and has no conversation ID.
 //! Its versions and the exact installer command are part of the identity. Update
-//! now leaves the TUI, runs that native command in the pane and exits Codex; the
-//! session then needs an explicit resume. Skip choices keep Codex's own records.
+//! now leaves the TUI, runs that native command in the pane and exits Codex.
+//! The original supervisor owns any restart. Skips keep Codex's own records.
 use super::*;
+mod restart;
+pub(super) use restart::{enter, remember, updating, INSTALLING};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use restart::{after_exit, prepare};
 use kimi_tui_choice::Handoff;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -59,7 +63,12 @@ fn installing(screen: &str, command: &str) -> bool {
 
 fn parse(screen: &str) -> Option<Panel> {
     let rows: Vec<_> = screen.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
-    if !rows.first()?.starts_with(TITLE) || rows.last()? != &HINT {
+    let title = rows.iter().position(|row| row.starts_with(TITLE))?;
+    if title != 0 && !kimi_tui_choice::launcher_notices(&rows[..title], "codex") {
+        return None;
+    }
+    let rows = &rows[title..];
+    if rows.last()? != &HINT {
         return None;
     }
     // Narrow panes wrap every paragraph; a long URL or command may break inside
@@ -125,16 +134,23 @@ fn card(record: &Value, panel: &Panel) -> Option<Value> {
     let hash = format!("{:x}", Sha256::digest(json!([
         record["run_id"], record["pane"], record["pid"], record["process_start"],
         record["expected_id"], record["launch_dir"], record["agent_home"],
-        panel.current, panel.latest, panel.command, IDS
+        panel.current, panel.latest, panel.command, IDS, record["codex_update_restart"]
     ]).to_string()));
     let descriptions = [
-        format!("Run `{}` in Terminal. Codex exits after the update; resume the session to continue.", panel.command),
+        if record["codex_update_restart"] == true {
+            "Restart Codex here once the update succeeds. If the result is unclear, choose whether to start again.".to_owned()
+        } else if record["codex_update_restart"] == false {
+            "After the update, choose whether to start Codex again.".to_owned()
+        } else {
+            "Run the update in Terminal. Codex exits when the installer finishes.".to_owned()
+        },
         "Continue starting Codex. It asks again on a later start.".to_owned(),
         format!("Continue starting Codex without asking again about {}.", panel.latest),
     ];
     let labels = [label.as_str(), SKIPS[0], SKIPS[1]];
     Some(json!({"question_id":format!("codex-update:{hash}"),"question_hash":hash,
-        "tool_call_id":"codex_update_prompt","agent_id":"main","run_id":record["run_id"],
+        "tool_call_id":if record["codex_update_restart"].is_boolean() { "codex_update_supervised" } else { "codex_update_prompt" },
+        "agent_id":"main","run_id":record["run_id"],
         "conversation_id":record["conversation_id"],"created_at":record["created"].as_f64().unwrap_or(0.),
         "source":"codex_update","can_answer":true,"answer_transport":"codex_tui","answer_unavailable_reason":"",
         "questions":[{"id":"codex_update","header":"Codex update",
@@ -149,8 +165,23 @@ fn snapshot(record: &Value, screen: &str) -> Option<(Value, usize)> {
     Some((card(record, &panel)?["question_hash"].clone(), panel.selected))
 }
 
+/// Only project wrappers can be waiting for this pre-Codex unlock. Publish a
+/// boolean to Activity, never any part of the terminal or an input action.
+pub(super) fn needs_unlock(record: &Value) -> bool {
+    eligible(record) && record["codex_update_restart"] == false
+        && record.get("codex_update_wait").is_none()
+        && record.get("codex_installer").is_none()
+        && record["base"][0].as_str().is_some_and(|s| s.ends_with("/run_codex.sh"))
+        && kimi_tui_choice::capture(record).is_ok_and(|s| {
+            s.trim_end().lines().last().is_some_and(|line| line.trim() == "Bitwarden master password:")
+        })
+}
+
 pub(super) fn current(record: &Value) -> Option<Value> {
     if !eligible(record) { return None; }
+    if record.get("codex_update_wait").is_some() {
+        return restart::question(record);
+    }
     let panel = parse(&kimi_tui_choice::capture(record).ok()?)?;
     if !process_alive(record) || !matches(record, panes_of(&live().ok()?, record)) { return None; }
     input::checked_terminal(record, false).ok()?;
@@ -158,6 +189,9 @@ pub(super) fn current(record: &Value) -> Option<Value> {
 }
 
 pub(super) fn available(record: &Value, question: &Value) -> Result<()> {
+    if record.get("codex_update_wait").is_some() {
+        return restart::available(record, question);
+    }
     let active = kimi_tui_choice::identity(record)?;
     if snapshot(&active, &kimi_tui_choice::capture(&active)?).map(|s| s.0) != Some(question["question_hash"].clone()) {
         return Err("Codex's update request changed; nothing was sent".into());
@@ -168,6 +202,10 @@ pub(super) fn available(record: &Value, question: &Value) -> Result<()> {
 /// Update now reports whether Codex was `installing` or had already `exited`.
 pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Result<Option<&'static str>> {
     let choice = answers[0]["selected_option_ids"][0].as_str().unwrap_or("");
+    if record.get("codex_update_wait").is_some() {
+        restart::decide(record, question, choice)?;
+        return Ok(None);
+    }
     let chosen = IDS.iter().position(|id| *id == choice).ok_or("Choose whether to update Codex")?;
     if chosen == 0 {
         // The card's hash pins its command. A quick installer failure may end
@@ -177,6 +215,11 @@ pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Resul
             .ok_or("Codex's update request changed; nothing was sent")?;
         let started = |screen: &str| installing(screen, command);
         let handoff = kimi_tui_choice::answer_handoff(record, question, chosen, IDS.len(), snapshot, &started, INSTALLER_START)?;
+        // The answer lock still excludes the supervisor's exit decision.
+        if record.get("codex_update_restart").is_some() {
+            let _guard = lock(None).map_err(|e| format!("delivery uncertain: {e}"))?;
+            remember(record, command).map_err(|e| format!("delivery uncertain: {e}"))?;
+        }
         return Ok(Some(if handoff == Handoff::Running { "installing" } else { "exited" }));
     }
     // Codex adds its own "Update available" notice to the main view after a
@@ -191,6 +234,13 @@ mod tests {
     const SCREEN: &str = include_str!("../../tests/fixtures/codex-update-prompt.txt");
     const STANDALONE: &str = COMMANDS[5];
     fn record() -> Value { json!({"agent":"codex","run_id":"run","run_identity_version":1,"supervisor":{},"created":123.}) }
+
+    #[test]
+    fn only_a_known_launcher_prelude_can_precede_the_picker() {
+        let wrapped = format!("Bitwarden master password: unlock: SOPS_AGE_KEY loaded for this session.\nrun_codex: secrets unlocked → launching codex\n{SCREEN}");
+        assert!(parse(&wrapped).is_some());
+        assert!(parse(&format!("Example output\n{SCREEN}")).is_none());
+    }
 
     #[test]
     fn complete_native_panel_and_wrapped_rows() {

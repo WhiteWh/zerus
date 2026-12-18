@@ -21,7 +21,7 @@ import uuid
 MARKER = '.zerus-scale-fixture'
 
 
-def generate(root, current, archives, *, distinct_transcripts=False):
+def generate(root, current, archives, *, distinct_transcripts=False, with_jobs=True, folders=()):
     state = root / 'state'
     (state / 'archives').mkdir(parents=True, mode=0o700)
     (root / MARKER).write_text('Disposable synthetic search fixture\n')
@@ -32,7 +32,7 @@ def generate(root, current, archives, *, distinct_transcripts=False):
         (root / "transcripts").mkdir(mode=0o700)
         event = transcript.read_text()
     jobs = {}
-    for n in range(24):
+    for n in range(24 if with_jobs else 0):
         command = f'printf synthetic-result-{n}'
         jobs[str(n)] = dict(call_id=str(n), command=command,
             command_digest=hashlib.sha256(command.encode()).hexdigest(), command_truncated=False,
@@ -46,6 +46,9 @@ def generate(root, current, archives, *, distinct_transcripts=False):
             pid=None, process_start=None, cwd='/srv/example/project', launch_dir='/srv/example/project',
             run_id=str(uuid.UUID(int=n+1)), conversation_id=str(uuid.UUID(int=100000+n)),
             shell_jobs=jobs, active_tools={}, subagents={}, base=['codex'], transcript=str(transcript))
+        if folders:
+            folder = str(folders[n % len(folders)])
+            record.update(cwd=folder, launch_dir=folder)
         if distinct_transcripts:
             conversation = record["conversation_id"]
             native = root / "transcripts" / f"rollout-{conversation}.jsonl"
@@ -60,7 +63,7 @@ def generate(root, current, archives, *, distinct_transcripts=False):
         data = json.dumps(record, separators=(',', ':')).encode()
         path.write_bytes(data)
         total += len(data)
-    metadata = dict(current=current, archives=archives, total_bytes=total, jobs_per_record=24,
+    metadata = dict(current=current, archives=archives, total_bytes=total, jobs_per_record=len(jobs),
                     fixture_limit=('Saved/interrupted records with distinct synthetic transcripts.'
                                    if distinct_transcripts else 'Saved/interrupted records; no real agents; shared synthetic transcript.'))
     (root / 'fixture.json').write_text(json.dumps(metadata))

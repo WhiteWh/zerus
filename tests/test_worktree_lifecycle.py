@@ -1,4 +1,5 @@
 """Managed cleanup and archive restoration against private Git/tmux/fake agents."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -141,17 +142,21 @@ class WorktreeLifecycle(test_pause.Harness):
         self.assertEqual(len(outcomes),1,result.stderr)
         return outcomes[0]
 
-    def folder_choice(self,name,choice,run=None,ok=True):
+    def folder_choice(self,name,choice,run=None,ok=True,action='terminate',expected_error=None):
         record=self.binding(name)
         machine=json.loads(self.hgs('dirs','--creation',str(self.project)))['computer_id']
-        request=dict(request_id=str(uuid.uuid4()),action='terminate',folder_choice=choice,
+        request=dict(request_id=str(uuid.uuid4()),action=action,folder_choice=choice,
                      expected_run_id=run or record['run_id'],expected_conversation_id=record['conversation_id'])
+        if choice is None:del request['folder_choice']
         result=subprocess.run([str(test_pause.HGS),'--expect-machine',machine,'session-action',name,'--json'],
                               env=self.env,input=json.dumps(request),capture_output=True,text=True,timeout=40)
         self.assertEqual(result.returncode,0,result.stderr)
         receipt=json.loads(result.stdout)
         self.assertEqual(receipt['status']=='completed',ok,receipt)
         self.assertEqual(receipt['request_id'],request['request_id'])
+        if expected_error:
+            self.assertEqual(receipt['status'],'failed',receipt)
+            self.assertIn(expected_error,receipt['error'])
         return [json.loads(line.split(' ',1)[1]) for line in result.stderr.splitlines()
                 if line.startswith('ZERUS_WORKTREE_CLEANUP ')]
 
@@ -205,6 +210,63 @@ class WorktreeLifecycle(test_pause.Harness):
     def test_manual_archive_runs_cleanup_but_pause_alone_does_not(self):
         name=self.start('codex');self.hgs('pause',name);self.assertTrue(self.project.exists())
         result=self.command('archive',name);self.assertEqual(result['status'],'removed',result);self.assertFalse(self.project.exists())
+
+    def test_archive_keep_protects_the_exact_checkout_and_skips_cleanup(self):
+        name=self.start('codex')
+        self.hgs('pause',name)
+        self.folder_choice(name,'keep',run=str(uuid.uuid4()),ok=False,action='archive')
+        self.assertTrue(self.binding(name))
+        self.assertEqual(self.folder_choice(name,'keep',action='archive'),[])
+        self.assertFalse(self.binding(name))
+        self.assertTrue(self.project.is_dir())
+        self.assertNotIn('worktree_cleanup',self.archives()[0])
+        with closing(sqlite3.connect(self.root/'state/worktree-maintenance/queue.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT status FROM checkouts').fetchall(),[('protected',)])
+
+    def test_two_guarded_archives_survive_the_first_folders_restore_metadata_write(self):
+        first=self.project
+        one=self.start('codex','one')
+        self.hgs('pause',one)
+        self.project=self.root/'second tree'
+        self.hgs('worktrees','create','--path',str(self.repo),'--destination',str(self.project),'--branch','second','--json')
+        (self.root/'cfg/projects.local').write_text('p='+str(self.project)+'\n')
+        two=self.start('codex','two')
+        self.hgs('pause',two)
+        result,=self.folder_choice(one,None,action='archive')
+        self.assertEqual(result['status'],'removed',result)
+        self.assertFalse(first.exists())
+        # No intervening listing or explicit index rebuild. The first removal
+        # rewrote the archive to preserve its Restore identity.
+        result,=self.folder_choice(two,None,action='archive')
+        self.assertEqual(result['status'],'removed',result)
+        self.assertFalse(self.project.exists())
+        self.assertEqual(sorted(r['name'] for r in self.archives()),[one,two])
+        self.assertTrue(all(r['worktree_cleanup']['head'] for r in self.archives()))
+
+    @unittest.skipUnless(os.name=='posix','Private worker exclusion uses flock')
+    def test_guarded_archive_index_timeout_is_a_refusal_before_any_folder_choice(self):
+        import fcntl
+        name=self.start('codex')
+        self.hgs('pause',name)
+        original=self.binding(name)
+        state=self.root/'state'
+        aux=state/'archive-catalog-v2'
+        aux.mkdir(mode=0o700,exist_ok=True)
+        with open(aux/'worker.lock','a+b',opener=lambda path,flags:os.open(path,flags,0o600)) as worker:
+            fcntl.flock(worker,fcntl.LOCK_EX)
+            # A new native archive without a matching catalog generation.
+            archives=state/'archives'
+            archives.mkdir(mode=0o700,exist_ok=True)
+            key=str(uuid.uuid4())
+            other=dict(original,name='codex/p/older',run_id=str(uuid.uuid4()),archive_id=key,state='archived')
+            (archives/(key+'.json')).write_text(json.dumps(other))
+            self.assertEqual(self.folder_choice(name,'keep',ok=False,action='archive',
+                             expected_error='This session and its folder were left unchanged'),[])
+        self.assertEqual(self.binding(name),original)
+        self.assertEqual(self.archives(),[other])
+        self.assertTrue(self.project.is_dir())
+        with closing(sqlite3.connect(state/'worktree-maintenance/queue.sqlite3')) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM checkouts WHERE status='protected'").fetchone(),(0,))
 
     def test_changed_archive_after_folder_restore_keeps_the_checkout_without_starting(self):
         from test_archive_restore_fence import ArchiveRestoreSource

@@ -71,6 +71,7 @@ describe("agent-named media", () => {
     expect(["unknown_folder", "missing", "too_large", "offline", "not_media"].map((code) => mediaNote({ state: "error", code, detail: "" }, "arch")))
       .toEqual(["The session folder is unknown", "Not found on this computer", "Too large for a preview", "arch is offline", "This picture cannot be shown."]);
     expect(mediaNote({ state: "error", code: "failed", detail: "hgs: no such file" }, "arch")).toBe("hgs: no such file");
+    expect(mediaNote({ state: "error", kind: "video", code: "not_media" }, "arch")).toBe("Video preview unavailable.");
     expect([mediaClock(0), mediaClock(65_400), mediaClock(-5)]).toEqual(["0:00", "1:05", "0:00"]);
   });
 });

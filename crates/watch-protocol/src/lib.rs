@@ -56,6 +56,8 @@ pub const CONTROL_LINE_BYTES: usize = 64 << 10;
 pub mod topic {
     /// Live session rows, keyed by [`super::catalog_key`].
     pub const CATALOG: &str = "catalog";
+    /// Optional startup rows. Never a membership or revision boundary.
+    pub const CATALOG_PREVIEW: &str = "catalog.preview";
     /// The listing fields other than `sessions`.
     pub const CATALOG_META: &str = "catalog.meta";
     /// One session's Activity events and inspection summary.
@@ -445,6 +447,27 @@ pub fn key_for(run_id: Option<&str>, name: &str) -> String {
 pub fn catalog_key(row: &Value) -> Option<String> {
     let name = row.get("name")?.as_str()?;
     Some(key_for(row.get("run_id").and_then(Value::as_str), name))
+}
+
+/// Maximum startup sample, including the serialized items' separators.
+pub const PREVIEW_ROWS: usize = 48;
+pub const PREVIEW_BYTES: usize = 192 * 1024;
+
+/// Display-only previews require a durable run and a saved, inactive row.
+pub fn preview_key(row: &Value) -> Option<String> {
+    let key = catalog_key(row)?;
+    let name = row["name"].as_str()?;
+    (key.starts_with("run:")
+        && key.len() <= 1028
+        && !key.chars().any(char::is_control)
+        && !name.is_empty()
+        && name.len() <= 1024
+        && !name.chars().any(char::is_control)
+        && matches!(row.get("state")?.as_str()?, "stopped" | "paused")
+        && row["cwd_source"] == "saved"
+        && !row["parent"].is_object()
+        && !row.as_object()?.keys().any(|k| k.starts_with("_watch")))
+    .then_some(key)
 }
 
 /// A frame that cannot be written or read.

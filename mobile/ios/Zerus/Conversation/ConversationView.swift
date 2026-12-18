@@ -151,7 +151,7 @@ struct ConversationView: View {
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     geometry.visibleRect.maxY >= geometry.contentSize.height + geometry.contentInsets.bottom - 24
                 } action: { _, value in atEnd = value }
-                .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { old, new in
+                .onScrollGeometryChange(for: CGSize.self) { $0.containerSize } action: { old, new in
                     // Keep the newest message in view when the composer or header changes height.
                     if follow.following && follow.opened && old != new && !userScrolling { position.scrollTo(edge: .bottom) }
                 }
@@ -249,7 +249,10 @@ struct ConversationView: View {
             if model.activityVerified && model.readPositionReady && !model.detailBusy && !model.olderLoading { openedTarget = target.key }
         }
         .onChange(of: ContentSignature(rows: model.rowsRevision, own: model.ownSendId(target), verified: model.activityVerified,
-                                       boundary: unreadBoundary, ready: readReady, newer: model.hasNewer, questions: questions.count)) {
+                                       boundary: unreadBoundary, ready: readReady, newer: model.hasNewer, questions: questions.count), initial: true) {
+            // A sidebar switch or warm cache can supply every row before this
+            // reader appears. Resolve its initial position even without a delta.
+            guard model.selected?.target == target else { return }
             applyContent(target: target, keys: keys, events: events, questions: questions, unreadBoundary: unreadBoundary, readReady: readReady)
         }
         .task(id: VisibilityKey(ids: readLayout.visible, readable: scenePhase == .active && follow.opened && readReady && !userScrolling,
@@ -425,6 +428,7 @@ struct ConversationView: View {
         ToolbarItem(placement: .principal) {
             SessionHeaderTitle(session: session) { details = true }
         }
+        ToolbarItem(placement: .topBarTrailing) { WorkspaceSync(target: target) }
         if raw?.bool("interrupt_supported") == true && target.agentId.isEmpty && ["busy", "working"].contains(raw?.string("activity") ?? "") {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { stopRequest = true } label: { Image(systemName: "stop.circle") }

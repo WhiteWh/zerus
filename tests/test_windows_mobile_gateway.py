@@ -6,6 +6,7 @@ Run outside a job that forbids breakaway, like the other Windows host tests.
 The relay here is a protocol fixture; production relay contracts run separately.
 """
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+import base64
 import ctypes
 import json
 import os
@@ -20,6 +21,7 @@ import uuid
 
 from test_windows_host import FAKE_AGENT, HGS, HIDDEN, LIMIT
 from test_windows_lifecycle import LifecycleCase, read_json, read_events
+from test_windows_speech import SpeechFixture
 from windows_gateway_custody import ConnectorCustody, guard_root_cleanup, termination_adapter
 from windows_gateway_diagnostics import GatewayDiagnostics, gateway_phase
 from windows_gateway_management import ManagementCapture
@@ -47,7 +49,7 @@ crlDistributionPoints=URI:{crl_url}
 """
 
 
-class Gateway(LifecycleCase):
+class Gateway(SpeechFixture, LifecycleCase):
     def setUp(self):
         self.diagnostics = GatewayDiagnostics()
         # unittest cleanups are LIFO, including when inherited setup fails.
@@ -59,6 +61,10 @@ class Gateway(LifecycleCase):
 
     @gateway_phase("setup-gateway")
     def set_up_gateway(self):
+        # Let the installed CLI create the private state root with its own
+        # user SID even under an elevated Windows OpenSSH test runner.
+        self.state = self.state / "gateway"
+        self.env["HGS_STATE_DIR"] = str(self.state)
         self.assertTrue(CONNECTOR.is_file(), "build the Windows Rust connector first")
         self.assertTrue(shutil.which("openssl"), "openssl is required for the throwaway TLS fixture")
         self.bundle = self.root / "gateway-bundle"
@@ -325,6 +331,70 @@ commonName=optional
                 return rows[-1] if len(rows) > before else None
         return request, self.wait_for("the gateway receipt", receipt)
 
+    def computer_request(self, operation, *, replay=False, **fields):
+        request_id = str(uuid.uuid4())
+        payload = {"request_id": request_id, **fields}
+        command = {"request_id": request_id, "operation": operation, "session": "", "payload": payload}
+        _, result = self.submit(operation, "", payload, command)
+        self.assertEqual(result["state"], "completed", (operation, result))
+        if replay:
+            _, again = self.submit(operation, "", payload, command)
+            self.assertEqual(again, result)
+        return result["result"]
+
+    @gateway_phase("voice")
+    def exercise_voice(self, name, identity):
+        _, profiles = self.submit("speech_profiles", "", {})
+        self.assertEqual(profiles["state"], "completed", profiles)
+        self.assertTrue(profiles["result"]["available"])
+
+        def voice(operation, replay=False, **fields):
+            token = str(uuid.uuid4())
+            payload = {**identity, "request_id": token, **fields}
+            command = dict(request_id=token, operation=operation, session=name, payload=payload)
+            _, result = self.submit(operation, name, payload, command)
+            self.assertEqual(result["state"], "completed", (operation, result))
+            if replay:
+                _, again = self.submit(operation, name, payload, command)
+                self.assertEqual(again, result)
+            return result["result"]
+
+        computers = voice("voice_profiles")["computers"]
+        self.assertEqual(len(computers), 1)
+        route = dict(machine_id=computers[0]["machine_id"], profile_id="slow")
+        accepted = voice("voice_submit", replay=True, speech=route, audio=self.audio())
+        cancelled = voice("voice_cancel", message_id=accepted["message"]["id"])
+        self.assertEqual(cancelled["message"]["state"], "cancelled")
+
+    @gateway_phase("drive-folders")
+    def exercise_drive_folders(self):
+        def wire(path):
+            return "/" + path.resolve().as_posix()
+
+        for args in (["init", "-b", "main"], ["-c", "user.name=Fixture", "-c",
+                     "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "root"]):
+            subprocess.run(["git", *args], env=self.env, cwd=self.project, creationflags=HIDDEN,
+                           capture_output=True, check=True, timeout=15)
+        path = wire(self.project)
+        listed = self.computer_request("dirs", path=wire(self.work))
+        self.assertIn(path, [row["path"] for row in listed["directories"]])
+        child = self.work / "new folder"
+        created = self.computer_request("directory_create", replay=True, path=wire(child))
+        self.assertEqual(created["path"], wire(child))
+        self.assertTrue(child.is_dir())
+        self.assertEqual(self.computer_request("git_status", path=path)["snapshot"]["state"], "ok")
+        git = self.computer_request("worktrees", path=path)
+        self.assertEqual(git["state"], "ok", git)
+        destination = child / "linked"
+        created = self.computer_request("worktree_create", replay=True, path=path,
+                                        common_dir=git["common_dir"], destination=wire(destination),
+                                        branch="gateway-branch", base="HEAD")
+        self.assertTrue((destination / ".git").is_file())
+        self.assertEqual(created["path"], wire(destination))
+        launched = self.computer_request("launch", replay=True, agent="codex", directory=path, tag="phone")
+        self.assertEqual(launched["result_target"]["name"], "codex/project/phone")
+        self.assertEqual(self.pane("codex/project/phone")["session"], "codex/project/phone")
+
     @gateway_phase("test-body")
     def test_direct_gateway_control_duplicate_receipts_and_native_host_survival(self):
         home = self.root / "codex-home"
@@ -345,6 +415,11 @@ commonName=optional
             host = self.status()
         with self.diagnostics.phase("gateway-status"):
             state = self.manage("status")
+        self.env.update(env, FAKE_AGENT_READY=str(self.root / "phone.ready"),
+                        FAKE_AGENT_RECORD=str(self.root / "phone.jsonl"))
+        speech = "Mobile Windows speech ABI: local-speech-v1" in self.hgs("--help").stdout
+        if speech:
+            self.configure_speech()
         running = self.start_connector(state)
         self.assertTrue(running["running"])
         with self.diagnostics.phase("duplicate-start"):
@@ -362,6 +437,27 @@ commonName=optional
         for operation in ("voice_submit", "speech_submit", "worktree_create", "file_read", "directory_create"):
             self.assertNotIn(operation, caps["operations"])
         identity = {"expected_run_id": detail["run_id"], "expected_conversation_id": detail["conversation_id"]}
+        if speech:
+            self.exercise_voice(name, identity)
+        with self.diagnostics.phase("document-read"):
+            document = self.project / "gateway report.txt"
+            document.write_bytes(b"fixture")
+            wire_path = "/" + document.as_posix()
+            # TEMP can use an 8.3 alias. The request keeps that spelling,
+            # while the native read identifies the resolved file.
+            canonical_path = "/" + document.resolve(strict=True).as_posix()
+            for path, expected in [(wire_path, "completed"), (wire_path + ":stream", "failed")]:
+                read_id = str(uuid.uuid4())
+                payload = {**identity, "request_id": read_id, "path": path, "offset": 0, "length": 7}
+                _, result = self.submit("file_read", name, payload, {
+                    "request_id": read_id, "operation": "file_read", "session": name, "payload": payload})
+                self.assertEqual(result["state"], expected, result)
+                if expected == "completed":
+                    self.assertEqual(result["result"]["requested_path"], path)
+                    self.assertEqual(result["result"]["path"], canonical_path)
+                    self.assertEqual(base64.b64decode(result["result"]["data_base64"]), b"fixture")
+                else:
+                    self.assertIsNone(result["result"])
         request_id = str(uuid.uuid4())
         with self.diagnostics.phase("terminal-snapshot"):
             request, receipt = self.submit("terminal_snapshot", name, {**identity, "request_id": request_id},

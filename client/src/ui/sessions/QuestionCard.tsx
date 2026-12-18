@@ -1,6 +1,7 @@
 import { TextInput } from "../lib/TextField";
 import { Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack } from "solid-js";
 import { tr } from "../../i18n";
+import { questionText } from "./question-text";
 import { trText } from "../../text";
 import { askedTimeOf, zonedTimeOf } from "../lib/dates";
 import { Icon } from "../lib/icons";
@@ -132,7 +133,7 @@ function Card(props: { arrived: boolean }) {
         </div>
       </Show>
       {/* The hint on the left, the actions on the right; they wrap under it when the column is narrow. */}
-      <div class="qcard-actions">
+      <div class="qcard-actions" classList={{ optional: c().skip.visible }}>
         <p class="qcard-status" classList={{ error: c().status_error }} title={trText(c().status)} role="status" aria-live="polite">{trText(c().status)}</p>
         {/* A card only Terminal can answer makes Open Terminal its primary action. */}
         <QuestionAction label={trText(q().terminal_label)} kind={c().read_only ? "primary" : "ghost"} tip={terminalTip()}
@@ -205,9 +206,9 @@ function Form(props: { id: string; onKey: (e: KeyboardEvent) => void }) {
     <Show when={f()}>{(form) => (
       <div class="qcard-page">
         <div class="qcard-scroll">
-          <Show when={form().markdown} fallback={<p class="qcard-prompt wrap-pre">{form().prompt}</p>}><div class="qcard-prompt"><Body text={form().prompt} /></div></Show>
+          <Show when={form().markdown} fallback={<p class="qcard-prompt wrap-pre">{questionText(props.id, form().prompt)}</p>}><div class="qcard-prompt"><Body text={form().prompt} /></div></Show>
           <Show when={form().body}>
-            <Show when={form().markdown} fallback={<p class="qcard-body wrap-pre" classList={{ mono: form().monospace_body }}>{form().body}</p>}><div class="qcard-body"><Body text={form().body} /></div></Show>
+            <Show when={form().markdown} fallback={<p class="qcard-body wrap-pre" classList={{ mono: form().monospace_body }}>{questionText(props.id, form().body)}</p>}><div class="qcard-body"><Body text={form().body} /></div></Show>
           </Show>
           <Show when={form().mode_visible}><p class="qcard-mode">{trText(form().mode)}</p></Show>
           <div class="qcard-options">
@@ -274,9 +275,9 @@ function Choice(props: { form: FormView; id?: string; group: string; other?: boo
         <input ref={input} type={props.form.multi ? "checkbox" : "radio"} name={props.group} checked={!!o()?.checked} disabled={!o()?.enabled}
           onChange={(e) => toggle(e.currentTarget.checked)} onKeyDown={props.onKey} />
         <span class="qchoice-copy">
-          <span class="qchoice-title">{o() ? trText(o()!.label) : ""}</span>
+          <span class="qchoice-title">{o() ? questionText(props.form.id, trText(o()!.label)) : ""}</span>
           <Show when={o() && trText(o()!.description)}>
-            <Show when={o()?.markdown} fallback={<span class="qchoice-desc wrap-pre">{o() ? trText(o()!.description) : ""}</span>}><span class="qchoice-desc"><Body text={o() ? trText(o()!.description) : ""} /></span></Show>
+            <Show when={o()?.markdown} fallback={<span class="qchoice-desc wrap-pre">{o() ? questionText(props.form.id, trText(o()!.description)) : ""}</span>}><span class="qchoice-desc"><Body text={o() ? trText(o()!.description) : ""} /></span></Show>
           </Show>
         </span>
       </label>

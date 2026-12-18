@@ -180,7 +180,7 @@ pub(super) fn background_session() -> Option<Value> {
     background_holder(records().ok()?, &sid, &job)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn background_session_metadata() -> Result<Option<Value>> {
     let Some((sid, job)) = calling_background_job() else {
         return Ok(None);

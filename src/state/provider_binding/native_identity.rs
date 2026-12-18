@@ -384,6 +384,15 @@ pub(in crate::state) fn complete_scan_count() -> usize {
 }
 
 pub(super) fn find(provider: Provider, native: &str, home: &Path) -> Result<Option<Value>> {
+    find_with_scan_budget(provider, native, home, Duration::from_secs(2))
+}
+
+pub(in crate::state) fn find_with_scan_budget(
+    provider: Provider,
+    native: &str,
+    home: &Path,
+    budget: Duration,
+) -> Result<Option<Value>> {
     if native.is_empty() || native.len() > 512 || native.chars().any(char::is_control) {
         return Err("Invalid native session identity".into());
     }
@@ -405,7 +414,7 @@ pub(super) fn find(provider: Provider, native: &str, home: &Path) -> Result<Opti
         // complete (a busy lock, a bound, or unrelated metadata it refuses)
         // leaves the answer to the warm index and that check, as before.
         // A known overflow skips only this scan, never the warm check.
-        if let Ok(Scan::Done(record)) = complete_scan(provider, native, home) {
+        if let Ok(Scan::Done(record)) = complete_scan(provider, native, home, &now, budget) {
             return Ok(record);
         }
     }
@@ -462,7 +471,7 @@ pub(super) fn find(provider: Provider, native: &str, home: &Path) -> Result<Opti
         // With no warm answer, another bounded scan returns this same error.
         return Err(METADATA_BOUND.into());
     }
-    match complete_scan(provider, native, home)? {
+    match complete_scan(provider, native, home, &now, budget)? {
         Scan::Done(record) => Ok(record),
         Scan::Unavailable(reason) => Err(reason),
     }
@@ -477,7 +486,13 @@ enum Scan {
 /// scan can seed it; partial coverage never chooses a caller. A busy lock or an
 /// exceeded bound is reported as unavailable, so a warm lookup can answer; any
 /// other error is definitive for a cold lookup.
-fn complete_scan(provider: Provider, native: &str, home: &Path) -> Result<Scan> {
+fn complete_scan(
+    provider: Provider,
+    native: &str,
+    home: &Path,
+    inventory: &Value,
+    budget: Duration,
+) -> Result<Scan> {
     #[cfg(test)]
     COMPLETE_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(_writer) = lock_until(
@@ -489,18 +504,35 @@ fn complete_scan(provider: Provider, native: &str, home: &Path) -> Result<Scan> 
             "Native session metadata is busy; retry hgs self".into(),
         ));
     };
-    scan_locked(provider, native, home, true)
+    scan_locked(
+        provider,
+        native,
+        home,
+        Some(inventory),
+        Instant::now() + budget,
+    )
 }
 
 pub(super) fn read_locked(provider: Provider, native: &str, home: &Path) -> Result<Option<Value>> {
-    match scan_locked(provider, native, home, false)? {
+    match scan_locked(
+        provider,
+        native,
+        home,
+        None,
+        Instant::now() + Duration::from_secs(2),
+    )? {
         Scan::Done(record) => Ok(record),
         Scan::Unavailable(reason) => Err(reason),
     }
 }
 
-fn scan_locked(provider: Provider, native: &str, home: &Path, publish: bool) -> Result<Scan> {
-    let until = Instant::now() + Duration::from_secs(2);
+fn scan_locked(
+    provider: Provider,
+    native: &str,
+    home: &Path,
+    inventory: Option<&Value>,
+    until: Instant,
+) -> Result<Scan> {
     let mut count = 0;
     let mut bytes = 0;
     let mut records = Vec::new();
@@ -515,13 +547,16 @@ fn scan_locked(provider: Provider, native: &str, home: &Path, publish: bool) -> 
         };
         for entry in entries {
             count += 1;
-            if count > RECORDS {
-                if publish {
+            if count > RECORDS || Instant::now() >= until {
+                // Reading full records can time out before the cheaper inventory
+                // hits its known entry limit. Recheck that overflow under the
+                // lock so this lookup need not immediately repeat the scan.
+                // A timeout alone never supplies an overflow witness.
+                if inventory
+                    .is_some_and(|stamp| count > RECORDS || stamp[2]["overflow"].is_string())
+                {
                     record_overflow(provider);
                 }
-                return Ok(Scan::Unavailable(METADATA_BOUND.into()));
-            }
-            if Instant::now() >= until {
                 return Ok(Scan::Unavailable(METADATA_BOUND.into()));
             }
             let file = entry.map_err(|e| e.to_string())?.path();
@@ -560,7 +595,7 @@ fn scan_locked(provider: Provider, native: &str, home: &Path, publish: bool) -> 
         ));
     }
     let record = unique(records)?;
-    if !publish {
+    if inventory.is_none() {
         return Ok(Scan::Done(record));
     }
     if let Some(record) = &record {

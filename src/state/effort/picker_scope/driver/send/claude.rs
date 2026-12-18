@@ -202,8 +202,8 @@ pub(in crate::state::effort::picker_scope::driver) fn submit(
     owner.release_send_root()?;
     let poll_until = proof_deadline(deadline, owner.until);
     let (proof, witnessed) =
-        settle::confirm_witnessed(terminal, &claim, transcript, text, pasted_at, poll_until)
-            .map_err(|_| "Claude recorded no submission of this message")?;
+        settle::poll_submission(terminal, &claim, transcript, text, pasted_at, poll_until)
+            .ok_or("Claude recorded no submission of this message")?;
     if !proof.recorded() {
         return Err("Claude recorded no typed message or new enqueue for this send".into());
     }
@@ -240,6 +240,8 @@ pub(in crate::state::effort::picker_scope::driver) fn uncertain(
             agent: "claude",
             pid: record["pid"].as_u64(),
         };
+        // This is the only timeout preview. A capture before retaking Root
+        // would be stale here and spend the remaining publication budget.
         let composer = settle::residue(backend::current(), &claim);
         let mut receipt = with(owner, |held| Ok(held.value.clone()))?;
         receipt["delivery"] = json!("uncertain");

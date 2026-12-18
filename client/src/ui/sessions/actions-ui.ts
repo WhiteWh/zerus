@@ -1,5 +1,5 @@
 import type { Details } from "../../types";
-import type { BatchConfirmation } from "./selection";
+import type { BatchAnswer, BatchConfirmation } from "./selection";
 import { isRetiredAgy, processMayBeLive, type Session } from "./types";
 import { tr, trNoop } from "../../i18n";
 
@@ -14,9 +14,9 @@ export type ActionRow = Pick<Session,
   | "key" | "computer" | "name" | "machine" | "cmd" | "backend" | "state" | "tracked" | "resumable" | "activity" | "processState"
   | "archiveId" | "attention" | "unread" | "sharedRead" | "allowed" | "archiveReason" | "terminateReason" | "forgetReason" | "restoreReason" | "phase"
   | "restorePending" | "startupRetryAvailable" | "nativeReadiness"
-  | "launchId" | "runId" | "conversationId" | "replyId" | "attentionSignature" | "created" | "fingerprint" | "sessionId"
+  | "discovered" | "launchId" | "runId" | "conversationId" | "replyId" | "attentionSignature" | "created" | "fingerprint" | "sessionId"
   | "cwdPath" | "terminalSupported" | "terminalReported" | "terminalAttachSupported" | "terminalAttachReported"
-  | "muted" | "sharedNotifications" | "notificationRevision" | "notificationConflict" | "gitWorktree"> & Partial<Pick<Session, "gitRoot">>;
+  | "muted" | "sharedNotifications" | "notificationRevision" | "notificationConflict" | "gitWorktree" | "gitMetadataState"> & Partial<Pick<Session, "gitRoot">>;
 
 /** A plain copy of the action fields, as they were when a menu or dialog opened. */
 export function snapshotOf(s: ActionRow): ActionRow {
@@ -27,12 +27,12 @@ export function snapshotOf(s: ActionRow): ActionRow {
     restoreReason: s.restoreReason, restorePending: s.restorePending, startupRetryAvailable: s.startupRetryAvailable,
     nativeReadiness: s.nativeReadiness && { ...s.nativeReadiness },
     phase: s.phase, launchId: s.launchId, runId: s.runId, conversationId: s.conversationId, replyId: s.replyId, attentionSignature: s.attentionSignature,
-    created: s.created, fingerprint: s.fingerprint, sessionId: s.sessionId,
+    discovered: s.discovered && { ...s.discovered }, created: s.created, fingerprint: s.fingerprint, sessionId: s.sessionId,
     cwdPath: s.cwdPath, terminalSupported: s.terminalSupported, terminalReported: s.terminalReported,
     terminalAttachSupported: s.terminalAttachSupported, terminalAttachReported: s.terminalAttachReported,
     muted: s.muted, sharedNotifications: s.sharedNotifications, notificationRevision: s.notificationRevision,
     notificationConflict: s.notificationConflict,
-    gitWorktree: s.gitWorktree, gitRoot: s.gitRoot,
+    gitWorktree: s.gitWorktree, gitRoot: s.gitRoot, gitMetadataState: s.gitMetadataState,
   };
 }
 
@@ -158,7 +158,7 @@ export const terminates = (s: Pick<ActionRow, "state" | "allowed" | "cmd">, deta
 
 /** The same session types stop into Archive from the termination confirmation. */
 const archivesOnTerminate = (s: Pick<ActionRow, "tracked" | "cmd"> & Partial<Pick<ActionRow, "backend">>) =>
-  s.tracked && s.backend !== "agy" && ["codex", "claude", "kimi", "qwen", "hermes", "agy"].includes(s.cmd);
+  s.tracked && s.backend !== "agy" && ["codex", "claude", "kimi", "qwen", "hermes", "cursor", "agy"].includes(s.cmd);
 
 export function menuState(s: ActionRow, online: boolean, updating: boolean, details?: Details, options: MenuOptions = {}): MenuState {
   const available = online && !updating && !options.batchRunning;
@@ -405,13 +405,23 @@ export function terminalAfterResume(s: Pick<ActionRow, "cmd" | "terminalAttachSu
 /** The selected child identity, when its conversation has been inspected. */
 export interface ChildIdentity { id: string; conversationId?: string; cwd?: string }
 
+/** A Zerus-created shell has a launch, but no provider conversation or run. */
+export function shellLaunch(s: ActionRow): string | undefined {
+  const id = s.launchId;
+  return s.cmd === "sh" && s.name.startsWith("sh/") && !s.tracked && !s.archiveId && s.state === "running"
+    && !s.runId && !s.conversationId && s.created > 0 && id && /[1-9a-f]/.test(id)
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ? id : undefined;
+}
+
 /** Qt's header and Details identity (SessionsWindow.cpp:4163-4173). */
-export function sessionIdentity(s: Pick<ActionRow, "runId" | "conversationId">, details?: Pick<Details, "run_id" | "conversation_id">, child?: ChildIdentity) {
+export function sessionIdentity(s: ActionRow, details?: Pick<Details, "run_id" | "conversation_id">, child?: ChildIdentity) {
+  const launch = !child && shellLaunch(s);
+  if (launch) return { value: launch, title: trNoop("Launch ID"), caption: tr("Copy launch ID") };
   const conversation = child ? child.conversationId ?? "" : details?.conversation_id ?? s.conversationId ?? "";
   const fallback = child ? child.id : details?.run_id ?? s.runId ?? "";
   const value = conversation || fallback;
   const title = conversation || !fallback ? trNoop("Session ID") : child ? trNoop("Agent ID") : trNoop("Run ID");
-  const caption = title === "Session ID" ? trNoop("Copy session ID") : title === "Agent ID" ? trNoop("Copy agent ID") : trNoop("Copy run ID");
+  const caption = title === "Session ID" ? tr("Copy session ID") : title === "Agent ID" ? tr("Copy agent ID") : tr("Copy run ID");
   return { value, title, caption };
 }
 
@@ -454,7 +464,7 @@ export function headerClearSlot(mainContext: boolean, state: ActionRow["state"])
  * compacting, composer sending, rename in flight) have no client state yet.
  */
 export function canStartStopped(s: Pick<ActionRow, "state" | "tracked" | "cmd"> & Partial<Pick<ActionRow, "backend">>, online: boolean, updating: boolean, batchRunning = false): boolean {
-  return online && (s.state === "paused" || s.state === "stopped") && s.tracked && s.backend !== "agy" && ["codex", "claude", "kimi", "qwen", "hermes", "agy"].includes(s.cmd)
+  return online && (s.state === "paused" || s.state === "stopped") && s.tracked && s.backend !== "agy" && ["codex", "claude", "kimi", "qwen", "hermes", "cursor", "agy"].includes(s.cmd)
     && !updating && !batchRunning;
 }
 
@@ -497,8 +507,7 @@ export type DialogOpen =
   | { kind: "fork"; row: ActionRow; details: Details }
   | { kind: "rename" | "terminate" | "stop_saved" | "fresh" | "archive" | "switch"; row: ActionRow }
   | { kind: "forget"; row: ActionRow; bound: ForgetScope }
-  /** A selection's Forget or Terminate: `answer` gets true for the confirm button, false otherwise. */
-  | { kind: "batch"; copy: BatchConfirmation; answer: (confirmed: boolean) => void }
+  | { kind: "batch"; copy: BatchConfirmation; answer: (confirmed: BatchAnswer) => void }
   /** Resume and open terminal (store/sessionTerminal.ts): `answer` gets true for the confirm button, false otherwise. */
   | { kind: "resume_terminal"; row: ActionRow; answer: (confirmed: boolean) => void };
 export type DialogState = DialogOpen | undefined;

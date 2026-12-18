@@ -41,7 +41,7 @@ jobs:
           set -euo pipefail
           if [ -z "$RELEASE_VERSION" ]; then RELEASE_VERSION="$(cat VERSION)"; fi
           runuser -u user -- python3 scripts/release_source.py prepare --version "$RELEASE_VERSION" --directory artifacts/release-source
-          runuser -u user -- bash scripts/check-release-packages.sh artifacts/release-source --source-only
+          runuser -u user -- env ZERUS_PREBUILD_ARCH_TESTS=1 bash scripts/check-release-packages.sh artifacts/release-source --source-only
       - name: Retain source recipe logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

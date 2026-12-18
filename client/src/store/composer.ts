@@ -48,8 +48,10 @@ const QUEUE_SAVE_REFUSED = trNoop("The draft could not be queued. Its text is st
 const QUEUE_FULL = trNoop("The local message queue is full. The draft is still in the editor.");
 const RESTORE_EDIT_FAILED = trNoop("The latest draft edit could not be saved. Restore was refused and the original is still queued.");
 const QUEUE_EDIT_FAILED = trNoop("The latest draft edit could not be saved. The queue was left unchanged.");
+const RETURNED_FOLLOW_UPS = trNoop("The queued follow-ups are back in Codex's input as an unsent draft. Submit or clear them in Terminal.");
 const COMPOSER_STATUS_SOURCES: readonly string[] = [
   DRAFTS_NOT_RECORDED,
+  RETURNED_FOLLOW_UPS,
   trNoop("The compaction result is still unknown. Check Terminal."),
   QUEUE_SAVE_REFUSED,
   QUEUE_FULL,
@@ -179,7 +181,8 @@ export function statusLine(v: ComposerView | undefined, own: string | undefined,
   }
   // Rust's length check may still see older text: the next item then.
   const text = v.status === TOO_LONG ? v.session_status || v.unavailable_reason : v.status;
-  return { text, error: text !== "" && text === v.session_status && v.session_status_error };
+  return { text: text === RETURNED_FOLLOW_UPS ? tr(text) : text,
+    error: text !== "" && text === v.session_status && v.session_status_error };
 }
 
 /**
@@ -226,6 +229,9 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   const [queuedAnnouncement, setQueuedAnnouncement] = createSignal<number>();
   let rev = 0;
   let epoch = 0;
+  // The command reply can consume the editor before the next draft_keys
+  // frame. Remember the transition once for the list, never for delivery.
+  let submittedDraft: string | undefined;
   let dirty = false;
   /** The last draft offer this webview considered (`takeOffer`). */
   let offered = 0;
@@ -320,6 +326,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
     let rebaseEdit = false;
     batch(() => {
       if (!next) {
+        submittedDraft = undefined;
         timer?.();
         timer = undefined;
         dirty = false;
@@ -336,6 +343,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
       if (previous?.handle === next.handle && previous.key === next.key
         && (previous.queue_revision ?? 0) > (next.queue_revision ?? 0)) return;
       if (next.handle !== previous?.handle) {
+        submittedDraft = undefined;
         offeredQueue = undefined;
         epoch = 0;
         rev = next.rev;
@@ -349,6 +357,10 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
       }
       setView(next);
       if (next.text_epoch > epoch) {
+        const submitted = previous?.handle === next.handle && previous.key === next.key
+          && (next.confirmed_send_epoch === next.text_epoch || next.waiting_in_zerus?.some(
+            item => !previous.waiting_in_zerus?.some(old => old.request_id === item.request_id)));
+        submittedDraft = submitted ? next.key : undefined;
         rebaseEdit = next.confirmed_send_epoch === next.text_epoch && rev > next.rev && text() !== previous?.text;
         epoch = next.text_epoch;
         setHandBack(undefined);
@@ -416,6 +428,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   }
 
   function changed() {
+    submittedDraft = undefined;
     rev++;
     const h = handle();
     if (h !== undefined) editFailures.delete(h);
@@ -610,6 +623,11 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
 
   return {
     view, text, selection, dialog, locked, operationLocked, ordinaryInputHeld, sendEnabled, sendAvailability, pushEnabled, queue, held: heldNow, hint, heldInputs, terminalDraft,
+    takeSubmittedDraft() {
+      const key = submittedDraft;
+      submittedDraft = undefined;
+      return key;
+    },
     waitingMessages, confirmWaiting, reviewColdQueue, removeWaiting, skipWaitingBinding, clearedWaitingBinding, removedWaiting, opening: () => opening() > 0,
     queuedAnnouncement: () => queuedAnnouncement() !== undefined && queuedAnnouncement() === handle(),
     /** Cancel on a held row: Rust disables it until hgs answers. */

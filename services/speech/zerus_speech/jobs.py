@@ -1,5 +1,4 @@
 """Durable receipts and one inference worker; accepted jobs never replay on restart."""
-import fcntl
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -63,17 +62,31 @@ class Fixture:
 
 
 class Jobs:
-    def __init__(self, config, *, test_mode=False, start_worker=True):
+    def __init__(self, config, *, test_mode=False, start_worker=True, windows_bridge=None):
         self.config = config
         self.state_dir = config["state_dir"]
-        private_directory(self.state_dir)
-        self._owner = open(self.state_dir / "service.lock", "a+b")
-        os.chmod(self.state_dir / "service.lock", 0o600)
-        try:
-            fcntl.flock(self._owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            self._owner.close()
-            raise ValueError("Speech service is already running") from None
+        if os.name == "nt":
+            # The live bridge holds a private directory guard and verified
+            # database files. No ordinary Python mkdir can substitute for it.
+            if windows_bridge is None or windows_bridge.poll() is not None:
+                raise ValueError("The private Windows speech bridge is required")
+            import msvcrt
+            self._owner = open(self.state_dir / "service.lock", "r+b")
+            try:
+                msvcrt.locking(self._owner.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                self._owner.close()
+                raise ValueError("Speech service is already running") from None
+        else:
+            import fcntl
+            private_directory(self.state_dir)
+            self._owner = open(self.state_dir / "service.lock", "a+b")
+            os.chmod(self.state_dir / "service.lock", 0o600)
+            try:
+                fcntl.flock(self._owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self._owner.close()
+                raise ValueError("Speech service is already running") from None
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.stopping = False
@@ -82,9 +95,18 @@ class Jobs:
             self.providers["fixture"] = Fixture()
         self.profiles = {p["id"]: p for p in config["profiles"]}
         self.db = sqlite3.connect(self.state_dir / "jobs.sqlite3", check_same_thread=False)
-        os.chmod(self.state_dir / "jobs.sqlite3", 0o600)
+        if os.name != "nt":
+            os.chmod(self.state_dir / "jobs.sqlite3", 0o600)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
+        if os.name == "nt":
+            # The bridge creates and verifies the rollback journal before
+            # this process starts its single SQLite connection. Preserve its
+            # file identity but truncate its contents after each commit.
+            if self.db.execute("PRAGMA journal_mode=PERSIST").fetchone()[0] != "persist":
+                raise ValueError("Cannot reserve the private speech journal")
+            self.db.execute("PRAGMA journal_size_limit=0")
+        else:
+            self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("""CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, profile TEXT NOT NULL,
@@ -107,6 +129,11 @@ class Jobs:
             self.db.execute("UPDATE jobs SET state='uncertain', profile_snapshot=NULL, error='Speech service restarted; record again', error_code='service_restarted', updated=? WHERE state IN ('queued','running')", (now,))
         for pattern in ("*.pcm", "*.wav"):
             for path in self.state_dir.glob(pattern):
+                if os.name == "nt":
+                    try:
+                        canonical_uuid(path.stem)
+                    except ValueError:
+                        continue
                 path.unlink(missing_ok=True)
         self.worker = threading.Thread(target=self._work, name="speech-inference", daemon=True)
         if start_worker:
@@ -251,7 +278,8 @@ class Jobs:
         path = self.state_dir / (job_id + ".pcm")
         try:
             with path.open("xb") as output:
-                os.chmod(path, 0o600)
+                if os.name != "nt":
+                    os.chmod(path, 0o600)
                 output.write(pcm)
                 output.flush()
                 os.fsync(output.fileno())

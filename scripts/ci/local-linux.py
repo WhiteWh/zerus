@@ -7,6 +7,7 @@ remain NOT RUN. Independent steps continue after failure, including CLI smoke
 and Python integration, which CI's cli.sh normally short-circuits.
 """
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -15,15 +16,16 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 from local_network import HeavySlot, Network
 from local_services import Postgres
 from local_container import Container
 
-ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ".github/workflows/checks.yml"
 RUST = "1.100.1"
 ARCH_CCACHE_CONDITION = "${{ !cancelled() && steps.ccache-start.outcome == 'success' }}"
@@ -138,6 +140,7 @@ def infrastructure(step, online=False):
         # venv seeds pip from the interpreter's bundled wheel while offline.
         return None
     if not online and ("scripts/ci/dsh_fixture.py" in body or "scripts/ci/agent-compatibility.py" in body
+                       or "scripts/ci/cursor-native.py" in body
                        or "curl " in body or "pip" in body or "rollback-connectors.py" in body):
         return "not run", "requires online provisioning, service, or unsupported workflow expression"
     return None
@@ -308,6 +311,77 @@ def checkout_candidate(repo, commit, workspace, home):
     run("-C", workspace, "checkout", "--detach", commit)
 
 
+def plain_checkout_entry(path, kind):
+    info = path.lstat()
+    if (not kind(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)):
+        raise ValueError("Unexpected link or special file in private checkout")
+
+
+def stamp_source(path, stamp):
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
+    else:
+        # Windows Python lacks no-follow utime. The checkout is private,
+        # newly created, and still has no workers or target junction.
+        plain_checkout_entry(path, stat.S_ISREG)
+        os.utime(path, ns=(stamp, stamp))
+
+
+def prepare_focus_source(checkout, lock, target, report):
+    """Preserve file mtimes only across consecutive, identical focused checkouts.
+
+    The cache lease stays on the host. Consume the previous receipt before
+    giving a job access to the build tree. Failure, interruption, a full job or
+    an older runner (which truncates the lease) invalidates the next reuse.
+    """
+    now = time.time_ns()
+    lock.seek(0)
+    raw = lock.read(1024)
+    lock.seek(0)
+    lock.truncate()
+    lock.flush()
+    if not report.get("diagnostic_only"):
+        return None
+    mark = target.stat()
+    key = [report["commit"], report["runner_sha256"], str(target), mark.st_dev, mark.st_ino]
+    if "harness_files" in report:
+        key.append(digest(json.dumps(report["harness_files"], sort_keys=True).encode()))
+    try:
+        prior = json.loads(raw)
+    except (ValueError, RecursionError):
+        prior = None
+    reuse = (isinstance(prior, dict) and prior.get("key") == key
+             and type(prior.get("timestamp")) is int and 0 < prior["timestamp"] <= now)
+    stamp = prior["timestamp"] if reuse else now
+    if reuse:
+        if os.utime not in os.supports_follow_symlinks:
+            plain_checkout_entry(checkout, stat.S_ISDIR)
+            plain_checkout_entry(checkout / ".git", stat.S_ISDIR)
+        # build.rs also tracks these two inputs for the CLI revision. This
+        # checkout is detached and has no other refs in the private history.
+        head = checkout / ".git/HEAD"
+        if head.is_symlink() or head.read_text().strip() != report["commit"]:
+            raise ValueError("Unexpected focused checkout identity")
+        for path in (head, checkout / ".git/packed-refs"):
+            if path.is_file():
+                stamp_source(path, stamp)
+        # checkout_candidate just created this tree from the specified commit.
+        # No job has run in it. Never traverse a tracked symlink.
+        for directory, children, files in os.walk(checkout, followlinks=False):
+            if Path(directory) == checkout:
+                children[:] = [name for name in children if name != ".git"]
+            if os.utime not in os.supports_follow_symlinks:
+                for name in children:
+                    plain_checkout_entry(Path(directory) / name, stat.S_ISDIR)
+            for filename in files:
+                path = Path(directory) / filename
+                stamp_source(path, stamp)
+    report["same_source_mtimes"] = reuse
+    return dict(key=key, timestamp=stamp)
+
+
 class Runner:
     def __init__(self, args, report):
         self.args, self.report = args, report
@@ -341,10 +415,12 @@ class Runner:
         self.output.chmod(0o700)
         harness = self.output / "harness"
         harness.mkdir()
-        for path in Path(__file__).parent.glob("local*.py"):
-            shutil.copy2(path, harness / path.name)
+        for name, expected in self.report["harness_files"].items():
+            shutil.copy2(Path(__file__).with_name(name), harness / name)
+            if file_digest(harness / name) != expected:
+                raise ValueError("Local diagnostic helper changed during preparation")
         self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.lock = (self.cache / "lock").open("w")
+        self.lock = (self.cache / "lock").open("a+b")
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.target.mkdir(parents=True, exist_ok=True)
         self.target_lock = (self.target / ".local-ci.lock").open("w")
@@ -384,6 +460,7 @@ class Runner:
             raise ValueError("Source already contains a root Cargo target")
         self.workspace.rename(self.pristine)
         self.workspace = self.pristine
+        self.focus_source = prepare_focus_source(self.pristine, self.lock, self.target, self.report)
         self.objects = [Path(line) for line in
                         (self.pristine / ".git/objects/info/alternates").read_text().splitlines()]
         self.report["environment"] = {}
@@ -417,7 +494,7 @@ class Runner:
         self.workspace = destination
         job["checkout"] = str(destination.relative_to(self.output))
 
-    def command(self, script, cwd, job_home, environment):
+    def command(self, script, cwd, job_home, environment, *, shared_target=True):
         command = ["bwrap", "--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc",
                    "--unshare-uts", "--hostname", "local-ci", "--die-with-parent",
                    "--cap-drop", "ALL",
@@ -426,15 +503,16 @@ class Runner:
                    "--tmpfs", "/var", "--dir", "/var/tmp",
                    "--tmpfs", "/mnt", "--tmpfs", "/home", "--tmpfs", "/root", "--tmpfs", "/tmp", "--tmpfs", "/run",
                    "--bind", str(job_home), "/home/test", "--bind", str(self.workspace), "/mnt/workspace",
-                   # Filesystem identity fixtures pin every path component without
-                   # following symlinks. Mount the cache at the real root target.
-                   "--bind", str(self.target), "/mnt/workspace/target",
-                   "--symlink", "/mnt/workspace/target", "/mnt/build",
                    "--bind", str(self.cache / "cargo"), str(self.cargo_home),
                    "--bind" if self.android_enabled else "--ro-bind", str(self.rustup_source), str(self.rustup),
                    "--ro-bind", str(self.tools), "/mnt/tools",
                    "--ro-bind", str(self.output / "harness"), "/mnt/runner",
                    "--ro-bind", str(script), "/mnt/step.sh"]
+        # Source checks must see the actual tree, including anything generated
+        # by earlier steps in this job. Other jobs' Cargo metadata is unrelated.
+        if shared_target:
+            command += ["--bind", str(self.target), "/mnt/workspace/target"]
+        command += ["--symlink", "/mnt/workspace/target", "/mnt/build"]
         for name in ("/bin", "/sbin", "/lib", "/lib64"):
             path = Path(name)
             if path.is_symlink():
@@ -541,7 +619,9 @@ class Runner:
             return
         name = f"{job['id']}-{step['index']:02d}-{step.get('part', 0)}"
         script, log = self.output / (name + ".sh"), self.output / (name + ".log")
-        script.write_text("set -euo pipefail\nmkdir -p artifacts/test-results\n" + step["body"])
+        # A private host report can use 077. An inherited 077 in the child
+        # silently turns the public-directory rejection fixtures into 0700.
+        script.write_text("set -euo pipefail\numask 022\nmkdir -p artifacts/test-results\n" + step["body"])
         home = self.home / job["id"]
         home.mkdir(exist_ok=True, mode=0o700)
         env = {"HOME": "/home/test", "USER": "test", "LOGNAME": "test", "LANG": "C.UTF-8",
@@ -578,8 +658,9 @@ class Runner:
         print(f"RUN {job['id']}: {step['name']}", flush=True)
         with log.open("wb") as output:
             command = (self.container.command(script, directory, env) if self.container
-                       else self.command(script, directory, home, env))
+                       else self.command(script, directory, home, env, shared_target=job["id"] != "fast"))
             child = network = slot = None
+            guest = None
             try:
                 slot = HeavySlot(self.heavy, output, home)
                 queued = time.monotonic()
@@ -595,6 +676,12 @@ class Runner:
                     self.resource_error = "disk floor reached while queued; no new checks started"
                     raise RuntimeError(self.resource_error)
                 # A shared-slot queue is preparation, not the check's budget.
+                if getattr(self.args, "kernel", None) and not self.container:
+                    import local_kernel
+                    if local_kernel.executable_step(job["id"], step):
+                        guest = tempfile.TemporaryDirectory(dir=self.output, prefix="kernel-")
+                        command = local_kernel.command(command, Path(guest.name), self.args.kernel,
+                                                       self.args.workers, self.args.online, script, step)
                 deadline = time.monotonic() + step["timeout"]
                 child, network = self.spawn(command, output, step, home)
                 while True:
@@ -603,6 +690,8 @@ class Runner:
                         raise subprocess.TimeoutExpired(command, step["timeout"])
                     try:
                         code = child.wait(timeout=min(2, remaining))
+                        if guest:
+                            code = local_kernel.guest_exit(Path(guest.name)/"status", code)
                         break
                     except subprocess.TimeoutExpired:
                         if slot.child.poll() is not None:
@@ -610,7 +699,8 @@ class Runner:
                         if min(shutil.disk_usage(path).free for path in
                                (self.output, self.cache, self.target)) < self.args.min_free_gib * 1024**3:
                             raise RuntimeError("disk floor reached during check; original namespace stopped")
-            except (subprocess.TimeoutExpired, KeyboardInterrupt, RuntimeError, OSError) as error:
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, RuntimeError, OSError,
+                    subprocess.CalledProcessError, ValueError) as error:
                 if self.container:
                     self.container.finish()
                     self.container = None
@@ -624,10 +714,12 @@ class Runner:
                     step.update(status="not run", reason="interrupted; original namespace reaped")
                     save(self.output / "report.json", self.report)
                     raise
-                if isinstance(error, RuntimeError):
+                if isinstance(error, (RuntimeError, ValueError, OSError, subprocess.CalledProcessError)):
                     step["reason"] = str(error)
             finally:
                 try:
+                    if guest:
+                        guest.cleanup()
                     if network:
                         network.finish()
                 finally:
@@ -651,6 +743,41 @@ class Runner:
                     # Only the official DeepSeek fixture receipt is passed to later CLI steps.
                     self.github_env = dict(line.split("=", 1) for line in lines
                                            if line.startswith("ZERUS_TEST_DSH_RECEIPT="))
+
+
+def shared_linux_units(runner, report, step):
+    """Only share the existing, unfiltered root suite within this one run."""
+    if step.get("body", "").strip() != "bash scripts/ci/cli.sh debug":
+        return None
+    sources = [s for j in report["jobs"] if j["id"] == "quick" for s in j["steps"]
+               if s.get("body", "").strip() == f"cargo +{RUST} test --locked"]
+    if len(sources) != 1:
+        return None
+    source, = sources
+    if (not source.get("execution_started") or not source.get("log_sha256")
+            or (source.get("status"), source.get("exit_code")) not in (("pass", 0), ("fail", 101))
+            or source.get("directory") != "." or step.get("directory") != "."
+            or source.get("env") != {"CARGO_INCREMENTAL": "0", "CARGO_PROFILE_DEV_DEBUG": "0",
+                                     "CARGO_PROFILE_TEST_DEBUG": "0"}
+            or set(step.get("env", {})) - {"CARGO_TERM_COLOR", "HOMEBREW_NO_AUTO_UPDATE", "ZERUS_PYTHON_JOBS"}):
+        return None
+    log = runner.output / source["log"]
+    if not log.is_file() or log.is_symlink() or file_digest(log) != source["log_sha256"]:
+        return None
+    if source["status"] == "fail":
+        # Cargo also returns 101 for compilation errors. A failed build
+        # cannot establish that the test suite ran.
+        with log.open("rb") as stream:
+            stream.seek(max(0, log.stat().st_size - 65536))
+            if b"test result: FAILED." not in stream.read():
+                return None
+    script = (runner.pristine / "scripts/ci/cli.sh").read_text()
+    block = ('if [ "$separate" = false ]; then\n'
+             '    cargo test --locked 2>&1 | tee artifacts/test-results/rust.log\nfi')
+    if script.count(block) != 1 or "debug:separate)" not in script or script.count('"$separate"') != 1:
+        return None
+    return dict(job="quick", index=source["index"], log_sha256=source["log_sha256"],
+                status=source["status"])
 
 
 def run_job(runner, args, report, job):
@@ -687,6 +814,7 @@ def run_job(runner, args, report, job):
             continue
         needs_python = "scripts/ci/qwen-hermes.py" in step["body"]
         needs_binary = (step["name"] in ("CLI shell smoke", "CLI Python integration")
+                        or "scripts/ci/cursor-native.py" in step["body"]
                         or "scripts/ci/agy-native.py" in step["body"] or needs_python)
         if job["id"] == "cli" and needs_binary and not binary_ready:
             step.update(status="not run", reason="exact-SHA CLI rebuild did not pass; stale binary forbidden")
@@ -697,6 +825,12 @@ def run_job(runner, args, report, job):
         if job["id"] == "cli" and step["name"] == "CLI Python integration" and not fixture_ready:
             step.update(status="not run", reason="exact-SHA fake-agent rebuild did not pass")
             continue
+        if job["id"] == "cli" and not getattr(args, "match", None):
+            shared = shared_linux_units(runner, report, step)
+            if shared:
+                body = "bash scripts/ci/cli.sh debug separate\n"
+                step.update(shared_units=shared, original_body_sha256=step["body_sha256"],
+                            body=body, body_sha256=digest(body.encode()))
         runner.run(job, step)
         if job["id"] == "arch-package" and step.get("id") == "ccache-start":
             ccache_ready = step["status"] == "pass"
@@ -713,12 +847,32 @@ def run_job(runner, args, report, job):
         job["status"] = summarize(job["steps"])
         save(runner.output / "report.json", report)
     job["status"] = summarize(job["steps"])
+    if any(s.get("shared_units", {}).get("status") == "fail" for s in job["steps"]):
+        job.update(status="fail", reason="Shared root tests failed in quick")
+
+
+def focus_plan(report, request, windows=False, linux=False):
+    """Run only the diagnostic worker in the same private checkout as normal jobs."""
+    if request is None:
+        return
+    if not request or len(request) > 60000:
+        raise ValueError("Empty or oversized focused selection")
+    payload = base64.b64encode(request.encode()).decode("ascii")
+    interpreter = "python" if windows else "python3"
+    worker = "/mnt/runner/release_focus.py" if linux else "scripts/ci/release_focus.py"
+    body = f"{interpreter} -B {worker} {payload}"
+    step = dict(index=0, status="not run", name="Exact local diagnostics", directory=".",
+                timeout=1800, env={}, body=body, body_sha256=digest(body.encode()))
+    report.update(diagnostic_only=True, jobs=[
+        dict(id="focus", name="Selected tests only", status="not run", steps=[step])])
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", required=True)
-    parser.add_argument("--repo", type=Path, default=ROOT)
+    # The Windows adapter imports helpers from a shallow guest setup folder.
+    # Only the Linux CLI needs to infer a source tree from its own path.
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--target", type=Path, help="exclusive reusable Cargo target (cache lock required)")
@@ -730,11 +884,13 @@ def main(argv=None):
     parser.add_argument("--heavy", type=Path, default=shutil.which("heavy"),
                         help="shared heavy wrapper, held until each original namespace/helper settles")
     parser.add_argument("--max-load", type=float, default=20)
+    parser.add_argument("--focus", help="diagnostic JSON from release.py")
     parser.add_argument("--jobs", help="comma-separated subset; every other job stays explicitly not run")
     parser.add_argument("--match", help="run only matching step names; omitted checks keep job not run")
     parser.add_argument("--plan", action="store_true", help="write plan without starting checks")
     parser.add_argument("--min-free-gib", type=int, default=40)
     parser.add_argument("--online", action="store_true", help="private user-mode outbound network, no host loopback")
+    parser.add_argument("--kernel", help="installed Arch kernel release for KVM process-sensitive suites")
     parser.add_argument("--slirp", type=Path, default=shutil.which("slirp4netns"), help="private or system slirp4netns executable")
     args = parser.parse_args(argv)
     if sys.platform != "linux":
@@ -756,7 +912,11 @@ def main(argv=None):
               "rust": RUST, "workers": args.workers, "docker_subnet": args.docker_subnet,
               "heavy_wrapper": str(Path(args.heavy).resolve()) if args.heavy else None,
               "jobs": plan(workflow, cli, selected, args.online, commit), "completed": False}
+    focus_plan(report, args.focus, linux=True)
     report["harness_files"] = {path.name: file_digest(path) for path in Path(__file__).parent.glob("local*.py")}
+    if args.focus:
+        for name in ("release_focus.py", "release_cases.py"):
+            report["harness_files"][name] = file_digest(Path(__file__).with_name(name))
     if args.plan:
         args.output.mkdir(parents=True, exist_ok=False)
         save(args.output / "report.json", report)
@@ -797,6 +957,9 @@ def main(argv=None):
                 runner.postgres.finish()
                 runner.postgres = None
     report["completed"] = not args.plan
+    if runner.focus_source and all(j["status"] == "pass" for j in report["jobs"]):
+        runner.lock.write(json.dumps(runner.focus_source).encode())
+        runner.lock.flush()
     save(runner.output / "report.json", report)
     for job in report["jobs"]:
         print(f"{job['status'].upper():7} {job['id']}: {job.get('reason', job['name'])}")

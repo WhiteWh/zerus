@@ -1,0 +1,382 @@
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+index 91010be38963..9c5edb6d4979 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+@@ -132,6 +132,9 @@ class MainActivity : ComponentActivity() {
+     override fun onDestroy() { if (::filePicker.isInitialized) filePicker.close(); super.onDestroy() }
+     override fun onSaveInstanceState(outState: Bundle) {
+         outState.putString(FILE_SELECTION, filePicker.launchedId)
++        if (!model.demo && !model.terminalVisible) {
++            model.selected?.target?.let(ChatRestore::token)?.let { outState.putString(ChatRestore.KEY, it) }
++        }
+         super.onSaveInstanceState(outState)
+     }
+     override fun onCreate(savedInstanceState: Bundle?) {
+@@ -144,6 +147,7 @@ class MainActivity : ComponentActivity() {
+         SessionNotifications.initialize(this)
+         enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.rgb(16, 21, 23)))
++        model.restoreActivityChat(savedInstanceState?.getString(ChatRestore.KEY))
+         readIntent(intent)
+         setContent { MaterialTheme(colorScheme = Scheme) {
+             LaunchedEffect(model.storageReady, model.pickerId) {
+@@ -178,6 +182,8 @@ class MainActivity : ComponentActivity() {
+         intent.replaceExtras(retained)
+     }
+     private fun readIntent(intent: Intent) {
++        if (invitation != null || intent.hasExtra("session") || intent.getBooleanExtra("open_updates", false))
++            model.restoreActivityChat(null)
+         if(intent.getBooleanExtra("open_updates", false)) { updateRequest++;intent.removeExtra("open_updates") }
+         intent.data?.toString()?.let { PairingInvite.parse(it) }?.let { invitation = it;intent.data = null }
+         val session = intent.getStringExtra("session")
+@@ -227,8 +233,10 @@ class MainActivity : ComponentActivity() {
+     val live = LiveConnectionService.running
+     val lifecycle = LocalLifecycleOwner.current.lifecycle
+     DisposableEffect(model, lifecycle, updater) {
++        var stopped = false
+         val observer = LifecycleEventObserver { _, event ->
+-            if (event == Lifecycle.Event.ON_STOP) { model.flushDrafts(); model.stopTaskSync() }
++            if (event == Lifecycle.Event.ON_STOP) { stopped = true; model.flushDrafts(); model.stopTaskSync() }
++            if (event == Lifecycle.Event.ON_START && stopped) { stopped = false; model.refreshOnReturn() }
+             if (event == Lifecycle.Event.ON_RESUME) updater.recover()
+         }
+         lifecycle.addObserver(observer)
+@@ -238,18 +246,9 @@ class MainActivity : ComponentActivity() {
+     val refreshTarget = model.selected?.target
+     val reviewingNativeInput = refreshTarget != null && model.conversationQuestions.isNotEmpty()
+     LaunchedEffect(model, lifecycle, tab, refreshTarget, reviewingNativeInput, model.demo) { lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+-        if (refreshTarget?.archiveId?.isBlank() == true && !reviewingNativeInput && !model.demo) {
+-            var started = android.os.SystemClock.elapsedRealtime()
+-            model.awaitActivityRead()
+-            while (true) {
+-                // At most one inspection: wait for its actual completion before the
+-                // next turn, with a two-second floor and a short idle yield.
+-                delay(if (model.error.isNotBlank()) 5_000L else
+-                    maxOf(200L, 2_000L - (android.os.SystemClock.elapsedRealtime() - started)))
+-                started = android.os.SystemClock.elapsedRealtime()
+-                model.refreshActivity()
+-                model.awaitActivityRead()
+-            }
++        if (refreshTarget?.archiveId?.isBlank() == true && !model.demo) {
++            ChatRefresh.poll(model, refreshTarget, reviewingNativeInput)
++            return@repeatOnLifecycle
+         }
+         while (true) {
+             delay(5_000)
+@@ -992,12 +991,24 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+         if (!key.startsWith("event:")) return null
+         return (currentRowKeys.eventIdByKey[key] ?: key.removePrefix("event:")).takeIf { it in currentEventIds }
+     }
+-    val listState = rememberLazyListState()
++    // Measure the intended messages on the first layout when the cache was ready
++    // before navigation. The normal opening effect still owns later arrivals.
++    val initialAnchor = remember(target.key) { positions[target.key] }
++    val initialPosition = remember(target.key) {
++        if (events.isEmpty() || !readReady) null
++        else UnreadPresentation.opening(initialAnchor, savedViewport, unreadBoundary, keys, rowKeys::key)
++    }
++    val listState = rememberLazyListState(
++        initialFirstVisibleItemIndex = when {
++            initialPosition == null -> 0
++            initialPosition.anchor == null -> keys.lastIndex
++            else -> keys.indexOf(initialPosition.anchor.itemKey).coerceAtLeast(0)
++        },
++        initialFirstVisibleItemScrollOffset = initialPosition?.anchor?.offset ?: 0)
+     val cardVisible by remember(listState) { derivedStateOf {
+         listState.layoutInfo.visibleItemsInfo.any { it.key == "history:questions" &&
+             it.offset < listState.layoutInfo.viewportEndOffset && it.offset + it.size > listState.layoutInfo.viewportStartOffset }
+     } }
+-    val initialAnchor = remember(target.key) { positions[target.key] }
+     var follow by remember(target.key) { mutableStateOf(ConversationFollowState(
+         following = initialAnchor?.following ?: true, ownSendId = ownSendId, anchor = initialAnchor)) }
+     var programmatic by remember { mutableStateOf(false) }
+@@ -1281,6 +1292,9 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+         atLatest = follow.following && !model.hasNewer, unreadLabel = unread?.label.orEmpty(),
+         read = model.sharedReadStatus(target))
+     val short = shortWindow()
++    // Keep the latest bubble clear while typing. A short landscape window
++    // already hides these controls while the keyboard occupies the viewport.
++    val inlineNavigation = if (short) !imeVisible else imeVisible
+     val navigationButtons: @Composable (Modifier) -> Unit = { modifier ->
+         if ((events.isNotEmpty() || questions.isNotEmpty()) && !(questions.isNotEmpty() && cardVisible))
+             Row(modifier,horizontalArrangement = Arrangement.spacedBy(if (short) 2.dp else 8.dp),verticalAlignment = Alignment.CenterVertically) {
+@@ -1322,7 +1336,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+     }
+     Column(Modifier.fillMaxSize().imePadding()) {
+         ConversationStatusStrip(syncFacts, refreshing = sync.refreshVisible, sync = sync,
+-            navigation = short && !imeVisible, onRefresh = { model.refreshActivity(explicit = true) }) {
++            navigation = inlineNavigation, onRefresh = { model.refreshActivity(explicit = true) }) {
+             // Compact here ("17 unread", "17+ unread"); the full wording is its description and the Position detail.
+             if (unread != null) Text("${unread.text} unread", Modifier.semantics { contentDescription = unread.description },
+                 color = if (SessionNotificationPreferences.parse(raw ?: session.raw,target)?.muted != true) Mint else Muted,
+@@ -1330,7 +1344,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+             if (offeredQuestionCount > 0) TextButton(onClick = {
+                 if (!questionDisplay.expanded) questionQueue.selected?.let { question -> updateQuestionDisplay { it.open(question) } }
+             }) { Text("Questions ($offeredQuestionCount)") }
+-            if (short && !imeVisible && offeredQuestionCount == 0) navigationButtons(Modifier)
++            if (inlineNavigation && offeredQuestionCount == 0) navigationButtons(Modifier)
+         }
+         if(searchNotice.isNotBlank()) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),verticalAlignment = Alignment.CenterVertically) {
+             Text(searchNotice,Modifier.weight(1f),color = Amber,style = MaterialTheme.typography.bodySmall)
+@@ -1341,7 +1355,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+             Box(Modifier.fillMaxSize().semantics { if (videoCapture || videoOverlayVisible) hideFromAccessibility() }) {
+             ConversationTailRefresh(model, target.key, Modifier.fillMaxSize()) {
+             // Keep the newest bubble above the floating navigation controls.
+-            LazyColumn(Modifier.fillMaxSize().nestedScroll(ownGesture), state = listState, contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = if (short) 4.dp else 72.dp),
++            LazyColumn(Modifier.fillMaxSize().nestedScroll(ownGesture), state = listState, contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = if (short || imeVisible) 4.dp else 72.dp),
+                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                 item(key = "history:earlier") { if (loadStatus?.initial != true) Column(Modifier.fillMaxWidth(),horizontalAlignment = Alignment.CenterHorizontally) {
+                     if(model.olderError.isNotBlank()) {
+@@ -1411,7 +1425,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                 Text(loadStatus.text, Modifier.semantics { if (!obscured) liveRegion = LiveRegionMode.Polite }, color = Muted, style = MaterialTheme.typography.bodyMedium)
+             }
+-            if (!short) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
++            if (!short && !imeVisible) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
+             }
+             RoundVideoRecordingOverlay(model.speech, Modifier.matchParentSize()) { videoOverlayVisible = it }
+         }
+@@ -1616,7 +1630,14 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
+             Box(Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = 280.dp)
+                 .verticalScroll(rememberScrollState())) { SpeechComposerStatus(model) }
+         }
+-        if (WindowInsets.ime.getBottom(LocalDensity.current) == 0 || !shortWindow()) ContextFooter(model, session) {
++        if (!online && !model.demo && draft.status == "editing" && editor.text.isNotBlank()) {
++            val notice = when {
++                model.conversationReadOffline(target) -> "Offline. Your draft will stay here until you send it."
++                model.detailBusy -> "Checking the session before you can send."
++                else -> "Refresh the session to send your draft."
++            }
++            Text(notice, Modifier.padding(horizontal = 12.dp), color = Muted, style = MaterialTheme.typography.labelMedium)
++        } else if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) ContextFooter(model, session) {
+             model.edit(target, editor.text.toString())
+             model.draft(target)
+         }
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+index 7429fe4b29d2..d167af8b7515 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+@@ -996,7 +996,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         sharedReadStatuses = (sharedReadStatuses - target.key + (target.key to status)).entries.toList().takeLast(64).associate { it.toPair() }
+     }
+     var conversationHistoryTruncated by mutableStateOf(false); private set
+-    private data class Frame(val target: Target, val raw: JSONObject, val events: List<Event>, val questions: List<Question>, val observedAt: Long, val bytes: Int, val truncated: Boolean = false, var presentation: Presentation? = null,val window:HistoryWindow?=null,val indexComplete:Boolean=false,val indexing:Boolean=false,val unreadBoundary:String?=null,val inspectedEvents:List<Event> = emptyList(),val settingsInspectionStartNanos:Long=0,val supersededIds:Map<String,String> = emptyMap(),val savedObservedAt:Long?=null)
++    private data class Frame(val target: Target, val raw: JSONObject, val events: List<Event>, val questions: List<Question>, val observedAt: Long, val bytes: Int, val truncated: Boolean = false, var presentation: Presentation? = null,val window:HistoryWindow?=null,val indexComplete:Boolean=false,val indexing:Boolean=false,val unreadBoundary:String?=null,val inspectedEvents:List<Event> = emptyList(),val settingsInspectionStartNanos:Long=0,val supersededIds:Map<String,String> = emptyMap(),val savedObservedAt:Long?=null,
++        val streamRevisions: Map<String, String> = emptyMap(), val unchanged: Boolean = false)
+     internal val conversationSupersededIds:Map<String,String> get() = activeFrame?.supersededIds.orEmpty()
+     private data class Presentation(val messages: List<OutgoingMessage>, val events: List<Event>, val questions: List<Question>)
+     private data class FrameInstall(val source: Frame, val frame: Frame, val guarded: HistoryWindow?, val changed: Boolean)
+@@ -1197,6 +1198,11 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+     var notifications by mutableStateOf(store.notificationEnabled()); private set
+     var pushStatuses by mutableStateOf<Map<String, String>>(emptyMap()); private set
+     private var pendingNotification: Triple<String, String, String>? = null
++    private var restoredChat: String? = null
++    internal fun restoreActivityChat(token: String?) {
++        // A retained model already owns navigation across configuration changes.
++        if (!storageReady && navigationId == 0L) restoredChat = token
++    }
+     init {
+         viewModelScope.launch {
+             snapshotFlow { gitStatusCatalog() }
+@@ -1215,6 +1221,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         viewModelScope.launch {
+             try {
+                 connections = withContext(Dispatchers.IO) { store.connections() }
++                prefetchRecentChat(connections)
+                 pendingEncryptedPairings=withContext(Dispatchers.IO) { connections.filter { it.protocolVersion==2 && runCatching { store.workspaceJournal.load(it).enrollment==null }.getOrDefault(false) }.map { it.id }.toSet() }
+                 persistence = messageRepository.open()
+                 accountsWriter=AccountsPersistence.get(application).open()
+@@ -1238,22 +1245,31 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+                 syncOutgoing()
+                 val connected = connections.mapTo(hashSetOf()) { it.id }
+                 val saved = messageState
+-                val initial = withContext(Dispatchers.Default) {
++                val token = restoredChat
++                val (initial, restored) = withContext(Dispatchers.Default) {
+                     val indexed = saved.conversationIndex.filter { it.target.connectionId in connected }
+                     val stars = SessionFavorites.merge(indexed.map(IndexedConversation::session), emptyList(), saved.sessionActions)
+                     val folders = IndexedProject.restore(saved.projectIndex.filter { it.key.connectionId in connected }, indexed)
+                     val hosts = indexed.distinctBy { MachineKey(it.target.connectionId,it.target.computerId) }.map {
+                         MachineNames.apply(Machine(it.target.connectionId,it.target.computerId,it.computerName,false,lastKnown=true),saved.machineAliases)
+                     }
+-                    Triple(stars, folders, hosts)
++                    Triple(stars, folders, hosts) to token?.let { ChatRestore.resolve(it, stars) }
+                 }
+-                if (!demo && connected == connections.mapTo(hashSetOf()) { it.id } && catalogSessions.isEmpty()) {
++                val installIndex = !demo && connected == connections.mapTo(hashSetOf()) { it.id } && catalogSessions.isEmpty()
++                if (installIndex) {
+                     catalogSessions = initial.first
+                     projects = initial.second
+                     machines = initial.third
+                     refreshReadAttention()
+                 }
+                 storageReady = true
++                // Select in the same main-thread turn that publishes the index.
++                // Background unread decoration may immediately replace that list.
++                if (installIndex && restored != null && restoredChat == token && pendingNotification == null &&
++                    selected == null && navigationId == 0L) {
++                    open(restored)
++                }
++                restoredChat = null
+                 if (connections.isNotEmpty()) refresh()
+                 launch { while(true) { delay(10_000);runCatching { watchScheduledSettings() } } }
+                 launch { persistence!!.state.collectLatest { updateMessageState(it) } }
+@@ -1346,6 +1362,32 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         frames[frame.target.key] = frame
+         while (frames.size > 20 || frames.values.sumOf { it.bytes.toLong() } > 20L * 1024 * 1024) frames.remove(frames.keys.first())
+     }
++    private fun savedFrame(saved: EncryptedConversationFiles.Entry, target: Target, following: Boolean): Frame {
++        val decoded = ConversationDisplayCache.decode(saved.raw)
++        val inspected = NativeParser.events(decoded.raw)
++        return Frame(target, decoded.raw, if (following) inspected.ifEmpty { decoded.events } else decoded.events,
++            NativeParser.questions(decoded.raw), 0, saved.bytes, decoded.truncated,
++            inspectedEvents = inspected, savedObservedAt = saved.observedAt)
++    }
++
++    private fun prefetchRecentChat(initial: List<Connection>) {
++        if (initial.isEmpty()) return
++        val navigation = navigationId
++        viewModelScope.launch {
++            try {
++                val frame = withContext(Dispatchers.IO) {
++                    val saved = historyCache.recent(initial.mapTo(hashSetOf()) { it.id }) ?: return@withContext null
++                    savedFrame(saved, saved.target, following = false)
++                } ?: return@launch
++                if (navigation == navigationId && selected == null && connections == initial &&
++                    frame.target.key !in frames && historyCache.getMemory(frame.target) != null) {
++                    rememberFrame(frame)
++                }
++            } catch (e: CancellationException) { throw e }
++            catch (_: Exception) { /* A missing display hint never blocks opening the list or live chat. */ }
++        }
++    }
++
+     private fun frameInstall(source: Frame): FrameInstall {
+         val retained=listOfNotNull(activeFrame?.takeIf { SessionNotificationPreferences.sameConversation(it.target,source.target) }?.raw,
+             selected?.takeIf { SessionNotificationPreferences.sameConversation(it.target,source.target) }?.raw,
+@@ -1377,7 +1419,9 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         frame.presentation?.let { prepared ->
+             androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                 conversationEvents = prepared.events; conversationOutgoing = prepared.messages; conversationQuestions = prepared.questions
+-                activity = frame.raw; activityVerified = verified /* BEGIN QUESTION_AVAILABILITY_PROBE writer-install-presentation */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.INSTALL_PRESENTATION) /* END QUESTION_AVAILABILITY_PROBE writer-install-presentation */; historyCached = !verified; conversationHistoryTruncated = frame.truncated
++                activity = frame.raw
++                publishPresentationVerification(verified)
++                conversationHistoryTruncated = frame.truncated
+                 conversationObservedAt = frame.observedAt.takeIf { it > 0 } ?: frame.savedObservedAt
+                 if (verified) { questionCheckedAt = android.os.SystemClock.elapsedRealtime(); questionProjectionComplete = frame.raw.optBoolean("pending_questions_complete", true) }
+                 publishPagingMetadata(frame)
+@@ -1386,6 +1430,10 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         }
+         preparePresentation()
+     }
++    private fun publishPresentationVerification(verified: Boolean) {
++        activityVerified = verified /* BEGIN QUESTION_AVAILABILITY_PROBE writer-install-presentation */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.INSTALL_PRESENTATION) /* END QUESTION_AVAILABILITY_PROBE writer-install-presentation */
++        historyCached = !verified
++    }
+     private fun publishPagingMetadata(frame:Frame) {
+         val window=frame.window
+         if(window!=null) { hasOlder=window.hasBefore;hasNewer=window.hasAfter;historyEpoch=window.epoch;historyComplete=frame.indexComplete;historyIndexing=frame.indexing }
+@@ -1456,13 +1504,24 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+             if (activityVerified) openPendingAgent()
+         }
+     }
++    private var processDetailsTarget: Target? = null
++
++    internal fun showProcessDetails(target: Target, visible: Boolean) {
++        if (visible) processDetailsTarget = target
++        else if (processDetailsTarget == target) processDetailsTarget = null
++    }
++
+     private suspend fun inspectOnce(connection: Connection, target: Target, fresh: Boolean = false,
+         current: () -> Boolean = { true }): Deferred<Frame> {
+         InspectionFlights.existing(inspections,target,fresh,current)?.let { return it }
+         val observedAt = System.currentTimeMillis()
+         val task = viewModelScope.async {
+             val settingsInspectionStartNanos=android.os.SystemClock.elapsedRealtimeNanos()
+-            val raw = api.inspect(connection, target)
++            val base = frames[target.key]?.takeIf {
++                it.target == target && it.observedAt > 0 && it.streamRevisions.isNotEmpty()
++            }?.let { ChatSync.Inspection(it.raw, it.streamRevisions) }
++            val inspection = api.inspectChat(connection, target, base, processes = processDetailsTarget == target)
++            val raw = inspection.raw
+             val resolved = if (target.archiveId.isNotBlank()) target else target.copy(run = raw.string("run_id"), conversation = raw.string("conversation_id"))
+             val previous = frames[resolved.key]
+             val currentWindow=historyWindows[resolved.key]
+@@ -1475,7 +1534,9 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+                 Triple(Frame(resolved,raw,events,NativeParser.questions(raw),observedAt,
+                     raw.toString().toByteArray(Charsets.UTF_8).size+EventHistoryCodec.encode(events).toString().toByteArray(Charsets.UTF_8).size,
+                     retained.truncated || previous?.truncated==true || raw.optBoolean("mobile_history_truncated") || raw.optBoolean("history_truncated") ||
+-                        raw.optBoolean("message_events_truncated") || raw.optBoolean("provider_messages_truncated"),window=window,indexComplete=historyComplete && !nativeUnknown,indexing=historyIndexing,inspectedEvents=incoming,settingsInspectionStartNanos=settingsInspectionStartNanos,supersededIds=retained.supersededIds),retained.supersededIds,window)
++                        raw.optBoolean("message_events_truncated") || raw.optBoolean("provider_messages_truncated"),window=window,indexComplete=historyComplete && !nativeUnknown,indexing=historyIndexing,inspectedEvents=incoming,settingsInspectionStartNanos=settingsInspectionStartNanos,supersededIds=retained.supersededIds,
++                    streamRevisions = inspection.revisions, unchanged = inspection.revisions.isNotEmpty() &&
++                        inspection.revisions == base?.revisions),retained.supersededIds,window)
+             }
+             // A page can publish during Default parsing. Rebase before mutating the
+             // window map, so the older inspection snapshot cannot erase that page.
+@@ -3340,20 +3401,23 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+             }
+         }
+         if (warm == null) frames.remove(session.target.key)
+-        if (warm != null) installFrame(warm, false)
++        if (warm != null) {
++            // The disk projection already contains the displayed messages.
++            // Pending sends and questions still require normal reconciliation.
++            if (warm.observedAt == 0L && warm.questions.isEmpty() && outgoing.none { it.belongsTo(target) })
++                warm.presentation = Presentation(emptyList(), warm.events, emptyList())
++            installFrame(warm, false)
++        }
+         else if (!demo) {
+             val navigation = navigationId
+             checkingCache = true
+             cacheJob = viewModelScope.launch {
+                 try {
+-                    val saved = historyCache.saved(session.target) ?: return@launch
+-                    val frame = withContext(Dispatchers.Default) {
+-                        val decoded = ConversationDisplayCache.decode(saved.raw)
+-                        val inspected = NativeParser.events(decoded.raw)
+-                        Frame(session.target, decoded.raw, if (following) inspected.ifEmpty { decoded.events } else decoded.events,
+-                            NativeParser.questions(decoded.raw), 0, saved.bytes, decoded.truncated,
+-                            inspectedEvents = inspected, savedObservedAt = saved.observedAt)
+-                    }
++                    // Finish decoding before returning to the busy first UI frame.
++                    val frame = withContext(Dispatchers.IO) {
++                        val saved = historyCache.saved(session.target) ?: return@withContext null
++                        savedFrame(saved, session.target, following)
++                    } ?: return@launch
+                     if (navigationId == navigation && selected?.target == session.target && !activityVerified && activeFrame == null &&
+                         connections.any { it.id == session.target.connectionId }) {
+                         if (frames[session.target.key] == null) rememberFrame(frame)
+@@ -3455,6 +3519,33 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         else selectedProject = null
+         if(!demo) watchHistoryHeads()
+     }
++    internal fun quietConversation(target: Target): Boolean =
++        activityVerified && activeFrame?.unchanged == true && activity?.string("activity") == "idle" &&
++            (activity?.optJSONObject("process_work")?.optInt("count") ?: 0) == 0 &&
++            target.agentId.isBlank() && processDetailsTarget != target && conversationQuestions.isEmpty() &&
++            outgoing.none { it.belongsTo(target) && it.blocksSending }
++
++    internal fun refreshOnReturn() {
++        if (demo || !storageReady) return
++        val target = selected?.target
++        if (target == null) {
++            if (connections.isNotEmpty()) refresh()
++            return
++        }
++        if (target.archiveId.isNotBlank() || terminalVisible) return
++        // Keep the messages and draft in place, but a long absence cannot
++        // leave stale commands or native questions enabled while reconnecting.
++        val frame = activeFrame
++        if (frame?.target == target && activityVerified &&
++            System.currentTimeMillis() - frame.observedAt !in 0L..5_000L) {
++            // The retained presentation is already on screen. Do not merge it
++            // again or reset the reader's position on the first frame back.
++            activeFrameVerified = false
++            publishPresentationVerification(false)
++        }
++        refreshActivity()
++    }
++
+     fun refreshActivity(explicit: Boolean = false) {
+         refreshActivity(explicit,freshInspection=false)
+     }

@@ -1,27 +1,23 @@
 //! The actor owns task message admission, fixed plans, the original
 //! `hgs task message` child and its actual custody. Its records stay separate
 //! from the creation leaves and task-start reconciliation.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod child;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod consent;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod runtime;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) use runtime::Runtime;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod recovery;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod staging;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use child::adopt_custody;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) use recovery::Recovery;
-#[cfg_attr(windows, allow(dead_code))]
-// The reference form's custody inputs; migrated everywhere, used on POSIX.
 mod inputs;
-#[cfg_attr(windows, allow(dead_code))]
-// Windows keeps bounded receipts; this executor is POSIX-only, like clone.
 mod ledger;
 
 // Merge-order allocation: the next free Store version when this lands. A
@@ -74,7 +70,7 @@ pub(super) fn startup(db: &mut rusqlite::Connection) -> anyhow::Result<()> {
 
 /// The read-only discovery of this service's staging directory for the
 /// reference form: routing data for the exact current scope, never
-/// permission. Windows, which executes no task message, has none.
+/// permission.
 pub(super) fn staging_route(
     store: &super::store::Store,
     location: &super::store::Location,
@@ -83,14 +79,15 @@ pub(super) fn staging_route(
     use zerus_client_core::desktop::task_message as wire;
     let unavailable = serde_json::json!({"abi": wire::ABI, "read_only": true,
         "code": "task_message_staging_unavailable"});
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (store, location, value);
         unavailable
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         use anyhow::ensure;
+        #[cfg(unix)]
         use std::os::unix::fs::OpenOptionsExt;
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -120,12 +117,16 @@ pub(super) fn staging_route(
             // Only a held, private directory is named: the actor creates it
             // when it starts, and a client never creates it.
             let staging = location.root.join(staging::STAGING);
+            #[cfg(windows)]
+            let _held = zerus_windows_private::slots::Folder::open(&staging, false)?;
+            #[cfg(unix)]
             let held = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(
                     libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
                 )
                 .open(&staging)?;
+            #[cfg(unix)]
             ensure!(
                 crate::platform::verify_private_directory(&held)?,
                 "task message staging is not private"

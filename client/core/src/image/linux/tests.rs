@@ -74,6 +74,27 @@ fn original_native_child_observation_binds_the_snapshot_and_keeps_input_private(
 }
 
 #[test]
+fn native_snapshot_requires_close_on_exec_in_the_child() {
+    let pin = Pin::open(Path::new("/bin/cat")).unwrap();
+    let fd = pin.image.as_raw_fd();
+    let mut cmd = Command::new(pin.executable());
+    cmd.stdin(std::process::Stdio::null());
+    // SAFETY: mutate only this child's copy before the image hook runs.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    pin.inherit(&mut cmd).unwrap();
+    assert_eq!(cmd.status().unwrap_err().raw_os_error(), Some(libc::EPERM));
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+    assert!(command(&pin).status().unwrap().success());
+}
+
+#[test]
 fn script_extracted_input_or_a_reaped_child_cannot_supply_native_custody_identity() {
     let f = Fixture::new();
     let pin = Pin::open(&f.script()).unwrap();

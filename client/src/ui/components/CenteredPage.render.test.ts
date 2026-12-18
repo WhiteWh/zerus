@@ -12,7 +12,7 @@ afterEach(() => {
   restoreSettings();
 });
 
-function mount(page: "analytics" | "overview") {
+function mount(page: "analytics" | "overview" | "teams") {
   const root = document.body.appendChild(document.createElement("div"));
   let scroller!: HTMLDivElement;
   dispose = render(() => createComponent(CenteredPage, { page, scroller: el => { scroller = el; }, children: "Report" }), root);
@@ -42,7 +42,24 @@ it("resizes Analytics from either edge without changing Overview or remounting t
   expect(t.scroller.firstElementChild).toBe(t.column);
 });
 
-it.each(["analytics", "overview"] as const)("previews %s drags locally and saves only on release", async page => {
+it("keeps the team list wider by default, with its own full width and reset", async () => {
+  const t = mount("teams");
+  expect(t.width()).toBe("1440px");
+  expect(t.edge().getAttribute("aria-label")).toBe("Team list width");
+  t.edge(true).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+  expect(t.width()).toBe("1400px");
+  expect(num("client/analyticsWidth")).toBe(1200);
+  expect(num("client/overviewWidth")).toBe(1200);
+  await setSetting("client/teamsFullWidth", true, { persist: false });
+  expect(t.column.classList.contains("full")).toBe(true);
+  expect(t.edge()).toBeNull();
+  await setSetting("client/teamsFullWidth", false, { persist: false });
+  expect(t.width()).toBe("1400px");
+  t.edge().dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  expect(t.width()).toBe("1440px");
+});
+
+it.each(["analytics", "overview", "teams"] as const)("previews %s drags locally and saves only on release", async page => {
   const key = `client/${page}Width`;
   await setSetting(key, 1200, { persist: false });
   const t = mount(page);
@@ -63,5 +80,5 @@ it.each(["analytics", "overview"] as const)("previews %s drags locally and saves
   send("pointerup", 500);
   expect(num(key)).toBe(1000);
   edge.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Home" }));
-  expect(num(key)).toBe(1200);
+  expect(num(key)).toBe(page === "teams" ? 1440 : 1200);
 });

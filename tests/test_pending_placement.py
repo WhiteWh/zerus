@@ -29,22 +29,10 @@ class PendingPlacement(child.Placement, child.Base):
     def tearDown(self):
         for stop in reversed(self.worker_stops):
             stop()
-        directory = self.state / 'listing-metadata'
-        if directory.is_dir():
-            result = subprocess.run([str(child.HGS), 'listing-index', 'disable', '--json'],
-                                    env=self.env, capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            deadline = time.monotonic() + 5
-            while (directory / 'worker.lock').exists():
-                with (directory / 'worker.lock').open('rb') as held:
-                    try:
-                        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        self.assertLess(time.monotonic(), deadline, 'private display worker did not settle')
-                time.sleep(.02)
         for path in self.leads:
             path.unlink(missing_ok=True)
+        # The base disables listing, waits for helper EOF and verifies the
+        # resident publisher lease before removing the private state.
         child.Base.tearDown(self)
 
     named = child.LifecycleChild.named
@@ -140,10 +128,19 @@ class PendingPlacement(child.Placement, child.Base):
         self.until(lambda: not pending.exists(), 'the completed intent was not drained', within=12)
         self.check_unrelated()
 
+    def exit_observed(self, name, *, require_retired=False):
+        # The supervisor can unlink the old record between the directory
+        # scan and open. Require a fresh scan before claiming it is gone.
+        try:
+            row = self.binding(name)
+        except FileNotFoundError:
+            return False
+        return not row or (not require_retired and row.get('completion_source') == 'supervisor')
+
     def end(self, name):
         self.t('send-keys', '-t', '=' + name + ':', '-l', 'exit')
         self.t('send-keys', '-t', '=' + name + ':', 'Enter')
-        self.until(lambda: not self.binding(name) or self.binding(name).get('completion_source') == 'supervisor',
+        self.until(lambda: self.exit_observed(name),
                    'the fixture supervisor did not confirm exit')
 
     def test_a_person_tombstone_while_pending_wins_over_folder_inference(self):
@@ -189,7 +186,7 @@ class PendingPlacement(child.Placement, child.Base):
         pending = self.pending(name)
         old = self.binding(name)
         self.end(name)
-        self.until(lambda: not self.binding(name), 'the old supervisor did not retire')
+        self.until(lambda: self.exit_observed(name, require_retired=True), 'the old supervisor did not retire')
         # Record retirement precedes the shell/tmux teardown. A new-only
         # launch checks BOTH, so wait for this exact private terminal too.
         def terminal_gone():
@@ -256,13 +253,12 @@ class PendingPlacement(child.Placement, child.Base):
         self.swarm('initialize', request={'projects': [dict(id='tree', name='Tree',
             color='#234567', sessions=[], folders=[dict(id='anchor', machine_id=self.node,
             path=str(self.folder), name='')])]})
-        # Keep the no-inference check on both platforms. Only Linux
-        # can activate the index, macOS reads the canonical display.
+        # Exercise explicit enable on Linux and lazy activation on macOS.
         if sys.platform.startswith('linux'):
             self.hgs('listing-index', 'enable', '--json')
         def displayed():
-            result = subprocess.run([str(child.HGS), 'ls', '--json', '--local'],
-                                    env=self.env, capture_output=True, text=True, timeout=10)
+            result = self.custody.run([str(child.HGS), 'ls', '--json', '--local'],
+                                      env=self.env, capture_output=True, text=True, timeout=10)
             if result.returncode == 0:
                 self.assertIn(name, result.stdout)
                 return True

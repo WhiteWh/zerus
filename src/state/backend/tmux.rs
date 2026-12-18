@@ -19,6 +19,45 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+// HGS_CLIENT is the last client to attach, including to a plain tmux
+// session. Only creation and run markers identify managed sessions.
+const LIST_FORMAT: &str = concat!(
+    "#{session_name}\t#{session_attached}\t#{session_created}\t#{session_id}\t#{HGS_LAUNCH_ID}",
+    "\t#{pid}\t#{?HGS_SESSION,1,#{?@hgs_run,1,0}}\t#{session_windows}\t#{window_panes}",
+    "\t#{?#{m/r:^[a-zA-Z0-9._-]+$,#{pane_current_command}},#{pane_current_command},-}",
+    "\t#{?#{m/r:^[0-9a-f:-]+$,#{HGS_DISPLAY_PARENT}},#{HGS_DISPLAY_PARENT},-}"
+);
+
+// A name such as "claude/build" is user input, not a provider report.
+// Only expose recognized foreground programs, never argv or environment text.
+// The optional launcher is a display hint and grants no agent capabilities.
+fn discovery<'a>(row: &SessionRow, mut fields: impl Iterator<Item = &'a str>) -> Option<serde_json::Value> {
+    let server = fields.next()?.parse::<u32>().ok()?;
+    let managed = fields.next()? == "1";
+    let windows = fields.next()?;
+    let panes = fields.next()?;
+    let command = fields.next()?;
+    let parent = fields.next().and_then(|value| value.split_once(':')).filter(|(id, run)| {
+        zerus_client_core::creation::canonical_uuid(id) && zerus_client_core::creation::canonical_uuid(run)
+    });
+    if server < 2 || row.created == 0 || !row.launch_id.is_empty() || managed {
+        return None;
+    }
+    let id = row.id.strip_prefix('$')?.parse::<u64>().ok()?;
+    let program = match (windows, panes, command) {
+        ("1", "1", name) if zerus_client_core::untracked_shell::shell(name) => "sh",
+        ("1", "1", "codex" | "claude" | "kimi" | "qwen" | "hermes" | "opencode" | "cursor" | "dsh") => command,
+        ("1", "1", "cursor-agent") => "cursor",
+        _ => "unknown",
+    };
+    Some(serde_json::json!({
+        "id": format!("{server}:{id}:{}", row.created),
+        "program": program,
+        "launcher": parent.map(|(id, _)| id),
+        "launcher_run": parent.map(|(_, run)| run),
+    }))
+}
+
 #[cfg(target_os = "linux")]
 mod scope;
 
@@ -162,6 +201,7 @@ fn field_format(field: PaneField) -> &'static str {
         PaneField::InMode => "#{pane_in_mode}",
         PaneField::CurrentCommand => "#{pane_current_command}",
         PaneField::Dead => "#{pane_dead}",
+        PaneField::ManagedTerminal => "#{?HGS_LAUNCH_ID,1,#{?HGS_SESSION,1,0}}",
         PaneField::RunMarker => "#{@hgs_run}",
         PaneField::BracketedPaste => "#{bracket_paste_flag}",
         PaneField::Tty => "#{pane_tty}",
@@ -483,7 +523,7 @@ impl TerminalBackend for Tmux {
             &[
                 "list-sessions",
                 "-F",
-                "#{session_name}\t#{session_attached}\t#{session_created}\t#{session_id}\t#{HGS_LAUNCH_ID}",
+                LIST_FORMAT,
             ],
         )
         .unwrap_or_default();
@@ -500,13 +540,16 @@ impl TerminalBackend for Tmux {
             .filter(|line| !line.is_empty())
             .map(|line| {
                 let mut fields = line.split('\t');
-                SessionRow {
+                let mut row = SessionRow {
+                    discovery: None,
                     name: fields.next().unwrap_or_default().into(),
                     attached: fields.next().unwrap_or("0").parse::<u64>().unwrap_or(0),
                     created: fields.next().unwrap_or("0").parse::<u64>().unwrap_or(0),
                     id: fields.next().unwrap_or_default().into(),
                     launch_id: fields.next().unwrap_or_default().into(),
-                }
+                };
+                row.discovery = discovery(&row, fields);
+                row
             })
             .collect();
         // tmux reports a failed listing as no sessions, as hgs always has.
@@ -569,6 +612,31 @@ impl TerminalBackend for Tmux {
             })
             .collect())
     }
+    fn shell_folder(&self, name: &str) -> Option<super::ShellFolder> {
+        // The exact session's active pane. Keep the path between separators
+        // so trailing whitespace cannot be mistaken for command framing.
+        let output = tmux(
+            &owned(&[
+                "display-message",
+                "-p",
+                "-t",
+                &pane_target(Target::Name(name)),
+                "#{session_name}\t#{HGS_LAUNCH_ID}\t#{session_created}\t#{pane_current_path}\t#{pane_dead}\t#{@hgs_run}",
+            ]),
+            true,
+        ).ok()?;
+        let text = std::str::from_utf8(&output.stdout).ok()?.strip_suffix('\n')?;
+        let fields: Vec<_> = text.split('\t').collect();
+        let [actual, launch, created, cwd, "0", ""] = fields.as_slice() else {
+            return None;
+        };
+        (*actual == name).then_some(super::ShellFolder {
+            launch_id: (*launch).into(),
+            created: created.parse().ok()?,
+            cwd: (*cwd).into(),
+        })
+    }
+
     fn pane_paths(&self) -> Result<Vec<PanePath>> {
         let output = tmux(
             &owned(&[
@@ -985,7 +1053,7 @@ impl TerminalBackend for Tmux {
     }
     fn describe(&self, operation: &DryRun) -> String {
         match operation {
-            DryRun::ListJson => "tmux list-clients -F \"#{client_session}\\t#{client_tty}\"\ntmux list-sessions -F \"#{session_name}\\t#{session_attached}\\t#{session_created}\\t#{session_id}\\t#{HGS_LAUNCH_ID}\"".into(),
+            DryRun::ListJson => format!("tmux list-clients -F \"#{{client_session}}\\t#{{client_tty}}\"\ntmux list-sessions -F \"{}\"", LIST_FORMAT.replace('\t', "\\t")),
             DryRun::List => "tmux list-sessions".into(),
             // Every word as the shell reads it: a session name is free text (zerus-sa9qn.38).
             DryRun::Attach { session, client } => format!(
@@ -1030,6 +1098,26 @@ impl TerminalBackend for Tmux {
 mod tests {
     use super::super::PaneField::*;
     use super::*;
+
+    #[test]
+    fn discovered_program_depends_on_the_only_pane_never_on_the_session_name() {
+        let row = SessionRow {
+            name: "claude".into(), id: "$3".into(), created: 101, attached: 0,
+            launch_id: String::new(), discovery: None,
+        };
+        let observed = |fields: &str| discovery(&row, fields.split(' '));
+        let unknown = observed("44 0 1 1 python3 -").unwrap();
+        assert_eq!(unknown["id"], "44:3:101");
+        assert_eq!(unknown["program"], "unknown");
+        assert!(!unknown.to_string().contains("python"));
+        assert_eq!(observed("44 0 1 1 bash -").unwrap()["program"], "sh");
+        assert_eq!(observed("44 0 1 1 codex -").unwrap()["program"], "codex");
+        assert_eq!(observed("44 0 1 2 codex -").unwrap()["program"], "unknown");
+        assert!(observed("44 1 1 1 bash -").is_none());
+        assert!(observed("44 1 1 1 bash invalid").is_none());
+        let hint = observed("44 0 1 1 bash 843112d5-2d12-4592-9d4c-88bda4e57df1:6b1f91ba-5b2b-496f-84cf-f04baccda78b").unwrap();
+        assert_eq!(hint["launcher"], "843112d5-2d12-4592-9d4c-88bda4e57df1");
+    }
 
     /// zerus-5sl7r: only the server that created the pane, by its pid and
     /// start time, says anything of it, and a live pane is the launch only

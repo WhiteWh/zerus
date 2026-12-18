@@ -38,9 +38,7 @@ pub mod queue;
 pub mod reference;
 pub mod saved;
 pub mod send;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use handed::{CompactRoute, DeferredRoute, ResumeRoute};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use questions::AnswerRoute;
 #[cfg(feature = "media")]
 mod voice;
@@ -533,6 +531,8 @@ pub(crate) struct Composer {
     /// The original timed-out compaction whose presentation can be dismissed.
     timed_out_compaction: Option<String>,
     pub(crate) storage_error: Option<String>,
+    /// An add or Undo refusal belongs to this attachment list, separate from delivery notices.
+    attachment_error: Option<String>,
     pub(crate) removed: Option<(usize, Attachment)>,
     pub(crate) attaching: bool,
     /// A rename's store call runs: the composer is locked, as Qt's loading keys.
@@ -620,6 +620,7 @@ impl Composer {
             gave_up: None,
             timed_out_compaction: None,
             storage_error: None,
+            attachment_error: None,
             removed: None,
             attaching: false,
             renaming: false,
@@ -723,13 +724,27 @@ impl Composer {
         // A newer error is not the given-up send's to dismiss.
         self.gave_up = None;
         self.timed_out_compaction = None;
+        self.attachment_error = None;
         self.notice = text.into();
         self.error = true;
+    }
+
+    /// Adding a file supersedes an earlier failure, but never a delivery still being resolved.
+    fn attachment_result(&mut self, error: Option<String>) {
+        if self.uncertain || self.handed.is_some() {
+            return;
+        }
+        self.gave_up = None;
+        self.timed_out_compaction = None;
+        self.notice.clear();
+        self.error = false;
+        self.attachment_error = error;
     }
 
     /// The attachment list changed: its files get new `zerus-file` paths.
     pub(crate) fn attachments_changed(&mut self) {
         self.attachments_rev += 1;
+        self.attachment_error = None;
     }
 
     /// Attachment bytes this composer holds, an Undo's file included.
@@ -920,11 +935,9 @@ pub(crate) struct Shared {
     /// The selected desktop service's deferred send route, if any.
     pub(crate) deferred: Mutex<Option<Arc<handed::DeferredRoute>>>,
     pub(crate) verified_send: Mutex<Option<Arc<handed::VerifiedRoute>>>,
-    /// The selected service's compact-to-send route: Linux and macOS in
-    /// desktop-service mode only.
+    /// The selected desktop service's compact-to-send route, if any.
     pub(crate) compact: Mutex<Option<Arc<handed::CompactRoute>>>,
-    /// The selected service's session resume route: Linux and macOS in
-    /// desktop-service mode only.
+    /// The selected desktop service's session resume route, if any.
     pub(crate) resume: Mutex<Option<Arc<handed::ResumeRoute>>>,
     /// Its deferred answer route, if any.
     pub(crate) answer_route: Mutex<Option<Arc<questions::AnswerRoute>>>,
@@ -1688,14 +1701,11 @@ impl Composers {
                 composer.anchor = added.cursor as i64;
                 composer.text_epoch += 1;
                 composer.attachments_changed();
-                if !composer.uncertain {
-                    composer.notice.clear();
-                    composer.error = false;
-                }
+                composer.attachment_result(None);
                 composer.bind_new_content();
                 self.save(composer);
             }
-            Err(error) => composer.show_error(error),
+            Err(error) => composer.attachment_result(Some(error)),
         }
         drop(hub);
         self.changed();
@@ -1768,7 +1778,7 @@ impl Composers {
             None
         };
         if let Some(refusal) = refusal {
-            composer.show_error(refusal);
+            composer.attachment_result(Some(refusal.into()));
             drop(hub);
             self.changed();
             return;
@@ -2157,6 +2167,7 @@ impl Composers {
         let attachments_blocked =
             !composer.draft.attachments.is_empty() && !session.attachments_available;
         let too_long = composer.draft.text.len() > MAX_TEXT_BYTES;
+        let mut own_error = composer.waiting.is_none() && composer.error;
         let mut status = if composer.recording_owner.is_some() {
             "Recording voice. Space / Esc to stop.".into()
         } else if let Some(error) = &composer.storage_error {
@@ -2166,6 +2177,13 @@ impl Composers {
         } else if composer.error || composer.uncertain || composer.handed.is_some() {
             // A held original shows the service's line from its hand-over.
             composer.notice.clone()
+        } else if let Some(error) = composer
+            .attachment_error
+            .as_ref()
+            .filter(|_| !composer.sending)
+        {
+            own_error = true;
+            error.clone()
         } else {
             String::new()
         };
@@ -2184,7 +2202,7 @@ impl Composers {
         // Qt's `ownError` (`MessageComposer.cpp:1202`): an uncertain mark
         // alone is a caution, not an error. The session status is one when
         // it is shown and Qt marks it so (1225).
-        let status_error = (composer.waiting.is_none() && composer.error)
+        let status_error = own_error
             || too_long
             || composer.storage_error.is_some()
             || (status == session.session_status && session.session_status_error);
@@ -3985,6 +4003,11 @@ pub(crate) mod tests {
             Some("0.txt"),
             "Undo stays available"
         );
+        c.remove(view.handle, 0);
+        let updated = c.current().unwrap();
+        assert_eq!(updated.attachments.len(), attachments::MAX_ATTACHMENTS - 1);
+        assert!(!updated.status_error, "{}", updated.status);
+        assert_ne!(updated.status, view.status);
     }
 
     /// Keeps a folder from taking new entries until it drops, a panic
@@ -4183,6 +4206,18 @@ pub(crate) mod tests {
         let view = c.current().unwrap();
         assert_eq!(view.status, zerus_client_core::drafts::INTERRUPTED);
         assert!(!view.status_error && !view.can_send);
+
+        c.attach_paths(
+            view.handle,
+            vec![root.join("missing.txt")],
+            Selection::default(),
+        );
+        let after = until(&c, |v| !v.attaching);
+        assert_eq!(
+            after.status, view.status,
+            "a file error must not hide uncertain delivery"
+        );
+        assert!(!after.status_error && !after.can_send);
     }
 
     #[test]

@@ -303,18 +303,28 @@ impl Pin {
         }
         let fd = self.image.as_raw_fd();
         command.arg0(&self.requested);
-        if !self.script {
-            // Native ELF resolves its executable descriptor before exec closes
-            // CLOEXEC files. It needs no inherited execution descriptor.
-            return Ok(());
-        }
-        // SAFETY: allocation-free fcntl only after fork. No parent flags change;
-        // the live Context retains this descriptor through spawn and all I/O.
-        // Scripts need this one descriptor after exec to read their exact source.
+        // Keep the child-side check for ELF too. On Linux the fast spawn path
+        // can return while /proc/<pid>/exe still shows the parent. With a
+        // pre-exec hook std waits for its close-on-exec error pipe before the
+        // first image observation. Never retry a mismatched child or send input
+        // to make it ready.
+        let script = self.script;
+        // SAFETY: allocation-free fcntl only after fork. No parent flags change.
+        // Only a script interpreter needs the source descriptor after exec.
         unsafe {
             command.pre_exec(move || {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if !script {
+                    return if flags & libc::FD_CLOEXEC != 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from_raw_os_error(libc::EPERM))
+                    };
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                     Err(io::Error::last_os_error())
                 } else {
                     Ok(())

@@ -48,7 +48,7 @@ export const WORKTREE_STORE_COMMAND = "hgs worktrees recover-receipts --start-fr
 export const WORKTREE_STORE_EXPLANATION = trNoop("The clone is kept. Worktree creation did not start, and earlier results stay unconfirmed. Open a separate store only after checking any earlier destination and branch. The original receipt store is not changed.");
 export const WORKTREE_STORE_FAILED = trNoop("The separate store could not be opened: %1");
 export const WORKTREE_STORE_PEER_REVIEW = trNoop("Worktree records are on %1. Earlier results stay unconfirmed. Check the original store, earlier destination and branch on that computer before creating again.");
-export const WORKTREE_STORE_PEER_MAC = trNoop("For an older store with a changed device number, run the recovery command in a local terminal on that Mac. See Session creation progress in the reference.");
+export const WORKTREE_STORE_PEER_MAC = trNoop("Open a separate store on %1 for new worktrees. Zerus keeps the original records and leaves earlier results unconfirmed. Check the destination and branch before creating again.");
 export const BUTTON = {
   resume: trNoop("Continue setup"), check: trNoop("Check result"), stop: trNoop("Stop creating"), stopAfter: trNoop("Stop after preparation"),
   recreate: trNoop("Recreate…"), edit: trNoop("Edit choices…"), hide: trNoop("Hide status"), back: trNoop("Return to filters"),
@@ -323,8 +323,10 @@ export function placeCreations(rows: Row[], scope: ListScope, state: Placement):
     if (!segment && !cards.length && !adds) continue;
     const header = segment?.header ?? headerRow(h, scope.members.get(h.id) ?? [], scope.online);
     out.push({ ...header, total: header.total + cards.length + (adds && !counted ? 1 : 0) });
-    if (h.collapsed) continue;
     const members = segment?.rows ?? [];
+    // groupRows already retained favorites and their parent paths. A
+    // pending launch must not remove them from unrelated folded projects.
+    if (h.collapsed) { out.push(...members); continue; }
     out.push(...(adds ? withSession(members, adds, scope.members.get(h.id) ?? [], scope) : members), ...cardRows(cards));
   }
   return out;

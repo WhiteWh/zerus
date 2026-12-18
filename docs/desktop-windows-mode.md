@@ -32,6 +32,78 @@ started with `--background` can report requested `background` but effective
 presence writer, including while that writer drains. These display fields do
 not grant authority or replace the individual component readiness checks.
 
+## Windows integration
+
+The installed app and portable ZIP have the same setup controls under
+**Settings > Background service > Windows integration**. Keep the matching
+`hgs.exe` next to the app. A custom CLI selection or replay disables these
+controls. To host local sessions, first enable **Local sessions** in Machines.
+
+1. **Check registration** reads the service task and notification registration
+   for this Windows account. Registered components can still be offline.
+2. **Set up background service…** asks before adding the missing components.
+   A fresh task runs in passive mode at the next Windows sign-in. A missing
+   notification registration alone does not require reinstalling the task or
+   restarting the service. Each install must return a matching receipt and
+   pass readback. A changed, partial or uncertain registration stops setup.
+   Check again before deciding what to do. Keep existing entries for review.
+3. **Connect at startup…** saves the current configuration identifier in
+   `HKCU\Software\hgdev\Zerus\DesktopServiceConfiguration`. A normal launch
+   uses the service only if a fresh read confirms the owned registration for
+   that configuration. An explicit `ZERUS_CLIENT_DESKTOP_SERVICE` takes
+   precedence. **Restore default startup…** clears only the saved choice.
+   **Start Zerus at login** controls the separate GUI login item.
+4. If the service is running, choose **Restart Zerus** to reconnect. For a new
+   task, save your work and sign out and back in to Windows before opening
+   Zerus. Grant background access and choose **Use background mode…** separately
+   in Settings when offered. Setup never grants, rearms or changes service mode.
+
+### Recover folders from older installations
+
+If setup reports `desktop folders must be private directories`, open
+**Windows integration** and choose **Check registration**. Some older
+installations created folders owned by the Windows Administrators group.
+**Repair folder ownership…** lists the affected paths. Review them and
+confirm in the native window. Zerus checks registration again afterwards.
+Setting up the service, connecting at startup and granting background work
+remain separate choices.
+
+The read-only command `hgs desktop folder-ownership status --json` inspects
+only the default Windows profile. The eligible folders under that profile are
+`.local\state\hgs\sessions`, its `desktop` child and `.local\share\hgs\host`.
+An empty list means no ownership change is proposed. An inspection error is
+not permission to reset a folder. Keep the original data for review.
+
+The bundled CLI requires the original installed frontend for each change.
+It checks the account, configuration, folder identities and access rules
+against the review, pins the path and changes only the owner on each verified
+directory handle. The account must already have full control. Links, unsafe
+ancestors, unknown grants, other owners and custom locations are refused.
+No child file, permission rule, service task or background consent is
+changed. Files still need to pass their own private-state checks. If the
+operation stops partway through, use **Check registration** to inspect what
+remains. Each further repair requires a fresh confirmation.
+
+## Connected service with a warning
+
+Open **Settings > Background service** to see which components are still
+unavailable. The footer shows the same reasons on focus or hover. From the
+same signed-in Windows account, inspect `hgs desktop status --json` and
+`lifecycle.background` before changing the service mode again.
+
+* If `attention` stays at `awaiting_native_handoff` on a portable installation,
+  use **Windows integration** or check `hgs desktop notification-registration status --json`. A fresh profile
+  also needs the separate [Windows notification registration](installation.md#windows-limitations).
+  After the maintained desktop task is installed, use the same staged CLI for
+  `hgs desktop notification-registration install --json` if registration is
+  absent. Preserve foreign or incomplete registrations for review. The running
+  service checks again automatically.
+* If `presence` reports `write_failed`, the service could not publish the
+  activity record. On Windows the writer now replaces `desktop-presence.json`
+  through the original file handle so that readers can keep the state directory
+  pinned. `inputs_unknown` means the sampler lacks reliable idle or lock data.
+  Neither status confirms recent user activity.
+
 ## Caller and ownership
 
 The caller must be outside an agent tree and have either the actual selected
@@ -165,8 +237,7 @@ qualify the Task Scheduler or installed Settings path.
 already retiring Windows service whose selected CLI was replaced. Ordinary
 same-mode selection and `registration install --json` keep their existing
 behavior. This operation never toggles mode, updates the unchanged definition,
-reinstalls, revokes, Rearms or creates a Grant. Installed PC qualification
-remains outstanding.
+reinstalls, revokes, Rearms or creates a Grant.
 
 The Service consumer now offers **Settings > Background service > Service refresh required >
 Refresh background service…** when a bounded native read proves the original
@@ -183,15 +254,31 @@ none replays Stop or RunEx. **Check service status**, Retry, Resume and automati
 reconnect never invoke refresh. A possible start with missing or unavailable
 original evidence remains unconfirmed and cannot offer a new operation.
 
-After an exact settled receipt, this window keeps its immutable original
-service binding and stays read-only. Close and reopen Zerus to authenticate the
-refreshed endpoint through the ordinary startup path. The refresh receipt does
-not grant business eligibility, clear review/default latches, Rearm, or schedule
-imports. Revoked/blocked/changed-Origin refresh and default-mode native takeover
+The native confirmation includes restarting the app after the refresh. Only
+the submission that receives its own exact settled receipt initiates that
+restart. The window checks that the replacement has a different Scheduler
+instance GUID, service epoch and process identity (PID and creation time).
+It also requires a valid generation and no pending operation for that request.
+An incomplete result leaves the original available for read-only checks.
+The original window stays read-only. Zerus saves drafts and closes
+the old listeners before launching the same app in the foreground through
+ordinary startup. It keeps an explicit CLI selection and drops one-time
+navigation arguments. A fresh process authenticates the new service.
+The receipt cannot grant access, clear review state, Rearm or schedule imports.
+
+If a later status check finds the completed receipt, Settings offers **Restart
+Zerus**. Observing a result never restarts the app. **Restart Zerus** is also
+available in the Windows tray above **Quit**. It restarts only the GUI and
+leaves the service and native agents running.
+
+Revoked/blocked/changed-Origin refresh and default-mode native takeover
 remain unsupported (zerus-5wmh.66.3.40.3.4). The availability guidance preserves
 the selected mode and original request instead of offering a reinstall or mode
-toggle. Native installed-Settings and Fast Startup/Restart qualification remain
-outstanding; portable/Linux dialog and transport models are source evidence.
+toggle. The installed Windows service has been checked across a Settings
+refresh and manual GUI relaunch. After a full Windows boot, the registered
+background service resumed at sign-in and updated presence with the window
+closed. Automatic GUI relaunch after confirmation and Fast Startup still
+need installed desktop qualification.
 
 The closed command forms are:
 
@@ -251,12 +338,20 @@ for GUID disappearance, under the original Stop deadline.
 Refresh has its own four-second Stop allocation, captured once at Stop
 entry. It is independent of the ordinary mode-switch Stop allowance and
 performs no Update or Rollback phase; no allowance can be spent again.
-Preflight 2 + Hold 3 + Stop 4 + Start 2 + Readiness 8 + Release 2 is 21 seconds, plus the existing three-second exchange/cleanup allowance, inside
+Preflight 2 + Hold 3 + Stop 4 + Start 8 + Readiness 8 + Release 2 totals
+27 seconds, plus the existing three-second exchange/cleanup allowance, inside
 the unchanged 30-second original-helper/runner bound. A declared overall
 deadline begins at helper entry; every phase is clipped to it. Checks, debug
 pause, physical-exit/GUID polls and Stopped publication all spend the same Stop
-deadline. Expiry never renews it or authorizes another start. Ordinary mode,
-first-choice and post-review choice deadlines remain independent of Refresh.
+deadline. Expiry never renews it or authorizes another start.
+
+A hosted refresh spent 7,425 ms between the first two checks while saving
+`StartOffered`, before calling the scheduler. Only that initial publication
+can use the six previously unallocated seconds. Once it completes, the checks
+before `RunEx`, the single scheduler call and the instance GUID save share at
+most two seconds, clipped to the remaining Start and overall deadlines.
+Ordinary mode, first-choice and post-review choice deadlines remain independent
+of Refresh.
 
 This first controller supports a current, identity-current Service Grant only.
 Revoked, blocked, changed-origin and unsupported actors are explicitly refused;
@@ -398,11 +493,17 @@ GUID, changed definition, unready original instance or unverifiable exclusion
 reports its exact unknown phase/reason; another instance is never adopted.
 
 The phase budgets are independent: preflight 2 s, rollback 6 s, hold acquisition
-3 s, Stop 4 s, update 2 s, start 2 s, readiness 8 s and release 2 s. Readiness
+3 s, Stop 4 s, update 3 s, start 2 s, readiness 8 s and release 2 s. Readiness
 gets its full budget after earlier phases; it does not spend the drain's
 remaining time. The original child exchange remains bounded by the shared
 runner's existing 30 s maximum. Its timeout still leaves uncertainty pending
 for observation, never permission to replay a manager call.
+
+The update allowance includes durable publication of `UpdateOffered`, the
+verified Task Scheduler update and publication of `Updated`. A hosted passive
+bootstrap exhausted the previous two seconds with `Stopped` still on disk.
+All three steps share one deadline. No step restarts the clock or retries the
+manager call.
 
 The ordinary Stop allowance was raised from two to four seconds after a
 hosted loaded switch spent 2,022 ms confirming its original: 29 native

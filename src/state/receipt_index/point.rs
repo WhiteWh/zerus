@@ -367,7 +367,7 @@ pub(in crate::state) fn terminal_outbox_status(state: &Path, name: &str, bytes: 
 fn terminal_outbox_refusal_from_bytes(name: &str, query: &OutboxQuery, bytes: &[u8]) -> Result<Value> {
     use zerus_client_core::desktop::deferred_send::Refusal;
     let refusal = Refusal::from_cli_record(bytes).map_err(str::to_owned)?;
-    if refusal.request_id != query.request_id || refusal.session != name
+    if !refusal.valid_for_desktop() || refusal.request_id != query.request_id || refusal.session != name
         || refusal.run_id != query.expected_run_id || refusal.conversation_id != query.expected_conversation_id
         || refusal.input_sha256 != query.input_sha256
     {

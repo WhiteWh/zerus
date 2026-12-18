@@ -114,12 +114,34 @@ already submitted probe keeps its request identity and may finish; explicit
 read-evidence preparation remains available. Returning to the list resumes the
 bounded fair head scheduler.
 
-While an ordinary conversation is visible, automatic inspection waits for the
-current read to finish, with a two-second minimum cycle and at least a 200 ms
-pause after a slower read. Errors, catalog views and native-input review keep
-their five-second pacing. The timer waits on the existing read job; navigation
-and journal handling keep their current behavior. Manual refresh still shares
-any in-flight read.
+On return from STOP, a live conversation immediately starts or joins a read.
+Messages and drafts stay on screen. A retained read older than five seconds
+loses verification until a fresh result arrives. An idle catalog also refreshes
+on return. The foreground conversation listens for a validated default network
+to wake a pending timer. An initial I/O failure gets one quick retry after
+350 ms. Repeated failures and native-input review use a five-second pause.
+An active chat keeps a two-second minimum cycle and a 200 ms minimum pause
+after a slow read. A verified idle chat with unchanged message revisions and
+no outstanding input, work or process view can wait five seconds. All triggers
+share the current detail read. Reconnection never resubmits a message.
+
+V2 parent inspections opt into [conditional message streams](../../services/mobile/connector/README.md#conditional-chat-inspections).
+Only a live in-memory inspection for the exact target can supply revisions.
+After a process restart the encrypted disk cache can display the conversation
+while the phone requests a complete set of streams. The current result supplies
+questions, permissions and read evidence on every refresh. Process inventory
+loads on the Processes tab. Old gateways can still answer in full. V1, archived
+conversations and child inspections keep their original wire format.
+
+On cold start the app prepares at most one recent encrypted conversation in
+parallel with the local session list. Its timestamp only selects a file to try.
+The authenticated entry must match an active workspace and the selected target.
+The first list layout honors the saved position or unread boundary. When Android
+recreates the Activity after process death, a digest in saved instance state
+can select a single matching live parent from the private index. Missing or
+ambiguous matches leave the list open. A notification, pairing link or update
+request takes precedence. A new launcher task without saved state still opens
+the list.
 
 The emulator-only `WorkspaceJournalSmokeInstrumentation` separately exercises real
 Keystore/SQLite recovery with private state and ciphertext larger than 2 MiB.
@@ -972,6 +994,10 @@ Offline bundled Third-party notices include selectable license text, every
 shipped library by license and, in Firebase builds, the open source notices
 that Google Play services and Firebase embed; long texts open on request.
 Back returns to the same app content; notification and push controls stay in Machines.
+A fresh install checks Stable by default. A numbered Dev build checks Dev instead.
+A saved channel takes precedence across app upgrades. Missing or unreadable
+preferences fall back to the installed build's default. Changing the channel
+does not bypass Android's version or signing checks.
 Anonymous checks follow the selected channel: Dev uses
 `https://zerus.dev/updates/v2/android/dev.json` with a fifteen-minute interval;
 Stable uses `https://zerus.dev/updates/v1/android/stable.json` with a six-hour

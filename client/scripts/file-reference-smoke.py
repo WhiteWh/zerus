@@ -20,6 +20,7 @@ if not worker:
  settings=root/'data/dev.zerus.next/settings-replay.json';settings.parent.mkdir()
  settings.write_text(json.dumps({'version':1,'values':{'downloads/folder':str(root/'configured-cache'),'downloads/cacheBytes':4096}}))
  (root/'config/user-dirs.dirs').write_text('XDG_DOWNLOAD_DIR="'+str(root/'Downloads')+'"\n')
+ (root/'home/preview #1.zip').write_bytes(b'example')
  fake=root/'bin/fake-hgs';fake.write_text('''#!/usr/bin/python3
 import json,os,sys,tempfile,time
 from pathlib import Path
@@ -168,7 +169,9 @@ with (root/'app.log').open('wb') as log:
   opened=[json.loads(line) for line in (root/'opened.jsonl').read_text().splitlines()]
   assert len(opened)==3,opened
   shown=[json.loads(line) for line in (root/'shown.jsonl').read_text().splitlines()]
-  assert len(shown)==1,shown
+  # Both buttons send the full file URI to FileManager1, never the directory.
+  expected=[(root/'home/preview #1.zip').as_uri(),(root/'Downloads/saved.md').as_uri()]
+  assert sorted(items for items,_ in shown)==sorted([[uri] for uri in expected]),shown
   assert not list((root/'configured-cache').glob('*.part'))
   print('PASS native save dialog, cache, open/copy/show, failure, Escape/focus, closed completion; only private fake transfers and OS effects')
  finally:

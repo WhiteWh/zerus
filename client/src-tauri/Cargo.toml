@@ -34,6 +34,8 @@ qrcodegen = { version = "1.8", optional = true }
 tauri = { version = "2", features = ["tray-icon", "unstable"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Already in the desktop lock. Only used for negotiated bulk display frames.
+flate2 = "1"
 # The clipboard is written from Rust only (copy_text): the webview loses the user activation navigator.clipboard needs while hgs runs.
 tauri-plugin-clipboard-manager = "2"
 # The clipboard's copied files for the composer's paste (`clipboard_files`):
@@ -74,6 +76,9 @@ socket2 = "0.6"
 
 # Linux: the refresh rate of the window's monitor (display.rs); the same gtk as tauri's.
 [target.'cfg(target_os = "linux")'.dependencies]
+# WebKitGTK video requests on the app's private loopback port.
+httparse = "1"
+tokio = { version = "1", default-features = false, features = ["net"] }
 # Replay builds also use the shared Unix spawn/endpoint gate for single-instance activation.
 zerus-client-core = { path = "../core" }
 gtk = "0.18"
@@ -122,3 +127,7 @@ tokio = { version = "1", default-features = false, features = ["test-util"] }
 # Dependencies optimised once keep the debug app responsive.
 [profile.dev.package."*"]
 opt-level = 2
+
+[target.'cfg(windows)'.dev-dependencies]
+# The same native folder picker used by tauri-plugin-dialog.
+rfd = { version = "0.17", default-features = false, features = ["common-controls-v6"] }

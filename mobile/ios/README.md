@@ -1,5 +1,33 @@
 # Zerus iOS
 
+## Using the workspace
+
+Use **All projects** in Sessions to choose a project, including one without
+sessions. The star filters the current list. Swipe a session or open its menu
+to change its favorite on the computer. A change requires a live session and
+support from both the computer and relay. When the result is unclear, check
+the original request in Drafts. A newer confirmed star takes precedence over
+an older list that was already on its way.
+
+Open the sync indicator for the last observation, relay details, individual
+computer status and a manual refresh. The encrypted local index keeps up to
+1,000 sessions, preferring favorites, and a bounded snapshot of projects.
+Saved rows can be read offline. Reconnecting checks live permissions before
+offering an action.
+
+Rotate the phone with a conversation open to see the session list alongside
+it on wide screens. The sidebar button gives the conversation the full width.
+Accessibility text sizes keep a single reader. In a short window, open the
+info button beside the composer to see context details.
+
+Tap a draft preview to expand it. Confirm **Delete** to remove a failed
+outgoing message and its unshared attachments from this phone. **Remove from
+Drafts** for an uncertain delivery hides the warning and preserves the
+original receipt in Activity. Neither action cancels or repeats a send.
+Messages still being sent cannot be removed.
+
+## Delivery
+
 Main Claude, Codex and Kimi sends opt into `send_outcome` only when the relay and
 computer advertise both outcome operations. The encrypted outbox saves the exact
 bounded original binding before the first POST, including the digest of text and
@@ -34,9 +62,7 @@ has a separate 45-second budget before transport, forwarding cancellation to the
 file worker while it waits for the store or reads and encodes the bounded sealed
 files. Preparation failure keeps the saved original as Not sent; transport expiry
 keeps it unconfirmed. Preparation performs no submission. Android uses the same
-answer acquisition bound and cancellation checks during attachment reads; its
-ordinary-send clock also includes preparation, while iOS bounds these phases
-separately. Neither phone times out an accepted durable settlement.
+answer acquisition bound and cancellation checks during attachment reads; both clients give ordinary sends separate 45-second budgets for preparation and transport. Neither phone times out an accepted durable settlement.
 Answer receipt checks also use one 45-second read deadline and retain the
 original saved answer on failure; repeated checks never submit it again.
 
@@ -128,8 +154,9 @@ and keeps no cookies or cached responses.
 
 ## Build and test
 
-Requires Xcode 26 or later, and Rust 1.100.1 with the Apple targets for the
-project task replica, which ZerusKit links:
+Local builds require Xcode 26 or later. CI and TestFlight use Xcode 27.2.
+ZerusKit links the project task replica. Build it with Rust 1.100.1 and the
+Apple targets below.
 
 ```sh
 rustup toolchain install 1.100.1 --profile minimal \
@@ -223,9 +250,9 @@ new question appears, and cached data cannot enable those controls.
 
 ## TestFlight and the App Store
 
-Dev builds reach TestFlight internal testers from every successful main CI run,
-and promoted ones the [public beta](https://testflight.apple.com/join/fywRuW6y);
-Stable builds are uploaded on demand and submitted for review. Uploads use an App
+After successful Nightly verification, Dev builds go to TestFlight internal
+testers and are submitted for [public beta](https://testflight.apple.com/join/fywRuW6y)
+review. Stable builds are uploaded on demand for App Store review. Uploads use an App
 Store Connect API key in a main-only environment. See
 [iOS distribution](../../docs/ios-distribution.md) for the channels, the one-time
 setup and the submission checklist.

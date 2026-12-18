@@ -20,6 +20,14 @@ pub(crate) struct Directory {
     _ancestors: Vec<File>,
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Creation {
+    Exclusive,
+    History,
+    Listing,
+}
+
 // Per-thread, exact-private-directory fault injection at the publication sync
 // boundary. It cannot affect a concurrent test or any production build.
 #[cfg(all(test, unix))]
@@ -165,7 +173,14 @@ impl Directory {
                 (self.child(name)?, false)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
-                self.create(name, &format!(".hgs-dir-{}", uuid::Uuid::new_v4()))?,
+                {
+                    let staging = format!(".hgs-dir-{}", uuid::Uuid::new_v4());
+                    #[cfg(unix)]
+                    let child = self.create_inner(name, &staging, Creation::Listing)?;
+                    #[cfg(windows)]
+                    let child = self.create(name, &staging)?;
+                    child
+                },
                 true,
             ),
             Err(error) => return Err(error.to_string()),
@@ -298,8 +313,9 @@ impl Directory {
         Ok(None)
     }
 
-    // The calling reader must check the descriptor before returning it.
-    fn open_existing_optional(&self, name: &str) -> Result<Option<File>> {
+    /// The caller must check the descriptor type and revalidate the pinned
+    /// directory before accepting a read or a batch of listing stamps.
+    pub(in crate::state) fn open_existing_optional(&self, name: &str) -> Result<Option<File>> {
         if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
             return Err("Invalid existing file name".into());
         }
@@ -356,15 +372,30 @@ impl Directory {
         }
     }
 
-    /// Listing scans pin and recheck the same parent for every binding.
-    /// Let Linux walk the entire absolute path without following *any*
+    /// Listing scans pin and recheck the parent of the bindings they read.
+    /// Let the kernel walk the entire absolute path without following *any*
     /// symlink in one syscall. Keep the original component walk for other
     /// platforms, unsupported kernels and any unsuccessful fast lookup.
     pub(in crate::state) fn open_listing(path: &Path) -> Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let absolute = path.is_absolute() && path.components().all(|part| {
+            matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_))
+        });
+        #[cfg(target_os = "macos")]
+        if absolute {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Darwin rejects combining O_NOFOLLOW_ANY with O_NOFOLLOW.
+            // The former covers every component, including the last one.
+            if let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC)
+                .open(path)
+            {
+                return Ok(Self { path: path.into(), file });
+            }
+        }
         #[cfg(target_os = "linux")]
-        if path.is_absolute() && path.components().all(|part|
-            matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_)))
-        {
+        if absolute {
             use std::os::fd::FromRawFd;
             let name = c_name(path.as_os_str())?;
             // SAFETY: open_how is plain integer data, including its zero mode.
@@ -426,16 +457,16 @@ impl Directory {
     }
 
     pub fn create(&self, name: &str, staging: &str) -> Result<Self> {
-        self.create_inner(name, staging, false)
+        self.create_inner(name, staging, Creation::Exclusive)
     }
 
     /// Switch owns its private, empty staging directory until publication.
     /// Clone operations keep their existing retained-staging policy.
     pub(in crate::state) fn create_history(&self, name: &str, staging: &str) -> Result<Self> {
-        self.create_inner(name, staging, true)
+        self.create_inner(name, staging, Creation::History)
     }
 
-    fn create_inner(&self, name: &str, staging: &str, history: bool) -> Result<Self> {
+    fn create_inner(&self, name: &str, staging: &str, creation: Creation) -> Result<Self> {
         use std::os::fd::AsRawFd;
         self.verify()?;
         let from = c_name(std::ffi::OsStr::new(staging))?;
@@ -481,7 +512,17 @@ impl Directory {
         let rc = -1; // Refuse publication without an atomic no-replace primitive.
         if rc != 0 {
             let error = std::io::Error::last_os_error();
-            if history {
+            // The first Watch reader and the writer can both see a missing
+            // metadata directory. Only this idempotent path may reopen the
+            // winner. Keep exclusive clone and history publication strict.
+            if creation == Creation::Listing && error.kind() == std::io::ErrorKind::AlreadyExists {
+                Self { path: self.path.join(staging), file }.remove_own(self)?;
+                self.verify()?;
+                let child = self.child(name)?;
+                child.verify()?;
+                return Ok(child);
+            }
+            if creation == Creation::History {
                 let staged = Self {
                     path: self.path.join(staging),
                     file,
@@ -927,7 +968,19 @@ impl Directory {
 
     pub fn open(path: &Path) -> Result<Self> {
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-        Self::open_windows(path, FILE_SHARE_READ)
+        Self::open_windows(path, FILE_SHARE_READ, None)
+    }
+
+    /// Git for Windows publishes index.lock and config.lock by opening the
+    /// containing Git directory for writing. Keep delete sharing denied and
+    /// its regular HEAD pinned, so it cannot become empty or a junction.
+    /// The common directory has its own HEAD pin when opening a linked entry.
+    pub(in crate::state) fn git_writer(self, common: &Path) -> Result<(Self, File)> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let head = self.hold_file("HEAD")?;
+        let writer = Self::open_windows(&self.path, FILE_SHARE_READ, Some(common))?;
+        writer.verify_against(self)?;
+        Ok((writer, head))
     }
 
     /// A cross-directory file rename reopens the retained destination for
@@ -935,20 +988,25 @@ impl Directory {
     /// directory handles, rather than paths, for all rename I/O.
     pub(crate) fn open_for_project_rename(path: &Path) -> Result<Self> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        Self::open_windows(path, FILE_SHARE_READ | FILE_SHARE_WRITE)
+        Self::open_windows(path, FILE_SHARE_READ | FILE_SHARE_WRITE, None)
     }
 
-    fn open_windows(path: &Path, sharing: u32) -> Result<Self> {
+    fn open_windows(path: &Path, sharing: u32, common: Option<&Path>) -> Result<Self> {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::*;
         let mut files = Vec::new();
         // Retain every ancestor without delete sharing and reject reparse
         // points. Ordinary opens also refuse concurrent write handles.
         for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let share = if common.is_some_and(|git| ancestor == git || ancestor == path) {
+                FILE_SHARE_READ | FILE_SHARE_WRITE
+            } else {
+                sharing
+            };
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .share_mode(sharing)
+                .share_mode(share)
                 .open(ancestor)
                 .map_err(|e| format!("Cannot pin clone directory: {e}"))?;
             let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -963,6 +1021,34 @@ impl Directory {
             file,
             _ancestors: files,
         })
+    }
+
+    /// The parent and its ancestors are pinned. Keep the final regular
+    /// file without sharing writes or deletes while Git uses the link.
+    pub fn hold_file(&self, name: &str) -> Result<File> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        if name.is_empty() || name.contains(['/', '\\', ':']) || name.ends_with(['.', ' ']) {
+            return Err("Invalid file name".into());
+        }
+        self.verify()?;
+        let file = OpenOptions::new().read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ).open(self.path.join(name)).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("Expected a regular file".into());
+        }
+        Ok(file)
+    }
+
+    pub fn read_file(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        self.hold_file(name)?.take(limit as u64 + 1)
+            .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > limit { return Err("File is too large".into()); }
+        Ok(bytes)
     }
 
     pub fn create(&self, name: &str, _staging: &str) -> Result<Self> {
@@ -1060,6 +1146,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn listing_walk_reopens_a_concurrent_winner_without_following_an_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonical(temp.path()).unwrap();
+        let parent = Directory::open(&root).unwrap();
+        let winner = parent.ensure_listing_metadata_child("coverage").unwrap();
+        let other = parent.create_inner("coverage", ".staging", Creation::Listing).unwrap();
+        assert_eq!(winner.object().unwrap(), other.object().unwrap());
+        assert!(!root.join(".staging").exists());
+        std::os::unix::fs::symlink(root.join("coverage"), root.join("alias")).unwrap();
+        assert!(parent.create_inner("alias", ".staging", Creation::Listing).is_err());
+        assert!(!root.join(".staging").exists());
+        assert!(parent.create("coverage", ".exclusive").is_err());
+        assert!(root.join(".exclusive").is_dir());
+        winner.verify().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn listing_walk_rejects_redirects_and_replaced_parents() {
         let temp = tempfile::tempdir().unwrap();
         let root = crate::platform::canonical(temp.path()).unwrap();
@@ -1068,6 +1172,7 @@ mod tests {
         let held = Directory::open_listing(&path).unwrap();
         held.verify_listing().unwrap();
         std::os::unix::fs::symlink(root.join("original"), root.join("alias")).unwrap();
+        assert!(Directory::open_listing(&root.join("alias")).is_err());
         assert!(Directory::open_listing(&root.join("alias/child")).is_err());
         assert!(Directory::open_listing(&path.join("..")).is_err());
         std::fs::rename(root.join("original"), root.join("old")).unwrap();

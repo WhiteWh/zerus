@@ -125,8 +125,8 @@ impl SessionUsageState {
 
     /// Files one reply. A mismatched or unavailable reply keeps the last good
     /// values and marks the refresh failed, as AccountUsageStore::finish does.
-    /// Values of another Claude account, of another plan key or of no plan are
-    /// not last good values: an unavailable reply replaces them as well.
+    /// A fresh Cursor login verdict or a changed account or plan also replaces
+    /// the retained values when usage is unavailable.
     pub fn finish(
         &mut self,
         target: &SessionUsageRef,
@@ -161,11 +161,10 @@ impl SessionUsageState {
             // The retained reply's windows may belong to an account or a plan
             // this session no longer uses: the reply that says so is kept
             // although it failed.
-            let changed = slot.data.as_ref().is_some_and(|old| {
-                super::usage::changed_claude_account(old, &data)
-                    || super::usage::replaces_plan(old, &data)
-            });
-            if !failed || slot.data.is_none() || changed {
+            if !failed
+                || slot.data.is_none()
+                || super::usage::replace_on_failure(slot.data.as_ref(), &data)
+            {
                 slot.data = Some(data);
             }
         } else if slot.data.is_none() {

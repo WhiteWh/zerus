@@ -2230,11 +2230,21 @@ fn a_pause_whose_supervisor_leaves_unanswered_counts_only_when_the_session_ends(
 
 #[test]
 fn the_recovery_worker_is_supervised_once_asked_and_stops_with_the_host() {
+    check_supervision(false);
+}
+
+#[test]
+fn the_voice_worker_is_supervised_once_asked_and_stops_with_the_host() {
+    check_supervision(true);
+}
+
+fn check_supervision(voice: bool) {
+    let operation = || if voice { Op::VoiceWorker } else { Op::RecoveryWorker };
     // A host without a worker to supervise says so.
     let (host, _launcher) = new_host();
     let mut client = connect(&host);
     assert_eq!(
-        client.call::<Done>(Op::RecoveryWorker).unwrap_err().code,
+        client.call::<Done>(operation()).unwrap_err().code,
         ErrorCode::Unsupported
     );
 
@@ -2253,7 +2263,7 @@ fn the_recovery_worker_is_supervised_once_asked_and_stops_with_the_host() {
     }
     {
         let (starts, spawned, killed) = (starts.clone(), spawned.clone(), killed.clone());
-        host.supervise_recovery_with(move || {
+        let start = move || {
             starts.fetch_add(1, Ordering::SeqCst);
             let (spawned, killed) = (spawned.clone(), killed.clone());
             worker::Worker::start("test-recovery", move || {
@@ -2261,10 +2271,15 @@ fn the_recovery_worker_is_supervised_once_asked_and_stops_with_the_host() {
                 Ok(Box::new(Running(killed.clone())) as Box<dyn worker::Process>)
             })
             .map_err(|error| error.to_string())
-        });
+        };
+        if voice {
+            host.supervise_voice_with(start);
+        } else {
+            host.supervise_recovery_with(start);
+        }
     }
-    client.call::<Done>(Op::RecoveryWorker).unwrap();
-    client.call::<Done>(Op::RecoveryWorker).unwrap();
+    client.call::<Done>(operation()).unwrap();
+    client.call::<Done>(operation()).unwrap();
     assert_eq!(starts.load(Ordering::SeqCst), 1, "started once");
     eventually("the worker", || spawned.load(Ordering::SeqCst) == 1);
     assert!(!killed.load(Ordering::SeqCst));
@@ -2274,15 +2289,20 @@ fn the_recovery_worker_is_supervised_once_asked_and_stops_with_the_host() {
         "the worker ends with the host"
     );
     assert_eq!(
-        client.call::<Done>(Op::RecoveryWorker).unwrap_err().code,
+        client.call::<Done>(operation()).unwrap_err().code,
         ErrorCode::Busy
     );
     assert_eq!(starts.load(Ordering::SeqCst), 1);
 
     // A start that fails is reported.
     let (host, _launcher) = new_host();
-    host.supervise_recovery_with(|| Err("the stable hgs CLI is not installed".into()));
-    let error = connect(&host).call::<Done>(Op::RecoveryWorker).unwrap_err();
+    let missing = || Err("the stable hgs CLI is not installed".into());
+    if voice {
+        host.supervise_voice_with(missing);
+    } else {
+        host.supervise_recovery_with(missing);
+    }
+    let error = connect(&host).call::<Done>(operation()).unwrap_err();
     assert_eq!(error.code, ErrorCode::Internal);
     assert!(error.message.contains("not installed"), "{error:?}");
 }

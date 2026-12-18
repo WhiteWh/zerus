@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn listener_readiness_leaves_accept_and_authentication_to_the_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let location = Location {
+        root: temp.path().canonicalize().unwrap().join("state/desktop"),
+        configuration: "a".repeat(64),
+    };
+    location.prepare().unwrap();
+    let listener = Listener::bind(&location).unwrap();
+    assert!(!listener.wait_readable(1).unwrap());
+    let _peer = connect(&location).unwrap().unwrap();
+    assert!(listener.wait_readable(1000).unwrap());
+    let stream = listener.accept().unwrap();
+    authenticate(&stream).unwrap();
+    assert!(!listener.wait_readable(0).unwrap());
+}
+
+#[test]
 fn retiring_an_original_listener_preserves_a_later_socket_or_file() {
     for replacement in ["socket", "file"] {
         let temp = tempfile::tempdir().unwrap();

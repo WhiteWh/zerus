@@ -177,10 +177,39 @@
   padding: 16px 21px;
   min-width: 0;
 }
+.tu-main > .tu-line {
+  flex-wrap: wrap;
+}
+.tu-interval {
+  flex: none;
+}
 .tu-plot {
+  --plot-height: 246px;
   position: relative;
   margin: 28px 4px 20px 55px;
-  height: 246px;
+  height: var(--plot-height);
+}
+.tu-multiday {
+  height: calc(var(--plot-height) - 23px);
+  margin-bottom: 43px;
+}
+.tu-day-band {
+  position: absolute;
+  inset-block: 0 -21px;
+  pointer-events: none;
+}
+.tu-day-band + .tu-day-band {
+  border-left: 1px dashed var(--z-color-border);
+}
+.tu-day-band span {
+  position: absolute;
+  inset: calc(100% + 4px) 0 auto;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .tu-grid {
   width: 100%;
@@ -240,6 +269,10 @@
   top: calc(100% + 6px);
   left: 50%;
   transform: translateX(-50%);
+}
+.tu-multiday .tu-bar small {
+  background: var(--z-color-surface);
+  padding-inline: 2px;
 }
 .tu-tooltip {
   position: absolute;
@@ -520,7 +553,7 @@
     grid-column: 1/-1;
   }
   .tu-plot {
-    height: 165px;
+    --plot-height: 165px;
   }
   .tu-kpis {
     grid-template-columns: 1fr 1fr;
@@ -537,7 +570,6 @@
   .tu-legend {
     display: block;
   }
-  .tu-main > .tu-line,
   .tu-tools {
     flex-wrap: wrap;
   }

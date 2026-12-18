@@ -6,7 +6,6 @@ use super::creation_clone::Read;
 use super::*;
 use std::time::Instant;
 use zerus_client_core::desktop::{task_message as wire, ui_requests::Request};
-#[cfg(unix)]
 use zerus_client_core::tasks_write::references;
 
 /// A message this client never sent: nothing reached the service.
@@ -110,7 +109,6 @@ pub(crate) fn call(
 ) -> MessageAnswer {
     let sent = std::cell::Cell::new(false);
     // The reference form's staged copies, exactly as this call created them.
-    #[cfg(unix)]
     let staged = std::cell::RefCell::new(None);
     let result = (|| -> Result<MessageAnswer, Option<&'static str>> {
         let read = Read::new(service).map_err(|_| None)?;
@@ -126,7 +124,6 @@ pub(crate) fn call(
             Ok(verified) => (inline, verified),
             // Too large to go inline: the reference form, where the service
             // prepares it from staged copies; otherwise never sent.
-            #[cfg(unix)]
             Err("task_message_original_too_large") => {
                 if !read
                     .supports(wire::REFERENCE_HELP_MARKER)
@@ -152,8 +149,6 @@ pub(crate) fn call(
                 *staged.borrow_mut() = Some(copies);
                 (reference, verified)
             }
-            #[cfg(not(unix))]
-            Err("task_message_original_too_large") => return Err(Some(TOO_LARGE)),
             Err(_) => return Err(None),
         };
         let plan = verified.plan;
@@ -204,7 +199,6 @@ pub(crate) fn call(
     if matches!(answer, MessageAnswer::Unsent(_)) {
         // Never offered: exactly the copies this call staged go. Once offered,
         // only the service's lookup decides, and nothing is removed here.
-        #[cfg(unix)]
         if !sent.get() {
             if let Some(copies) = staged.borrow_mut().take() {
                 let _ = copies.remove();
@@ -217,7 +211,6 @@ pub(crate) fn call(
 
 /// The service's staging directory: read-only routing data for the exact
 /// current scope, never permission. The service checks everything it reads.
-#[cfg(unix)]
 fn discover(read: &Arc<Read>) -> Option<std::path::PathBuf> {
     let bytes = read
         .exchange(
@@ -301,7 +294,6 @@ fn plan(scope: &wire::Scope, project: &str, task: &str, record: &Value) -> Optio
     let inline = intent(scope, project, task, record);
     match inline.clone().verify() {
         Ok(verified) => Some(verified.plan),
-        #[cfg(unix)]
         Err("task_message_original_too_large") => {
             let (projection, _) = references::project(record).ok()?;
             let reference = wire::Intent {

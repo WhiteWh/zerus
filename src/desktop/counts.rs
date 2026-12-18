@@ -5,20 +5,49 @@ use rusqlite::{functions::FunctionFlags, Connection};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+// The two row triggers normally run back-to-back. Share their projection
+// regardless of trigger order, with an exact input comparison and a one-row
+// cap. A cache miss or a rollback can never change either computed value.
+type Projection = (i64, String);
+#[derive(Default)]
+struct LastRow(Option<(String, Projection)>);
+
+impl LastRow {
+    fn project(&mut self, raw: String) -> rusqlite::Result<Projection> {
+        if let Some((old, projected)) = self.0.take() {
+            if old == raw {
+                return Ok(projected);
+            }
+        }
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        let row = zerus_client_core::view::row(&value);
+        let flags = i64::from(row.state != "archived")
+            | (i64::from(!row.muted && row.needs_attention) << 1);
+        let projected = (flags, super::catalog_read::windows::hint(row));
+        if raw.len() <= 64 << 10 {
+            self.0 = Some((raw, projected.clone()));
+        }
+        Ok(projected)
+    }
+}
+
 pub fn register(db: &Connection) -> Result<()> {
-    db.create_scalar_function(
-        "desktop_shared_flags",
-        1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            let raw: String = ctx.get(0)?;
-            let value: Value = serde_json::from_str(&raw)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-            let row = zerus_client_core::view::row(&value);
-            Ok(i64::from(row.state != "archived")
-                | (i64::from(!row.muted && row.needs_attention) << 1))
-        },
-    )?;
+    let last = std::sync::Arc::new(std::sync::Mutex::new(LastRow::default()));
+    let flags = last.clone();
+    let options = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    db.create_scalar_function("desktop_shared_flags", 1, options, move |ctx| {
+        let mut last = flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.project(ctx.get(0)?).map(|p| p.0)
+    })?;
+    db.create_scalar_function("desktop_window_hint", 1, options, move |ctx| {
+        let mut last = last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(last.project(ctx.get(0)?).ok().map(|p| p.1))
+    })?;
     Ok(())
 }
 

@@ -2,9 +2,6 @@
 //! independent of the UI lifetime. Native admission, the one original child
 //! and the original resource drain are separate; only the drain, through the
 //! CLI's own receipt, settles a send.
-// Only the Linux runner starts an original child; macOS refuses every
-// original at admission.
-#[cfg(target_os = "linux")]
 use super::child;
 use super::child::Ended;
 use super::receipt::{self, Evidence, Observed, Roots};
@@ -12,6 +9,7 @@ use super::{admitted::Admitted, ledger, target, Reservation};
 use crate::desktop::creation_clone::lease::{Lease, Machine};
 use crate::desktop::custody::Observation;
 use crate::desktop::not_admitted;
+use crate::desktop::original_child::Pin;
 use crate::{
     config::Config,
     desktop::{
@@ -30,8 +28,6 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
-use zerus_client_core::image::linux::Pin;
 use zerus_client_core::{
     desktop::deferred_send::{self as wire, Phase, Scope},
     run::custody::InheritedLock,
@@ -41,10 +37,9 @@ use zerus_desktop_ledger::operations::{
     Ticket,
 };
 
-/// The refusal of every macOS original until a qualified child seam exists.
+/// The service could not select its own native image.
 pub(super) const MAC_UNAVAILABLE: &str = "deferred_send_native_image_unavailable";
 /// What one owner-approved question route admission did (zerus-sa9qn.8).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::desktop) enum Routed {
     /// The route's reservation and the queued original committed together.
@@ -74,7 +69,6 @@ enum Proof {
     Admitting,
 }
 /// The whole send, the CLI's own lock wait included (G1 condition 6).
-#[cfg(any(test, target_os = "linux"))]
 pub(super) const DEADLINE: Duration = Duration::from_secs(30);
 /// The one bounded deadline of the receipt read after the physical drain,
 /// never renewed: a later result is Unknown.
@@ -160,15 +154,12 @@ pub(in crate::desktop) struct Runtime {
     stopping: bool,
     failed: bool,
     charges: Option<u64>,
-    /// macOS refuses every original (see [`MAC_UNAVAILABLE`]).
-    mac_fence: bool,
+    /// Fail closed when the native service image is unavailable.
+    image_unavailable: bool,
     /// This epoch's sealed negatives: they outlive this runtime
     /// ([`crate::desktop::not_admitted`], zerus-tlb9q).
     fences: Arc<crate::desktop::not_admitted::Fences>,
-    /// This service's own running image, pinned once from the kernel's
-    /// `/proc/self/exe`. Each child executes that pinned image; without it (a
-    /// test image, or an image already gone) no child starts.
-    #[cfg(target_os = "linux")]
+    /// Native identity of the running service, checked again for each child.
     image: Option<Arc<Pin>>,
     /// The receipt read's deadline after the drain ([`READ_WAIT`]).
     read_wait: Duration,
@@ -187,6 +178,7 @@ impl Runtime {
         fences: Arc<crate::desktop::not_admitted::Fences>,
     ) -> Result<Self> {
         let location = Location::new(config)?;
+        let image = crate::desktop::original_child::service_image();
         Ok(Self {
             #[cfg(test)]
             executor: None,
@@ -204,13 +196,9 @@ impl Runtime {
             stopping: false,
             failed: false,
             charges: None,
-            mac_fence: cfg!(target_os = "macos"),
+            image_unavailable: cfg!(any(target_os = "macos", windows)) && image.is_none(),
             fences,
-            #[cfg(target_os = "linux")]
-            image: crate::self_exec::ensure()
-                .and_then(|()| Pin::open(std::path::Path::new("/proc/self/exe")))
-                .ok()
-                .map(Arc::new),
+            image,
             read_wait: READ_WAIT,
             #[cfg(test)]
             spawn_hook: None,
@@ -304,9 +292,7 @@ impl Runtime {
         if ours && self.fences.deferred_send.sealed(&id) {
             return self.refusal(id, wire::NOT_ADMITTED);
         }
-        // No qualified seam yet attests the code a macOS child runs before it
-        // receives private input: refuse before any row or child.
-        if self.mac_fence {
+        if self.image_unavailable {
             return self.refusal(id, MAC_UNAVAILABLE);
         }
         self.refresh(store, exclusion);
@@ -400,12 +386,10 @@ impl Runtime {
     }
     /// Whether an admission can be attempted now: running with a current
     /// lease, and not fenced.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn ready(&self) -> bool {
-        !self.stopping && !self.failed && !self.mac_fence && self.lease.is_some()
+        !self.stopping && !self.failed && !self.image_unavailable && self.lease.is_some()
     }
     /// This runtime's connection scope: a route's intent names it.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn scope(&self) -> &Scope {
         &self.scope
     }
@@ -418,7 +402,6 @@ impl Runtime {
     /// original row: it writes the route's own ledger row and returns
     /// whether the route proceeds, was refused as final, or is off by the
     /// person's switch (nothing written). Any error writes nothing.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn route(
         &mut self,
         store: &mut Store,
@@ -426,9 +409,7 @@ impl Runtime {
         exclusion: Option<Arc<HandoffLock>>,
         reserve: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<Reservation>,
     ) -> Routed {
-        // v1 routes only through the Linux child seam; macOS refuses every
-        // original until its seam is qualified.
-        if self.mac_fence || cfg!(not(target_os = "linux")) {
+        if self.image_unavailable {
             return Routed::Unavailable;
         }
         self.refresh(store, exclusion);
@@ -605,7 +586,6 @@ impl Runtime {
                     let executor = self.executor.clone();
                     #[cfg(test)]
                     let hook = self.spawn_hook.clone();
-                    #[cfg(target_os = "linux")]
                     let image = self.image.clone();
                     let spawned =
                         thread::Builder::new()
@@ -643,7 +623,6 @@ impl Runtime {
                                     &guard,
                                     target.is_some(),
                                     &store_roots,
-                                    #[cfg(target_os = "linux")]
                                     image,
                                     #[cfg(test)]
                                     executor,
@@ -993,22 +972,22 @@ impl Runtime {
             "code":if self.failed {"deferred_send_owner_unavailable"}else if self.drained(){"drained"}else if self.stopping{"draining"}else if self.lease.is_some(){"running"}else{"awaiting_handoff"},
             "drained":self.drained(),"admitted":self.admitted.len(),"working":self.work.is_some(),"undrained":self.charges})
     }
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(in crate::desktop) fn fixture_executor(&mut self, machine: &str, executor: Executor) {
         self.machine = Some(Machine::fixture(machine));
         self.executor = Some(executor);
     }
     /// The fixture source without an executor: the original path runs, and a
     /// test image's own-image refusal stops it before any child.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_machine(&mut self, machine: &str) {
         self.machine = Some(Machine::fixture(machine));
     }
     /// Constructs a live admission of `original` with this runtime's lease
     /// under the person's consent (`route` false) or the owner-approved route
     /// (`route` true), and drops it: each authority admits only its own kind.
-    /// Only the Linux question route tests use it.
-    #[cfg(all(test, target_os = "linux"))]
+    /// Only the question route tests use it.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(in crate::desktop) fn fixture_admit_as(
         &self,
         original: wire::Verified,
@@ -1024,19 +1003,19 @@ impl Runtime {
             Admitted::person_consent(original, lease).map(drop)
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(in crate::desktop) fn fixture_mac_fence(&mut self, on: bool) {
-        self.mac_fence = on;
+        self.image_unavailable = on;
     }
     /// Runs `hook` in the final spawn turn, after the worker's own checks and
     /// before the admission veto and the spawn.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_spawn_hook(&mut self, hook: Hook) {
         self.spawn_hook = Some(hook);
     }
     /// Runs `hook` in the drain worker after the receipt bytes are read, and
     /// sets the read's deadline.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_read(&mut self, hook: Option<Hook>, wait: Duration) {
         self.read_hook = hook;
         self.read_wait = wait;
@@ -1054,9 +1033,8 @@ fn send(
     lock: &Arc<InheritedLock>,
     resources: &Arc<dyn Send + Sync>,
     terminal_outcome: bool,
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_variables))]
     roots: &super::receipt::Roots,
-    #[cfg(target_os = "linux")] image: Option<Arc<Pin>>,
+    image: Option<Arc<Pin>>,
     #[cfg(test)] executor: Option<Executor>,
     #[cfg(test)] hook: Option<Hook>,
 ) -> Ended {
@@ -1067,10 +1045,10 @@ fn send(
         args.insert(2, "--delivery-outcome-v2".into());
     }
     let input = live.original.intent.original.as_bytes();
-    #[cfg(any(target_os = "linux", test))]
     let still_admissible = || {
         !live.cancel.load(Ordering::Acquire)
-            && target::record(roots, plan).is_some_and(|record| !crate::state::codex_clear_pending(&record))
+            && target::record(roots, plan)
+                .is_some_and(|record| !crate::state::codex_clear_pending(&record))
     };
     // The test executor receives exactly what the child would; it stands in
     // for the spawn turn, so the veto runs before it as in `child::run`.
@@ -1084,7 +1062,6 @@ fn send(
         }
         return executor(plan, &args, input, lock, resources);
     }
-    #[cfg(target_os = "linux")]
     if let Some(image) = image {
         let deadline = Instant::now() + DEADLINE;
         return child::run(
@@ -1108,8 +1085,7 @@ fn send(
             },
         );
     }
-    // No pinned image (a unit-test image, or one already gone), and macOS,
-    // whose admission refuses first: nothing starts.
+    // A missing image cannot start a child.
     let _ = (args, input, lock, resources);
     #[cfg(test)]
     let _ = hook;

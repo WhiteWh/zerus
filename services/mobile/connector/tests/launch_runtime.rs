@@ -1220,3 +1220,166 @@ fn an_oversized_opencode_projection_degrades_before_it_fails() {
         256
     );
 }
+
+fn windows_harness() -> Harness {
+    use zerus_mobile_connector::capabilities::{WINDOWS_FOLDERS, WINDOWS_HELP_MARKER};
+    let harness = harness("windows-folder");
+    let flags = Flags::from_help(&format!(
+        "{HELP}\n{WINDOWS_HELP_MARKER}\n{WINDOWS_FOLDERS}\nMobile Git status ABI: git-status-v1\n"
+    ));
+    let offered = flags.advertised(true);
+    for operation in [
+        "catalog",
+        "dirs",
+        "launch",
+        "directory_create",
+        "worktrees",
+        "worktree_create",
+        "git_status",
+    ] {
+        assert!(
+            offered["operations"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(operation)),
+            "{operation}"
+        );
+    }
+    assert!(!flags.project_launch && !flags.peers && !flags.voice);
+    harness.connector.flags.set(flags);
+    harness
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_launch_uses_the_folder_owner_and_original_uuid_once() {
+    let harness = windows_harness();
+    let connector = &harness.connector;
+    let id = "3f4d1e8e-1d8b-4f73-9a3b-2a3c5d6e7f80";
+    let native = &connector.native;
+    native.answer(&["account", "ls"], accounts_catalog());
+    native.answer(
+        &["dirs", "--mobile", r"C:\work"],
+        json!({"path": r"C:\work","directories":[]}),
+    );
+    let launch = [
+        "codex",
+        r"C:\work",
+        "--new",
+        "-n",
+        "new",
+        "-d",
+        "--launch-id",
+        id,
+    ];
+    native.answer(&launch, json!("Created\n"));
+    native.answer(&["ls", "--json", "--local"], listed(id, json!("identity")));
+    let command = request(
+        id,
+        "launch",
+        "",
+        json!({"request_id": id, "agent":"codex","directory":"/C:/work","tag":"new"}),
+    );
+    let response = finished(connector.execute(command.clone()).await.unwrap());
+    assert_eq!(
+        response["result"]["result_target"]["conversation_id"], "identity",
+        "{response}"
+    );
+    assert_eq!(connector.execute(command).await.unwrap(), Outcome::Replayed);
+    assert_eq!(native.count(&launch), 1);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_launch_refuses_unsupported_agents_and_paths_before_native_calls() {
+    let harness = windows_harness();
+    let connector = &harness.connector;
+    for (i, (agent, folder)) in [
+        ("opencode", "/C:/work"),
+        ("codex", "/C:/../work"),
+        ("codex", "//server/share"),
+        ("codex", "/C:/a:b"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = format!("3f4d1e8e-1d8b-4f73-9a3b-2a3c5d6e7f8{i}");
+        let command = request(
+            &id,
+            "launch",
+            "",
+            json!({"request_id": id, "agent":agent,"directory":folder,"tag":"new"}),
+        );
+        let response = finished(connector.execute(command).await.unwrap());
+        assert_eq!(response["state"], "failed", "{response}");
+    }
+    assert!(connector.native.argvs().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_worktree_rechecks_the_common_directory_and_projects_the_native_receipt() {
+    let harness = windows_harness();
+    let connector = &harness.connector;
+    let id = "7f4d1e8e-1d8b-4f73-9a3b-2a3c5d6e7f80";
+    let native = &connector.native;
+    native.answer(
+        &["dirs", "--mobile", r"C:\work"],
+        json!({"path": r"C:\work"}),
+    );
+    native.answer(&["__state","worktrees","--path",r"C:\r","--refresh","--json"],
+        json!({"state":"ok","path":r"C:\r","common_dir":r"C:\r\.git","worktrees":[{"kind":"main","path":r"C:\r"}]}));
+    let create = [
+        "__state",
+        "worktrees",
+        "create",
+        "--path",
+        r"C:\r",
+        "--common-dir",
+        r"C:\r\.git",
+        "--branch",
+        "feature",
+        "--base",
+        "HEAD",
+        "--destination",
+        r"C:\work\new",
+        "--request-id",
+        id,
+        "--json",
+        "--mobile",
+    ];
+    native.answer(&create, json!({"request_id":id,"status":"created","path":r"C:\work\new","common_dir":r"C:\r\.git","branch":"feature"}));
+    let payload = json!({"request_id":id,"path":"/C:/r","common_dir":"/C:/r/.git","destination":"/C:/work/new","branch":"feature","base":"HEAD"});
+    let command = request(id, "worktree_create", "", payload);
+    let response = finished(connector.execute(command.clone()).await.unwrap());
+    assert_eq!(response["result"]["path"], "/C:/work/new", "{response}");
+    assert_eq!(connector.execute(command).await.unwrap(), Outcome::Replayed);
+    assert_eq!(native.count(&create), 1);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn windows_directory_create_preserves_requested_path_from_drive_root() {
+    let harness = windows_harness();
+    let connector = &harness.connector;
+    let id = "7f4d1e8e-1d8b-4f73-9a3b-2a3c5d6e7f80";
+    connector.native.answer(
+        &["dirs", "--mobile", "C:\\"],
+        json!({"path":"C:\\","parent":"/","directories":[]}),
+    );
+    let create = [
+        "dirs",
+        "--mobile",
+        "--create",
+        r"C:\new",
+        "--request-id",
+        id,
+    ];
+    connector.native.answer(&create,json!({"request_id":id,"status":"created","requested_path":r"C:\new","parent":"C:\\","path":r"C:\new"}));
+    let command = request(
+        id,
+        "directory_create",
+        "",
+        json!({"request_id":id,"path":"/C:/new"}),
+    );
+    let response = finished(connector.execute(command.clone()).await.unwrap());
+    assert_eq!(response["result"]["path"], "/C:/new", "{response}");
+    assert_eq!(connector.execute(command).await.unwrap(), Outcome::Replayed);
+    assert_eq!(connector.native.count(&create), 1);
+}

@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { inTauri } from "../../../bridge";
 import { flag, text, setSetting } from "../../../store/settings";
 import { bus } from "../../../store/notices";
+import { ChildSessions } from "./ChildSessions";
 import ApprovalsConfirm from "./ApprovalsConfirm";
 import { APPROVALS_KEY, APPROVALS_WARNING, APPROVALS_HINT, createApprovalOptIn } from "./approval-opt-in";
 import { Icon } from "../../lib/icons";
@@ -31,9 +32,14 @@ export function ApprovalsSection() {
     detail: (id, scope) => invoke<string>("approvals_detail", { id, scope }),
   }, () => ({ host: host(), session: session() }), setState);
   // Outside the app there is no journal to read.
-  const firstPage = () => { if (inTauri()) journal.firstPage(); };
   let debounce: ReturnType<typeof setTimeout> | undefined;
-  const edited = () => { clearTimeout(debounce); debounce = setTimeout(firstPage, 300); };
+  const firstPage = () => { clearTimeout(debounce); if (inTauri()) journal.firstPage(); };
+  const edited = () => {
+    if (!inTauri()) return;
+    journal.filterEdited();
+    clearTimeout(debounce);
+    debounce = setTimeout(firstPage, 300);
+  };
   onMount(() => {
     firstPage();
     // Reads native pending/committed identity; it cannot submit another intent.
@@ -96,24 +102,26 @@ export function ApprovalsSection() {
         <Show when={desktopService.enabled() && !serviceCategories()}><p class="set-group-hint">{tr(SERVICE_CATEGORIES_UNKNOWN)}</p></Show>
       </Group>
 
+      <ChildSessions />
+
       <Group anchor="approval-journal" title={trNoop("Approval journal")}>
         <Actions>
           <TextInput class="field grow" placeholder={tr("Exact computer name (optional)")} aria-label={tr("Exact computer name (optional)")}
             value={host()} onInput={(e) => { setHost(e.currentTarget.value); edited(); }} />
           <TextInput class="field grow" placeholder={tr("Exact session name (optional)")} aria-label={tr("Exact session name (optional)")}
             value={session()} onInput={(e) => { setSession(e.currentTarget.value); edited(); }} />
-          <button type="button" class="btn" onClick={firstPage}><Icon name="refresh-cw" size={13} />{tr("Refresh")}</button>
+          <button type="button" class="btn" onClick={firstPage}><span class="an-refresh" classList={{ "su-spin": loading() }}><Icon name="refresh-cw" size={13} /></span>{tr("Refresh")}</button>
         </Actions>
-        <div class="an-split">
-          <Table class="an-table" label={trNoop("Approval journal")} rows={loading() ? [] : page().entries} rowKey={(e) => String(e.id)}
-            selected={state().selected} onSelect={journal.select}
+        <div class="an-split" aria-busy={loading()}>
+          <Table class="an-table" label={trNoop("Approval journal")} rows={page().entries} rowKey={(e) => String(e.id)}
+            selected={state().selected} onSelect={loading() ? undefined : journal.select}
             empty={<span class="muted">{loading() ? tr("Loading approval journal…") : tr("No automatic approvals recorded for this filter.")}</span>}
             columns={[
               { key: "time", label: "Time", class: "tabular", render: (e) => <span title={entryTime(e.at)}>{entryTime(e.at)}</span> },
               { key: "computer", label: "Computer", render: (e) => <span title={e.host}>{e.host}</span> },
               { key: "session", label: "Session", render: (e) => <span title={e.session}>{e.session}</span> },
               { key: "question", label: "Question", class: "ell-cell", render: (e) => <span title={e.prompt}>{e.prompt}</span> },
-              { key: "category", label: trNoop("Category"), render: (e) => { const names = categoryLabels(e.categories).map((label) => tr(label)).join(", "); return <span title={names}>{names}</span>; } },
+              { key: "category", label: trNoop("Category"), render: (e) => { const names = e.standing === "child_hook_trust" ? tr("Child session hooks") : e.standing === "child_folder_trust" ? tr("Child session folder") : categoryLabels(e.categories).map((label) => tr(label)).join(", "); return <span title={names}>{names}</span>; } },
               { key: "scope", label: trNoop("Scope"), render: (e) => { const sentence = trustSentence(e); return <span title={sentence ?? ""}>{sentence ?? ""}</span>; } },
               { key: "result", label: "Result", render: (e) => <span title={e.result}>{e.result}</span> },
             ]} />

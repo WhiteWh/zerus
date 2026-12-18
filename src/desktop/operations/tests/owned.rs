@@ -621,14 +621,15 @@ fn a_queued_recovery_proof_is_consumed_before_rechecking_kernel_release() {
         store.retry_operation_custody();
         store.recover_operation_custody(&host.location);
     }
-    wait_observed(
-        "queued recovery proof owns the kernel lock",
-        || match custody::probe(&host.location, &host.record()) {
-            custody::Observation::Held => "Held",
-            custody::Observation::Released { .. } => "Released",
-            custody::Observation::Unavailable => "Unavailable",
-        },
-        |observed| *observed == "Held",
+    // A probe acquires the lock when it finds it free. Wait without probing
+    // so the test cannot take the lock ahead of the recovery worker.
+    wait(|| host.store.lock().unwrap().operation_probe_finished());
+    assert!(
+        matches!(
+            custody::probe(&host.location, &host.record()),
+            custody::Observation::Held
+        ),
+        "queued recovery proof owns the kernel lock"
     );
     held(&host.store.lock().unwrap().db);
     assert_eq!(

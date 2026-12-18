@@ -752,8 +752,8 @@ class WindowsTaskMode(unittest.TestCase):
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
 
-    def first_call_finished(self, child):
-        out, err = child.communicate(timeout=90)
+    def first_call_finished(self, child, *, timeout=90):
+        out, err = child.communicate(timeout=timeout)
         values = [json.loads(line.removeprefix('MODE_CALLER_RESULT ')) for line in out.splitlines()
                   if line.startswith('MODE_CALLER_RESULT ')]
         self.assertEqual(len(values), 1, (out + err)[-8192:])
@@ -766,7 +766,26 @@ class WindowsTaskMode(unittest.TestCase):
         marker = self.config / f'held-pause-{request_id}.json'
         value, deadline = None, time.monotonic() + 30
         while value is None and time.monotonic() < deadline:
-            self.assertIsNone(child.poll(), 'the first choice ended before Held')
+            if (exit_code := child.poll()) is not None:
+                # The frontend can exit successfully after reporting a CLI
+                # refusal. Drain this original only. Never repeat the choice.
+                result = self.first_call_finished(child, timeout=8)
+                try:
+                    reply = json.loads(result['stdout'])
+                except json.JSONDecodeError:
+                    reply = None
+                details = dict(request=request_id, frontend_exit=exit_code, cli_exit=result['code'])
+                if isinstance(reply, dict):
+                    for key in ('ok', 'outcome', 'code', 'error', 'manager_changed'):
+                        if key in reply:
+                            details[key] = reply[key]
+                    pending = reply.get('pending_transition')
+                    if isinstance(pending, dict):
+                        details['phase'] = pending.get('phase')
+                        details['same_request'] = pending.get('request_id') == request_id
+                if result.get('stderr'):
+                    details['stderr'] = result['stderr'][:1024]
+                self.fail('The original caller ended before Held ' + json.dumps(details)[:3072])
             try:
                 value = json.loads(marker.read_text(encoding='utf-8'))
             except (FileNotFoundError, PermissionError, json.JSONDecodeError):

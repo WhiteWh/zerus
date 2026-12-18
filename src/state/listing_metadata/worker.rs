@@ -10,6 +10,7 @@ use std::{
 const LEGACY_LEASE: &str = "worker.lock";
 const COVERAGE_LEASE: &str = "certified-worker.lock";
 const ATTEMPT: &str = "certified-attempt.json";
+const CENSUS_BURST: Duration = Duration::from_millis(12);
 
 fn directory(root: &Path) -> anyhow::Result<Directory> {
     let parent = checked(Directory::open(&crate::platform::canonical(root)?))?;
@@ -103,19 +104,21 @@ pub(in crate::state) fn request(root: &Path) {
 
 /// Keep the common mutation fence usable when no older publisher is present.
 /// Legacy discovery is only needed to settle abandoned advisory intents.
-fn maintain_shared(root: &Path, work: &mut Option<repair::Background>) -> anyhow::Result<()> {
+/// A verified empty cache can also spare the census a second open.
+fn maintain_shared(root: &Path, work: &mut Option<repair::Background>) -> anyhow::Result<bool> {
     let read = Store::read(root).and_then(|store| {
-        Ok(store.db.query_row("SELECT EXISTS(SELECT 1 FROM intents)", [], |row| {
-            row.get::<_, bool>(0)
-        })?)
+        Ok(store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM intents), NOT EXISTS(SELECT 1 FROM sources)",
+            [], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+        )?)
     });
-    if matches!(read, Ok(false)) {
+    if let Ok((false, empty)) = read {
         *work = None;
-        return Ok(());
+        return Ok(empty);
     }
     let Some(_legacy) = take(&directory(root)?, LEGACY_LEASE)? else {
         *work = None;
-        return Ok(());
+        return Ok(false);
     };
     match read {
         Err(error) if error.is::<PublicationPending>() => {
@@ -123,12 +126,12 @@ fn maintain_shared(root: &Path, work: &mut Option<repair::Background>) -> anyhow
                 Store::recover(root, store::Index::Shared, &error)?;
             }
         }
-        Ok(true) | Err(_) => {
+        Ok((true, _)) | Err(_) => {
             repair::background_at(root, work)?;
         }
-        Ok(false) => (),
+        Ok((false, _)) => (),
     }
-    Ok(())
+    Ok(false)
 }
 fn status(root: &Path, index: store::Index, state: &str, reason: &str) {
     let write = || -> anyhow::Result<()> {
@@ -163,6 +166,8 @@ pub(in crate::state) fn entry() -> Result<i32> {
         let mut work = None;
         let mut compatibility = None;
         let mut reconciliation = reconcile::Reconcile::default();
+        let mut census_pause = Instant::now();
+        let mut empty_cache = false;
         let mut last_state = String::new();
         let mut cloned_rows = std::env::var_os("ZERUS_WATCH_PROFILE").map(|_| {
             eprintln!(r#"ZERUS_LISTING_ACCOUNTING={{"cut":null,"cloned_rows":0}}"#);
@@ -180,8 +185,13 @@ pub(in crate::state) fn entry() -> Result<i32> {
             {
                 return Ok(0);
             }
-            let _ = maintain_shared(&root.path, &mut compatibility);
-            match repair::background_for(&root.path, index, &mut work) {
+            // Reuse a negative hint only between productive slices of the
+            // same short burst. A new writer then costs a raw binding read.
+            // Publication still checks the current canonical mutation fence.
+            let skip_seeds = (empty_cache && census_pause.elapsed() < CENSUS_BURST)
+                || maintain_shared(&root.path, &mut compatibility).unwrap_or(false);
+            empty_cache = false;
+            match repair::background_with_hint(&root.path, index, &mut work, skip_seeds) {
                 Ok(stats) => {
                     anyhow::ensure!(
                         stats.entries <= 256
@@ -219,6 +229,16 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     }
                     // A resident stream closes its gap before each new cut.
                     // Idle polling is fixed-size native metadata, never a census.
+                    if !stats.done && !stats.complete && stats.entries != 0
+                        && census_pause.elapsed() < CENSUS_BURST
+                    {
+                        // The slice already committed and released its writer
+                        // gate. Yield between short productive slices. Empty
+                        // slices (including contention) always back off.
+                        empty_cache = skip_seeds;
+                        thread::yield_now();
+                        continue;
+                    }
                     thread::sleep(Duration::from_millis(if stats.complete {
                         200
                     } else if stats.done {
@@ -226,6 +246,7 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     } else {
                         1
                     }));
+                    census_pause = Instant::now();
                 }
                 Err(error) => {
                     // The writer gate can clear after maintain_shared tried

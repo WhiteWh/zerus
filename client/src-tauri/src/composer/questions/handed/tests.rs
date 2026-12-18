@@ -497,13 +497,12 @@ fn a_recorded_outcome_carries_the_cards_hash_run_and_terminal_hand_off() {
         };
         assert_eq!(receipt["codex_update"], json!(raw));
         let follow = rules::answered_follow_up(&a.question, &receipt, Some("run-1"), "s (m)");
-        assert!(follow
-            .notice
-            .is_some_and(|text| text.contains(if raw == "installing" {
-                "is installing its update"
-            } else {
-                "exited after its update"
-            })));
+        let expected = if raw == "installing" {
+            "Codex in s (m) is installing its update. Check Activity for the result."
+        } else {
+            "Codex in s (m) finished running the installer. Check Activity for the result."
+        };
+        assert_eq!(follow.notice.as_deref(), Some(expected));
     }
 }
 
@@ -695,7 +694,28 @@ fn a_codex_update_opens_terminal_only_from_its_click() {
     });
     let (terminal, notice) = terminal_and_notice(&c.take_events());
     assert!(!terminal, "a check is no click");
-    assert!(notice.is_some_and(|text| text.contains("exited after its update")));
+    assert!(notice.is_some_and(|text| {
+        text.ends_with("finished running the installer. Check Activity for the result.")
+    }));
+    assert!(sent(&fake).is_empty());
+    assert_eq!(lock(&service.offered).len(), 1);
+}
+
+#[test]
+fn a_supervised_codex_update_stays_in_activity_even_on_the_original_click() {
+    let root = dir("answer-update-supervised");
+    let (c, fake) = send_hub_on(&drafts(&root));
+    let service = Arc::new(Service::default());
+    route(&c, &service);
+    reply(&service, |plan| update_now(plan, UpdatePhase::Installing));
+    let mut update = update_card();
+    update["tool_call_id"] = json!("codex_update_supervised");
+    opened_local(&c, asking(vec![update]));
+    let card = chosen(&c);
+    c.take_events();
+    submit(&c, &card);
+    status_is(&c, "Answer sent. Waiting for the agent…");
+    assert_eq!(terminal_and_notice(&c.take_events()), (false, None));
     assert!(sent(&fake).is_empty());
     assert_eq!(lock(&service.offered).len(), 1);
 }

@@ -104,7 +104,7 @@ class Diagnostics(unittest.TestCase):
         fixture = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "Gateway")
         fixture.body = [node for node in fixture.body if isinstance(node, ast.FunctionDef)
                         and node.name in ("setUp", "doCleanups", "stop_host")]
-        namespace = {"LifecycleCase": Parent, "GatewayDiagnostics": lambda: diagnostic,
+        namespace = {"SpeechFixture": type("SpeechFixture", (), {}), "LifecycleCase": Parent, "GatewayDiagnostics": lambda: diagnostic,
                      "gateway_phase": gateway_phase}
         exec(compile(ast.Module(body=[fixture], type_ignores=[]), str(filename), "exec"), namespace)
         case_type = namespace["Gateway"]

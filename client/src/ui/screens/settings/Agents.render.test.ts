@@ -11,6 +11,7 @@ it("reads each local preview once and sends a change only to the selected agent"
   const reads = Object.values(agentPreviews).map(agent => vi.spyOn(agent, "recheck"));
   const dispose = render(() => createComponent(AgentsSection, {}), panel);
   try {
+    expect(panel.querySelector("[data-preview-unknown]")).toBeNull();
     await vi.waitFor(() => expect(panel.querySelector<HTMLButtonElement>("#set-hermes-preview")!.disabled).toBe(false));
     expect(panel.querySelectorAll('[role="switch"]')).toHaveLength(3);
     for (const read of reads) expect(read).toHaveBeenCalledTimes(1);

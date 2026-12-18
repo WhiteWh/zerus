@@ -3,7 +3,7 @@ use super::*;
 use rusqlite::params;
 
 pub(crate) fn team(db: &Connection, id: &str) -> Result<Option<Team>> {
-    db.query_row("SELECT id,project,name,goal,home,owner,status,lead,settings,bundle,integration_branch,base_commit,revision FROM teams WHERE id=?1", [id], |r| Ok(Team {
+    db.query_row("SELECT id,project,name,goal,home,owner,status,lead,settings,bundle,integration_branch,base_commit,revision FROM teams WHERE id=?1 AND project<>''", [id], |r| Ok(Team {
         id:r.get(0)?,project:r.get(1)?,name:r.get(2)?,goal:r.get(3)?,home:r.get(4)?,owner:r.get(5)?,
         status:sql_json(r,6)?,lead:r.get(7)?,settings:sql_json(r,8)?,bundle:sql_json(r,9)?,
         integration_branch:r.get(10)?,base_commit:r.get(11)?,revision:r.get(12)?,

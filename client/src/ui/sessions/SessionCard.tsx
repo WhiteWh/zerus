@@ -1,10 +1,10 @@
 import { sessionTitle } from "../../store/rename";
 import { statusMotion } from "./row-motion";
 import { advisorBinding, type AdvisorBinding } from "../../bridge";
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack } from "solid-js";
+import { For, Index, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack } from "solid-js";
 import { steadyTitle } from "../lib/steady-title";
 import { FavoriteMark } from "./FavoriteMark";
-import { tr, trNoop } from "../../i18n";
+import { tr, trc, trNoop } from "../../i18n";
 import { AGENT_LABEL, AgentLogo, Icon } from "../lib/icons";
 import { terminal } from "../../store/terminal";
 import { catalog, computerConnected, computerFresh, computerOffline, sessionRowId } from "../../store/catalog";
@@ -13,7 +13,7 @@ import { optionalQuestionCount, optionalQuestionCountText } from "./optional-que
 import { now } from "../../store/ui";
 import { settings } from "../../store/settings";
 import { machineAppearance } from "../../store/machineAppearance";
-import { sessionMark, type AccountMark } from "../../store/accountMarks";
+import { marksShown, sessionMark, type AccountMark } from "../../store/accountMarks";
 import type { AgentKind, Session, Status, Subagent } from "./types";
 import type { TeamSummary } from "../../types";
 import type { Container, Team } from "./group-rows";
@@ -46,7 +46,7 @@ const CAPTIONS = new Set<string>([
   trNoop("Agent exited"), trNoop("Archived"), trNoop("Background"), trNoop("Compacting"), trNoop("Connecting"), trNoop("Error"),
   trNoop("Interrupted"), trNoop("Model unavailable"), trNoop("Needs approval"), trNoop("Needs attention"), trNoop("Needs input"),
   trNoop("Not tracked"), trNoop("Paused"), trNoop("Provider error"), trNoop("Ready"), trNoop("Request blocked by provider"), trNoop("Retrying"), trNoop("Scheduled"),
-  trNoop("Session availability unverified"),
+  trNoop("Session availability unverified"), trNoop("Unlock project"), trNoop("Updating Codex"),
   trNoop("Sign in"), trNoop("Sign in required"), trNoop("Starting"), trNoop("Status unknown"), trNoop("Stopped"),
   trNoop("Using a tool"), trNoop("Waiting for acceptance"), trNoop("Waiting for result"), trNoop("Waiting to retry"), trNoop("Warming cache"), trNoop("Working"),
 ]);
@@ -189,6 +189,12 @@ const BADGE_GLYPH: Partial<Record<BadgeKind, string>> = {
   "muted-unread": `<rect x="2" y="3" width="8" height="6" rx="1" stroke-width="1"/><path d="M2 3L6 6L10 3" stroke-width="1"/>`,
 };
 
+export function attentionCaption(s: Session) {
+  if (s.status !== "attention") return;
+  if (s.attention === "approval") return tr("Approval");
+  if (s.attention === "question") return trc("compact status", "Needs input");
+}
+
 export function StatusBadge(props: { kind: BadgeKind; caption: string; iconOnly?: boolean; heat?: number; title?: string; phase?: string }) {
   let badge!: HTMLSpanElement;
   statusMotion(() => badge, () => `${props.kind}/${props.phase ?? props.caption}`, !props.iconOnly);
@@ -207,8 +213,10 @@ export function StatusBadge(props: { kind: BadgeKind; caption: string; iconOnly?
 
 // Provider glyphs from IdentityBadges::paint (pen 1.4), centred at x+10.
 const PROVIDER_GLYPH: Record<AgentKind, string> = {
+  unknown: `<path d="M3.5 4a2.5 2.5 0 1 1 4 2C6.5 6.5 6 7 6 8M6 10h.01"/>`,
   claude: Array.from({ length: 8 }, (_, i) => `<path transform="rotate(${i * 45} 6 6)" d="M6 8V11"/>`).join(""),
   kimi: `<path d="M3 2V10M3 6L9 2M3 6L9 10"/>`,
+  cursor: `<path d="M2.5 1.5L10 6L6.5 7L5 10.5Z"/>`,
   qwen: `<path d="M9 9L10.5 10.5M6 2.5A3.5 3.5 0 1 0 6 9.5A3.5 3.5 0 1 0 6 2.5Z"/>`,
   hermes: `<path d="M6 1.5V10.5M6 4C4.5 2.5 2.5 3 1.5 4C3 4 4 4.5 6 5.5C8 4.5 9 4 10.5 4C9.5 3 7.5 2.5 6 4"/>`,
   opencode: `<path d="M4 3L1 6L4 9M8 3L11 6L8 9"/>`,
@@ -300,6 +308,7 @@ export function AdvisorMark(props: { session: Session; onOpen?: (session: Sessio
 const [agentLogos, setAgentLogos] = createSignal<Readonly<Record<string, readonly LogoPath[]>>>();
 let logosRequested = false;
 function logoOf(agent: AgentKind): readonly LogoPath[] | undefined {
+  if (agent === "sh" || agent === "unknown") return undefined;
   if (!logosRequested) {
     logosRequested = true;
     void import("../lib/agent-logos").then((module) => setAgentLogos(module.AGENT_LOGOS)).catch(() => {});
@@ -411,11 +420,24 @@ export function AccountGlyph(props: { mark: AccountMark; size?: number }) {
 const markTooltip = (s: Session, mark: AccountMark) =>
   [tr("Account: %1", mark.label), mark.machine ? tr("%1 on %2", AGENT_LABEL[s.agent], mark.machine) : AGENT_LABEL[s.agent]].join("\n");
 
+function MissingField(props: { label: string; description: string }) {
+  return (
+    <span class="sc-missing" role="img" aria-label={props.description} title={props.description}>
+      <Icon name="question" size={14} />
+      <span class="ell">{props.label}</span>
+    </span>
+  );
+}
+
 /** The expanded card's account mark and label. */
 export function AccountChip(props: { session: Session }) {
   const mark = () => sessionMark(props.session);
   return (
-    <Show when={mark()}>{(m) => (
+    <Show when={mark()} fallback={
+      <Show when={props.session.discovered && !props.session.accountId && !props.session.accountHome && marksShown(settings)}>
+        <MissingField label={tr("Account")} description={tr("Account not reported")} />
+      </Show>
+    }>{(m) => (
       <span class="acct-chip" title={markTooltip(props.session, m())}>
         <AccountGlyph mark={m()} />
         <span class="acct-chip-label ell" aria-hidden="true">{m().label}</span>
@@ -568,18 +590,21 @@ export function RowChips(props: { session: Session; room?: number; onChip?: (kin
 }
 
 export function GitMarks(props: { session: Session }) {
-  const marks = createMemo(() => props.session.git ? gitMarks(props.session.git, now() * 1000) : [], [], {
+  // The shared second tick drives expiry but can predate a newly arrived
+  // observation. Use the actual render time for both the icon and the title.
+  const at = () => Math.max(now() * 1000, Date.now());
+  const marks = createMemo(() => props.session.git ? gitMarks(props.session.git, at()) : [], [], {
     equals: (a, b) => a.length === b.length && a.every((m, i) => m.icon === b[i].icon && m.count === b[i].count && m.tone === b[i].tone),
   });
-  const tip = steadyTitle(() => (props.session.git ? gitTooltip(props.session, now() * 1000) : ""));
+  const tip = steadyTitle(() => (props.session.git ? gitTooltip(props.session, at()) : ""));
   return (
     <span class="gmarks" title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave}>
-      <For each={marks()}>{(m) => (
-        <span class={`gmark t-${m.tone}`} classList={{ counted: !!m.count }}>
-          <Icon name={m.icon} size={16} />
-          <Show when={m.count}><span>{m.count}</span></Show>
+      <Index each={marks()}>{(mark) => (
+        <span class={`gmark t-${mark().tone}${mark().count ? " counted" : ""}`}>
+          <Icon name={mark().icon} size={16} />
+          <Show when={mark().count}><span>{mark().count}</span></Show>
         </span>
-      )}</For>
+      )}</Index>
     </span>
   );
 }
@@ -611,6 +636,7 @@ export function AgentsCounter(props: { label: string; expandable: boolean; expan
 const titleReserve = (name: string, max: number) => ({ "min-width": `${Math.min(max, Math.ceil(name.length * 7.6))}px` });
 
 function detailText(s: Session): string {
+  if (s.discovered) return "";
   if (s.summary) return s.summary;
   if (visibleUnreadReply(s, computerConnected(s.computer))) return tr("Response ready to read");
   if (s.status === "ready") return tr("Waiting for your next message");
@@ -829,7 +855,7 @@ export function SessionCard(props: {
         {/* Task 467: the arrow claims the parent above handles this session's
             requests. A session another one merely launched keeps its card and
             says "from PARENT" instead (fromParent). */}
-        <Show when={s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
+        <Show when={!s().discovered && s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
         {/* Task 455 (attempt 3): a member card is narrower by the tree's indent;
             its title gives way first (an ellipsis) so the state badge and the
             machine chip after it keep their whole box. */}
@@ -853,7 +879,7 @@ export function SessionCard(props: {
         <MachineBadge alias={s().machine} computer={s().computer} offline={statusOf(s()) === "offline"} />
       </div>
       <div class="sc-l3" classList={{ "s-deps": line().tone === "deps" }}>
-        <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} live={s().parent?.state === "live" && s().parent?.source !== "launch"} onOpen={props.onOpenParent} />}</Show>
+        <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} live={!s().discovered && s().parent?.state === "live" && s().parent?.source !== "launch"} onOpen={props.onOpenParent} />}</Show>
         <Show when={s().reviewLater}><Icon name="attention" size={14} class="sc-review" /></Show>
         <RequestRefusal session={s()} onOpenActivity={props.onOpenActivity} />
         <Show when={line().icon}>
@@ -871,7 +897,9 @@ export function SessionCard(props: {
         </Show>
       </div>
       <div class="sc-foot">
-        <span class="sc-model ell">{s().model}</span>
+        <Show when={s().discovered && !s().model} fallback={<span class="sc-model ell">{s().model}</span>}>
+          <MissingField label={tr("Model")} description={tr("Model not reported")} />
+        </Show>
         <Show when={s().effort}><span class="sc-effort">{s().effort}</span></Show>
         <AccountChip session={s()} />
         <span class="grow" />
@@ -1056,14 +1084,14 @@ export function CompactCard(props: { session: Session; selected: boolean; onExpa
       <div class="cc-line">
       <span class="cc-tile"><AgentTile agent={s().agent} size={22} /></span>
       <Show when={sessionMark(s())}>{(m) => <span class="cc-mark" title={markTooltip(s(), m())}><AccountGlyph mark={m()} size={14} /></span>}</Show>
-      <Show when={s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
+      <Show when={!s().discovered && s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
       <span class="sc-title ell" style={titleReserve(sessionTitle(s()), 60)} title={described.title()} onPointerEnter={described.enter} onPointerLeave={described.leave}>{sessionTitle(s())}</span>
       <FavoriteMark session={s()} />
       <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
       <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
       <StatusBadge kind={badgeKind(s())} caption={statusCaption(s())} phase={s().caption} />
       <OptionalQuestionsChip session={s()} />
-      <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} compact live={s().parent?.state === "live" && s().parent?.source !== "launch"} onOpen={props.onOpenParent} />}</Show>
+      <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} compact live={!s().discovered && s().parent?.state === "live" && s().parent?.source !== "launch"} onOpen={props.onOpenParent} />}</Show>
       <RequestRefusal session={s()} onOpenActivity={props.onOpenActivity} />
       <RowDensityButton expanded={false} onToggle={props.onExpand} description={compactDescription(s())} />
       </div>

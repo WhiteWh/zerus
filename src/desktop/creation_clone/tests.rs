@@ -1,3 +1,5 @@
+const REPO: &str = if cfg!(windows) { "C:/srv/repo" } else { "/srv/repo" };
+const PARENT: &str = if cfg!(windows) { "C:/srv" } else { "/srv" };
 use super::*;
 use crate::desktop::store::{Location, Store};
 use rusqlite::TransactionBehavior;
@@ -9,7 +11,7 @@ fn original(configuration: &str, epoch: &str) -> Verified {
     let clone_id = uuid::Uuid::new_v4().to_string();
     let value = json!({"id":creation,"creation_schema":1,"created":1,"revision":4,
         "cmd":"codex","tag":"example","host":"","state":"cloning","repository":true,
-        "parent":"/srv","target":"/srv/repo","repository_name":"repo",
+        "parent":PARENT,"target":REPO,"repository_name":"repo",
         "url":"https://example.invalid/repo.git","clone_id":clone_id,
         "expected_machine":"22222222-2222-4222-8222-222222222222"});
     Intent {
@@ -26,6 +28,8 @@ fn original(configuration: &str, epoch: &str) -> Verified {
     .unwrap()
 }
 fn fixture() -> (tempfile::TempDir, Location, Store, String) {
+    #[cfg(windows)]
+    zerus_windows_private::own_new_files().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let location = Location {
         root: temp.path().canonicalize().unwrap().join("state/desktop"),
@@ -344,7 +348,7 @@ fn only_the_original_acquired_custody_lock_settles_a_clone_result() {
     tx.commit().unwrap();
     let row = ledger::pending(&store.db).unwrap().unwrap();
     let repository = json!({"status":"cloned","request_id":verified.plan.clone_request_id,
-        "fingerprint":verified.plan.repository_fingerprint().unwrap(),"name":"repo","parent":"/srv","path":"/srv/repo"});
+        "fingerprint":verified.plan.repository_fingerprint().unwrap(),"name":"repo","parent":PARENT,"path":REPO});
     let tx = store
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -383,7 +387,7 @@ fn only_the_original_acquired_custody_lock_settles_a_clone_result() {
     assert!(ledger::reserve(&tx, &old, &ticket, &record).is_err());
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod actor {
     use super::*;
     use crate::{config::Config, desktop::ui_authority, state::repositories::Step};
@@ -413,6 +417,8 @@ mod actor {
                 + Sync
                 + 'static,
         ) -> Self {
+            #[cfg(windows)]
+            zerus_windows_private::own_new_files().unwrap();
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let config = Config {
@@ -459,7 +465,7 @@ mod actor {
         fn original(&self) -> Verified {
             let mut intent = super::original(&self.location.configuration, &self.epoch).intent;
             let mut value: serde_json::Value = serde_json::from_str(&intent.original).unwrap();
-            let parent = self._temp.path().canonicalize().unwrap();
+            let parent = crate::platform::canonical(self._temp.path()).unwrap();
             value["parent"] = json!(parent);
             value["target"] = json!(parent.join("repo"));
             intent.original = value.to_string();
@@ -509,6 +515,7 @@ mod actor {
     }
     #[test]
     fn fixed_admitted_plan_finishes_without_gui_and_waits_for_a_real_descendant_lock() {
+        #[cfg(unix)]
         use std::process::{Command, Stdio};
         let effects = Arc::new(AtomicUsize::new(0));
         let count = effects.clone();
@@ -519,21 +526,32 @@ mod actor {
                 (control.before)(step)?;
                 count.fetch_add(1, Ordering::SeqCst);
             }
-            // A real private helper and its descendant retain the exact
-            // close-only lock across exec. Keep the original wait owner too;
-            // no orphan fixture is delegated to the container PID 1.
-            let mut command = Command::new("python3");
-            command.args(["-c", "import os,sys,time\npid=os.fork()\nif pid:\n os.waitpid(pid,0)\n os._exit(0)\nopen(sys.argv[1], 'w').close()\nuntil=time.monotonic()+10\nwhile not os.path.exists(sys.argv[2]) and time.monotonic()<until: time.sleep(.005)\nos._exit(0)"])
-                .arg(std::path::Path::new(&plan.parent).join("descendant-held"))
-                .arg(std::path::Path::new(&plan.parent).join("descendant-release"))
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(unix)]
             let mut child = {
+                // A real private helper and its descendant retain the exact
+                // close-only lock across exec. Keep the original wait owner too;
+                // no orphan fixture is delegated to the container PID 1.
+                let mut command = Command::new("python3");
+                command.args(["-c", "import os,sys,time\npid=os.fork()\nif pid:\n os.waitpid(pid,0)\n os._exit(0)\nopen(sys.argv[1], 'w').close()\nuntil=time.monotonic()+10\nwhile not os.path.exists(sys.argv[2]) and time.monotonic()<until: time.sleep(.005)\nos._exit(0)"])
+                    .arg(std::path::Path::new(&plan.parent).join("descendant-held"))
+                    .arg(std::path::Path::new(&plan.parent).join("descendant-release"))
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 let _spawn = crate::platform::spawn_turn();
                 control
                     .custody
                     .inherit(&mut command)
                     .map_err(|e| e.to_string())?;
                 command.spawn().map_err(|e| e.to_string())?
+            };
+            #[cfg(windows)]
+            let mut child = {
+                let root = std::path::Path::new(&plan.parent);
+                let child = crate::desktop::custody::test_holder(
+                    control.custody,
+                    &root.join("descendant-release"),
+                );
+                std::fs::write(root.join("descendant-held"), b"").unwrap();
+                child
             };
             children.lock().unwrap().push(std::thread::spawn(move || {
                 assert!(child.wait().unwrap().success())

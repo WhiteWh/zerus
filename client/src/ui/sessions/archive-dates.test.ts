@@ -82,6 +82,9 @@ describe("the draft (presets and dates change only the draft; Apply commits)", (
   it("takes only days QDateEdit can hold: a four-digit year from 1970-01-02 through 9999-12-30", () => {
     const custom = (from: string, until: string) => ({ period: 4 as const, from, until });
     expect(draftValid(custom("1970-01-02", "9999-12-30"))).toBe(true);
+    expect(draftValid(custom("2024-02-29", TODAY))).toBe(true);
+    expect(draftValid(custom("2025-02-29", TODAY))).toBe(false);
+    expect(draftValid(custom("2026-04-31", TODAY))).toBe(false);
     for (const [from, until] of [["0099-10-15", TODAY], ["1970-01-01", TODAY], [TODAY, "9999-12-31"], ["", TODAY], [TODAY, ""], ["", ""], ["+12026-01-01", TODAY]]) {
       const d = custom(from, until);
       expect(draftValid(d), `${from} ${until}`).toBe(false);

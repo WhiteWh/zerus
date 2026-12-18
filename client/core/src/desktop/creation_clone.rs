@@ -1,10 +1,19 @@
 //! Exact input for the first service-owned creation effect. These closed values
 //! carry no current writer, frontend, profile, exclusion or execution authority.
-use crate::{creation, paths::Style, repository, ComputerId, Invocation};
+use crate::{creation, repository, ComputerId, Invocation};
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+
+// Git reports the canonical parent. Preserve the submitted spelling in the
+// request fingerprint, including a Windows drive root or trailing backslash.
+fn receipt_parent(parent: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    return crate::paths::clean(parent, crate::paths::Style::Windows).into();
+    #[cfg(not(windows))]
+    parent.into()
+}
 
 pub const ABI: &str = "desktop-creation-clone-v1";
 pub const HELP_MARKER: &str = "Desktop creation clone ABI: desktop-creation-clone-v1";
@@ -73,9 +82,7 @@ impl Plan {
     pub fn valid(&self) -> bool {
         uuid(&self.clone_request_id)
             && uuid(&self.expected_machine)
-            && crate::paths::absolute(&self.parent, Style::Posix)
-            && self.parent.len() <= 4096
-            && !self.parent.chars().any(char::is_control)
+            && super::local_creation_path(&self.parent)
             && self.url.len() <= 4096
             && creation::safe_repository_url(&self.url)
             && repository::valid_name(&self.name)
@@ -200,14 +207,16 @@ impl Intent {
             return Err("creation_intent_changed");
         }
         let parent = text("parent");
-        let prefix = format!("{}/", parent.trim_end_matches('/'));
-        let name = text("target")
-            .strip_prefix(&prefix)
-            .filter(|name| repository::valid_name(name) && *name == text("repository_name"))
-            .ok_or("invalid_clone_destination")?;
-        if !crate::paths::absolute(parent, Style::Posix)
-            || parent.len() > 4096
-            || parent.chars().any(char::is_control)
+        let name = text("repository_name");
+        let target = text("target");
+        if !repository::valid_name(name)
+            || !super::local_creation_path(parent)
+            || !super::local_creation_path(target)
+            || !crate::paths::same(
+                target,
+                &repository::destination(&receipt_parent(parent), name),
+                crate::paths::build(),
+            )
             || text("url").len() > 4096
             || !creation::safe_repository_url(text("url"))
             || name.chars().count() > 80
@@ -398,11 +407,15 @@ impl Receipt {
         (result["status"] == expected
             && result["fingerprint"] == plan.repository_fingerprint()?
             && result["name"] == plan.name
-            && crate::paths::same(result["parent"].as_str()?, &plan.parent, Style::Posix)
+            && crate::paths::same(
+                result["parent"].as_str()?,
+                &receipt_parent(&plan.parent),
+                crate::paths::build(),
+            )
             && crate::paths::same(
                 result["path"].as_str()?,
-                &repository::destination(&plan.parent, &plan.name),
-                Style::Posix,
+                &repository::destination(&receipt_parent(&plan.parent), &plan.name),
+                crate::paths::build(),
             ))
         .then_some(result)
     }
@@ -487,6 +500,12 @@ pub(super) fn test_intent() -> Intent {
 
 #[cfg(test)]
 mod tests {
+    const REPO: &str = if cfg!(windows) {
+        "C:/srv/repo"
+    } else {
+        "/srv/repo"
+    };
+    const PARENT: &str = if cfg!(windows) { "C:/srv" } else { "/srv" };
     use super::*;
     use crate::creation::{Answer, Call, Creations, Effect, Journal, Placement};
     use serde_json::json;
@@ -513,7 +532,7 @@ mod tests {
         reducer.load(Journal::Missing);
         let (admitted, effects) = reducer.submit_reserved(
             json!({
-                "cmd":"codex", "tag":"example", "target":"/srv/repo", "parent":"/srv",
+                "cmd":"codex", "tag":"example", "target":REPO, "parent":PARENT,
                 "host":"", "repository":true, "url":"https://example.invalid/repo.git",
                 "repository_name":"repo", "auto":false
             }),
@@ -551,7 +570,7 @@ mod tests {
                         },
                 } => {
                     effects.extend(reducer.answered(flight, Answer {
-                        ok:true, data:json!({"status":"ready","parent":"/srv","path":"/srv/repo","name":"repo"}),
+                        ok:true, data:json!({"status":"ready","parent":PARENT,"path":REPO,"name":"repo"}),
                         error:String::new()
                     }, &mut NeverPlace));
                 }
@@ -658,6 +677,19 @@ mod tests {
         assert!(invocation.args.contains(&MACHINE.into()));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_parent_separator_is_preserved_in_the_plan_and_matched_in_the_reply() {
+        let mut intent = checkpoint();
+        let mut original: Value = serde_json::from_str(&intent.original).unwrap();
+        original["parent"] = json!(r"C:\srv\");
+        original["target"] = json!(r"C:\srv\repo");
+        intent.original = original.to_string();
+        let verified = intent.verify().unwrap();
+        assert_eq!(verified.plan.parent, r"C:\srv\");
+        assert!(completed(&verified).result(&verified.plan).is_some());
+    }
+
     fn completed(verified: &Verified) -> Receipt {
         Receipt {
             binding: verified.binding.clone(),
@@ -668,7 +700,7 @@ mod tests {
             code: String::new(),
             repository: Some(
                 json!({"status":"cloned","request_id":verified.plan.clone_request_id,
-                "fingerprint":verified.plan.repository_fingerprint().unwrap(),"parent":"/srv","path":"/srv/repo","name":"repo"}),
+                "fingerprint":verified.plan.repository_fingerprint().unwrap(),"parent":PARENT,"path":REPO,"name":"repo"}),
             ),
         }
     }

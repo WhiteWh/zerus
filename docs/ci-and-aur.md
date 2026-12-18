@@ -44,7 +44,7 @@ conservative change selection, including both sides of renames.
 | Rust relay | Main regression and affected PRs | Rust 1.100.1 format, clippy, and every storage contract (cross-worker ones included) on its own PostgreSQL database; every `services/mobile/tests` module, with the Rust relay fixtures on per-test PostgreSQL databases and no skips; the speech suites against the Python reference relay; the deployment image and its 256 MiB envelope |
 | Rust mobile connector | Main regression and affected PRs | Rust 1.100.1 format, clippy, vector, binary and journal handoff tests; the black-box suites against the Python and Rust connectors concurrently with differential traces compared against the reviewed allowlist, and a 300 s soak of the Rust build (`services/mobile/tests/BLACKBOX.md`) |
 | Rust mobile connector on macOS | Main regression and affected PRs | Cold Rust 1.100.1 build, unit, vector and binary tests, and the black-box modules that need no real `hgs`, journal handoffs with the Python connector included |
-| iOS core tests and simulator build | Affected PR; full nightly/stable | The project task replica built with Rust 1.100.1 for the iPhone, the simulator and macOS (`mobile/ios/scripts/build-replica.sh`, without the release profile's LTO in this check), then `swift test` for the ZerusKit core and an unsigned Release build of the app for the iOS simulator, with the newest installed Xcode 26 or later and no signing identity |
+| iOS core tests and simulator build | Affected PR; full nightly/stable | The project task replica built with Rust 1.100.1 for the iPhone, the simulator and macOS (`mobile/ios/scripts/build-replica.sh`, without the release profile's LTO in this check), then `swift test` for the ZerusKit core and an unsigned Release build of the app for the iOS simulator, with the same stable Xcode 27.2 as the upload job on `xcode-27` and no signing identity |
 | Android unit tests and lint | Main regression and affected PRs | `testDebugUnitTest` and `lintRelease` of the Firebase variant that Dev ships, with a synthetic `google-services.json` and no credentials |
 | Linux CLI | Main regression and affected PRs | Stable Rust unit tests, terminal smoke tests, Python integration modules, release build |
 | Native desktop client | Linux with the CLI; macOS/Windows with their desktop jobs | Linux `client/media` audio/video tests, including synthetic GStreamer recordings, and `client/src-tauri` tests under headless Xvfb plus clippy with video; native macOS `client/core` tests, `client/media` video checks and `client/src-tauri` clippy (its test suite runs on the local Mac gate until `zerus-5wmh.78` is fixed); native Windows `client/core` tests, `client/media` video checks and `client/src-tauri` clippy (its test suite stays pending `zerus-5wmh.52`), all on standard runners with Rust 1.100.1 |
@@ -494,6 +494,14 @@ The retired Qt desktop jobs and their shard/sampler tools are no longer part of
 CI. Historical Qt artifacts stay immutable; use the maintained `client-native-*`
 jobs and the platform package jobs for new desktop source qualification.
 
+Linux and macOS run `scripts/ci/cursor-native.py` against the latest
+[Cursor CLI and Grok Build](cursor-cli.md). The check reads the official
+installer's package URL without executing the installer, resolves the unified
+Grok release and verifies both official SHA-256 files before execution.
+It checks each installed version, hgs account discovery, ACP initialization,
+load capability and the signed-out session error in separate empty homes.
+Discovery or integrity failures fail the job. No model request is made.
+
 The Linux CLI job also runs the latest Antigravity, Qwen Code and Hermes
 Agent in isolated homes without user credentials. `scripts/ci/agy-native.py`
 verifies Google's release SHA-512 before extracting the binary. It checks the
@@ -501,7 +509,11 @@ disabled preview and compares the read-only first-run Activity card with
 the actual theme or sign-in picker at two window sizes. It records the
 observed step without answering either picker. `scripts/ci/qwen-hermes.py`
 resolves the official releases and exercises native terminals with private
-tmux sockets. Before installing packages, the hosted Linux job resolves the
+tmux sockets. If npm advertises a Qwen Code release before its tarball is
+available, an HTTP 404 from that exact URL permits up to seven further
+requests within ten minutes. The original version and SHA-512 stay fixed.
+A partial download or integrity mismatch fails immediately.
+Before installing packages, the hosted Linux job resolves the
 latest non-prerelease Hermes tag and its exact commit through the shared
 GitHub metadata reader. Only that step receives the read-only workflow token.
 The keyless step requires its validated tag and commit. Empty or malformed
@@ -1807,7 +1819,12 @@ and monotonically increasing Nightly run number. The application keeps its
 product/CLI versions. Rebuilding an unchanged commit creates a new package
 version, allowing daily Arch ABI/dependency refreshes without replacing assets.
 
-After a successful Nightly run, `publish-nightly.yml` automatically verifies the
+For a manual [iOS-only release](ios-distribution.md#how-uploads-work),
+`ios_only_commit` pins the requested main SHA. This mode retains every
+verification job and skips desktop signing, assembly and publication.
+Scheduled runs and manual runs with the input empty keep all channels.
+
+After a successful regular Nightly run, `publish-nightly.yml` automatically verifies the
 upstream repository, workflow path/event, main branch, completion status, exact
 source SHA, build number, GitHub artifact digest, sealed AUR recipes and checksums.
 Only then does it receive the dedicated AUR key from the `release` environment.
@@ -2148,9 +2165,111 @@ Stable and nightly candidates call the common `checks.yml` workflow directly
 with read-only cache access. Their verification never includes the main-push dev
 publisher or requests its tag-writing permissions.
 
+#### Local checks before a Stable request
+
+Start with the exact failing cases. Identify the primary failed job and copy
+the test IDs from its harness summary. Keep the platform, agent version,
+fixture setup and terminal modes of the failure. This example selects one
+desktop core integration test by target and full method name.
+
 ```sh
-# Only when the owner requests a hosted build:
-gh workflow run release.yml --ref main -f version=0.42.0
+cargo +1.100.1 test --locked --manifest-path client/core/Cargo.toml \
+  --target-dir target --test launch -- cursor_launch_is_a_native_project_session --exact
+```
+
+Require one named pass and zero skips. Cargo can exit successfully with
+zero matches. For timing failures, reproduce the delay before and after the
+fix and check the surrounding contract. Use the existing isolated runners
+for process, worktree and native agent tests. A passing run on a different
+platform is supporting evidence only.
+
+Let independent jobs finish while diagnosing failures. Collect all fixes
+on one reviewed commit before selecting the next candidate. From a clean
+checkout of that commit, with the pinned Rust toolchain and rustfmt installed,
+run the local preflight. It checks source, UI separators and the packages
+with hosted formatting gates. It lists the failed commands for focused
+reproduction and does not compile, dispatch or publish anything.
+
+```sh
+python3 scripts/ci/release-preflight.py
+```
+
+### Stable diagnostics and recovery
+
+Use `scripts/ci/release.py` from a trusted checkout. It reads upstream Actions
+and public catalogs with read access, runs local checks, and prints proposed
+commands for owner-requested actions. It cannot dispatch, sign, publish, cancel
+or change a run. Keep independent jobs running while collecting failures.
+
+```sh
+python3 -B scripts/ci/release.py readiness
+python3 -B scripts/ci/release.py status --run "$RUN_ID"
+python3 -B scripts/ci/release.py history --workflow release --count 6
+python3 -B scripts/ci/release.py recheck --root "$PRIVATE_ROOT" --run "$RUN_ID" --plan
+python3 -B scripts/ci/release.py recheck --root "$PRIVATE_ROOT" --run "$RUN_ID" --repeat 2
+python3 -B scripts/ci/release.py prepare
+python3 -B scripts/ci/release.py resume --run "$RUN_ID"
+```
+
+Release diagnostics writes a summary and a 14-day JSON artifact on completion
+of each trusted Stable and Nightly attempt. Each record identifies the source,
+attempt, primary failed jobs, failed steps and recognized test names. It keeps
+unmatched failures visible. Only allowlisted test identifiers can enter the
+[local runner](local-ci.md#focused-release-checks). Compare the per-job queue
+and execution times separately. An active first attempt can show a rough
+remaining time from the median of up to eight similar successful runs. Once
+past the median, the time remaining is unknown.
+
+CI health runs twice daily. It checks inexpensive release prerequisites and
+compares live main with the last full success in the sample. Main regression
+uses the commit pinned by its selector. Stable additionally needs the source
+recipe and seal. A recent green run for an older revision leaves the current
+one unqualified. The history sample considers up to 16 logs, failures first,
+including the immediately preceding attempt of a rerun. It reports recurring
+failures, timings where available and opposite results for the same case,
+job and commit. Investigate such conflicts with a controlled interleaving.
+A green retry cannot clear the earlier evidence.
+
+Run `prepare` on clean main after reviewing all outstanding platforms. It checks
+the public version, exact source and current verification before and after the
+local checks. Recheck the upstream state before using any printed command.
+After an interruption, `resume` reads the original Stable run, its retained
+candidate and recent publisher history. It compares public tags, source,
+release IDs and the sizes and hashes of assets listed by the desktop and
+Android feeds. A catalog match covers those files only. Check distributor
+receipts for other channels. Reuse the original candidate when retrying the
+publisher. Resolve missing evidence or conflicting identities before proceeding.
+
+Stable starts the macOS debug producer and parallel Rust jobs early. Shorter
+Mac checks wait for the quick shared job to finish, including when it fails.
+The Stable Arch source recipe may compile the next frozen test target with two
+workers once libtest starts. Suites still run in order, and both compilation
+and execution must succeed. Local AUR installations default to serial builds.
+
+### Frontend and dispatch checks
+
+When desktop frontend inputs have changed since the last passing build,
+also measure the production entry chunk. A transitive import can pull a
+whole screen into startup even when its own route is lazy. Use Node 24 in
+a clean local build checkout with dependencies installed by `npm ci` in
+`client` for the current lockfile. Reuse those dependencies for a focused
+recheck after an import change.
+
+```sh
+(cd client && npm run build) && python3 client/scripts/check-bundle-size.py
+```
+
+Compare the printed commit with the intended main tip and check for an
+active full verification of that source. For an owner-requested build,
+use the exact command printed by a successful preflight. Its
+`expected_commit` is the full SHA checked locally. The first job compares
+it with the dispatch SHA before the source build, full matrix or unsigned
+Mac build can start. If main moved, check the new commit and revisit any
+affected fixes. Never substitute a later branch tip in the printed command.
+Manual requests without this optional input retain branch selection.
+Local diagnostics cannot replace Stable qualification.
+
+```sh
 # After this manual run succeeds:
 gh run download RUN_ID --name zerus-0.42.0-candidate --dir /tmp/zerus-candidate
 cd /tmp/zerus-candidate
@@ -2575,7 +2694,7 @@ existing unprivileged mirror. There is no stored personal token or second public
 host. The original three mirror timers and legacy v1 catalogs remain in use;
 GitHub latest remains `v0.42.0`. A fresh isolated desktop controller discovered the
 real public Dev feed, emitted one verified notice, persisted its channel choice
-and suppressed a duplicate check. Retention keeps three Dev builds per platform,
-a 72-hour retirement grace and the shared 20 GiB limit. Desktop installation stays
+and suppressed a duplicate check. See [Dev retention](public-distribution.md#dev-retention)
+for the current mirror policy. Desktop installation stays
 explicit. Mac Dev now uses the same candidate/mirror with signed ZIP and DMG
 assets and `zerus@dev`; see [Mac publication](macos-distribution.md#publication).

@@ -37,26 +37,26 @@ pub(super) struct Runtime {
     #[cfg(windows)]
     swarm: super::swarm_windows::Runtime,
     notifications: notification_service::Runtime,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     creation: super::creation_clone::Runtime,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     worktree: super::creation_worktree::Runtime,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     launch: super::creation_launch::Runtime,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     message: super::task_message::Runtime,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     send: super::deferred_send::Runtime,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     answer: super::deferred_answer::Runtime,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     compact: super::compact_to_send::Runtime,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     resume: super::session_resume::Runtime,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     task_start: super::task_start_reconcile::Runtime,
-    /// The owner-approved question route, Linux only in v1 (zerus-sa9qn.8).
-    #[cfg(target_os = "linux")]
+    /// The owner-approved question route (zerus-sa9qn.8).
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     route: super::question_route::Runtime,
     /// The CLI state root, where the person's latch mirror is written
     /// (zerus-sa9qn.50).
@@ -87,7 +87,7 @@ impl Runtime {
         epoch: &str,
         broker: &mut feed::Broker,
         owner: Arc<platform::FileLock>,
-        #[cfg(any(target_os = "linux", target_os = "macos"))] fences: Arc<
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))] fences: Arc<
             super::not_admitted::Fences,
         >,
     ) -> Result<Self> {
@@ -95,29 +95,29 @@ impl Runtime {
         let delivery = delivery::Runtime::start(config, epoch)?;
         let maintenance = maintenance::Runtime::start(config, epoch)?;
         let producer = broker.claim_internal()?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let creation = super::creation_clone::Runtime::new(config, epoch, owner.clone())?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let worktree = super::creation_worktree::Runtime::new(config, epoch, owner.clone())?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let launch = super::creation_launch::Runtime::new(config, epoch, owner.clone())?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let message = super::task_message::Runtime::new(config, epoch, owner.clone())?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let send =
             super::deferred_send::Runtime::new(config, epoch, owner.clone(), fences.clone())?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let answer =
             super::deferred_answer::Runtime::new(config, epoch, owner.clone(), fences.clone())?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let compact =
             super::compact_to_send::Runtime::new(config, epoch, owner.clone(), fences.clone())?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let resume =
             super::session_resume::Runtime::new(config, epoch, owner.clone(), fences.clone())?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let task_start = super::task_start_reconcile::Runtime::new(config, epoch, owner.clone())?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let route = super::question_route::Runtime::new(config, epoch);
         match fleet::Runtime::start(config, epoch) {
             Ok(fleet) => Ok(Self {
@@ -139,25 +139,25 @@ impl Runtime {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 teams: super::teams::Worker::new(config, epoch, owner.clone()),
                 notifications: notification_service::Runtime::new(config, &location, epoch, owner),
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 creation,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 worktree,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 launch,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 message,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 send,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 answer,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 compact,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 resume,
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 task_start,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 route,
                 state: config.state.clone(),
             }),
@@ -180,6 +180,7 @@ impl Runtime {
         store: &mut Store,
         broker: &mut feed::Broker,
         seq: &mut u64,
+        mut request_waiting: impl FnMut() -> bool,
     ) -> (Vec<Value>, bool) {
         self.input_acknowledgment.poll();
         if self.stopping {
@@ -196,6 +197,7 @@ impl Runtime {
         );
         let mut changes = Vec::new();
         let mut consumed = 0;
+        let mut yielded = false;
         for _ in 0..POLL_EVENTS {
             let Some(event) = self.fleet.poll() else {
                 break;
@@ -203,29 +205,29 @@ impl Runtime {
             consumed += 1;
             match broker.apply(store, &self.producer, &event.packet) {
                 Ok(change) => {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.creation.observe(&event);
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     self.teams.observe(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.worktree.observe(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.launch.observe(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.message.observe(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.send.observe(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.answer.observe(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.compact.observe(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.resume.observe(&event);
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     self.task_start.observe(&event);
                     // Independent of the notification setting: muting never
                     // stops routing.
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.route.observe(store, &event);
                     self.delivery.observe(store, &event);
                     self.maintenance.observe(store, &event);
@@ -241,31 +243,39 @@ impl Runtime {
                         seq,
                     );
                     if let Some(change) = change {
+                        if let Some(control) = broker.subscribe_startup(&event.packet, &change) {
+                            if let feed::Packet::Watch {
+                                computer, generation, ..
+                            } = &event.packet
+                            {
+                                fleet.controls(computer, *generation, &[control]);
+                            }
+                        }
                         changes.push(change);
                     }
                 }
                 Err(error) => {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.creation.reject(&event);
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     self.teams.reject(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.worktree.reject(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.launch.reject(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.message.reject(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.send.reject(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.answer.reject(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.compact.reject(&event);
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.resume.reject(&event);
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     self.task_start.reject(&event);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.route.reject(&event);
                     self.maintenance.reject(&event);
                     self.attention.reject_event(&event);
@@ -274,32 +284,39 @@ impl Runtime {
                     self.fleet.reject(&event, super::feed::capacity_error(&error));
                 }
             }
+            // A full batch can spend hundreds of milliseconds indexing a
+            // snapshot. Let a queued request run between committed pages,
+            // keeping the normal batch size when the inbox is empty.
+            if event.packet.catalog_page().is_some() && request_waiting() {
+                yielded = true;
+                break;
+            }
         }
         self.delivery.poll(store);
         self.maintenance.poll(store);
         self.cache.poll(store);
         self.notifications
             .poll(store, &mut self.attention, &mut self.activations, seq);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.creation.poll(store, self.notifications.handoff());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.teams.poll();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.worktree.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.launch.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.message.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.send.poll(store, self.notifications.handoff());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.route
             .poll(store, &mut self.send, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.answer.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.compact.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.resume.poll(store, self.notifications.handoff());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.task_start.poll(store, self.notifications.handoff());
@@ -310,7 +327,7 @@ impl Runtime {
         }
         (
             changes,
-            consumed == POLL_EVENTS || self.notifications.ready() && self.attention.work_pending(),
+            yielded || consumed == POLL_EVENTS || self.notifications.ready() && self.attention.work_pending(),
         )
     }
 
@@ -327,11 +344,11 @@ impl Runtime {
     }
 
     pub fn creation_worktree_receipt(&mut self, store: &Store, request: &Value) -> Value {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         return self
             .worktree
             .receipt_control(store, request, self.notifications.handoff());
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         { let _ = (store, request); json!({"accepted":false,"code":"creation_receipt_unavailable"}) }
     }
     pub fn frontend_request(
@@ -340,75 +357,69 @@ impl Runtime {
         authority: super::ui_authority::Validated,
     ) -> Value {
         if authority.operation() == "creation_clone" {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             return self
                 .creation
                 .frontend(store, authority, self.notifications.handoff());
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             return json!({"request_id":authority.id(),"accepted":false,"durable":false,"code":"creation_clone_unsupported"});
         }
         if authority.operation() == "creation_worktree" {
-            // Its Git binds the pinned common directory through /proc/self/fd,
-            // which only Linux offers; macOS refuses before admission.
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if cfg!(target_os = "linux") {
-                return self
-                    .worktree
-                    .frontend(store, authority, self.notifications.handoff());
-            }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            return self.worktree.frontend(store, authority, self.notifications.handoff());
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             return json!({"request_id":authority.id(),"accepted":false,"durable":false,"code":"creation_worktree_unsupported"});
         }
         if authority.operation() == "creation_launch" {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             return self
                 .launch
                 .frontend(store, authority, self.notifications.handoff());
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             return json!({"request_id":authority.id(),"accepted":false,"durable":false,"code":"creation_launch_unsupported"});
         }
         if authority.operation() == "task_message" {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             return self
                 .message
                 .frontend(store, authority, self.notifications.handoff());
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             return json!({"request_id":authority.id(),"accepted":false,"durable":false,"code":"task_message_unsupported"});
         }
-        // Linux and macOS answer it on its own streaming route; elsewhere
-        // there are no custody inputs.
+        // A review answers on its own streaming route.
         if authority.operation() == "task_message_input_release" {
             return json!({"request_id":authority.id(),"accepted":false,"durable":false,"code":"task_message_input_release_unsupported"});
         }
         if authority.operation() == "deferred_send" {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             return self
                 .send
                 .frontend(store, authority, self.notifications.handoff());
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             return json!({"request_id":authority.id(),"accepted":false,"durable":false,"code":"deferred_send_unsupported"});
         }
         if authority.operation() == "deferred_answer" {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             return self
                 .answer
                 .frontend(store, authority, self.notifications.handoff());
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             return json!({"request_id":authority.id(),"accepted":false,"durable":false,"code":"deferred_answer_unsupported"});
         }
         if authority.operation() == "compact_to_send" {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             return self
                 .compact
                 .frontend(store, authority, self.notifications.handoff());
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             return json!({"request_id":authority.id(),"accepted":false,"durable":false,"code":"compact_to_send_unsupported"});
         }
         if authority.operation() == "session_resume" {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             return self
                 .resume
                 .frontend(store, authority, self.notifications.handoff());
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             return json!({"request_id":authority.id(),"accepted":false,"durable":false,"code":"session_resume_unsupported"});
         }
         // A recognized native request is still not executing-kind admission.
@@ -431,7 +442,7 @@ impl Runtime {
     }
     /// A reference-form task message: preparation runs off the actor and the
     /// reply follows on `queue`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn task_message_request(
         &mut self,
         store: &mut Store,
@@ -444,7 +455,7 @@ impl Runtime {
     }
     /// The read-only listing of charged custody inputs; its page follows on
     /// `queue`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn task_message_inputs(
         &mut self,
         store: &Store,
@@ -456,7 +467,7 @@ impl Runtime {
     }
     /// One explicit release of a reviewed custody input; its reply follows
     /// on `queue`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn task_message_input_release(
         &mut self,
         store: &mut Store,
@@ -530,25 +541,28 @@ impl Runtime {
             value["swarm_runtime"] = self.swarm.status();
             value["lifecycle"]["background"]["swarm"] = self.swarm.status();
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             value["creation_clone_runtime"] = self.creation.status();
-            value["creation_worktree_runtime"] = self.worktree.status();
             value["creation_launch_runtime"] = self.launch.status();
             value["task_message_runtime"] = self.message.status();
+            value["lifecycle"]["background"]["operations"] =
+                value["creation_clone_runtime"].clone();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            value["task_start_reconcile_runtime"] = self.task_start.status();
+            value["lifecycle"]["background"]["operations"]["task_start_reconcile"] =
+                self.task_start.status();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            value["creation_worktree_runtime"] = self.worktree.status();
             value["deferred_send_runtime"] = self.send.status();
             value["deferred_answer_runtime"] = self.answer.status();
             value["compact_to_send_runtime"] = self.compact.status();
             value["session_resume_runtime"] = self.resume.status();
-            value["lifecycle"]["background"]["operations"] =
-                value["creation_clone_runtime"].clone();
-            value["task_start_reconcile_runtime"] = self.task_start.status();
-            #[cfg(target_os = "linux")]
-            {
-                value["question_route_runtime"] = self.route.status();
-            }
-            value["lifecycle"]["background"]["operations"]["task_start_reconcile"] =
-                self.task_start.status();
+            value["question_route_runtime"] = self.route.status();
         }
         value["detail_subscriptions"] = self.details.status();
         value["attention_discovery"] = self.attention.status();
@@ -676,27 +690,27 @@ impl Runtime {
         self.notifications.request_stop();
         #[cfg(windows)]
         self.swarm.request_stop();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.creation.request_stop();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.worktree.request_stop();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.teams.request_stop();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.launch.request_stop();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.message.request_stop();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.send.request_stop();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.answer.request_stop();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.compact.request_stop();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.resume.request_stop();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.task_start.request_stop();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.route.request_stop();
         if let Some(presence) = &self.presence {
             presence.request_stop();
@@ -724,26 +738,26 @@ impl Runtime {
         let mut seq = 0;
         self.notifications
             .poll(store, &mut self.attention, &mut self.activations, &mut seq);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.creation.poll(store, self.notifications.handoff());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.teams.poll();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.worktree.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.launch.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.message.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.send.poll(store, self.notifications.handoff());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.route
             .poll(store, &mut self.send, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.answer.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.compact.poll(store, self.notifications.handoff());
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.resume.poll(store, self.notifications.handoff());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.task_start.poll(store, self.notifications.handoff());
@@ -765,18 +779,22 @@ impl Runtime {
             && self.cache.drained()
             && self.attention.drained()
             && self.notifications.drained();
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            self.drained = self.drained
+                && self.creation.drained()
+                && self.launch.drained()
+                && self.message.drained()
+                && self.worktree.drained()
+                && self.send.drained()
+                && self.answer.drained()
+                && self.compact.drained()
+                && self.resume.drained();
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.drained = self.drained
                 && self.teams.drained()
-                && self.creation.drained()
-                && self.worktree.drained()
-                && self.launch.drained()
-                && self.message.drained()
-                && self.send.drained()
-                && self.answer.drained()
-                && self.compact.drained()
-                && self.resume.drained()
                 && self.task_start.drained();
         }
         #[cfg(windows)]

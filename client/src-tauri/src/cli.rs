@@ -4,6 +4,8 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+use crate::identity::Platform;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// `--hgs PATH`: the `hgs` to run; the LaunchAgent always passes it.
@@ -21,14 +23,19 @@ pub struct Options {
 
 impl Options {
     /// Whether a start asks for the window or just the background shell.
-    /// The switch bundle starts hidden on macOS; Windows follows Qt and opens
-    /// normally unless --background was given. A second background start sends
-    /// only the non-visible `show` activation.
+    /// A plain macOS bundle launch requests a window, including when forwarded.
+    /// The login agent (including existing plists) always supplies --hgs.
     pub fn opens_sessions(&self, switch: bool) -> bool {
-        self.opens_sessions_on(switch, cfg!(windows))
+        self.opens_sessions_on(switch, Platform::current())
     }
-    pub fn opens_sessions_on(&self, switch: bool, windows: bool) -> bool {
-        self.sessions || ((!switch || windows) && !self.background)
+    fn opens_sessions_on(&self, switch: bool, platform: Platform) -> bool {
+        let visible_by_default = !switch
+            || match platform {
+                Platform::Windows => true,
+                Platform::Mac => self.hgs.is_none() && self.ignored.is_empty(),
+                Platform::Linux => false,
+            };
+        self.sessions || (visible_by_default && !self.background)
     }
 }
 
@@ -165,7 +172,7 @@ pub fn usage() -> String {
     let base = "Usage: hgs-tray [options]\n\n\
      \x20 --hgs <path>          path to the hgs binary; found in PATH by default\n\
      \x20 --sessions            open the Zerus window\n\
-     \x20 --background          start in the menu bar only (the default for Zerus)\n\
+     \x20 --background          start in the menu bar only\n\
      \x20 -h, --help            this text\n\
      \x20 --version             installed release version and exit\n\
      \x20 --build-info          embedded build/source identity as JSON and exit\n\n\
@@ -559,12 +566,9 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_bundle_starts_in_the_menu_bar_like_qt() {
+    fn linux_switch_starts_in_the_tray_and_other_builds_open() {
         let plain = Options::default();
-        assert!(
-            !plain.opens_sessions_on(true, false),
-            "Qt on macOS opens the window only with --sessions"
-        );
+        assert!(!plain.opens_sessions_on(true, Platform::Linux));
         assert!(
             plain.opens_sessions(false),
             "other builds keep opening their window"
@@ -582,15 +586,30 @@ mod tests {
     }
 
     #[test]
+    fn mac_bundle_launch_requests_a_window_but_login_and_background_do_not() {
+        let opens = |arguments: &[&str]| {
+            let Command::Run(options) = parse(&args(arguments)).unwrap() else {
+                panic!("expected a GUI launch");
+            };
+            options.opens_sessions_on(true, Platform::Mac)
+        };
+        assert!(opens(&[]));
+        assert!(opens(&["-psn_0_12345"]));
+        assert!(!opens(&["--hgs", "/example/bin/hgs"]));
+        assert!(!opens(&["--background"]));
+        assert!(opens(&["--hgs", "/example/bin/hgs", "--sessions"]));
+    }
+
+    #[test]
     fn windows_opens_normally_but_duplicate_login_starts_stay_hidden() {
         let plain = Options::default();
-        assert!(plain.opens_sessions_on(true, true));
+        assert!(plain.opens_sessions_on(true, Platform::Windows));
         let background = Options {
             background: true,
             ..plain
         };
-        assert!(!background.opens_sessions_on(true, true));
-        assert!(!background.opens_sessions_on(false, true));
+        assert!(!background.opens_sessions_on(true, Platform::Windows));
+        assert!(!background.opens_sessions_on(false, Platform::Windows));
     }
 
     #[cfg(windows)]

@@ -51,15 +51,21 @@ export function RecoverySection() {
   let base: Record<string, unknown> | null = null;
   let savesBefore = 0;
 
-  const load = async () => {
-    const answer = await invoke<{ form: Form | null; base: Record<string, unknown> | null }>("recovery_load")
-      .catch(() => ({ form: null, base: null }));
-    // An edit made while the policy was read keeps the form and its base.
-    if (dirty || saving() || servicePending() || !answer.form || !answer.base) return;
-    setForm(reconcile(answer.form));
-    base = answer.base;
-    setLoaded(true);
-  };
+  // The service receipt and policy arrive independently. Defer the read
+  // while a receipt is unresolved, including on the very first visit.
+  const [formRequest, setFormRequest] = createSignal(0);
+  const requestForm = () => setFormRequest((n) => n + 1);
+  createEffect(observe([formRequest, servicePending], ([read, pending]) => {
+    if (!read || pending || dirty || saving()) return;
+    let cancelled = false;
+    onCleanup(() => { cancelled = true; });
+    void invoke<{ form: Form | null; base: Record<string, unknown> | null }>("recovery_load").then((answer) => {
+      if (cancelled || dirty || saving() || servicePending() || !answer.form || !answer.base) return;
+      setForm(reconcile(answer.form));
+      base = answer.base;
+      setLoaded(true);
+    }, () => {});
+  }));
   // RecoverySettings' changed(): the status, a save's outcome, and the
   // newest policy while nothing is being edited.
   const apply = (next: RecoveryView) => {
@@ -70,7 +76,7 @@ export function RecoverySection() {
       if (outcome.saved) dirty = false;
       setMessage(outcome.message);
     }
-    if (!dirty && !saving()) void load();
+    if (!dirty && !saving()) requestForm();
   };
   const edit = (change: () => void) => { dirty = true; if (desktopService.enabled()) setMessage(""); change(); };
   const save = async () => {
@@ -100,14 +106,14 @@ export function RecoverySection() {
       setServiceSaveId(undefined);
       dirty = false;
       setMessage("Saved.");
-      void load();
+      requestForm();
     }
   }));
   // Reload keeps the message line, as Qt's does.
   const reload = async () => {
     dirty = false;
     const next = await invoke<RecoveryView>("recovery_reload").catch((error) => { setMessage(String(error)); return undefined; });
-    if (next) apply(next); else void load();
+    if (next) apply(next); else requestForm();
   };
 
   onMount(() => {
@@ -115,12 +121,18 @@ export function RecoverySection() {
     refreshRecovery();
     let stop: (() => void) | undefined;
     let gone = false;
-    const read = () => void invoke<RecoveryView>("recovery_view").then(apply, () => {});
-    // Read again once listening: a change in between would otherwise wait
-    // for the next one.
-    listen<RecoveryView>("recovery-changed", (e) => apply(e.payload)).then((off) => { if (gone) off(); else { stop = off; read(); } }, () => {});
+    // Subscribe before reading. An event overtaking the initial read wins.
+    let received = false;
+    const read = () => {
+      if (!gone && !received) void invoke<RecoveryView>("recovery_view").then((next) => {
+        if (!gone && !received) apply(next);
+      }, () => {});
+    };
+    listen<RecoveryView>("recovery-changed", (e) => {
+      received = true;
+      if (!gone) apply(e.payload);
+    }).then((off) => { if (gone) off(); else { stop = off; read(); } }, read);
     onCleanup(() => { gone = true; stop?.(); });
-    read();
   });
 
   const usable = () => loaded() && !!view()?.has_machines && !servicePending();
@@ -168,7 +180,7 @@ export function RecoverySection() {
       </Show>
       <Show when={!message() && view()?.error}>{(error) => <Status kind="error">{tr(error())}</Status>}</Show>
       <Show when={message()}>{(text) => <Status kind={text() === "Saved." ? "ok" : "error"}>{tr(text())}</Status>}</Show>
-      <Show when={desktopService.enabled()}><MaintenanceStatus apply={!view()?.has_machines} /></Show>
+      <Show when={desktopService.enabled()}><MaintenanceStatus apply={view()?.has_machines === false} /></Show>
       <div class="set-actions">
         <button type="button" class="btn primary" disabled={!usable() || !view()?.can_save || saving()} onClick={() => void save()}>{tr("Save recovery settings")}</button>
         <button type="button" class="btn" disabled={servicePending()} onClick={() => void reload()}>{tr("Reload")}</button>

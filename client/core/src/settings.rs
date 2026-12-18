@@ -67,11 +67,13 @@ pub const CLIENT: &str = "client/";
 /// The group of shortcut overrides (`shortcuts/<command id>`, Shortcuts.h).
 pub const SHORTCUTS: &str = "shortcuts/";
 
-const PAGE_WIDTH: Kind = Kind::Whole {
-    default: 1200,
-    min: 720,
-    max: 2400,
-};
+const fn page_width(default: i64) -> Kind {
+    Kind::Whole {
+        default,
+        min: 720,
+        max: 2400,
+    }
+}
 /// Every local setting the client has. Sources are in the plan's table.
 pub const KEYS: &[Key] = &[
     // Dangerous Next opt-in: never seed Qt's enabled value or transient error.
@@ -322,16 +324,18 @@ pub const KEYS: &[Key] = &[
     key("updates/channel", Kind::Text("stable")),
     key("updates/automatic", Kind::Flag(true)),
     // The client's own: the skin for each appearance (the theme picks one)
-    // and the independently sized Overview and Analytics columns.
+    // and the independently sized page columns.
     client("client/darkSkin", Kind::Text("zerus-dark")),
     client("client/lightSkin", Kind::Text("zerus-light")),
     // WhiteWh fork's skin choice; Tauri ports it as whitewh-dark/whitewh-light.
     key("workspace/skin", Kind::Text("zerus")),
-    client("client/analyticsWidth", PAGE_WIDTH),
+    client("client/analyticsWidth", page_width(1200)),
     client("client/analyticsFullWidth", Kind::Flag(false)),
-    client("client/overviewWidth", PAGE_WIDTH),
+    client("client/overviewWidth", page_width(1200)),
     client("client/overviewFullWidth", Kind::Flag(false)),
     client("client/overviewSubSessions", Kind::Flag(false)),
+    client("client/teamsWidth", page_width(1440)),
+    client("client/teamsFullWidth", Kind::Flag(false)),
     Key { name: "workspace/inspectorOpen", kind: Kind::AutoFlag },
     Key {
         name: "workspace/inspectorTab",

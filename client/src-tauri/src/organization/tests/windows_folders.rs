@@ -81,8 +81,8 @@ fn projects_overlay_never_reaches_shared_source_launch_or_layout_edits() {
     );
     assert_eq!(
         org.project_folders("alpha").len(),
-        1,
-        "launch reads only shared folders"
+        3,
+        "Projects reads include the verified overlay"
     );
     assert_eq!(org.creation_projects("workstation")[0].folders.len(), 1);
     assert_eq!(

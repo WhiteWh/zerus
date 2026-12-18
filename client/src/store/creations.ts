@@ -1,4 +1,4 @@
-import { batch, createEffect, createMemo, createRoot, createSignal, on, untrack } from "solid-js";
+import { batch, createEffect, createMemo, createRoot, createSignal, on, onCleanup, untrack } from "solid-js";
 import { tr } from "../i18n";
 import { createStore, produce, reconcile } from "solid-js/store";
 import * as bridge from "../bridge";
@@ -120,6 +120,39 @@ export function createCreations(deps: CreationsDeps) {
   });
   const pendingCards = createMemo(() => creations().filter((c) => !confirmed().has(c.id)));
 
+  // The host can only move the member to the requested project *after*
+  // its catalog row exists. Never reveal the selected launch in a distant
+  // default project while waiting for that separate placement batch.
+  const arriving = createMemo(() => {
+    const c = selectedCard();
+    if (!c?.show_pending || (c.state !== "launching" && c.state !== "confirming")) return;
+    const key = confirmed().get(c.id);
+    if (key) return { key, launch: c.launch_id, group: c.group };
+  });
+  const [handoff, setHandoff] = createSignal<ReturnType<typeof arriving>>();
+  const launchPlacement = createMemo(() => {
+    const pending = arriving();
+    const target = pending ?? handoff();
+    if (!target || (!pending && (adopted() !== target.key || deps.selectedKey() !== target.key))) return;
+    const row = deps.session(target.key);
+    const g = deps.grouping();
+    if (row && row.launchId === target.launch && row.state !== "archived" && deps.online(row.computer)
+        && g.loaded && target.group !== g.default_project && deps.groupOf(target.key) === g.default_project
+        && g.headers.some(h => h.id === target.group && !h.collapsed)) return target;
+  });
+  createEffect(() => {
+    const held = handoff();
+    if (!held) return;
+    if (launchPlacement() !== held) { setHandoff(undefined); return; }
+    // A refused project edit still binds the session. Fall back to the
+    // authoritative location even if no further catalog message arrives.
+    const timer = setTimeout(() => {
+      setHandoff(undefined);
+      if (deps.selectedKey() === held.key) deps.reveal(held.key);
+    }, 1000);
+    onCleanup(() => clearTimeout(timer));
+  });
+
   function notice(c: CreationCard, known: boolean) {
     const n = noticeOf(c);
     if (!n) return;
@@ -193,7 +226,9 @@ export function createCreations(deps: CreationsDeps) {
   }
 
   function adopt(key: string) {
+    const placement = untrack(launchPlacement);
     batch(() => {
+      setHandoff(placement?.key === key ? placement : undefined);
       setWaiting(undefined);
       setAdopted(key);
       deps.setSelectedKey(key);
@@ -292,7 +327,11 @@ export function createCreations(deps: CreationsDeps) {
   }
 
   const adoptedRow = () => { const key = adopted(); return key === undefined ? undefined : deps.session(key); };
-  const placement = (): Placement => ({ cards: pendingCards(), revealed: revealed(), adopted: adoptedRow(), groupOf: deps.groupOf, details: (id) => details[id] });
+  const listedGroup = (key: string) => {
+    const target = launchPlacement();
+    return target?.key === key ? target.group : deps.groupOf(key);
+  };
+  const placement = (): Placement => ({ cards: pendingCards(), revealed: revealed(), adopted: adoptedRow(), groupOf: listedGroup, details: (id) => details[id] });
 
   /** The list's rows with the creation rows (model.ts `listRows`). */
   const withCreations = (rows: Row[], scope: ListScope): Row[] => placeCreations(rows, scope, placement());
@@ -301,7 +340,7 @@ export function createCreations(deps: CreationsDeps) {
     const scope = deps.scope();
     if (scope.filter === "archived") return 0;
     const state = placement();
-    const adoptedGroup = state.adopted && state.adopted.state !== "archived" ? deps.groupOf(state.adopted.key) : undefined;
+    const adoptedGroup = state.adopted && state.adopted.state !== "archived" ? listedGroup(state.adopted.key) : undefined;
     let n = 0;
     for (const list of shownCards(scope, { ...state, adoptedGroup }).values()) n += list.length;
     return n;
@@ -371,7 +410,7 @@ export function createCreations(deps: CreationsDeps) {
   });
 
   return {
-    creations, selectedCreation, selectedCard, revealed, adopted, cardVersion: (id: string) => versions[id] ?? 0,
+    creations, selectedCreation, selectedCard, revealed, adopted, launchPlacement, cardVersion: (id: string) => versions[id] ?? 0,
     start, apply, selectCreation, choose, act, recoverCreation, editChoices, returnToFilters, admitted, adopt,
     withCreations, creationCount: shownCount, creationFooter, creationStatusMenu, searchCards,
     hideCreation: (id: string) => act(id, "hide"),
@@ -418,6 +457,7 @@ export const creationFooter = app.creationFooter;
 export const creationCount = app.creationCount;
 export const searchCards = app.searchCards;
 export const withCreations = app.withCreations;
+export const launchPlacement = app.launchPlacement;
 export const runCreationAction = app.act;
 export const recoverCreation = app.recoverCreation;
 export const hideCreation = app.hideCreation;

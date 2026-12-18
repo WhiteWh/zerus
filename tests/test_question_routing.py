@@ -10,6 +10,8 @@ import time
 import unittest
 import uuid
 
+import helper_custody
+
 HGS = Path(os.environ.get('HGS_TEST_BIN', Path(__file__).resolve().parents[1] / 'target/debug/hgs')).resolve()
 PARENT_ID = '22222222-2222-4222-8222-222222222222'
 CHILD_ID = '33333333-3333-4333-8333-333333333333'
@@ -28,6 +30,7 @@ class QuestionRouting(unittest.TestCase):
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home), TMUX_TMPDIR=str(sockets),
                         HGS_CONFIG_DIR=str(self.root / 'config'), HGS_STATE_DIR=str(self.state),
                         HGS_SELF='fixture', HGS_PEERS='')
+        self.run_listing = helper_custody.fixture_runner(self, HGS)
         (self.state / 'local-sessions').touch()
         self.start = subprocess.check_output(['ps', '-p', str(os.getpid()), '-o', 'lstart='],
                                              env=dict(self.env, LC_ALL='C', TZ='UTC'), text=True).strip()
@@ -58,8 +61,8 @@ class QuestionRouting(unittest.TestCase):
         return result.returncode, json.loads(result.stdout) if result.stdout.strip() else result.stderr
 
     def listed(self):
-        result = subprocess.run([str(HGS), 'ls', '--json', '--local'], env=self.env, capture_output=True,
-                                text=True, timeout=20)
+        result = self.run_listing([str(HGS), 'ls', '--json', '--local'], env=self.env,
+                                  capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = json.loads(result.stdout)
         rows = rows[0]['sessions'] if isinstance(rows, list) else rows['sessions']
@@ -85,7 +88,9 @@ class QuestionRouting(unittest.TestCase):
             f'p=Path({str(slot)!r})\n'
             "v=json.loads((p/'request.json').read_text())\n"
             "r=subprocess.run(v['argv'],env=v['env'],input=v['payload'],capture_output=True,text=True,timeout=10)\n"
-            "(p/'result.json').write_text(json.dumps(dict(code=r.returncode,stdout=r.stdout,stderr=r.stderr)))\n")
+            # The reader treats result.json appearing as the completion signal.
+            "(p/'result.tmp').write_text(json.dumps(dict(code=r.returncode,stdout=r.stdout,stderr=r.stderr)))\n"
+            "(p/'result.tmp').replace(p/'result.json')\n")
         socket = self.root / 'sockets/person.sock'
         command = ['tmux', '-S', str(socket)]
         self.addCleanup(lambda: subprocess.run([*command, 'kill-server'], env=self.env,

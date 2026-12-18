@@ -19,6 +19,8 @@ pub mod media;
 mod site;
 mod ssh;
 mod tunnel;
+#[cfg(target_os = "linux")]
+pub mod video;
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,9 +59,70 @@ struct Dialog {
     picking: bool,
     hint: String,
     error: String,
+    peer: Option<RemotePath>,
     ssh: Option<ssh::Identity>,
     opening_ssh: bool,
 }
+#[derive(Clone, PartialEq)]
+struct RemotePath {
+    style: Option<Style>,
+    machine: Option<String>,
+}
+
+impl RemotePath {
+    fn matches_current(&self, meta: Option<&zerus_client_core::MachineMeta>) -> bool {
+        self.style.is_some()
+            && meta.is_some_and(|m| m.ok != Some(false))
+            && (self.style != Some(Style::Windows)
+                || self.machine.as_deref().is_some_and(|id| !id.is_empty()))
+            && self == &Self::capture(meta)
+    }
+
+    fn capture(meta: Option<&zerus_client_core::MachineMeta>) -> Self {
+        Self {
+            style: match meta.and_then(|m| m.platform.as_deref()) {
+                Some("windows") => Some(Style::Windows),
+                Some("linux" | "macos") => Some(Style::Posix),
+                _ => None,
+            },
+            machine: meta.and_then(|m| m.machine_id.clone()),
+        }
+    }
+}
+
+fn file_target(
+    href: &str,
+    cwd: &str,
+    home: Option<&Path>,
+    peer: Option<&RemotePath>,
+) -> (session_file_reference::Target, String) {
+    let style = peer.map_or(Some(paths::build()), |p| p.style);
+    let target = session_file_reference::parse(href, style.unwrap_or(Style::Posix));
+    let resolved = match style {
+        None => String::new(),
+        Some(_) if peer.is_some() && target.path.starts_with("~/") => target.path.clone(),
+        Some(Style::Windows)
+            if peer.is_some()
+                && (target.path.starts_with(['/', '\\'])
+                    || (cwd.starts_with(['/', '\\'])
+                        && !paths::absolute(&target.path, Style::Windows))) =>
+        {
+            String::new()
+        }
+        Some(style) => session_file_reference::resolve(
+            &target,
+            cwd,
+            if peer.is_some() {
+                None
+            } else {
+                home.and_then(Path::to_str)
+            },
+            style,
+        ),
+    };
+    (target, resolved)
+}
+
 pub struct SessionFiles {
     app: AppHandle,
     opener: Opener,
@@ -92,6 +155,23 @@ fn saved(path: &Path) -> String {
 fn readable(path: &Path) -> bool {
     path.is_file() && std::fs::File::open(path).is_ok()
 }
+
+/// Keep the filename for selection. If the file disappeared or the desktop
+/// cannot select items, the only thing we may open is its containing folder.
+fn show_in_folder(opener: &Opener, path: &Path) -> bool {
+    if path.exists() && (opener.reveal)(path) {
+        return true;
+    }
+    let Some(parent) = path.parent().filter(|p| p.is_dir()) else {
+        return false;
+    };
+    // Keep the normal open safeguards even for directories such as app bundles.
+    matches!(
+        external_file::open(parent, Origin::ThisComputer, &*opener.open, &*opener.reveal),
+        Outcome::Opened | Outcome::Revealed
+    )
+}
+
 impl SessionFiles {
     /// How `computer`'s paths read: this computer's own style, a Windows
     /// peer's Windows paths (its metrics name the platform), else POSIX.
@@ -175,6 +255,20 @@ impl SessionFiles {
             .pump()
             .online(computer)
     }
+    fn can_download(&self, d: &Dialog) -> bool {
+        if d.resolved.is_empty() || !self.online(&d.computer) {
+            return false;
+        }
+        let Some(peer) = d.peer.as_ref() else { return false };
+        let pump = self.app.state::<crate::commands::AppState>().pump();
+        let computer = ComputerId(d.computer.clone());
+        let current = if peer.style == Some(Style::Windows) {
+            pump.live_machine(&computer)
+        } else {
+            pump.machine(&computer)
+        };
+        peer.matches_current(current.as_ref())
+    }
     fn view(&self, id: u64, closed: bool) -> Option<SessionFileView> {
         let dialogs = lock(&self.dialogs);
         let d = dialogs.get(&id)?;
@@ -194,7 +288,7 @@ impl SessionFiles {
                 "File on this machine".into()
             },
             local_available: d.local.is_some(),
-            can_download: remote && !d.resolved.is_empty() && self.online(&d.computer),
+            can_download: remote && self.can_download(d),
             checking: d.checking,
             downloading: d.downloading,
             picking: d.picking,
@@ -223,25 +317,19 @@ impl SessionFiles {
     ) -> Result<SessionFileView, String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let remote = !computer.is_empty();
-        let style = self.path_style(&computer);
-        let target = session_file_reference::parse(&href, style);
+        let pump = self.app.state::<crate::commands::AppState>().pump();
+        let machine = pump.machine(&ComputerId(computer.clone()));
+        let peer = remote.then(|| RemotePath::capture(machine.as_ref()));
         let home = self.app.path().home_dir().ok();
-        let mut resolved = session_file_reference::resolve(
-            &target,
-            &cwd,
-            if remote {
-                None
-            } else {
-                home.as_deref().and_then(Path::to_str)
-            },
-            style,
-        );
-        if remote && resolved.is_empty() && target.path.starts_with("~/") {
-            resolved = target.path.clone();
-        }
+        let (target, resolved) = file_target(&href, &cwd, home.as_deref(), peer.as_ref());
         let hint = if remote {
             if !self.online(&computer) {
                 format!("{computer} is offline. Connect to this machine to download its files.")
+            } else if peer.as_ref().is_some_and(|p| !p.matches_current(machine.as_ref())) {
+                zerus_client_core::text!(
+                    "The remote platform is unknown. Reconnect and reopen the file link."
+                )
+                .english()
             } else if resolved.is_empty() {
                 "The session folder is unknown. Copy the path or use the SSH terminal to locate the file.".into()
             } else {
@@ -252,11 +340,10 @@ impl SessionFiles {
         } else {
             "Open with your default application, or copy the path.".into()
         };
-        let pump = self.app.state::<crate::commands::AppState>().pump();
         let ssh = ssh::Identity::capture(
             &computer,
             pump.row(&computer, &key).as_ref(),
-            pump.machine(&ComputerId(computer.clone())).as_ref(),
+            machine.as_ref(),
         );
         let mut dialogs = lock(&self.dialogs);
         // Closed dialogs never retain transfer state here; callbacks own their
@@ -289,6 +376,7 @@ impl SessionFiles {
                 } else {
                     String::new()
                 },
+                peer,
                 ssh,
                 opening_ssh: false,
             },
@@ -362,7 +450,7 @@ impl SessionFiles {
                 || d.picking
                 || d.computer.is_empty()
                 || d.resolved.is_empty()
-                || !self.online(&d.computer)
+                || !self.can_download(d)
             {
                 drop(dialogs);
                 return self.view(id, false);
@@ -550,20 +638,21 @@ impl SessionFiles {
         let scheduled = app.run_on_main_thread(move || {
             let spawn = me.spawn.clone();
             spawn(Box::new(move || {
-                let outcome = if reveal {
-                    if (me.opener.reveal)(&path) {
-                        Outcome::Opened
-                    } else {
-                        Outcome::RevealFailed
+                if reveal {
+                    if !show_in_folder(&me.opener, &path) {
+                        me.notice(
+                            "Could not open the folder in the file manager.".into(),
+                            true,
+                        );
                     }
-                } else {
-                    external_file::open(
-                        &path,
-                        origin,
-                        |p| (me.opener.open)(p),
-                        |p| (me.opener.reveal)(p),
-                    )
-                };
+                    return;
+                }
+                let outcome = external_file::open(
+                    &path,
+                    origin,
+                    |p| (me.opener.open)(p),
+                    |p| (me.opener.reveal)(p),
+                );
                 match outcome {
                     Outcome::Opened => {}
                     Outcome::Revealed => me.notice(external_file::revealed_notice(&path), false),
@@ -590,12 +679,11 @@ impl SessionFiles {
         }
         let path = d.local?;
         let remote = !d.computer.is_empty();
-        let (path, reveal, error) = match action {
+        let (reveal, error) = match action {
             "open_folder" if !remote => {
-                let parent = path.parent()?.to_path_buf();
-                let error = (!parent.is_dir())
+                let error = (!path.parent().is_some_and(Path::is_dir))
                     .then_some("This folder is no longer available at this path.");
-                (parent, false, error)
+                (true, error)
             }
             "open_file" | "open_copy" | "show_file" => {
                 let available = if remote {
@@ -608,7 +696,7 @@ impl SessionFiles {
                 } else {
                     "This file is no longer available at this path."
                 });
-                (path, action == "show_file", error)
+                (action == "show_file", error)
             }
             _ => return self.view(id, false),
         };
@@ -762,7 +850,7 @@ pub async fn session_file_save(
             || d.picking
             || d.computer.is_empty()
             || d.resolved.is_empty()
-            || !files.online(&d.computer)
+            || !files.can_download(d)
         {
             return Ok(None);
         }
@@ -853,4 +941,94 @@ pub fn session_file_act(
 #[tauri::command]
 pub fn session_file_close(files: tauri::State<'_, Arc<SessionFiles>>, id: u64) {
     files.close(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_selects_the_exact_file_without_opening_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preview #1.zip");
+        std::fs::write(&file, b"example").unwrap();
+        let expected = file.clone();
+        let opener = Opener {
+            reveal: Arc::new(move |path| path == expected),
+            open: Arc::new(|_| panic!("selection must not launch an application")),
+        };
+        assert!(show_in_folder(&opener, &file));
+    }
+
+    #[test]
+    fn show_can_only_fall_back_to_an_existing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().to_owned();
+        let file = parent.join("preview.zip");
+        std::fs::write(&file, b"example").unwrap();
+        let opener = Opener {
+            reveal: Arc::new(|_| false),
+            open: Arc::new(move |path| {
+                assert_eq!(path, parent);
+                true
+            }),
+        };
+        assert!(show_in_folder(&opener, &file));
+        std::fs::remove_file(&file).unwrap();
+        assert!(show_in_folder(&opener, &file));
+        dir.close().unwrap();
+        assert!(!show_in_folder(&opener, &file));
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+    #[test]
+    fn a_reused_alias_or_missing_live_card_cannot_download_a_windows_path() {
+        let mut card = zerus_client_core::MachineMeta {
+            platform: Some("windows".into()),
+            ok: Some(true),
+            ..Default::default()
+        };
+        assert!(!RemotePath::capture(Some(&card)).matches_current(Some(&card)));
+        card.machine_id = Some("original".into());
+        let peer = RemotePath::capture(Some(&card));
+        assert!(peer.matches_current(Some(&card)));
+        assert!(!peer.matches_current(None));
+        card.ok = Some(false);
+        assert!(!peer.matches_current(Some(&card)));
+        card.ok = Some(true);
+        card.machine_id = Some("replacement".into());
+        assert!(!peer.matches_current(Some(&card)));
+        card.machine_id = Some("original".into());
+        card.platform = Some("linux".into());
+        assert!(!peer.matches_current(Some(&card)));
+    }
+
+    #[test]
+    fn only_a_known_peer_selects_drive_syntax() {
+        let resolve = |platform: &str, href: &str, cwd: &str| {
+            let peer = RemotePath::capture(Some(&zerus_client_core::MachineMeta {
+                platform: Some(platform.into()),
+                ..Default::default()
+            }));
+            file_target(href, cwd, None, Some(&peer)).1
+        };
+        for link in [
+            r"C:\work\a b.txt",
+            "C:/work/a b.txt",
+            "file:///C:/work/a%20b.txt#L2",
+            "a b.txt",
+        ] {
+            assert_eq!(resolve("windows", link, r"C:\work"), "C:/work/a b.txt");
+        }
+        assert_eq!(resolve("linux", "file:///tmp/test", ""), "/tmp/test");
+        assert_eq!(resolve("macos", "~/test", ""), "~/test");
+        assert_eq!(resolve("", "/tmp/test", ""), "");
+        assert_eq!(resolve("unknown", "a", r"C:\work"), "");
+        assert_eq!(resolve("windows", r"\\server\share\file", "C:/work"), "");
+        assert_eq!(resolve("windows", "a", ""), "");
+        assert_eq!(resolve("linux", "C:/test", ""), "");
+    }
 }

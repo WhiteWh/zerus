@@ -246,7 +246,8 @@ impl Binding {
             }
         }
         if kind == Kind::Model {
-            if !["codex", "claude", "kimi", "qwen", "dsh", "agy"].contains(&self.provider.as_str())
+            if !["codex", "claude", "kimi", "qwen", "dsh", "agy", "cursor"]
+                .contains(&self.provider.as_str())
                 || values.model.chars().count() > 256
                 || values.effort.chars().count() > 40
                 || values
@@ -291,7 +292,7 @@ impl Binding {
 }
 
 /// The providers whose model lists Teams' member choices read.
-const MODEL_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
+const MODEL_PROVIDERS: [&str; 4] = ["claude", "codex", "kimi", "cursor"];
 
 /// This computer's accounts of one provider (`account ls --provider P`):
 /// read from the catalog alone, without inspecting an account or asking

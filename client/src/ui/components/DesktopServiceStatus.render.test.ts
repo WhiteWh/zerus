@@ -39,6 +39,35 @@ it("keeps healthy service details visible in Background service settings", () =>
   expect(host.querySelector("button")).toBeNull(); expect(native.invoke).not.toHaveBeenCalled();
 });
 
+it("names unavailable components in Settings and clears each reason on recovery", () => {
+  const host = mount(true);
+  const background = healthy().background;
+  const presence = { ready: false, code: "inputs_unknown" };
+  desktopService.apply(healthy({ code: "background_unready", background: { ...background, presence,
+    attention: { ready: false, code: "untrusted native detail" } } }));
+  expect(host.textContent).toContain("Zerus cannot determine idle time or whether the screen is locked.");
+  expect(host.textContent).toContain("Desktop notifications are not ready.");
+  expect(host.textContent).not.toContain("untrusted native detail");
+  expect(host.textContent).not.toContain("Automatic approvals");
+  desktopService.apply(healthy({ code: "background_unready", background: { ...background,
+    presence: { ready: false, code: "write_failed" } } }));
+  expect(host.textContent).toContain("Zerus could not save the activity status of this computer.");
+  expect(host.textContent).not.toContain("idle time");
+  expect(host.textContent).not.toContain("Desktop notifications");
+  desktopService.apply(healthy());
+  expect(host.querySelector(".set-group-hint")).toBeNull();
+  expect(native.invoke).not.toHaveBeenCalled();
+});
+
+it("keeps the component explanation in the compact footer tooltip", () => {
+  const host = mount();
+  desktopService.apply(healthy({ code: "background_unready", background: { ...healthy().background,
+    reads: { ready: false, code: "unavailable" } } }));
+  expect(host.querySelector(".service-summary")?.getAttribute("title")).toContain("Read marks cannot sync yet.");
+  expect(host.textContent).not.toContain("Read marks");
+  expect(host.textContent).toContain("Retry now");
+});
+
 it("offers the same explicit repair in the empty view and footer without granting background access", async () => {
   const activation = { repair_available: true, pending: false, running: false, needs_resume: true, code: "" };
   const ownership = { activation, status: null, request_id: null, pending: false, running: false, code: "" };

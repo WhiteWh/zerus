@@ -211,6 +211,9 @@ pub enum TeamAction {
     Stop {},
     /// Hides a done or stopped team, keeping its history.
     Archive {},
+    DeleteArchived {
+        targets: Vec<zerus_team_plan::model::ArchivedTeam>,
+    },
     AdvanceBase {
         commit: String,
     },

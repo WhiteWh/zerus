@@ -55,6 +55,7 @@ function setup(view: CreationCard[] = [], options: { bus?: NoticeBus; grouping?:
     const [selectedKey, setSelectedKey] = createSignal<string>();
     const [subagent, setSubagent] = createSignal<string | undefined>("child-1");
     const [group] = createSignal(options.grouping ?? grouping([header("alpha"), header("ungrouped")]));
+    const [project, setProject] = createSignal("alpha");
     const [scope, setScope] = createSignal<Omit<CardScope, "grouping">>({ filter: "all", hosts: [], query: "", projects: [] });
     const [order, setOrder] = createSignal<string[]>([]);
     const [online, setOnline] = createSignal(true);
@@ -73,7 +74,7 @@ function setup(view: CreationCard[] = [], options: { bus?: NoticeBus; grouping?:
       showSessions: () => { page = "sessions"; },
       reveal: (key) => revealed.push(key),
       grouping: group,
-      groupOf: () => "alpha",
+      groupOf: project,
       setProjectCollapsed: (p, c) => collapsed.push([p, c]),
       session: (key) => rows[key],
       sessionKeys: order,
@@ -88,7 +89,7 @@ function setup(view: CreationCard[] = [], options: { bus?: NoticeBus; grouping?:
       return s;
     };
     return {
-      store, calls, notices, opened, revealed, collapsed, selectedKey, setSelectedKey, subagent, setScope, list, setOnline, dispose,
+      store, calls, notices, opened, revealed, collapsed, selectedKey, setSelectedKey, subagent, setScope, setProject, list, setOnline, dispose,
       page: () => page,
       emit: (e: CreationEvent) => listener!(e),
       started: store.start(),
@@ -133,6 +134,47 @@ describe("the cards", () => {
   const scope = (): ListScope => ({ grouping: grouping([header("alpha")]), members: new Map(), filter: "all", hosts: [], query: "", projects: [], accounts: [], folder: undefined,
     visible: () => true, online: () => true, expanded: () => false, compact: () => false });
   const sessionRow = (s: Session): Row => ({ type: "card", id: s.key, session: s, expandable: false, expanded: false, compactRow: false });
+
+  it.each([true, false])("holds only the selected launch's place while the default project is provisional (bound first: %s)", async (boundFirst) => {
+    const c = card("a", { launch_id: "attempt", launch_dispatched: true, state: "confirming" });
+    const t = setup([c]);
+    await t.started;
+    t.setProject("ungrouped");
+    t.store.selectCreation(c.id);
+    const name = "claude/sample/tag-a";
+    const bound = { ...c, state: "bound", bound_session: name };
+    if (boundFirst) t.emit(bound);
+    const s = t.list(1, { name, launch_id: c.launch_id, state: "running" });
+    if (!boundFirst) t.emit(bound);
+    expect(t.selectedKey()).toBe(s.key);
+    expect(t.store.launchPlacement()).toEqual({ key: s.key, group: c.group, launch: c.launch_id });
+    t.setProject("alpha");
+    expect(t.store.launchPlacement()).toBeUndefined();
+    t.setProject("ungrouped");
+    expect(t.store.launchPlacement()).toBeUndefined();
+    t.dispose();
+  });
+
+  it.each([true, false])("ends provisional placement on refusal or deselection (still selected: %s)", async (selected) => {
+    vi.useFakeTimers();
+    const c = card("a", { launch_id: "attempt", launch_dispatched: true, state: "launching" });
+    const t = setup([c]);
+    try {
+      await t.started;
+      t.setProject("ungrouped");
+      t.store.selectCreation(c.id);
+      const s = t.list(1, { name: "claude/sample/tag-a", launch_id: c.launch_id, state: "running" });
+      expect(t.store.launchPlacement()?.key).toBe(s.key);
+      if (!selected) {
+        t.setSelectedKey("another");
+        expect(t.store.launchPlacement()).toBeUndefined();
+      }
+      vi.advanceTimersByTime(1000);
+      expect(t.store.launchPlacement()).toBeUndefined();
+      expect(t.selectedKey()).toBe(selected ? s.key : "another");
+      expect(t.revealed).toEqual(selected ? [s.key, s.key] : [s.key]);
+    } finally { t.dispose(); vi.useRealTimers(); }
+  });
 
   it.each(["", "workstation", "studio"])("replaces the pending row atomically before the bound event (machine %s)", async (machine) => {
     const host = machine === "studio" ? "studio" : "";

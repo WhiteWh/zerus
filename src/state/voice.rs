@@ -6,7 +6,6 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    process::{Command, Stdio},
     time::Duration,
 };
 #[path = "../../services/mobile/relay/src/voice_video.rs"]
@@ -16,33 +15,9 @@ mod rejection;
 #[path = "voice/acceptance.rs"]
 mod acceptance;
 
-/// Voice messages need the speech service, the peer transport and a detached
-/// worker, which Phase 2 leaves out on Windows; `dispatch` refuses there.
-const UNSUPPORTED: &str =
-    "Voice messages are not supported on Windows yet; send them to a Linux or macOS machine.";
-#[cfg(unix)]
 use crate::speech;
-/// The speech calls of voice messages, which Windows builds do not make.
-#[cfg(not(unix))]
-mod speech {
-    use super::{Result, Value, UNSUPPORTED};
-    use crate::config::Config;
-    use std::time::Duration;
-    pub(super) use crate::speech::validate_request;
-
-    pub(super) fn voice_computers(_: &Config) -> Result<Value> {
-        Err(UNSUPPORTED.into())
-    }
-    pub(super) fn voice_route(_: &Config, _: &str) -> Result<String> {
-        Err(UNSUPPORTED.into())
-    }
-    pub(super) fn voice_request(_: &Config, _: &str, _: &Value) -> Result<Value> {
-        Err(UNSUPPORTED.into())
-    }
-    pub(super) fn capture(_: &[String], _: &[u8], _: Duration) -> Result<Value> {
-        Err(UNSUPPORTED.into())
-    }
-}
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 
 const MAX_JOBS: i64 = 10_000;
 const MAX_AUDIO: i64 = 2 * 1024 * 1024 * 1024;
@@ -124,12 +99,16 @@ fn prepare_request(value: &Value) -> Result<Option<video::Video>> {
 
 struct Store {
     db: Connection,
+    #[cfg(windows)]
+    _directory: zerus_windows_private::DirectoryGuard,
 }
 impl Store {
     fn open_at(directory: &Path) -> Result<Self> {
         // #526/#569: owner-only at creation, never trusted to inherit it; a
         // store only too open is made private again, else reported.
         crate::platform::owner_only_dir(directory).map_err(err)?;
+        #[cfg(windows)]
+        let held = zerus_windows_private::directory(directory, true).map_err(err)?;
         if !crate::private_stores::ensure(directory, crate::platform::Private::Directory)
             .map_err(err)?
         {
@@ -217,7 +196,11 @@ impl Store {
             CREATE INDEX IF NOT EXISTS voice_native_journal ON messages(conversation,json_extract(body,'$.native_binding.journal_seq')) WHERE state='submitted';").map_err(err)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS voice_refusals(id TEXT PRIMARY KEY,digest TEXT NOT NULL,owner TEXT NOT NULL,proof TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS voice_admissions(id TEXT PRIMARY KEY,digest TEXT NOT NULL,message TEXT NOT NULL,reply TEXT NOT NULL);").map_err(err)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            #[cfg(windows)]
+            _directory: held,
+        })
     }
     fn open() -> Result<Self> {
         Self::open_at(&root().join("voice"))
@@ -558,9 +541,6 @@ fn cancel_job(job: &mut Value) -> bool {
     true
 }
 pub(super) fn dispatch(args: &[String]) -> Result<i32> {
-    if !cfg!(unix) {
-        return Err(UNSUPPORTED.into());
-    }
     if args == ["worker"] {
         return worker();
     }
@@ -578,6 +558,10 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let request: Value = serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(err)?;
     let video = prepare_request(&request)?;
     let target = checked(&args[0], &request)?;
+    #[cfg(windows)]
+    if !matches!(string(&target, "agent"), "codex" | "claude" | "kimi") {
+        return Err("This agent cannot receive local Windows voice messages".into());
+    }
     let config = crate::config::Config::load().map_err(|e| e.message)?;
     if request["action"] == "profiles" {
         let mut profiles = speech::voice_computers(&config)?;
@@ -588,6 +572,10 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let mut store = Store::open()?;
     let job = if request["action"] == "submit" {
         let route_unavailable = speech::voice_route(&config, string(&request["speech"], "machine_id")).is_err();
+        // An older session host may not know VoiceWorker yet. Treat this
+        // as an unavailable route for new work. Existing receipts still win.
+        #[cfg(windows)]
+        let route_unavailable = route_unavailable || ensure_worker().is_err();
         let pcm = STANDARD
             .decode(string(&request["audio"], "data_base64"))
             .map_err(err)?;
@@ -605,6 +593,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
             }
         };
         // Failure to start a worker must not hide an accepted durable message.
+        #[cfg(unix)]
         if ensure_worker().is_err() {
             eprintln!("hgs: voice message saved; worker startup is pending");
         }
@@ -630,6 +619,15 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         }
         job
     };
+    // A replacement session host can recover a pending job by its existing
+    // identity. Never enqueue a second message on status or cancellation.
+    #[cfg(windows)]
+    if request["action"] != "submit"
+        && (!TERMINAL.contains(&string(&job, "state")) || job["asr_cancel_pending"] == true)
+        && ensure_worker().is_err()
+    {
+        eprintln!("hgs: voice message saved; worker startup is pending");
+    }
     // Do not expose local target names, account paths, routes or delivery bytes.
     println!("{}", json!({"schema":1,"request_id":request["request_id"],"message":public(&job)}));
     Ok(0)
@@ -1149,6 +1147,9 @@ fn step(store: &Store, config: &crate::config::Config, mut job: Value) -> Result
     // A crash after this marker never causes native delivery to replay. The
     // existing send path owns identity, cold-cache consent and PTY guards.
     let result = if ["dsh","opencode"].contains(&string(&target,"backend")) || ["dsh","opencode"].contains(&string(&target,"agent")) {
+        #[cfg(windows)]
+        { Err("Unsupported voice target on Windows".to_string()) }
+        #[cfg(unix)]
         speech::capture(
             &[
                 "send".into(),
@@ -1279,6 +1280,12 @@ fn worker() -> Result<i32> {
         std::thread::sleep(Duration::from_secs(2));
     }
 }
+#[cfg(windows)]
+fn ensure_worker() -> Result<()> {
+    crate::self_exec::ensure().map_err(err)?;
+    backend::host::HOST.supervise_voice()
+}
+#[cfg(unix)]
 fn ensure_worker() -> Result<()> {
     let executable = crate::self_exec::current().map_err(err)?;
     #[cfg(target_os = "linux")]
@@ -1306,7 +1313,6 @@ fn ensure_worker() -> Result<()> {
     Ok(())
 }
 
-// Voice messages are a Phase 2 non-goal on Windows.
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

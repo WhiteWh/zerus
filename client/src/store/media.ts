@@ -15,7 +15,7 @@ export interface MediaScope { sessionKey: string; catalogKey?: string; previewMi
 export interface MediaTileState extends Partial<MediaAnswer> { state: MediaAnswer["state"] }
 
 /** The viewer's file, titled "<name> — Zerus". */
-export interface MediaViewerFile { url: string; token: string; kind: MediaKind; name: string; remote: boolean; machine: string }
+export interface MediaViewerFile { url: string; token: string; kind: MediaKind; size: number; name: string; remote: boolean; machine: string }
 
 const LIMIT = 128;
 const MAX_AUTOMATIC = 4;
@@ -58,7 +58,7 @@ function apply(answer: MediaAnswer) {
 
 function show(answer: MediaAnswer, scope: MediaScope) {
   if (answer.state === "ready" && answer.token) {
-    setViewer({ url: mediaUrl(answer.token), token: answer.token, kind: answer.kind, name: answer.name || "", remote: !!scope.computer, machine: scope.machine });
+    setViewer({ url: mediaUrl(answer.token), token: answer.token, kind: answer.kind, size: answer.size, name: answer.name || "", remote: !!scope.computer, machine: scope.machine });
   } else if (answer.state === "error") notice(mediaNote(answer, scope.machine));
 }
 

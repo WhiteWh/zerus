@@ -3,12 +3,12 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
 import uuid
 
+import helper_custody
 from test_watch import Stream
 
 
@@ -21,6 +21,11 @@ class SwarmBootstrap(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix='hgs-swarm-bootstrap-')
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        # Stream closes first. Drain its detached listing helpers before
+        # removing this private catalog and state directory.
+        self.state = self.root / 'state'
+        self.custody = helper_custody.HelperCustody() if os.name == 'posix' else None
+        self.run_fixture = helper_custody.fixture_runner(self, HGS, helpers=self.custody)
         self.home = self.root / 'home'
         self.bin = self.home / '.local/bin'
         self.bin.mkdir(parents=True)
@@ -34,14 +39,14 @@ class SwarmBootstrap(unittest.TestCase):
                         XDG_CONFIG_HOME=str(self.root / 'xdg'),
                         APPDATA=str(self.root / 'roaming'),
                         HGS_CONFIG_DIR=str(self.root / 'config'),
-                        HGS_STATE_DIR=str(self.root / 'state'),
+                        HGS_STATE_DIR=str(self.state),
                         HGS_SELF='example-local', HGS_PEERS='', HGS_TAB='0',
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
         self.catalog = self.root / 'config/swarm/catalog.json'
         self.marker = self.catalog.with_name('gui-import-pending.json')
 
     def call(self, *args, payload=None, timeout=10):
-        result = subprocess.run([str(HGS), 'swarm', *args], env=self.env,
+        result = self.run_fixture([str(HGS), 'swarm', *args], env=self.env,
                                 input=json.dumps(payload) if payload is not None else '',
                                 text=True, capture_output=True, timeout=timeout)
         self.assertEqual(result.returncode, 0, result.stderr)

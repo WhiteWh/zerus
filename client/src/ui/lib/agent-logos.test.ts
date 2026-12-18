@@ -62,7 +62,7 @@ describe("agent logos", () => {
     // Every presentation kind has either a logo or is the shell: the glyph tables cover the rest.
     expect(KINDS.filter((k) => !logoOf(k))).toEqual(["sh"]);
     expect(agentKind("ollama")).toBe("ollama");
-    expect(agentKind("something else")).toBe("claude");
+    expect(agentKind("something else")).toBe("unknown");
   });
 
   it("gives every instance its own gradient ids, so a hidden first copy cannot break the next", () => {

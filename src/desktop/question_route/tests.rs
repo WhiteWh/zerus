@@ -18,7 +18,7 @@ mod inventory {
         /// Codex async questions: optional, never blocking. Codex therefore
         /// has nothing to route in v1.
         Optional,
-        /// Unqualified API paths and OpenCode's person-only forms.
+        /// API paths and provider forms that only the person may answer.
         OtherProvider,
         /// Not a question card's source: history, processes, links, goals,
         /// usage, tool metadata.
@@ -62,6 +62,7 @@ mod inventory {
         ("claude_usage_limit", NativePrompt),
         ("claude_folder_trust", NativePrompt),
         ("codex_hooks_trust", NativePrompt),
+        ("child_hook_trust", NativePrompt),
         ("codex_update", NativePrompt),
         ("codex_rate_limit", NativePrompt),
         ("codex_goal_resume", NativePrompt),
@@ -78,6 +79,9 @@ mod inventory {
         ("agy_trust", NativePrompt),
         ("agy_tool_approval", NativePrompt),
         ("agy_onboarding", NativePrompt),
+        // Cursor and Grok share the ACP source for questions and one-time
+        // permissions. Both require a manual answer.
+        ("cursor_acp", OtherProvider),
         ("dsh_native", Routes),
         ("dsh_native_api", OtherProvider),
         ("opencode_native", Routes),
@@ -268,5 +272,5 @@ mod inventory {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod router;

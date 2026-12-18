@@ -574,7 +574,7 @@ class NativeClaudeTallInput(NativeClaudeInput):
 
     def test_typing_after_an_inline_image_caption_never_submits_mixed_input(self):
         text = self.short_image_paste()
-        self.assert_an_inline_edit_stays_in_the_composer(text, '[Image #1]Look at this.')
+        self.assert_an_inline_edit_stays_in_the_composer(text, '[Image #1] Look at this.')
 
     def test_a_short_image_caption_is_submitted_once(self):
         payload = self.payload(text=self.short_image_paste())

@@ -200,6 +200,45 @@ class ListingIndex(unittest.TestCase):
             if frame['last']:break
         return frames,rows
 
+    def test_watch_updates_only_workspace_fields_and_retires_a_removed_checkout(self):
+        from test_watch import Stream
+
+        repo = self.root / 'checkout'
+        subprocess.run(['git', 'init', '-q', '-b', 'main', repo], env=self.env, check=True)
+        record, path = self.saved(1)
+        path.write_text(json.dumps(dict(record, cwd=str(repo))))
+        self.ready()
+
+        def observe(state, branch, update=None):
+            stream = Stream(self, executable=HGS)
+            frames, items = self.watch_snapshot(stream)
+            item, = items
+            row = item['row']
+            self.assertEqual((row['git_metadata_state'], row['git_branch']), (state, branch))
+            self.assertEqual(row['git_root'], str(repo) if branch else '')
+            if update:
+                delta = stream.next(lambda f: f.get('topic') == 'catalog')
+                self.assertEqual((delta['t'], delta['cursor'], delta['remove']),
+                                 ('delta', frames[-1]['cursor'] + 1, []))
+                changed, = delta['upsert']
+                self.assertEqual(changed['key'], item['key'])
+                after = changed['row']
+                self.assertEqual((after['git_metadata_state'], after['git_root'], after['git_branch']),
+                                 ('ok', str(repo), update))
+                fields = {k: v for k, v in after.items() if k.startswith('git_')}
+                self.assertEqual(after, {**row, **fields})
+            self.assertEqual(stream.close(), 0)
+
+        observe('unavailable', '', 'main')
+        subprocess.run(['git', '-C', repo, 'symbolic-ref', 'HEAD', 'refs/heads/topic'],
+                       env=self.env, check=True)
+        cache, = (self.state / 'metadata-cache').glob('*.json')
+        old = json.loads(cache.read_bytes())
+        cache.write_text(json.dumps(dict(old, at=time.time() - 25)))
+        observe('ok', 'main', 'topic')
+        repo.rename(self.root / 'moved')
+        observe('not_repo', '')
+
     def test_indexed_watch_matches_legacy_frames_updates_and_kill_switch(self):
         from test_watch import Stream
 
@@ -849,9 +888,15 @@ class ListingIndex(unittest.TestCase):
                                   stderr=subprocess.PIPE, text=True) as command:
                 try:
                     deadline = time.monotonic() + 1.5
-                    while not status.exists() and time.monotonic() < deadline:
+                    # The worker may publish its initial building heartbeat
+                    # before attempting to open the Shared fence.
+                    observed = {}
+                    while time.monotonic() < deadline:
+                        if status.exists():
+                            observed = json.loads(status.read_text())
+                            if observed["state"] != "building":
+                                break
                         time.sleep(.005)
-                    observed = json.loads(status.read_text())
                     self.assertEqual(observed["state"], "unavailable")
                     self.assertIn("Shared listing write fence is unavailable", observed["reason"])
                     self.assertFalse((directory / "index.sqlite3").exists())
@@ -1507,6 +1552,28 @@ class ListingIndex(unittest.TestCase):
         for key in ('session_id', 'run_id', 'conversation_id'):
             self.assertEqual(archived[key], expected[key])
 
+    def test_background_reconciliation_retires_a_binding_already_in_the_archive(self):
+        # A writer can lose its time slice after publishing the archive but
+        # before retiring the binding. Model the next worker's first read.
+        record, path = self.saved(0)
+        record.update(phase='ended', pid=None, process_start=None)
+        path.write_text(json.dumps(record))
+        archives = self.state / 'archives'
+        archives.mkdir(mode=0o700)
+        archive_id = str(uuid.uuid4())
+        archive = archives / (archive_id + '.json')
+        archive.write_text(json.dumps(dict(record, archive_id=archive_id, archived_at=1, state='archived')))
+        before = archive.read_bytes()
+        indexed = self.call('__state', 'archive-catalog-worker')
+        self.assertEqual(indexed.returncode, 0, indexed.stderr)
+        self.ready()
+        deadline = time.monotonic() + 8
+        while path.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(path.exists(), 'resident worker did not retire an already archived binding')
+        self.assertEqual(list(archives.glob('*.json')), [archive])
+        self.assertEqual(archive.read_bytes(), before)
+
     def test_explicit_pages_have_a_coverage_contract(self):
         for n in range(12):
             self.saved(n)
@@ -1702,6 +1769,29 @@ class ListingIndex(unittest.TestCase):
 
 
 import test_pause
+
+# Reuse the canonical fixtures. Keep /proc, inotify and Linux-only live
+# terminal tests out of the Darwin qualification set.
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("tmux"), "Darwin FSEvents listing")
+class MacListingIndex(ListingIndex):
+    __unittest_skip__ = sys.platform != "darwin" or not shutil.which("tmux")
+    for _case in dir(ListingIndex):
+        if _case.startswith("test_") and _case not in {
+            "test_watch_updates_only_workspace_fields_and_retires_a_removed_checkout",
+            "test_indexed_watch_retains_bounded_damage_across_pages",
+            "test_explicit_disable_before_first_listing_persists_on_qualified_linux",
+            "test_first_rename_after_qualified_setup",
+            "test_one_ordinary_listing_recovers_from_a_pending_shared_publisher",
+            "test_qualified_linux_ordinary_listing_bootstraps_without_a_switch",
+            "test_parent_outside_the_requested_page_keeps_its_state",
+            "test_invalid_cursor_refuses_before_canonical_writer_admission",
+            "test_certified_page_distinguishes_directory_timestamps_from_membership",
+            "test_resident_worker_refreshes_timestamp_only_witness",
+            "test_continuation_refuses_replaced_binding_from_the_previous_page",
+            "test_explicit_pages_have_a_coverage_contract",
+        }:
+            locals()[_case] = None
+
 
 @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('tmux'), 'qualified Linux terminal listing')
 class LiveListingIndex(test_pause.Harness):
@@ -1909,6 +1999,11 @@ class LiveListingIndex(test_pause.Harness):
                 result=subprocess.run([str(HGS),*args],env=self.env,capture_output=True,text=True,timeout=12)
                 if result.returncode:
                     self.assertEqual(result.stdout,'')
+                    # A continuation cannot switch generations on contention.
+                    # Restart the entire walk on the public SQLite busy reply.
+                    if (cursor and result.returncode == 1 and
+                            result.stderr.strip() == 'hgs: The session listing is busy. Try again shortly.'):
+                        retry=True;break
                     if any(reason in result.stderr for reason in ['database is locked','building, stale or unavailable','still rebuilding','changed before publication','The session listing index is still being built. Try again shortly.']):
                         retry=True;break
                     self.fail(result.stderr)
@@ -1954,6 +2049,9 @@ class LiveListingIndex(test_pause.Harness):
                     for frame in catalog], items
 
         self.hgs('listing-index', 'disable', '--json')
+        # Match the indexed run's synchronous listing below. Comparing a
+        # cold Git observation to a warm one would obscure frame parity.
+        self.ready_rows()
         legacy_frames, legacy_items = frames()
         self.assertEqual([item['row']['name'] for item in legacy_items], [untracked, live, saved])
         self.hgs('listing-index', 'enable', '--json')

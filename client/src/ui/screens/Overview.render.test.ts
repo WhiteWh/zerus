@@ -2,11 +2,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createComponent } from "solid-js";
 import { render } from "solid-js/web";
+import { ViewMemory } from "../view-memory";
 import * as accounts from "../../store/accounts";
 import { NOW, machineMeta, projected, rowOut, usageOf } from "../../store/testing";
 import { applyBatch } from "../../store/catalog";
 import { restoreSettings, setSetting } from "../../store/settings";
 import { emptyAccounts, emptyBatch, type Account, type ProjectedWindow, type ViewRow } from "../../types";
+import { resumeIndex, type FeedPosition } from "./overview-return";
 import { OverviewScreen } from "./Overview";
 
 vi.mock("../../store/latest", async (original) => ({

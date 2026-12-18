@@ -97,7 +97,7 @@
       "team_name": "Fixes"
     },
     "confirmation": {
-      "action": "Stop team",
+      "action": "Stop permanently",
       "message": {
         "args": [
           {
@@ -105,10 +105,10 @@
             "value": "Fixes"
           }
         ],
-        "source": "Stop %1? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while."
+        "source": "All open tasks for %1 will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop."
       },
       "name": "teamStopConfirm",
-      "text": "Stop Fixes? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while.",
+      "text": "All open tasks for Fixes will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop.",
       "title": "Stop team?"
     }
   },
@@ -362,7 +362,7 @@
       "team_name": ""
     },
     "confirmation": {
-      "action": "Stop team",
+      "action": "Stop permanently",
       "message": {
         "args": [
           {
@@ -372,10 +372,10 @@
             }
           }
         ],
-        "source": "Stop %1? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while."
+        "source": "All open tasks for %1 will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop."
       },
       "name": "teamStopConfirm",
-      "text": "Stop this team? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while.",
+      "text": "All open tasks for this team will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop.",
       "title": "Stop team?"
     }
   },

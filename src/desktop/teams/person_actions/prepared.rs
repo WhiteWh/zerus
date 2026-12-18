@@ -259,6 +259,20 @@ impl Prepared {
             "id,project,name,goal,home,owner,status,lead,settings,bundle,integration_branch,base_commit,revision,person_paused,next_node", 262_144)?;
         let fields = serde_json::to_value(&self.request).map_err(store::storage)?;
         let mut facts = vec![team.clone()];
+        if let ops::Operation::DeleteArchived { targets } = &self.request.operation {
+            ops::deletion::validate(db, &actor(), id, targets)?;
+            for target in targets.iter().skip(1) {
+                facts.push(point(
+                    db,
+                    "teams",
+                    "id",
+                    &target.id,
+                    None,
+                    "id,project,name,home,owner,status,revision",
+                    8192,
+                )?);
+            }
+        }
         if let ops::Operation::AddTask { task, .. } = &self.request.operation {
             let project = json!(task.project);
             let live = point(

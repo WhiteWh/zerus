@@ -54,8 +54,15 @@ class BridgeAgentHint(unittest.TestCase):
         self.assertEqual(on['shown']['unknown'], [])
         self.assertEqual(on['remaining'], 0)
 
-    def test_an_opted_out_or_older_harness_gets_nothing(self):
-        for case in ({'hint': None, 'service': True}, {'hint': '', 'service': True}, {'hint': HINT, 'service': False}):
+    def test_opt_out_withdraws_only_the_named_section_and_shows_no_hint(self):
+        for case in ({'service': True}, {'hint': '', 'service': True}):
+            (result,) = self.run_cases([case])
+            self.assertTrue(result['registered'])
+            self.assertEqual(result['shown'], {'main': [], 'ui': [], 'unknown': []})
+            self.assertEqual(result['remaining'], 0)
+
+    def test_an_invalid_value_or_older_harness_gets_nothing(self):
+        for case in ({'hint': None, 'service': True}, {'hint': HINT, 'service': False}):
             (result,) = self.run_cases([case])
             self.assertEqual((result['registered'], result['shown']['main']), (False, []), case)
 

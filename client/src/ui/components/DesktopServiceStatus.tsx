@@ -1,6 +1,6 @@
 import { Show, createMemo, createSignal } from "solid-js";
 import { Portal } from "solid-js/web";
-import { desktopService, serviceStatus, servicePaused, retryDesktopService, ownershipActions, pausedSettingsBody, firstChoicePending, takeoverRefusal, serviceRepair, serviceRepairAvailable } from "../../store/desktopService";
+import { desktopService, serviceStatus, servicePaused, retryDesktopService, ownershipActions, pausedSettingsBody, firstChoicePending, takeoverRefusal, serviceRepair, serviceRepairAvailable, serviceNeedsRestart } from "../../store/desktopService";
 import { catalog } from "../../store/catalog";
 import { toast } from "../../store/ui";
 import { tr } from "../../i18n";
@@ -17,7 +17,7 @@ export const servicePausedEmpty = () => (!!servicePaused(desktopService.state())
 
 const resume = () => void ownershipActions.rearm().catch(error => toast(tr("Background service"), String(error), "error", true));
 const resumeBlocked = () => ownershipActions.busy() || !!desktopService.state()?.notification_ownership?.running;
-function RepairServiceButton(props: { primary?: boolean }) {
+export function RepairServiceButton(props: { primary?: boolean }) {
   const repair = () => void serviceRepair.run().catch(() => {
     if (!desktopService.state()?.connected) toast(tr("Background service"),
       tr("Could not confirm service recovery. Check the service status or run zerus-setup in Terminal."), "error", true);
@@ -120,7 +120,7 @@ export function DesktopServiceStatus(props: { counts?: boolean }) {
         <button type="button" class="btn small ghost" onClick={(event) => setInputsOrigin(event.currentTarget)}>{tr("Review message copies")}</button>
       </Show>
       <Show when={view().manualRefresh && !props.counts}>
-        <button type="button" class="btn small ghost" onClick={openServiceSettings}>{tr("Review service update")}</button>
+        <button type="button" class="btn small ghost" onClick={openServiceSettings}>{serviceNeedsRestart(desktopService.state()) ? tr("Open background service settings") : tr("Review service update")}</button>
       </Show>
       <Show when={view().modeReview && !props.counts}>
         <button type="button" class="btn small ghost" onClick={openServiceSettings}>{tr("Review interrupted mode change")}</button>
@@ -138,6 +138,9 @@ export function DesktopServiceStatus(props: { counts?: boolean }) {
           onClick={() => void ownershipActions.check().catch(error => toast(tr("Background service"), String(error), "error", true))}>{tr("Check result")}</button>
       </Show>
     </div>
+    <Show when={props.counts && view().componentHint}>{hint =>
+      <p class="set-group-hint">{hint()}</p>
+    }</Show>
     <Show when={focused()}><Portal><div id="service-status-details" class="service-status-details" role="tooltip">{details()}</div></Portal></Show>
     </Show>
     <Show when={inputsOrigin()}>{(origin) => <LazyBoundary floating><TaskMessageInputsDialog origin={origin()} fallback={() => summary} close={() => setInputsOrigin(undefined)} /></LazyBoundary>}</Show>

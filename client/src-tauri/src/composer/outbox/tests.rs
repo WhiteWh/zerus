@@ -277,6 +277,67 @@ fn settle_next(
 }
 
 #[test]
+fn attachment_refusal_is_cleared_on_enqueue() {
+    let root = dir("outbox-attachment-refusal");
+    let store = drafts(&root);
+    let (c, fake) = send_hub_on(&store);
+    let view = present(&c, &fake, &target_session("codex"), "codex");
+    let files = (0..8)
+        .map(|n| {
+            let path = root.join(format!("{n}.txt"));
+            std::fs::write(&path, format!("file {n}")).unwrap();
+            path
+        })
+        .collect();
+    c.attach_paths(view.handle, files, Default::default());
+    let full = until(&c, |v| v.attachments.len() == 8 && !v.attaching);
+    assert!(!full.status_error);
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
+    c.paste_image(view.handle, png.to_vec(), Default::default());
+    let draft = until(&c, |v| !v.attaching);
+    assert!(draft.status_error);
+    assert_eq!(draft.status, "Attach up to 8 files per message.");
+
+    let send = |epoch| c.send_message(draft.handle, draft.rev, epoch, draft.text.clone(), 0, 0);
+    assert!(matches!(send(draft.text_epoch - 1), SendReply::Busy));
+    let unchanged = c.current().unwrap();
+    assert_eq!(unchanged.status, draft.status);
+    assert_eq!(unchanged.attachments.len(), 8);
+
+    let SendReply::Accepted { view, .. } = send(unchanged.text_epoch) else {
+        panic!("expected the eight accepted files to be queued");
+    };
+    assert_eq!(view.waiting_in_zerus[0].attachments.len(), 8);
+    assert!(view.attachments.is_empty() && view.text.is_empty());
+    assert!(!view.status_error, "{}", view.status);
+    assert_ne!(view.status, draft.status);
+    assert!(!c.current().unwrap().status_error);
+}
+
+#[test]
+fn sending_only_text_clears_a_failed_paste_without_any_attached_files() {
+    let root = dir("outbox-failed-paste");
+    let (c, fake) = send_hub_on(&drafts(&root));
+    let view = present(&c, &fake, &target_session("codex"), "codex");
+    c.paste_image(view.handle, Vec::new(), Default::default());
+    let draft = until(&c, |v| !v.attaching);
+    assert!(draft.status_error && draft.attachments.is_empty());
+    let SendReply::Accepted { view, .. } = c.send_message(
+        draft.handle,
+        draft.rev + 1,
+        draft.text_epoch,
+        "text only".into(),
+        0,
+        0,
+    ) else {
+        panic!("expected the text to be queued");
+    };
+    assert_eq!(view.waiting_in_zerus[0].text, "text only");
+    assert!(!view.status_error, "{}", view.status);
+    assert_ne!(view.status, draft.status);
+}
+
+#[test]
 fn ordinary_send_accepts_a_busy_draft_without_native_input() {
     for agent in ["codex", "kimi", "opencode", "claude", "dsh"] {
         let root = dir("ordinary-send-busy");

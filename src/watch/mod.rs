@@ -15,6 +15,9 @@ mod catalog;
 mod git;
 mod processes;
 pub(crate) mod stamps;
+// Upstream's display-only startup sample; the fork's listing does not use it yet.
+mod startup;
+pub(crate) use startup::Startup;
 mod organization;
 mod tasks;
 mod team;

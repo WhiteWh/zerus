@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Direct-peer native boundary, using isolated homes and a synthetic SSH transport."""
 import asyncio
+from contextlib import ExitStack
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -107,11 +109,13 @@ raise SystemExit(1)
 '''
 
 
-class MobilePeers(unittest.TestCase):
+class PeerFixture(unittest.TestCase):
+    """Shared transport setup and lifetime, without any inherited test cases."""
+
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix='hgs-mobile-peers-')
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(tempfile.mkdtemp(prefix='hgs-mobile-peers-')).resolve()
+        self.listing_workers = ExitStack()
+        self.addCleanup(self.remove_fixture)
         home = self.root / 'home'
         bin_dir = home / '.local/bin'
         bin_dir.mkdir(parents=True)
@@ -134,6 +138,11 @@ class MobilePeers(unittest.TestCase):
             'd': dict(enabled=False)}}))
         self.ids = {node: self.call(node, '__mobile-peer-identity', '--json').json()['machine_id'] for node in ['a', 'b', 'c', 'd']}
 
+    def remove_fixture(self):
+        # Try both shutdowns. A worker whose exit is uncertain must keep its home.
+        self.listing_workers.close()
+        shutil.rmtree(self.root)
+
     def call(self, node, *argv, data=None, ok=True, timeout=15):
         env = dict(self.env, HGS_CONFIG_DIR=str(self.root / node), HGS_STATE_DIR=str(self.root / node / 'state'))
         result = subprocess.run([str(HGS), *argv], input=json.dumps(data) if data is not None else None,
@@ -152,6 +161,24 @@ class MobilePeers(unittest.TestCase):
         path = self.root / 'calls'
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+    @staticmethod
+    def running(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        # Linux briefly reports X (dead) while a parent reaps a zombie; both are gone.
+        proc = Path(f'/proc/{pid}/stat')
+        if proc.exists():
+            try:
+                return proc.read_text().split(') ', 1)[1][0] not in 'ZX'
+            except (FileNotFoundError, ProcessLookupError):
+                return False
+        status = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True)
+        return status.returncode == 0 and not status.stdout.strip().startswith(('Z', 'X'))
+
+
+class MobilePeers(PeerFixture):
     def test_windows_target_is_projected_with_another_direct_peer_and_keeps_its_own_identity(self):
         (self.root / 'windows-b').touch()
         path = self.root / 'a/machines.local.json'
@@ -172,22 +199,6 @@ class MobilePeers(unittest.TestCase):
         machines['machines']['b']['enabled'] = False
         path.write_text(json.dumps(machines))
         self.assertEqual([p['via'] for p in self.call('a', 'mobile-peers', '--json').json()['peers']], ['d'])
-
-    @staticmethod
-    def running(pid):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        # Linux briefly reports X (dead) while a parent reaps a zombie; both are gone.
-        proc = Path(f'/proc/{pid}/stat')
-        if proc.exists():
-            try:
-                return proc.read_text().split(') ', 1)[1][0] not in 'ZX'
-            except (FileNotFoundError, ProcessLookupError):
-                return False
-        status = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True)
-        return status.returncode == 0 and not status.stdout.strip().startswith(('Z', 'X'))
 
     def wait_hanging_pids(self):
         until = time.monotonic() + 5
@@ -327,6 +338,15 @@ class MobilePeers(unittest.TestCase):
         self.call('a', '__mobile-peer-local', '--json', data=local, ok=False)
 
     def test_cli_version_travels_with_the_exact_local_and_peer_snapshot(self):
+        # The synthetic SSH peer has its own resident publisher. A pipe
+        # inherited by the local CLI cannot account for both workers.
+        if sys.platform in ('linux', 'darwin'):
+            from input_listing_custody import ListingWorker
+            for node in ('a', 'b'):
+                state = self.root / node / 'state'
+                state.mkdir(mode=0o700, exist_ok=True)
+                env = dict(self.env, HGS_CONFIG_DIR=str(state.parent))
+                self.listing_workers.callback(ListingWorker(HGS, state, env).close)
         version = self.call('a', '--version').stdout.strip().removeprefix('hgs ')
         local = self.call('a', 'ls', '--json', '--local').json()
         peer = self.call('a', 'mobile-peer', '--json', data=self.request(['ls', '--json', '--local'])).json()

@@ -95,7 +95,7 @@ mod tests {
     use super::*;
     use zerus_desktop_migration::canonical;
     fn fixture() -> (tempfile::TempDir, Location) {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::presence::test_directory();
         let location = Location {
             root: canonical(&temp.path().join("state/desktop")).unwrap(),
             configuration: "a".repeat(64),

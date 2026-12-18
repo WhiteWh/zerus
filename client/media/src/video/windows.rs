@@ -239,18 +239,22 @@ fn writer(path: &Path, width: u32, height: u32, rate: u32) -> windows::core::Res
 
 /// An audio sample of 16-bit mono PCM at `time` (100 ns units).
 fn audio_sample(pcm: &[u8], time: i64, rate: u32) -> windows::core::Result<IMFSample> {
-    // SAFETY: a buffer of exactly `pcm.len()` bytes, filled while locked.
+    timed_sample(pcm, time, (pcm.len() as i64 / 2) * UNITS / i64::from(rate))
+}
+
+fn timed_sample(bytes: &[u8], time: i64, duration: i64) -> windows::core::Result<IMFSample> {
+    // SAFETY: a buffer of exactly `bytes.len()` bytes, filled while locked.
     unsafe {
-        let buffer = MFCreateMemoryBuffer(pcm.len() as u32)?;
+        let buffer = MFCreateMemoryBuffer(bytes.len() as u32)?;
         let mut data = std::ptr::null_mut();
         buffer.Lock(&mut data, None, None)?;
-        std::ptr::copy_nonoverlapping(pcm.as_ptr(), data, pcm.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
         buffer.Unlock()?;
-        buffer.SetCurrentLength(pcm.len() as u32)?;
+        buffer.SetCurrentLength(bytes.len() as u32)?;
         let sample = MFCreateSample()?;
         sample.AddBuffer(&buffer)?;
         sample.SetSampleTime(time)?;
-        sample.SetSampleDuration((pcm.len() as i64 / 2) * UNITS / i64::from(rate))?;
+        sample.SetSampleDuration(duration)?;
         Ok(sample)
     }
 }
@@ -571,4 +575,59 @@ fn record(
     events(VideoEvent::Completed { pcm, mp4, meta });
     drop(folder);
     Ok(())
+}
+
+/// Exercise the actual sink and read its two compressed streams back. This
+/// test needs the Windows media codecs, but neither a webcam nor a microphone.
+#[test]
+#[ignore = "native Windows Media Foundation qualification"]
+fn synthetic_windows_h264_aac_round_trip() {
+    use windows::Win32::Media::MediaFoundation::{
+        MFCreateSourceReaderFromURL, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    };
+    let _runtime = Runtime::start().unwrap();
+    let folder = Folder::create().unwrap();
+    let path = folder.0.join("fixture.mp4");
+    let rate = 48_000;
+    let writer = writer(&path, 320, 240, rate).unwrap();
+    let pcm: Vec<u8> = (0..rate / 24)
+        .flat_map(|i| if i % 128 < 64 { 1024i16 } else { -1024i16 }.to_le_bytes())
+        .collect();
+    // SAFETY: all samples and stream IDs come from this initialized runtime.
+    // The test supplies full RGB32 frames and 1/24 second mono PCM buffers.
+    unsafe {
+        for frame in 0..24 {
+            let at = frame * UNITS / 24;
+            let pixels = vec![(frame * 8) as u8; 320 * 240 * 4];
+            let video = timed_sample(&pixels, at, UNITS / 24).unwrap();
+            writer.sink.WriteSample(writer.video, &video).unwrap();
+            let audio = audio_sample(&pcm, at, rate).unwrap();
+            writer.sink.WriteSample(writer.audio, &audio).unwrap();
+        }
+        writer.sink.Finalize().unwrap();
+        drop(writer);
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_path()), None).unwrap();
+        for (stream, expected) in [
+            (MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFVideoFormat_H264),
+            (MF_SOURCE_READER_FIRST_AUDIO_STREAM, MFAudioFormat_AAC),
+        ] {
+            let stream = stream.0 as u32;
+            let format = reader.GetNativeMediaType(stream, 0).unwrap();
+            assert_eq!(format.GetGUID(&MF_MT_SUBTYPE).unwrap(), expected);
+            if expected == MFAudioFormat_AAC {
+                assert_eq!(
+                    format.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap(),
+                    rate
+                );
+                assert_eq!(format.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap(), 1);
+            }
+            let mut sample = None;
+            let mut flags = 0;
+            reader
+                .ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample))
+                .unwrap();
+            assert_eq!(flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32, 0);
+            assert!(sample.unwrap().GetTotalLength().unwrap() > 0);
+        }
+    }
 }

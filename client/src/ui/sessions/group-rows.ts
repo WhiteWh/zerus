@@ -123,7 +123,7 @@ export interface ListInput {
 /** A listed parent that has ended: not running (stopped or paused) or its agent ended, and not archived. */
 export const endedParent = (s: Session) => s.state !== "archived" && (s.state !== "running" || s.status === "ended");
 
-const AGENTS: readonly AgentKind[] = ["claude", "codex", "kimi", "qwen", "hermes", "agy", "deepseek", "opencode", "sh"];
+const AGENTS: readonly AgentKind[] = ["claude", "codex", "kimi", "qwen", "hermes", "cursor", "agy", "deepseek", "opencode", "sh"];
 
 /** The title of a session name `agent/project/tag`: its tag. */
 const tagOf = (name: string) => name.slice(name.lastIndexOf("/") + 1) || name;
@@ -291,6 +291,7 @@ export function groupRows(input: ListInput): Row[] {
   const fromParent = (s: Session, nestedUnder?: string) => {
     if (!s.parent) return {};
     const key = input.parentKey?.(s);
+    if (s.discovered && !key && !s.parent.name) return {};
     const project = input.projectOf?.(s.key);
     const parentProject = key ? input.projectOf?.(key) : undefined;
     return !nestedUnder || (project && parentProject && project !== parentProject)

@@ -7,7 +7,7 @@ import { catalog as appCatalog, computerOffline, type CatalogState } from "./cat
 import { marks as appMarks, type Marks } from "./marks";
 import { activityReadOnly } from "./activitySource";
 import { bus as appBus, createNoticeBus, sessionNoticeKey, type NoticeBus } from "./notices";
-import { copyState, sessionIdentity, detailsFromInspection, lifecycleReady, MUTE_PENDING, STATE_CHANGED, forgetsBindingOnly, notificationsStillAllowed, snapshotOf, terminates, type ActionRow, type ChildIdentity, type ForgetScope, type PendingNotifications } from "../ui/sessions/actions-ui";
+import { copyState, shellLaunch, sessionIdentity, detailsFromInspection, lifecycleReady, MUTE_PENDING, STATE_CHANGED, forgetsBindingOnly, notificationsStillAllowed, snapshotOf, terminates, type ActionRow, type ChildIdentity, type ForgetScope, type PendingNotifications } from "../ui/sessions/actions-ui";
 import type { Action, Details, Outcome, Target } from "../types";
 import type { Session } from "../ui/sessions/types";
 import type { MuteOutcome } from "../ui/sessions/selection";
@@ -15,6 +15,11 @@ import { tr, trNoop } from "../i18n";
 import { resumeTeamToo } from "./resumeTeam";
 import { resumeBehind } from "./resumeBehind";
 import { transcriptBehind } from "../ui/sessions/resume-behind";
+
+const ARCHIVE_INDEX_BUSY = trNoop("The archive index is still updating. This session and its folder were left unchanged. Try Archive again shortly.");
+export function archiveError(detail: string): string {
+  return detail === ARCHIVE_INDEX_BUSY ? tr(ARCHIVE_INDEX_BUSY) : detail;
+}
 
 // Guarded session actions. Every action is one call to the Rust side; a call
 // is never repeated. A rejected call is an unknown outcome and is shown as a
@@ -117,7 +122,7 @@ export function createActions(
       else notify("error", out.detail, true);
       return;
     }
-    if (out.outcome === "failed") { notify("error", out.detail, true); return; }
+    if (out.outcome === "failed") { notify("error", action.kind === "archive" ? archiveError(out.detail) : out.detail, true); return; }
     if (out.outcome === "uncertain" && (action.kind === "archive" || action.kind === "restore" || action.kind === "stop_saved" || action.kind === "rename")) {
       notify("warn", tr(out.detail), true);
       return;
@@ -158,7 +163,7 @@ export function createActions(
     if (interrupt ? interrupts[id] : writes[id]) return { out: failed("busy"), busy: true };
     if (interrupt) setInterrupts(id, true); else setWrites(id, action.kind);
     try {
-      if (folder && action.kind === "terminate" && !cleanupId) {
+      if (folder && !cleanupId && (action.kind === "terminate" || action.kind === "archive" && folder.choice === "keep")) {
         return { out: await bridge.runAction(target, action, delay, folder.choice), busy: false };
       }
       return { out: await (cleanupId ? (delay ? bridge.terminationCleanupConfirm(cleanupId, delay) : bridge.terminationCleanupConfirm(cleanupId)) : (delay ? bridge.runAction(target, action, delay) : bridge.runAction(target, action))), busy: false };
@@ -443,10 +448,12 @@ export function createActions(
     return live ? copy(live.name) : failed(tr(GONE));
   }
 
-  /** The native conversation ID shown as Session ID in the header and Details. */
+  /** The row menu copies a conversation ID, or the launch of a standalone shell. */
   async function copySessionId(row: ActionRow): Promise<Outcome> {
     const live = stillListed(row);
     if (!live) return failed(tr(GONE));
+    const launch = shellLaunch(row);
+    if (launch) return shellLaunch(live) === launch ? copy(launch) : failed(tr(CHANGED));
     if (!row.conversationId || live.runId !== row.runId) return failed(tr(CHANGED));
     return copy(row.conversationId);
   }
@@ -456,11 +463,15 @@ export function createActions(
     const live = current(row);
     if (!live) return failed(tr(GONE));
     const sel = selection();
-    if (live.runId !== row.runId || (sel.key && sel.key !== live.key) || sel.subagent !== child?.id) return failed(tr(CHANGED));
+    if (live.runId !== row.runId || shellLaunch(live) !== shellLaunch(row)
+      || (sel.key && sel.key !== live.key) || sel.subagent !== child?.id) return failed(tr(CHANGED));
     const identity = sessionIdentity(live, details ?? selectedDetails(live), child);
     if (!identity.value) return failed("nothing to copy");
     const out = await copy(identity.value);
-    if (out.outcome === "done") notify("info", identity.title === "Session ID" ? tr("The session ID is on the clipboard") : identity.title === "Agent ID" ? tr("The agent ID is on the clipboard") : tr("The run ID is on the clipboard"), false, undefined, tr("Copied"));
+    if (out.outcome === "done") notify("info", identity.title === "Session ID" ? tr("The session ID is on the clipboard")
+      : identity.title === "Agent ID" ? tr("The agent ID is on the clipboard")
+      : identity.title === "Launch ID" ? tr("The launch ID is on the clipboard")
+      : tr("The run ID is on the clipboard"), false, undefined, tr("Copied"));
     return out;
   }
 

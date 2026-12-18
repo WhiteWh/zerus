@@ -31,6 +31,40 @@ use zerus_client_core::run::{
     original_input::{self, Owner as InputOwner},
 };
 
+#[cfg(target_os = "linux")]
+pub(super) use zerus_client_core::image::linux::Pin;
+#[cfg(target_os = "macos")]
+pub(super) use zerus_client_core::macos_notify::peer::installation::SameImage as Pin;
+
+#[cfg(target_os = "linux")]
+pub(super) fn service_image() -> Option<Arc<Pin>> {
+    crate::self_exec::ensure()
+        .and_then(|()| Pin::open(Path::new("/proc/self/exe")))
+        .ok()
+        .map(Arc::new)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn service_image() -> Option<Arc<Pin>> {
+    static IMAGE: std::sync::OnceLock<Option<Arc<Pin>>> = std::sync::OnceLock::new();
+    crate::self_exec::ensure().ok()?;
+    IMAGE.get_or_init(|| Pin::own().map(Arc::new)).clone()
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::desktop) fn inherit_pinned(
+    image: &Pin,
+    command: &mut Command,
+) -> std::io::Result<()> {
+    if command.get_program() != image.executable() || !image.current() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    // A replacement CLI must see only this inert entry point, even when
+    // replaced between the final path check and exec. No original arguments.
+    command.arg(super::mac_original::ENTRY);
+    Ok(())
+}
+
 /// Prepares `command` to execute the service's pinned image (zerus-5sl7r):
 /// the pin's own inheritance, and the path that image was copied from as
 /// `HGS_EXECUTABLE`, unless the service itself names one. The child runs a
@@ -81,127 +115,8 @@ pub(in crate::desktop) fn adopt(var: &str, invalid: &str, unavailable: &str) -> 
     Ok(())
 }
 
-/// Frozen stdin: the record's bytes, or an exact input file read only
-/// through its kept handle.
-// Only the task message leaf, fenced on macOS, constructs one there.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub(in crate::desktop) enum Stdin<'a> {
-    Bytes(&'a [u8]),
-    File(&'a std::fs::File, u64),
-}
-impl Stdin<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Bytes(bytes) => bytes.len(),
-            Self::File(_, bytes) => *bytes as usize,
-        }
-    }
-    /// The bytes from `at` on that the next write offers; a file is read at
-    /// that offset, never from a shared position.
-    fn from<'b>(&'b self, at: usize, buffer: &'b mut [u8]) -> std::io::Result<&'b [u8]> {
-        match self {
-            Self::Bytes(bytes) => Ok(&bytes[at..]),
-            Self::File(file, bytes) => {
-                use std::os::unix::fs::FileExt;
-                let left = (*bytes as usize).saturating_sub(at).min(buffer.len());
-                let read = file.read_at(&mut buffer[..left], at as u64)?;
-                if read == 0 && left > 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
-                Ok(&buffer[..read])
-            }
-        }
-    }
-    /// All of it, for a test executor.
-    #[cfg(test)]
-    pub(in crate::desktop) fn to_vec(&self) -> std::io::Result<Vec<u8>> {
-        let mut buffer = vec![0; self.len()];
-        let mut at = 0;
-        while at < self.len() {
-            let mut chunk = vec![0; 64 << 10];
-            let next = self.from(at, &mut chunk)?.to_vec();
-            buffer[at..at + next.len()].copy_from_slice(&next);
-            at += next.len();
-        }
-        Ok(buffer)
-    }
-}
-
-/// The child's input.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub(in crate::desktop) enum Input<'a> {
-    /// Closed (`/dev/null`).
-    Closed,
-    /// Exactly `stdin`; an exit before all of it was written is
-    /// `Unknown(unwritten)`.
-    Frozen {
-        stdin: Stdin<'a>,
-        unwritten: &'static str,
-    },
-}
-
-/// The one output kept; the other is drained and discarded.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-#[derive(Clone, Copy)]
-pub(in crate::desktop) enum Output {
-    /// The first `n` bytes of stderr; more is discarded.
-    StderrPrefix(usize),
-    /// All of stdout up to `bytes`; more makes the result
-    /// `Unknown(too_large)`.
-    Stdout {
-        bytes: usize,
-        too_large: &'static str,
-    },
-}
-
-/// One kind's reasons for an Unknown result.
-#[derive(Clone, Copy)]
-pub(in crate::desktop) struct Codes {
-    /// The wait could not be observed (the child was then killed).
-    pub unobserved: &'static str,
-    /// An output pipe could not be read; its end is never assumed.
-    pub unreadable: &'static str,
-    /// A signal ended the child.
-    pub signalled: &'static str,
-    /// The deadline passed while the child ran (the child alone was killed).
-    pub timed_out: &'static str,
-    /// The child exited, but another process kept its output open past the
-    /// deadline.
-    pub retained: &'static str,
-}
-
-/// The guard a kind's still-open pipes keep until their real end, and the
-/// name of the reader that keeps it.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub(in crate::desktop) struct Retain<'a> {
-    pub guard: &'a Arc<dyn Send + Sync>,
-    pub reader: &'static str,
-}
-
-/// One kind's child.
-pub(in crate::desktop) struct Spec<'a> {
-    /// Names the inherited custody descriptor.
-    pub custody_env: &'static str,
-    pub input: Input<'a>,
-    pub output: Output,
-    pub codes: Codes,
-    /// `None` closes every original pipe on return.
-    pub retain: Option<Retain<'a>>,
-}
-
-/// How the original child ended.
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::desktop) enum Ended {
-    /// It exited with `code` within the deadline, both output pipes ended and
-    /// its whole input was written; `output` is the kept output.
-    Exited { code: i32, output: Vec<u8> },
-    /// It never started: refused before any child existed (the own image, its
-    /// custody, the kind's final check, or the spawn itself, which reports a
-    /// fork or exec failure before any program code runs). Nothing ran.
-    NotStarted,
-    /// Its result is unknown, for the kind's named reason.
-    Unknown(&'static str),
-}
+mod contract;
+pub(in crate::desktop) use contract::{Codes, Ended, Input, Output, Retain, Spec, Stdin};
 
 #[cfg(test)]
 type InputOwnerHook = Box<dyn FnOnce(&mut InputOwner)>;
@@ -348,8 +263,11 @@ fn start<T>(
         Input::Frozen { stdin, unwritten } => (Some(stdin), unwritten),
     };
     let mut command = Command::new(program);
+    #[cfg(target_os = "macos")]
+    let mut frame = None;
+    #[cfg(not(target_os = "macos"))]
+    command.args(args);
     command
-        .args(args)
         .process_group(0)
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -393,6 +311,14 @@ fn start<T>(
                             if Instant::now() >= deadline {
                                 return Err(std::io::ErrorKind::TimedOut.into());
                             }
+                            #[cfg(target_os = "macos")]
+                            if command.get_args().next()
+                                == Some(super::mac_original::ENTRY.as_ref())
+                            {
+                                frame = Some(super::mac_original::header(args)?);
+                            } else {
+                                command.args(args);
+                            }
                             let spawned = command.spawn();
                             drop(admission);
                             spawned
@@ -419,13 +345,29 @@ fn start<T>(
     if let Some(hook) = AFTER_SPAWN.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
+    // Check the actual unreaped child off the spawn turn. No argument or
+    // message is offered on refusal. Keep draining with the original deadline.
+    #[cfg(target_os = "macos")]
+    let (input, refused) = match (frame, input) {
+        (Some(header), Some(body)) => {
+            let refused = !service_image().is_some_and(|image| image.observe(&mut child).is_ok());
+            if refused {
+                drop(child.stdin.take());
+            }
+            (Some(Stdin::Framed(header, Box::new(body))), refused)
+        }
+        (None, input) => (input, false),
+        (Some(_), None) => (None, true),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let refused = false;
     // The frozen stdin, written without blocking inside the same drain loop,
     // so neither side can block the other and no writer outlives this call.
     let mut chunk = vec![0u8; if input.is_some() { 64 << 10 } else { 0 }];
     let mut stdin = child.stdin.take();
     // Never duplicate a writer before the guarded spawn has accepted it.
     // Failure after a child exists is Unknown, never permission to replay.
-    let mut input_failed = false;
+    let mut input_failed = refused;
     let mut input_owner = match stdin
         .as_ref()
         .map(|writer| InputOwner::acquire(writer, input.as_ref().is_some_and(|i| i.len() > 0)))

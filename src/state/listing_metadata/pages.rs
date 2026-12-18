@@ -114,10 +114,10 @@ impl Store {
                 Instant::now() < until,
                 "Display page verification timed out"
             );
-            let source: String = row.get(0)?;
-            let (seed, stamp): (String, String) = match previous.as_ref().and_then(|versions| versions.iter().find(|v| v.source == source)) {
-                Some(previous) => (previous.seed.clone(), previous.stamp.clone()),
-                _ => (row.get(1)?, row.get(2)?),
+            let source = row.get_ref(0)?.as_str()?;
+            let (seed, stamp) = match previous.as_ref().and_then(|versions| versions.iter().find(|v| v.source == source)) {
+                Some(previous) => (previous.seed.as_str(), previous.stamp.as_str()),
+                _ => (row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?),
             };
             anyhow::ensure!(
                 source.len() <= 256 && seed.len() <= model::SEED_BYTES && stamp.len() <= 1024,
@@ -127,16 +127,16 @@ impl Store {
                 break;
             }
             bytes += source.len() + seed.len() + stamp.len();
-            let key = Key(source.clone());
-            let mut value = model::display_decode(&key, &seed)?;
+            let key = Key(source.to_owned());
+            let mut value = model::display_decode(&key, seed)?;
             if value.get("damaged").is_some() {
                 damage::legacy_route_absent(&self.root, &key)?;
             }
             value["native_stamp"] = json!(stamp);
             if check_live {
-                fresh &= self.source_stamp(&key).ok().flatten().as_deref() == Some(stamp.as_str());
+                fresh &= self.source_stamp(&key).ok().flatten().as_deref() == Some(stamp);
             }
-            rows.push((source, value));
+            rows.push((key.0, value));
         }
         anyhow::ensure!(
             rows.len() <= limit && bytes <= BYTES,
@@ -168,6 +168,60 @@ pub(crate) struct Reader(
     Option<coverage::CanonicalWrites>,
 );
 
+/// One ordered pass over Watch sources. Only the directory is shared.
+/// Each file gets a fresh no-follow open and descriptor stamp, even if a
+/// source occurs twice. A successful pass must finish before publication.
+#[must_use]
+pub(super) struct SourceChecks<'a> {
+    pub reader: &'a Reader,
+    watch: bool,
+    parent: Option<(String, Directory)>,
+    remaining: usize,
+}
+
+impl SourceChecks<'_> {
+    fn close_parent(&mut self) -> anyhow::Result<()> {
+        if let Some((_, parent)) = self.parent.take() {
+            checked(parent.verify_listing()).map_err(|_| PublicationPending::ListingDirectoryStamp(
+                "Session listing changed before publication; no complete body returned",
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> anyhow::Result<()> {
+        self.close_parent()
+    }
+
+    pub fn matches(&mut self, source: &str, stamp: &str) -> anyhow::Result<bool> {
+        if !self.watch {
+            return self.reader.source_matches(source, stamp);
+        }
+        let key = Key(source.to_owned());
+        key.validate()?;
+        let (folder, name) = source.rsplit_once('/').unwrap_or(("", source));
+        if self.remaining == 0 || self.parent.as_ref().is_none_or(|(path, _)| path != folder) {
+            self.close_parent()?;
+            let (parent, _) = self.reader.0.source_parent(&key)?;
+            self.parent = Some((folder.to_owned(), parent));
+            self.remaining = WATCH_ROWS;
+        }
+        self.remaining -= 1;
+        let (_, parent) = self.parent.as_ref().unwrap();
+        let Some(file) = checked(parent.open_existing_optional(name))? else {
+            return Ok(false);
+        };
+        Ok(stamp.len() <= 1024 && store::version(&file)? == stamp)
+    }
+
+    pub fn verify(&mut self, source: &str, stamp: &str) -> anyhow::Result<()> {
+        if !self.matches(source, stamp)? {
+            return Err(PublicationPending::Listing(source!("Public listing source changed before publication")).into());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 fn pause_reader(root: &Path, point: &str) {
     if std::env::var("ZERUS_LISTING_PAUSE_POINT").as_deref() != Ok(point) {
@@ -196,11 +250,11 @@ fn pause_reader(root: &Path, point: &str) {
 }
 
 impl Reader {
+    pub(super) fn source_checks(&self, watch: bool) -> SourceChecks<'_> {
+        SourceChecks { reader: self, watch, parent: None, remaining: 0 }
+    }
     pub(super) fn verify_source(&self, source: &str, stamp: &str) -> anyhow::Result<()> {
-        if !self.source_matches(source, stamp)? {
-            return Err(PublicationPending::Listing(source!("Public listing source changed before publication")).into());
-        }
-        Ok(())
+        self.source_checks(false).verify(source, stamp)
     }
     pub(super) fn open_index(root: &Path, index: store::Index) -> anyhow::Result<Self> {
         Self::with_canonical(Store::read_listing(root, index)?)
@@ -376,10 +430,8 @@ impl Reader {
         let Some(cut) = self.0.active_cut()? else {
             return Ok(false);
         };
-        let canonical = current.canonical_writes()?;
         if current.active_cut()?.as_ref() != Some(&cut)
-            || !current.covers(&cut)
-            || canonical != self.2
+            || !current.covers_rename(&cut, &self.2)?
         {
             return Ok(false);
         }

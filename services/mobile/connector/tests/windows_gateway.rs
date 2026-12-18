@@ -17,6 +17,7 @@ use zerus_mobile_connector::{
     windows_management::manage,
     workspace::Profile,
     workspace_cli,
+    workspace_lifecycle::{publish, published_control, status},
     workspace_provenance::{admit, record_start, Receipt, Target, RECEIPT},
 };
 use zerus_windows_private::{identity_of, OriginalProcess, ProcessIdentity};
@@ -426,15 +427,16 @@ impl Encrypted {
             // for this child's fresh publication before probing its lock.
             // Only the real status response below can establish running.
             if let Some(pid) = child.as_ref().map(|process| process.id()) {
-                let published = std::fs::read(self.state.join("workspace-control.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .is_some_and(|control| {
-                        control["pid"] == pid
-                            && control["generation"]
-                                .as_str()
-                                .is_some_and(|current| Some(current) != previous)
-                    });
+                let published =
+                    published_control(&self.state)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|control| {
+                            control["pid"] == pid
+                                && control["generation"]
+                                    .as_str()
+                                    .is_some_and(|current| Some(current) != previous)
+                        });
                 if !published {
                     assert!(
                         Instant::now() < deadline,
@@ -483,11 +485,9 @@ impl Encrypted {
     /// same text, so this is how a run tells them apart. Call it only once this run has
     /// published: it takes the state store for a moment.
     fn report(&self, label: &str, moment: &str) {
-        let control = std::fs::read(self.state.join("workspace-control.json"))
+        let control = published_control(&self.state)
             .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())
-            });
+            .and_then(|value| value.ok_or_else(|| "missing control".to_owned()));
         let control = match control {
             Ok(control) => format!(
                 "generation {}, pid {}, birth {}",
@@ -578,8 +578,12 @@ impl Encrypted {
 
     /// Writes the Stop marker for the generation in the control record, or says why not.
     fn ask_to_stop(&self) -> Result<String, String> {
-        let control = std::fs::read(self.state.join("workspace-control.json"))
-            .map_err(|error| format!("control unreadable: {error}"))?;
+        let store =
+            Store::lock(&self.state, false).map_err(|error| format!("state store: {error}"))?;
+        let control = store
+            .read("workspace-control.json")
+            .map_err(|error| format!("control unreadable: {error}"))?
+            .ok_or("missing control")?;
         let control: serde_json::Value = serde_json::from_slice(&control)
             .map_err(|error| format!("control invalid: {error}"))?;
         let generation = control["generation"]
@@ -588,8 +592,6 @@ impl Encrypted {
             .to_owned();
         let marker = json!({"version":1,"generation":generation}).to_string();
         let name = "workspace-stop.json";
-        let store =
-            Store::lock(&self.state, false).map_err(|error| format!("state store: {error}"))?;
         let previous = store
             .read(name)
             .map_err(|error| format!("marker unreadable: {error}"))?;
@@ -631,9 +633,9 @@ impl Encrypted {
                 LockState::Held => {
                     // Asks again if the control record moved on, as it does when the
                     // first read landed before this connector published.
-                    let current = std::fs::read(self.state.join("workspace-control.json"))
+                    let current = published_control(&self.state)
                         .ok()
-                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .flatten()
                         .and_then(|control| control["generation"].as_str().map(str::to_owned));
                     if asked.is_none() || (current.is_some() && current != asked) {
                         match self.ask_to_stop() {
@@ -730,6 +732,38 @@ fn cleanup_ends_a_detached_connector_through_its_own_stop_marker() {
         "cleanup: exit code {code}, kernel exit time {} ms after the lock was seen free",
         (at as i64 - freed) / 10_000
     );
+}
+
+#[test]
+fn windows_status_never_opens_control_during_generation_publication() {
+    use zerus_mobile_connector::fsguard;
+    let scratch = Scratch::new();
+    let state = &scratch.0;
+    assert!(published_control(state).unwrap().is_none());
+    assert!(!state.join(Store::LOCK_NAME).exists());
+    let journal = fsguard::private_file(&state.join("connector.lock"), true)
+        .unwrap()
+        .unwrap();
+    fsguard::lock_exclusive(&journal).unwrap();
+    let first = publish(state).unwrap();
+    let writer = Store::lock(state, false).unwrap();
+    assert!(published_control(state).is_err());
+    assert!(status(state).is_err());
+    drop(writer);
+    assert_eq!(status(state).unwrap()["generation"], first);
+
+    let reader =
+        zerus_windows_private::open_file(&state.join(Store::LOCK_NAME), false, false).unwrap();
+    reader.try_lock_shared().unwrap();
+    assert!(publish(state).is_err());
+    assert_eq!(
+        published_control(state).unwrap().unwrap()["generation"],
+        first
+    );
+    drop(reader);
+    let next = publish(state).unwrap();
+    assert_ne!(first, next);
+    assert_eq!(status(state).unwrap()["generation"], next);
 }
 
 #[test]

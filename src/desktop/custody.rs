@@ -20,6 +20,16 @@ use {std::os::unix::fs::MetadataExt, zerus_client_core::run::custody::InheritedL
 
 const DIRECTORY: &str = "operation-custody";
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::inspect;
+#[cfg(windows)]
+pub(super) use windows::prepare;
+#[cfg(windows)]
+use zerus_client_core::run::custody::InheritedLock;
+
+#[cfg(unix)]
 fn local(file: &fs::File) -> Result<()> {
     use std::os::fd::AsRawFd;
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -185,7 +195,6 @@ pub(super) enum Observation {
     Released {
         record: Box<Record>,
         // Held through the actor's exact drain commit, never serialized.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         _lock: Arc<InheritedLock>,
     },
     Held,
@@ -246,15 +255,7 @@ fn inspect(location: &Location, record: &Record) -> Result<Observation> {
 /// No file is created, repaired, renamed, unlocked or deleted by inspection.
 /// Boot/PID diagnostics never substitute for an acquired exact existing lock.
 pub(super) fn probe(location: &Location, record: &Record) -> Observation {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        inspect(location, record).unwrap_or(Observation::Unavailable)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (location, record);
-        Observation::Unavailable
-    }
+    inspect(location, record).unwrap_or(Observation::Unavailable)
 }
 
 use std::{
@@ -264,6 +265,8 @@ use std::{
 use zerus_desktop_ledger::operations;
 
 pub(super) struct Recovery {
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    probe_worker: Option<std::thread::JoinHandle<()>>,
     pending: Option<(Ticket, mpsc::Receiver<(Observation, &'static str)>)>,
     next: Instant,
     status: serde_json::Value,
@@ -271,6 +274,8 @@ pub(super) struct Recovery {
 impl Default for Recovery {
     fn default() -> Self {
         Self {
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            probe_worker: None,
             pending: None,
             next: Instant::now(),
             status: serde_json::json!({"supported":true,"state":"idle"}),
@@ -278,9 +283,17 @@ impl Default for Recovery {
     }
 }
 impl Recovery {
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub fn retry_now(&mut self) {
         self.next = Instant::now();
+    }
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub fn probe_finished(&self) -> bool {
+        self.pending.is_some()
+            && self
+                .probe_worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
     }
     pub fn status(&self) -> serde_json::Value {
         self.status.clone()
@@ -335,13 +348,15 @@ impl Recovery {
             configuration: location.configuration.clone(),
         };
         let (send, receive) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let _worker = std::thread::Builder::new()
             .name("desktop-custody".into())
             .spawn(move || {
+                #[cfg(unix)]
                 let state = record
                     .helper
                     .as_ref()
                     .and_then(|h| platform::process_state(h.pid, Some(&h.birth)).ok());
+                #[cfg(unix)]
                 let state = match state {
                     Some(platform::ProcessState::Running | platform::ProcessState::Stopped) => {
                         "running"
@@ -349,8 +364,21 @@ impl Recovery {
                     Some(platform::ProcessState::Exited) => "exited",
                     None => "unavailable",
                 };
+                #[cfg(windows)]
+                let state = match record.helper.as_ref() {
+                    Some(helper) => match platform::process_start_time(helper.pid) {
+                        Some(start) if start == helper.birth => "running",
+                        Some(_) => "exited",
+                        None => "unavailable",
+                    },
+                    None => "unavailable",
+                };
                 let _ = send.send((probe(&location, &record), state));
             })?;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        {
+            self.probe_worker = Some(_worker);
+        }
         self.pending = Some((attempt.ticket, receive));
         self.status["state"] = "probing".into();
         Ok(())
@@ -427,5 +455,38 @@ pub(super) fn observe_test_release(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+
+/// Give a real child its own copy so actor tests observe kernel release after
+/// the executor has returned, even when the GUI has already disconnected.
+#[cfg(all(test, windows))]
+pub(super) fn test_holder(lock: &InheritedLock, release: &std::path::Path) -> std::process::Child {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "desktop::custody::wait_for_release", "--ignored"])
+        .env("ZERUS_TEST_CUSTODY_RELEASE", release)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    if let Err(error) = lock.duplicate_into(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("test custody transfer failed: {error}");
+    }
+    child
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "isolated test holder only"]
+fn wait_for_release() {
+    use std::time::{Duration, Instant};
+    let release = std::path::PathBuf::from(std::env::var_os("ZERUS_TEST_CUSTODY_RELEASE").unwrap());
+    let until = Instant::now() + Duration::from_secs(15);
+    while !release.exists() {
+        assert!(Instant::now() < until, "test holder was never released");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

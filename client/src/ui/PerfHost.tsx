@@ -408,7 +408,12 @@ async function peekWithDatePanel(): Promise<{ ok: boolean; text: string }> {
     const hovered = await hover();
     const picker = document.querySelector<HTMLButtonElement>(".sp-panel .archive-bar .archive-period");
     if (!hovered || !section || !picker) return { ok: false, text: `failed (the hover opened the peek ${hovered}, picker ${!!picker})` };
-    const open = async () => { picker.click(); return until(() => document.activeElement?.id === "archive-from", 2000, "not open").then(() => true, () => false); };
+    const open = async () => {
+      picker.focus();
+      picker.click();
+      return until(() => !!pop()?.querySelector("#archive-from"), 2000, "not open")
+        .then(() => document.activeElement === picker, () => false);
+    };
     const opened = await open();
     const controls = [...(pop()?.querySelectorAll<HTMLElement>("input:not([disabled]), button:not([disabled])") ?? [])];
     key("Tab", true);

@@ -100,6 +100,30 @@ beforeEach(async () => {
 const TABS: Exclude<StateFilter, "archived">[] = ["all", "attention", "active", "paused"];
 
 describe("each status tab lists exactly what its count counts (zerus-sa9qn.18)", () => {
+  it.each(["single", "projects", "linked"])("reuses the Active layout while membership is unchanged (%s)", async mode => {
+    const working = view(1, { status: "working", activity: "busy" });
+    await load(mode === "linked" ? { parent: working, child: view(2, {}, 1) } : { parent: working });
+    if (mode !== "single") {
+      const grouping = emptyGrouping();
+      grouping.loaded = true;
+      grouping.headers = [grouping.default_project, "other"].map((id, i) =>
+        ({ id, name: id, color: null, accessible: true, collapsed: false, is_default: !i, palette: i }));
+      applyGrouping({ ...emptyBatch(), grouping });
+    }
+    setStateFilter("active");
+    const before = listRows();
+    expect(listed()).toEqual([key("parent")]);
+    setDraftKeys([`${COMPUTER}\nid:${id(1)}`]);
+    expect(catalog.rows[key("parent")].draft).toBe(true);
+    expect(listRows()).toBe(before);
+    setDraftKeys([]);
+    expect(listRows()).toBe(before);
+    // A real membership change must reach both layout and counter.
+    applyBatch({ ...emptyBatch(), upserts: [{ computer: COMPUTER, key: "run:parent", row: view(1) }] });
+    expect(listed()).toEqual([]);
+    expect(filterCounts().active).toBe(0);
+  });
+
   it("in the owner's fleet of quiet children, asking children, orphans and a muted session", async () => {
     await load(FLEET, ["quietReviewLater"]);
     for (const tab of TABS) {

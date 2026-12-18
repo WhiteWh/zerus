@@ -1,8 +1,9 @@
 # Service-owned creation clone
 
-The first creation effect owned by the desktop actor is a local POSIX repository
+The first creation effect owned by the desktop actor is a local repository
 clone. Its exact help marker is `Desktop creation clone ABI: desktop-creation-clone-v1`. The selected paired relay must also advertise the
-frontend-request ABI. Windows does not advertise this executor.
+frontend-request ABI. Windows uses local drive paths. UNC destinations stay
+on the direct path for both creation and status.
 
 Only native consent in the current creation host sends a fresh intent,
 consumed once after the existing creation journal write barrier: a Submit,
@@ -28,8 +29,11 @@ creation, Git clone and checkout verification—requires a fresh actor transacti
 checking the same current lease, consent, ticket and next step. Revocation or
 source/exclusion replacement cancels further steps. Cancellation closes the
 original Git deadline owner's stdin; its stdout, actual exit and watcher remain
-owned. The Git worker and descendants inherit only the exact close-only custody
-lock in addition to the existing anchored checkout descriptors.
+owned. On Unix the Git worker and descendants inherit the close-only custody
+lock alongside the anchored checkout descriptors. Windows pins the checkout
+directory, creates Git suspended in a kill-on-close Job and duplicates the
+original operation lock into that process before resuming it. Cancellation or
+a deadline closes the Job. The next step still requires a fresh actor check.
 
 A repository result cannot advance the GUI until a read-only worker acquires the
 original custody lock and the actor commits settlement while still holding it.

@@ -27,11 +27,15 @@ AGENT = AGENT.replace("    os.write(1, screen.encode())", r'''
         for i, n in enumerate(names):
             detail = '  GPT-6-Sol compatible' if stage == 'model' and i == 0 and (root / 'model-description-prefix').exists() else ''
             screen += ('› ' if i == selected else '  ') + str(i+1) + '. ' + n + detail + '\r\n'
-        screen += '\r\n  enter select · esc back' if stage == 'model' else '\r\n  enter default · s session · esc back'
+        hint = 'enter default · s session · esc back'
+        if (root / 'enter-session').exists(): hint = 'enter session · esc back'
+        if (root / 'default-only').exists(): hint = 'enter default · esc back'
+        screen += '\r\n  ' + ('enter select · esc back' if stage == 'model' else hint)
     os.write(1, screen.encode())''')
 AGENT = AGENT.replace("        if agent=='codex' and key in", "        if stage and key == b'\\x1b[B':\n          if stage=='model': choice=(choice+1)%2\n          elif stage=='advanced': effort_choice=(effort_choice+1)%2\n          else: effort_choice=(effort_choice+1)%5\n          show()\n        elif agent=='codex' and key in")
 AGENT = AGENT.replace("        if agent=='kimi':\n", r'''        if agent=='codex':
-          if stage and char==b's' and stage!='model':
+          apply = b'\r' if (root / 'enter-session').exists() else b's'
+          if stage in ('effort', 'advanced') and char == apply and effort_choice != 4:
             model='GPT-6-Sol';effort=(['max','ultra'][effort_choice] if stage=='advanced' else ['low','medium','high','xhigh'][effort_choice]);stage='';text=''
           elif stage=='model' and char==b'\r':stage='effort';effort_choice=2
           elif stage=='effort' and char==b'\r' and effort_choice==4:stage='advanced';effort_choice=0
@@ -105,6 +109,28 @@ class SessionSettings(test_effort.EffortTransport):
         p['model']='gpt-6-astra';self.assertIn('already used',self.settings(p,False))
         self.assertEqual(self.cache.read_bytes(),before)
         self.assertFalse((self.root/'.codex/config.toml').exists())
+
+    def test_enter_session_applies_once_on_both_reasoning_panels(self):
+        (self.root / 'enter-session').touch()
+        for level, enters in [('high', 3), ('ultra', 4)]:
+            p = dict(self.payload(level), model='gpt-6-sol')
+            start = len(self.received())
+            self.assertEqual(self.settings(p)['status'], 'applied')
+            self.assertEqual(self.inspect()['effort'], level)
+            keys = self.received()[start:]
+            self.assertEqual(keys.count(b'\r'), enters)
+            self.assertTrue(keys.endswith(b'\r'))
+            self.assertNotIn(b's', keys)
+            self.settings(p)
+            self.assertEqual(self.received()[start:], keys)
+        self.assertFalse((self.root / '.codex/config.toml').exists())
+
+    def test_default_only_never_receives_the_final_enter(self):
+        (self.root / 'default-only').touch()
+        p = dict(self.payload('high'), model='gpt-6-sol')
+        self.assertIn('session-only action', self.settings(p, success=False))
+        self.assertEqual(self.received().count(b'\r'), 2)
+        self.assertNotIn(b's', self.received())
 
     def test_description_prefix_never_applies_a_different_model(self):
         (self.root/'model-description-prefix').touch()

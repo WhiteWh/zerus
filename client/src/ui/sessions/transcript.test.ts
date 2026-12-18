@@ -516,7 +516,7 @@ describe("local message rows (ActivityView.cpp:665-720, 1053-1068)", () => {
   it("local rows follow Qt's stamps and buttons", () => {
     const items = buildTranscript([], {}, [local("sending"), local("error"), local("error", true), local("sent")]) as ActivityItem[];
     expect(items.map((i) => i.local?.stamp)).toEqual(["Sending…", "Not sent", "Delivery not confirmed", "Sent"]);
-    expect(items.at(-1)?.local?.stampHint).toBe("Submitted to terminal");
+    expect(items.at(-1)?.local).toMatchObject({ transport: "terminal", stampHint: "Submitted to terminal" });
     expect(items[1].local?.actions).toEqual(["retry", "delete"]);
     expect(items[2].local?.actions).toEqual(["inspect", "delete"]);
     expect(items[2].local?.inspectLabel).toBe("Check Terminal");
@@ -1657,7 +1657,7 @@ it("folds only an adjacent, unique, complete Codex input after an acknowledged t
   const build = (events: ActivityEvent[], local = [send]) =>
     createTranscriptProjection().build(events, scope, local, [], [], { terminalScope: scope });
   expect(build([native])).toMatchObject([
-    { id: "local-" + request, body: send.text, local: { stamp: "Sent", stampHint: "Accepted into the Codex queue" } },
+    { id: "local-" + request, body: send.text, local: { stamp: "Sent", transport: "codex-queue", stampHint: "Accepted into the Codex queue" } },
     { id: "s10", body: send.text, compactNativeInput: "codex" },
   ]);
   const expectSeparate = (rows: ReturnType<typeof build>) => expect(rows.some(item => "compactNativeInput" in item)).toBe(false);
@@ -1943,4 +1943,16 @@ describe("Claude thinking shown as updates", () => {
       expect(buildTranscript(events).filter(item => item.kind === "agent")).toHaveLength(2);
     }
   });
+});
+
+it("updates one Cursor streaming reply and retains the final journal reply", () => {
+  const scope = { run_id: "cursor-run", conversation_id: "cursor-conversation" };
+  const prompt = { ...scope, type: "UserPromptSubmit", seq: 1, at: 100, detail: "Hello" };
+  const stream = { ...scope, type: "AgentMessage", source: "cursor_acp", message_id: "turn-1", at: 101, detail: "Partial" };
+  const projection = createTranscriptProjection();
+  const replies = (items: ReturnType<typeof buildTranscript>) => items.filter(item => item.kind === "agent");
+  expect(replies(projection.build([prompt], { ...scope, provider_messages: [stream] }))).toMatchObject([{ body: "Partial" }]);
+  expect(replies(projection.build([prompt], { ...scope, provider_messages: [{ ...stream, detail: "Complete reply" }] }))).toMatchObject([{ body: "Complete reply" }]);
+  const stop = { ...scope, type: "Stop", seq: 2, at: 102, detail: "Complete reply" };
+  expect(replies(projection.build([prompt, stop], { ...scope, provider_messages: [] }))).toMatchObject([{ body: "Complete reply" }]);
 });

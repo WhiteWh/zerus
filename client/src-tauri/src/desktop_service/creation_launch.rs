@@ -108,6 +108,15 @@ pub(crate) fn call(
     fresh: bool,
     shutdown: &AtomicBool,
 ) -> LaunchAnswer {
+    // Network shares keep their existing direct path. They cannot have
+    // service receipts, even if a service is currently selected.
+    #[cfg(windows)]
+    if operation["target"]
+        .as_str()
+        .is_some_and(|path| path.starts_with(r"\\") || path.starts_with("//"))
+    {
+        return LaunchAnswer::Direct;
+    }
     let sent = std::cell::Cell::new(false);
     let stage = std::cell::Cell::new("selection");
     let result = (|| -> Result<LaunchAnswer, ()> {
@@ -263,7 +272,7 @@ mod tests {
         const ID: &str = "11111111-1111-4111-8111-111111111111";
         const EPOCH: &str = "33333333-3333-4333-8333-333333333333";
         let operation = json!({"id":ID,"creation_schema":1,"created":1,"revision":7,
-            "cmd":"codex","tag":"example","host":"","target":"/srv/repo",
+            "cmd":"codex","tag":"example","host":"","target":if cfg!(windows) { "C:/srv/repo" } else { "/srv/repo" },
             "state":"launching","launch_dispatched":true,"launch_id":ID,
             "expected_machine":"22222222-2222-4222-8222-222222222222"});
         let verified = wire::Intent {

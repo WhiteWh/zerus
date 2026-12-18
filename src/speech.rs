@@ -12,10 +12,20 @@ mod profiles;
 use std::{io::Write, time::Duration};
 
 pub const MAX_REQUEST_BYTES: usize = 5_130_000;
-#[cfg(unix)]
+#[cfg(windows)]
+#[path = "speech_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{voice_route, voice_request, voice_computers};
+#[cfg(windows)]
+use windows::exchange;
 const MAX_RESPONSE_BYTES: usize = 1_048_576;
 
 pub fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
+    #[cfg(windows)]
+    if !dry && args == ["--windows-bridge"] {
+        return windows::bridge(config);
+    }
     if dry || args != ["--json"] {
         return Err(Error::new(
             1,
@@ -60,6 +70,10 @@ fn socket_path(config: &Config) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Error::new(1, "Speech socket path must be absolute"));
     }
+    #[cfg(windows)]
+    if path != state.join("service.sock") || !windows::local_storage(&state) {
+        return Err(Error::new(1, "Windows speech requires a local state directory and the default endpoint"));
+    }
     Ok(path)
 }
 
@@ -67,14 +81,15 @@ pub fn request(config: &Config, input: &Value) -> Result<Value> {
     validate_request(input).map_err(|e| Error::new(1, e.to_string()))?;
     let action = input.get("action").and_then(Value::as_str).unwrap_or("");
     if action.starts_with("draft_") {
-        #[cfg(unix)] {
-            if action == "draft_profiles" { return voice_computers(config).map_err(|e| Error::new(1, e)); }
-            let mut payload = input.clone(); let object = payload.as_object_mut().expect("validated object");
-            let machine = object.remove("machine_id").and_then(|v| v.as_str().map(str::to_owned)).expect("validated machine");
-            object.insert("action".into(), Value::String(action.trim_start_matches("draft_").into()));
-            return voice_request(config, &machine, &payload).map_err(|e| Error::new(1, e));
+        if action == "draft_profiles" {
+            return voice_computers(config).map_err(|e| Error::new(1, e));
         }
-        #[cfg(not(unix))] { return Err(Error::new(1, "Draft speech routing is unavailable on this computer")); }
+        let mut payload = input.clone();
+        let object = payload.as_object_mut().expect("validated object");
+        let machine = object.remove("machine_id").and_then(|v| v.as_str().map(str::to_owned))
+            .expect("validated machine");
+        object.insert("action".into(), Value::String(action.trim_start_matches("draft_").into()));
+        return voice_request(config, &machine, &payload).map_err(|e| Error::new(1, e));
     }
     if profiles::is_action(action) {
         return profiles::request(config, input)
@@ -448,14 +463,6 @@ fn read_response_after_shutdown(stream: impl Read, shutdown: std::io::Result<()>
         return Err(Error::new(1, "Unsupported speech service schema"));
     }
     Ok(value)
-}
-
-#[cfg(not(unix))]
-fn exchange(_path: &std::path::Path, _bytes: &[u8]) -> Result<Value> {
-    Err(Error::new(
-        1,
-        "Use a configured remote computer for speech recognition",
-    ))
 }
 
 #[cfg(test)]

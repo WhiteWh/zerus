@@ -7,7 +7,7 @@
 //! [`Receipt::follows`] the stored one: evidence only moves forward, so a
 //! settled child is never overwritten, and the send's bound stdin, fixed
 //! with the recorded resume, never changes.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::receipt::{self, Observed};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -869,7 +869,7 @@ fn record(tx: &Transaction<'_>, row: &Row, code: &str) -> Result<()> {
 /// one, the send stays Queued for the wait. Takes the transaction, the exact
 /// released lock and the objects the read used, so none is released before
 /// commit.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) fn drained(
     tx: Transaction<'_>,
     row: Row,
@@ -883,7 +883,7 @@ pub(super) fn drained(
 /// active child is Unknown (UNHELD): no receipt is read and nothing proves
 /// it never started. No runtime is left to continue the operation, so a
 /// child never reserved never starts (`session_resume_interrupted`).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) fn unheld(
     tx: Transaction<'_>,
     row: Row,
@@ -898,7 +898,7 @@ pub(super) fn unheld(
         true,
     )
 }
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn settle(
     tx: Transaction<'_>,
     row: Row,

@@ -4,7 +4,7 @@ use super::*;
 use serde::Deserialize;
 
 pub(super) fn eligible(record: &Value) -> bool {
-    ["codex", "claude", "kimi", "qwen", "agy"].contains(&string(record, "agent"))
+    ["codex", "claude", "kimi", "qwen", "cursor", "agy"].contains(&string(record, "agent"))
         && record["run_identity_version"] == 1 && record["supervisor"].is_object()
         && record["activity"] == "busy"
         && ["working", "tool", "compacting"].contains(&string(record, "phase"))
@@ -27,6 +27,7 @@ fn terminal_identity(
         input::checked_terminal(&current, false)?;
         return Ok(current);
     }
+    if record["agent"] == "cursor" { cursor::ready(record, false)?; return Ok(record.clone()); }
     kimi_tui_choice::identity(record)
 }
 
@@ -48,7 +49,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     // A native DeepSeek RPC belongs only to its stable conversation. Wait for
     // that guard before taking any machine-wide metadata/receipt lock.
     let dsh_session=if dsh::exists(&args[0]) {Some(dsh::dispatch_lock::acquire(&args[0])?.0)} else {None};
-    let guard=if dsh_session.is_some() {None} else {Some(lock(None)?)};
+    let mut guard=if dsh_session.is_some() {None} else {Some(lock(None)?)};
     let name=&args[0];let open_native=opencode::exists(name);let native=dsh::exists(name) || open_native;
     let record=if open_native {opencode::own_state(name)?} else if native {dsh::inspect(name,None)?} else {read(name)?};
     if request.expected_run_id.is_empty() || record["run_id"]!=request.expected_run_id
@@ -82,7 +83,9 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     drop(pending_guard);
     let mut seen=None;
     let mut confirmed = false;
-    if open_native {opencode::interrupt(&record)?;}
+    if record["agent"] == "cursor" {
+        cursor::interrupt(&record, &request.request_id, guard.take().ok_or(TURN_CHANGED)?)?;
+    } else if open_native {opencode::interrupt(&record)?;}
     else if native { dsh::interrupt(&record)?; }
     else {
         let mut current=terminal_identity(
@@ -116,7 +119,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let mut receipt=json!({"request_id":request.request_id,"name":name,"run_id":request.expected_run_id,
         "conversation_id":request.expected_conversation_id,"status":"submitted"});
     // The interrupt was delivered or may have been (zerus-1wchz).
-    let _receipt_guard=if dsh_session.is_some() {Some(lock(None)?)} else {None};
+    let _receipt_guard=if guard.is_none() {Some(lock(None)?)} else {None};
     if confirmed { receipt["confirmed"] = json!(true); }
     atomic(&path, &receipt.to_string()).map_err(uncertain)?;
     if let Some(seen)=seen {

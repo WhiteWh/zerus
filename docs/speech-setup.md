@@ -16,6 +16,9 @@ start a service.
 
 ## Prepare the processing computer
 
+On Windows, follow the [local Windows setup](../services/speech/README.md#windows-local-service).
+The Windows session host uses local processing profiles from a private file.
+
 Both provider types use the small `zerus-speech` service on a supported Unix host,
 including Linux and macOS. It needs Python 3.11 or newer. Use Git to obtain the
 source if you do not already have a Zerus checkout:

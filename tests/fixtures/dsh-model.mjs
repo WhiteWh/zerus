@@ -157,7 +157,8 @@ class Adapter extends LlmAdapter {
       const questions=[{id:'choice',question:'Which option?',options:[{label:'First'},{label:'Second'}]}];
       if(text.includes('QUESTION_MULTIPLE'))questions[0].multi_select=true;
       if(text.includes('QUESTION_PARTS'))questions.push({id:'database',question:'Which database?',options:[{label:'Postgres'},{label:'SQLite'}]});
-      const mode=text.includes('QUESTION_TIMED')?'timed':text.includes('QUESTION_FOREVER')?'forever':
+      const mode=text.includes('QUESTION_DEADLINE')?'deadline':
+        text.includes('QUESTION_TIMED')?'timed':text.includes('QUESTION_FOREVER')?'forever':
         text.includes('QUESTION_INTENT_APPROVAL')?'approval':text.includes('QUESTION_INTENT_PLAN')?'plan':undefined;
       const name=mode?'hgs_test_question_mode':'ask_user_question';
       const args=JSON.stringify(mode?{mode}:{questions});
@@ -309,6 +310,7 @@ export function apply(ctx,config) {
       const request={agent:exec.agent,signal:exec.signal,questions:[{id:'choice',question:'Which option?',
         options:[{label:'First'},{label:'Second'}],...(intent?{intent,detail:'Private fixture review'}:{})}]};
       if(mode==='timed')return ctx.userQuestions.askTimed(request,exec.callId,10000);
+      if(mode==='deadline')return ctx.userQuestions.ask({...request,timeoutMs:10000});
       return ctx.userQuestions.ask({...request,...(mode==='forever'?{wait:{callId:exec.callId}}:{})});
     }
   }));

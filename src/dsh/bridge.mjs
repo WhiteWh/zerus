@@ -34,6 +34,9 @@ const FILE_TOTAL_BYTES = 20 * 1024 * 1024;
 // Only an ordinary forever-waiting request of this exact owned root may
 // grant parent routing. Timed waits and typed approval/plan intents stay manual.
 export function blockingQuestion(request, agent) {
+  // A blocking ask with a host deadline carries timeout separately from
+  // the foreground wait. Only questions without either timer may route.
+  if (request.timeout !== undefined || request.timeoutMs !== undefined) return false;
   const wait = request.wait;
   const forever = wait === undefined || (wait !== null && typeof wait === 'object' && !Array.isArray(wait)
     && typeof wait.callId === 'string' && wait.callId.length > 0
@@ -261,11 +264,13 @@ function absoluteFolder(folder) {
 }
 
 export const AGENT_HINT_SECTION = 'hgs:agent-hint';
-export function registerAgentHint(ctx, hint, owned) {
-  if (!(owned instanceof Map) || typeof hint !== 'string' || !hint) return false;
+export function registerAgentHint(ctx, hint = '', owned) {
+  if (!(owned instanceof Map) || typeof hint !== 'string') return false;
   try {
     const prompts = ctx.get('systemPrompt');
     if (typeof prompts?.section !== 'function') return false;
+    // On resume, omitting a previously committed section leaves it active.
+    // An empty value withdraws it and adds nothing to a fresh conversation.
     ctx.effect(() => prompts.section({
       name: AGENT_HINT_SECTION, order: 10300, interpolate: false,
       text: context => owned.has(context.agent?.session?.id) ? hint : '',

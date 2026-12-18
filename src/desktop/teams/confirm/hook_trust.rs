@@ -86,7 +86,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(home: &Path, folder: &Path) -> Result<Self, String> {
+    fn open(home: &Path, folder: &Path, preview: Option<&Path>) -> Result<Self, String> {
         let unavailable = |why: &str| format!("Codex's hook inventory is unavailable: {why}");
         let mut cmd = crate::platform::agent_command(&["codex".to_owned()])
             .map_err(|_| unavailable("Codex was not found"))?;
@@ -96,6 +96,17 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(root) = preview {
+            // Codex omits project hooks from hooks/list until it trusts
+            // the project. Preview the post-consent inventory in this
+            // short-lived app server only. Never write projects or pass
+            // this flag to the interactive agent. An inline TOML table
+            // keeps dots in the quoted path out of Codex's key parser.
+            let path = root.to_str().ok_or("Invalid project path")?;
+            let key = serde_json::to_string(path).map_err(|e| e.to_string())?;
+            cmd.arg("-c")
+                .arg(format!(r#"projects={{{key}={{trust_level="trusted"}}}}"#));
+        }
         let mut child = crate::platform::spawn_group(&mut cmd)
             .map_err(|_| unavailable("Codex did not start"))?;
         let (tx, rx) = mpsc::channel();
@@ -223,8 +234,45 @@ pub(in crate::desktop::teams) fn prepare(
     main: Option<&Path>,
     base: &str,
 ) -> Result<Prepared, String> {
+    prepare_with(home, folder, None, |hooks, expected, account| {
+        classify(hooks, expected, account, &mut |path| {
+            committed(path, folder, main, base)
+        })
+    })
+}
+
+/// A child's prelaunch grant is independent of every team setting. Only
+/// Trust everything covers other account commands and project hooks.
+pub(crate) fn child_hooks(
+    home: &Path,
+    folder: &Path,
+    all: bool,
+) -> Result<(Value, impl FnOnce() -> Result<bool, String>), String> {
+    crate::state::install_codex_hooks(home, "codex")?;
+    let preview = all.then(|| {
+        folder
+            .ancestors()
+            .find(|p| p.join(".git").exists())
+            .unwrap_or(folder)
+    });
+    let prepared = prepare_with(home, folder, preview, |hooks, expected, account| {
+        if all {
+            child_inventory(hooks)
+        } else {
+            classify(hooks, expected, account, &mut |_| Ok(false))
+        }
+    })?;
+    Ok((grant_json(&prepared.grant), move || prepared.write()))
+}
+
+fn prepare_with(
+    home: &Path,
+    folder: &Path,
+    preview: Option<&Path>,
+    select: impl FnOnce(&[Value], &Expected, &Value) -> Result<(Grant, Vec<String>), String>,
+) -> Result<Prepared, String> {
     let expected = Expected::current(home)?;
-    let mut session = Session::open(home, folder)?;
+    let mut session = Session::open(home, folder, preview)?;
     // The account's file Codex hashed is the one compared: the same before
     // and after Codex lists it.
     let account = read_bounded(&expected.hooks_json)?;
@@ -239,9 +287,7 @@ pub(in crate::desktop::teams) fn prepare(
     } else {
         serde_json::from_str(&account).map_err(|_| "The account's hooks.json cannot be parsed")?
     };
-    let (grant, uncovered) = classify(&hooks, &expected, &account, &mut |path| {
-        committed(path, folder, main, base)
-    })?;
+    let (grant, uncovered) = select(&hooks, &expected, &account)?;
     let read = session.request("config/read", json!({ "includeLayers": true }))?;
     let version = user_version(&read)?;
     let before = config(home)?;
@@ -511,6 +557,30 @@ pub(in crate::desktop::teams) fn classify(
     account: &Value,
     committed: &mut dyn FnMut(&Path) -> Result<bool, String>,
 ) -> Result<(Grant, Vec<String>), String> {
+    pending(hooks, |hook| {
+        Ok(plain(hook)
+            && match hook["source"].as_str() {
+                Some("user") => zerus(hook, expected, account),
+                Some("project") => committed(Path::new(hook["sourcePath"].as_str().unwrap_or("")))?,
+                _ => false,
+            })
+    })
+}
+
+fn child_inventory(hooks: &[Value]) -> Result<(Grant, Vec<String>), String> {
+    pending(hooks, |hook| {
+        Ok(plain(hook)
+            && matches!(hook["source"].as_str(), Some("user" | "project"))
+            && hook["sourcePath"]
+                .as_str()
+                .is_some_and(|p| Path::new(p).is_absolute()))
+    })
+}
+
+fn pending(
+    hooks: &[Value],
+    mut covered: impl FnMut(&Value) -> Result<bool, String>,
+) -> Result<(Grant, Vec<String>), String> {
     let mut grant = Vec::new();
     let mut other = Vec::new();
     for hook in hooks {
@@ -523,13 +593,7 @@ pub(in crate::desktop::teams) fn classify(
         let (Some(key), Some(hash)) = (key, hash) else {
             return Err("Codex's hook inventory lists a hook without its key or hash".into());
         };
-        let covered = plain(hook)
-            && match hook["source"].as_str() {
-                Some("user") => zerus(hook, expected, account),
-                Some("project") => committed(Path::new(hook["sourcePath"].as_str().unwrap_or("")))?,
-                _ => false,
-            };
-        if covered {
+        if covered(hook)? {
             grant.push((key.to_owned(), hash.to_owned()));
         } else {
             other.push(describe(hook));

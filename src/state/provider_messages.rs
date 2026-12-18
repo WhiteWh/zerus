@@ -238,6 +238,16 @@ fn read_activity(record: &Value) -> Result<Vec<Value>> {
 }
 
 pub(super) fn recent(record: &Value, output: &mut Value) -> Result<(Vec<Value>, bool, bool)> {
+    if record["agent"] == "cursor" {
+        let text = string(record, "cursor_reply");
+        let rows = if record["cursor_busy"] == true && !text.is_empty() {
+            vec![json!({"type":"AgentMessage","source":"cursor_acp",
+                "message_id":format!("{}:{}", string(record,"run_id"),record["turn_started"]),
+                "at":record["last_event_at"],"detail":text,"run_id":record["run_id"],
+                "conversation_id":record["conversation_id"]})]
+        } else { vec![] };
+        return Ok((rows, false, false));
+    }
     // WhiteWh fork (P2.3): Watch's incremental index answers for a transcript
     // it follows, unless the conversation inherits a Codex fork's history,
     // which only the full read below joins.

@@ -153,8 +153,15 @@ Activity, quota percentages and context size do not imply spend.
 The daily schema retains its existing provider vocabulary. Antigravity,
 Qwen Code and Hermes report under `other` there and separately in Tokens.
 
-Use local time (the system zone) or UTC. Interface captions follow the Zerus
-language. Native date inputs use the web view's locale. Select a day for
+Use local time (the system zone) or UTC. The calendar follows the Zerus
+language. Pick the first and last day in the same panel, or type dates as
+`YYYY-MM-DD`. To edit one endpoint, focus its field. Down Arrow moves into
+the calendar. Arrow keys move by day or week, Page Up and Page Down by month
+(hold Shift for years). Enter selects a day. **Apply range** commits the
+selection and Escape discards it. One to three calendar
+days open **By hour**. Switch to **By day** above the chart to compare daily
+totals for the same dates and filters. Longer ranges open by day. The rolling
+**24 hours** preset always shows 24 one-hour intervals. Select a day for
 its hours, or an hour to filter totals. Select an account for its sessions
 and a session for its account split. The category ring keeps the unfiltered
 denominator for category percentages. A filter includes any checked value
@@ -202,7 +209,9 @@ The desktop reads token charts via `hgs [@host] analytics --json --token-report`
 after probing for `token-report-v1`. Remote forwarding enforces `--read-only`
 and requires the owner's stable machine UUID. Only `action: read` is allowed.
 Supply 2–33 increasing Unix millisecond boundaries in `bins` including both
-endpoints. Each owner scans at most 8,192 facts per page plus lookahead and
+endpoints. For longer hourly charts, the client requests adjacent half-open
+windows and admits a computer only after all windows succeed. Switching to
+daily totals reuses the loaded hours. Each owner scans at most 8,192 facts per page plus lookahead and
 returns at most 1,024 groups under 1 MiB. The cursor expires after five
 minutes. Group keys are bin start, provider, hashed session and profile, and
 model. Counts are Input, Output, Cache read, Cache write, reasoning,
@@ -219,6 +228,52 @@ and oversized sources are marked in Coverage. A view keeps at most 131,072
 group rows across all machines. Narrow the period or select one computer
 if it exceeds that bound. The worker returns 20 table rows and eight picker
 options at a time and releases the snapshot on close.
+
+### Forecasts and weekly navigation
+
+Daily charts longer than seven days shade alternating calendar weeks from
+Monday through Sunday in the report time zone. Hover or focus a week label
+for its recorded total. Select it to open the visible part of that week,
+then select a day for its hours. **Back** restores the previous report.
+The detail range still spans at most 30 days.
+
+For periods ending today, the token estimate uses the chart's filtered bins.
+Focusing an hour narrows the breakdown and leaves the chart in context.
+The rolling 24-hour view repeats the last 24 hours. An hourly calendar view
+or a single day projects today's pace to the next midnight once two hours
+have elapsed. Longer daily views forecast the next seven calendar days
+from up to 21 complete days in the selected range. A weekday or weekend
+estimate uses its own group mean when at least two such days are available,
+otherwise the overall mean. Covered days with zero recorded tokens count.
+The weekly forecast needs three complete days and some measured usage.
+The calculation excludes days cut by collection, eviction or retention
+and skips projections for disabled or unavailable sources and incomplete
+fleet reads. The estimate sits beside the chart interval. Select the seven-day
+estimate to toggle dashed future bars. They never enter recorded totals.
+
+**Account limits** sits between the chart and **Breakdown**. Each account
+has one row. An exhausted window comes first, then the earliest predicted
+exhaustion. A healthy account shows its weekly budget when available.
+Expand the account to see its other windows. **At risk** and the account
+or provider search only filter this panel. Search covers all matching
+accounts, with up to 40 rendered per page. The header counts accounts
+without recent readings separately. The chart shows a reset marker only
+for one eligible account with an unambiguous weekly reset timestamp.
+
+The allowance uses the provider's full account limit. Project, model and
+session filters select relevant profiles but cannot divide the subscription.
+The marker on the pace bar is the remaining quota percentage
+divided by the days to reset, capped at the entire remainder for the last
+day. Short windows only show the remaining allowance. Average usage since
+the window began estimates demand at reset, which can exceed 100%, and
+when the limit would run out. The first 8% of a window is too early to
+extrapolate. Percentages have no assumed conversion to tokens or money.
+
+Analytics reuses the Accounts cache and accepts only readings under six
+minutes old with a known window and future reset. Only **Refresh all account
+limits** requests provider checks. The report worker matches numeric slots
+to filtered rows. Account readings stay in memory on the desktop and
+forecasts require no extra history scans or writes.
 
 ## CLI and mobile read contracts
 

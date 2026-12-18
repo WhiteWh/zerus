@@ -13,14 +13,14 @@ if sys.version_info < (3, 11):
     raise SystemExit(1)
 
 from dev_updates import PLATFORMS, DevGitHub, check_previous, collect, identity, publish, scoped_path, validate
-from update_feed import MIRROR_FAILURES, check_android_sequence, mirror_lock, require
+from update_feed import MIRROR_BUDGET, MIRROR_FAILURES, check_android_sequence, mirror_lock, require
 
 spec = importlib.util.spec_from_file_location('release_mirror', Path(__file__).with_name('publish-update-feed.py'))
 mirror = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mirror)
 
 
-def synchronize(client, root, platforms, execute=False, max_bytes=20*1024**3, *, requested_run=None):
+def synchronize(client, root, platforms, execute=False, max_bytes=MIRROR_BUDGET, *, requested_run=None):
     reports = []
     for platform in platforms:
         require(platform in PLATFORMS, 'Invalid Dev platform')
@@ -80,14 +80,19 @@ def main():
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--platform', choices=['desktop', 'android'], action='append', required=True)
     parser.add_argument('--execute', action='store_true')
-    parser.add_argument('--max-mirror-bytes', type=int, default=20*1024**3)
+    parser.add_argument('--max-mirror-bytes', type=int, default=MIRROR_BUDGET)
+    parser.add_argument('--collect-only', action='store_true',
+                        help='Inspect local Dev retention without GitHub. Add --execute to apply it.')
     args = parser.parse_args()
     try:
         require(args.root.is_absolute() and not args.root.is_symlink(), 'Dedicated absolute root required')
         require(args.max_mirror_bytes > 0, 'Invalid mirror budget')
-        client = DevGitHub(mirror.token())
+        platforms = list(dict.fromkeys(args.platform))
         with mirror_lock(args.root, args.execute) as root:
-            result = synchronize(client, root, list(dict.fromkeys(args.platform)), args.execute, args.max_mirror_bytes)
+            if args.collect_only:
+                result = collect(root, platforms=platforms, execute=args.execute)
+            else:
+                result = synchronize(DevGitHub(mirror.token()), root, platforms, args.execute, args.max_mirror_bytes)
         print(json.dumps({'results': result}, sort_keys=True))
         return 0
     except MIRROR_FAILURES:

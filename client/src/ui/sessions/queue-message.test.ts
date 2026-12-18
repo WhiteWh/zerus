@@ -24,6 +24,14 @@ const codexLocal = (detail: string, submittedText = detail): LocalMessage => loc
   source: "zerus_codex_queue", attachments: [] });
 
 describe("native queued outgoing presentation", () => {
+  it("strips the Mac Codex shortcut only at the end of the panel", () => {
+    const hint = "⇧← edit last queued message";
+    const panel = `\u2022 Queued follow-up inputs\n  ↳ one\n    ${hint}\n  ↳ two\n    ${hint}`;
+    expect(queueEntries(panel)).toEqual([
+      { text: `one\n${hint}`, exact: true }, { text: "two", exact: true },
+    ]);
+  });
+
   it("removes native chrome while preserving Markdown and separate queued entries", () => {
     expect(queueEntries("❯ **one**\n  - item\n❯ `two`")).toEqual([
       { text: "**one**\n- item", exact: true }, { text: "`two`", exact: true },

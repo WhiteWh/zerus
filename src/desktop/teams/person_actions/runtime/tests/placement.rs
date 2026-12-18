@@ -2,7 +2,7 @@ use super::*;
 use crate::teams::ops::tests::{create, person};
 use zerus_team_plan::model::{Dep, DepKind};
 
-fn plan(h: &Harness, change: TeamAction) -> wire::Plan {
+pub(super) fn plan(h: &Harness, change: TeamAction) -> wire::Plan {
     wire::Plan {
         team: TEAM.into(),
         request_id: uuid::Uuid::new_v4().to_string(),
@@ -13,7 +13,7 @@ fn plan(h: &Harness, change: TeamAction) -> wire::Plan {
     }
 }
 
-fn review(runtime: &mut Runtime, plan: &wire::Plan) -> wire::Review {
+pub(super) fn review(runtime: &mut Runtime, plan: &wire::Plan) -> wire::Review {
     stage(runtime, plan);
     let queue = Arc::new(Queue::default());
     runtime
@@ -28,7 +28,7 @@ fn review(runtime: &mut Runtime, plan: &wire::Plan) -> wire::Review {
     serde_json::from_value(value["value"]["review"].clone()).unwrap()
 }
 
-fn labelled(runtime: &mut Runtime, plan: &wire::Plan) -> String {
+pub(super) fn labelled(runtime: &mut Runtime, plan: &wire::Plan) -> String {
     stage(runtime, plan);
     let queue = Arc::new(Queue::default());
     runtime.query(
@@ -48,7 +48,7 @@ fn labelled(runtime: &mut Runtime, plan: &wire::Plan) -> String {
         .join("\n")
 }
 
-fn execute(runtime: &mut Runtime, intent: wire::Intent) -> Value {
+pub(super) fn execute(runtime: &mut Runtime, intent: wire::Intent) -> Value {
     let queue = Arc::new(Queue::default());
     runtime
         .action(

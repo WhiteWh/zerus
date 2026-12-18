@@ -13,6 +13,8 @@ pub mod foreground;
 #[cfg(feature = "live")]
 pub mod light;
 #[cfg(feature = "live")]
+pub mod restart;
+#[cfg(feature = "live")]
 pub mod startup;
 #[cfg(feature = "live")]
 pub mod tray;

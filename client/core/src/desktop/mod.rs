@@ -12,6 +12,21 @@ use std::{
 };
 use zerus_desktop_migration::canonical_uuid;
 
+/// Only a native, local path can be handed to this computer's creation service.
+pub(crate) fn local_creation_path(path: &str) -> bool {
+    use crate::paths::{self, Style};
+    #[cfg(windows)]
+    let local = paths::absolute(path, Style::Windows)
+        && path.as_bytes().get(1) == Some(&b':')
+        && !path[2..].contains(':')
+        && !path[2..]
+            .split(['/', '\\'])
+            .any(|s| s.ends_with(['.', ' ']));
+    #[cfg(not(windows))]
+    let local = paths::absolute(path, Style::Posix) && !paths::windows_shaped(path);
+    local && path.len() <= 4096 && !path.chars().any(char::is_control)
+}
+
 pub mod activation;
 pub mod advisor_input;
 pub mod approval_audit;

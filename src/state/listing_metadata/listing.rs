@@ -3,6 +3,7 @@ use super::*;
 use zerus_client_core::source;
 
 mod compact;
+mod saved;
 
 const COMPAT_ENTRIES: usize = 256;
 const COMPAT_BYTES: u64 = 16 << 20;
@@ -106,6 +107,34 @@ pub(crate) fn retry(
             result => return result,
         }
     }
+}
+
+/// Restarting the entire listing here would wait for the writer whose rename
+/// this reader is observing. Retry only a busy SQLite read, with the original
+/// transaction, cut and request deadline. A mismatch ends this observation.
+pub(super) fn confirm_rename(
+    root: &Path,
+    until: Instant,
+    mut verify: impl FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    let Some(original) = repair::rename_writer_active(root)? else {
+        return Ok(false);
+    };
+    let retry_until = until.min(Instant::now() + Duration::from_millis(100));
+    while Instant::now() < until {
+        match verify(&original.epoch) {
+            Ok(true) => {
+                return Ok(repair::rename_writer_active(root)?.as_ref() == Some(&original)
+                    && Instant::now() < until);
+            }
+            Err(error) if sqlite_busy(&error) && wait_for_publication(retry_until) => {}
+            _ => return Ok(false),
+        }
+        if repair::rename_writer_active(root)?.as_ref() != Some(&original) {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 struct Canonical {
@@ -443,6 +472,27 @@ struct SourceWitness {
 }
 
 impl SourceWitnesses {
+    // A published prompt-only change can repair a public seed that was
+    // already projected. Never replace canonical or damaged witnesses.
+    pub(super) fn advance(&mut self, changed: &std::collections::BTreeMap<&str, &str>) -> bool {
+        let mut matched = 0;
+        for witness in &mut self.rows {
+            let Some(stamp) = changed.get(witness.source.as_str()) else {
+                continue;
+            };
+            if witness.identity.is_some() || witness.damaged {
+                return false;
+            }
+            self.bytes -= witness.stamp.len();
+            witness.bytes -= witness.stamp.len();
+            witness.stamp = (*stamp).to_owned();
+            witness.bytes += stamp.len();
+            self.bytes += stamp.len();
+            matched += 1;
+        }
+        matched == changed.len() && self.bytes <= BODY_BYTES
+    }
+
     fn push(
         &mut self,
         source: &str,
@@ -498,17 +548,18 @@ impl SourceWitnesses {
     pub(super) fn verify(
         &self,
         root: &Path,
-        reader: &pages::Reader,
+        mut checks: pages::SourceChecks<'_>,
         until: Instant,
         allow_newer: bool,
     ) -> anyhow::Result<()> {
+        let reader = checks.reader;
         let namespace = self.rows.iter().any(|witness| witness.damaged)
             .then(|| reader.namespace_witness()).transpose()?;
         let (mut bytes, mut files) = (0, 0);
         for SourceWitness { source, stamp, identity, damaged, .. } in &self.rows {
             anyhow::ensure!(Instant::now() < until, source!("Public listing verification deadline exceeded"));
             if let Some(identity) = identity {
-                if !reader.source_matches(source, stamp)? {
+                if !checks.matches(source, stamp)? {
                     // The row already used a complete canonical record. A
                     // later write can advance its fields, but not its identity.
                     let seed = json!({"native_stamp": stamp, "record": identity});
@@ -518,12 +569,13 @@ impl SourceWitnesses {
                     )?;
                 }
             } else {
-                reader.verify_source(source, stamp)?;
+                checks.verify(source, stamp)?;
             }
             if *damaged {
                 reader.verify_legacy_route(source)?;
             }
         }
+        checks.finish()?;
         if let Some(namespace) = namespace {
             if namespace != reader.namespace_witness()? {
                 return Err(PublicationPending::ListingDirectoryStamp(
@@ -588,17 +640,52 @@ fn native_locator(
 
 pub(crate) const WATCH_SAVED_SOURCE: &str = "_watch_saved_source";
 
-fn saved_row(record: &Value, shared: &Shared<'_>, counts: bool) -> Value {
+// Only inputs used by saved rows can cross a worker boundary. Live route
+// outcomes and native readiness remain private to the listing thread.
+struct SavedInputs<'a> {
+    replies: &'a ListingReplies,
+    marks: &'a Value,
+    preferences: Option<&'a notifications::Store>,
+    keep_warm: Option<&'a keep_warm::Store>,
+    question_routing: Option<&'a question_routing::Store>,
+}
+
+impl<'a> From<&Shared<'a>> for SavedInputs<'a> {
+    fn from(shared: &Shared<'a>) -> Self {
+        Self {
+            replies: shared.replies,
+            marks: shared.marks,
+            preferences: shared.preferences,
+            keep_warm: shared.keep_warm,
+            question_routing: shared.question_routing,
+        }
+    }
+}
+
+fn saved_row(record: &Value, shared: &SavedInputs<'_>, counts: bool) -> Value {
     let name = string(record, "name");
-    let parts: Vec<_> = name.splitn(3, '/').collect();
-    let mut row = json!({"name":name,"cmd":record["agent"],"project":parts.get(1),"tag":parts.get(2),"attached":0,"clients":[],"created":record["created"],"state":if record["paused"]==true {"paused"}else{"stopped"},"resumable":true});
-    let summary = if counts {
+    let mut parts = name.splitn(3, '/').skip(1);
+    let mut row = if counts {
         journal::normalized_activity(record, false)
     } else {
         journal::listing_summary(record, false, None, shared.replies)
     };
-    let Value::Object(fields) = summary else { unreachable!("listing summary is an object") };
-    row.as_object_mut().unwrap().extend(fields);
+    // Keep the large summary map in place. As before, its fields take
+    // precedence over the saved session defaults.
+    let fields = row.as_object_mut().expect("listing summary is an object");
+    let project = parts.next();
+    let tag = parts.next();
+    fields.entry("name").or_insert_with(|| json!(name));
+    fields.entry("cmd").or_insert_with(|| record["agent"].clone());
+    fields.entry("project").or_insert_with(|| json!(project));
+    fields.entry("tag").or_insert_with(|| json!(tag));
+    fields.entry("attached").or_insert_with(|| json!(0));
+    fields.entry("clients").or_insert_with(|| json!([]));
+    fields.entry("created").or_insert_with(|| record["created"].clone());
+    fields.entry("state").or_insert_with(|| {
+        json!(if record["paused"] == true { "paused" } else { "stopped" })
+    });
+    fields.entry("resumable").or_insert(Value::Bool(true));
     if !counts {
         read_marks::enrich_listing(
             &mut row,
@@ -617,30 +704,32 @@ fn saved_row(record: &Value, shared: &Shared<'_>, counts: bool) -> Value {
     row
 }
 
-pub(super) fn project_saved_point(record: &Value) -> anyhow::Result<Value> {
-    Ok(project_saved_points([record])?.pop().expect("one saved row"))
-}
-
 pub(super) fn project_saved_points<'a>(records: impl IntoIterator<Item = &'a Value>) -> anyhow::Result<Vec<Value>> {
     let until = Instant::now() + Duration::from_millis(250);
+    project_saved_rows(records, until, |rows, marks| {
+        finish_rows(rows, marks, &BTreeMap::new())
+    })
+}
+
+pub(super) fn project_saved_rows<'a>(
+    records: impl IntoIterator<Item = &'a Value>,
+    until: Instant,
+    finish: impl FnOnce(&mut [Value], &Value),
+) -> anyhow::Result<Vec<Value>> {
     let observation = storage::listing_scope::Scope::enter(until);
     let marks = read_marks::load();
     let preferences = notifications::load();
     let warm = keep_warm::load();
     let routing = question_routing::load();
-    let shared = Shared {
+    let shared = SavedInputs {
         replies: &ListingReplies::default(),
         marks: &marks,
         preferences: preferences.as_ref(),
         keep_warm: warm.as_ref(),
         question_routing: routing.as_ref(),
-        route_outcomes: None,
-        budget: until,
-        #[cfg(target_os = "linux")]
-        readiness_until: until,
     };
     let mut rows: Vec<_> = records.into_iter().map(|record| saved_row(record, &shared, false)).collect();
-    finish_rows(&mut rows, &marks, &BTreeMap::new());
+    finish(&mut rows, &marks);
     observation.verify().map_err(anyhow::Error::msg)?;
     Ok(rows)
 }
@@ -707,7 +796,7 @@ pub(in crate::state) fn merge(
         // Hold the one canonical-writer guard through the live-sessions read.
         // A rename that triggered this listing holds the same .lock until the
         // listing finishes, so a second acquisition would time out.
-        if indexed {
+        if indexed && query.watch.is_none() {
             worker::request(&root);
         }
         let owned_reader = match query.watch {
@@ -833,6 +922,9 @@ pub(in crate::state) fn merge(
             } else {
                 Default::default()
             };
+            let saved = SavedInputs::from(&shared);
+            let mut pending = Vec::new();
+            let mut checks = reader.map(|r| r.source_checks(query.watch.is_some()));
             for (source, seed) in &batch {
                 let preceding = last_source.replace(source.as_str());
                 anyhow::ensure!(Instant::now() < until, OVERLAY_DEADLINE);
@@ -851,12 +943,12 @@ pub(in crate::state) fn merge(
                     continue;
                 }
                 let mut record = std::borrow::Cow::Borrowed(&seed["record"]);
-                let witness = if let Some(reader) = reader {
+                let witness = if let Some(checks) = &mut checks {
                     let stamp = seed["native_stamp"].as_str().ok_or_else(|| {
                         anyhow::anyhow!(source!("Missing public native version"))
                     })?;
                     if seed["record"]["_listing"]["subagents_deferred"] != true
-                        && reader.source_matches(source, stamp)?
+                        && checks.matches(source, stamp)?
                     {
                         Some(witnesses.push(source, stamp, None, witness_limit)?)
                     } else {
@@ -1001,14 +1093,25 @@ pub(in crate::state) fn merge(
                 } else {
                     None
                 };
-                let mut row = saved_row(&record, &shared, query.counts);
-                if query.watch.is_some() && witness.is_some_and(|index| witnesses.rows[index].identity.is_none())
-                    && seed["record"]["_listing"]["requires_canonical"] == false
-                {
+
+                let indexed_saved = query.watch.is_some()
+                    && witness.is_some_and(|index| witnesses.rows[index].identity.is_none())
+                    && seed["record"]["_listing"]["requires_canonical"] == false;
+                if indexed_saved && !query.counts && matches!(record, std::borrow::Cow::Borrowed(_)) {
+                    pending.push((rows.len(), source.as_str(), &seed["record"]));
+                    rows.push(Value::Null);
+                    continue;
+                }
+                let mut row = saved_row(&record, &saved, query.counts);
+                if indexed_saved {
                     row[WATCH_SAVED_SOURCE] = json!(source);
                 }
                 push_row(&mut rows, &mut counts, query, row);
             }
+            if let Some(checks) = checks {
+                checks.finish()?;
+            }
+            saved::fill(&mut rows, &pending, &saved, until)?;
             drop(screens);
             // Resolve deferred terminal membership before a slow provider can
             // consume the shared native observation clock.
@@ -1211,15 +1314,12 @@ pub(in crate::state) fn merge(
         } else if let Some((reader, cut)) = owned_reader.as_ref().zip(cut.as_ref()) {
             #[cfg(test)]
             watch::pause("indexed-final", Some(cut.high_water))?;
-            witnesses.verify(&root, reader, until, allow_newer)?;
+            witnesses.verify(&root, reader.source_checks(false), until, allow_newer)?;
             if rename_free && repair::rename_pending(&root)? {
-                let active = repair::rename_writer_active(&root)?;
                 let page = reader.cut_page(cut, cursor.as_ref(), 1)?;
-                if active.as_ref().is_some_and(|rename| {
-                    reader
-                        .unchanged_during_rename(&page, &rename.epoch)
-                        .unwrap_or(false)
-                }) {
+                if confirm_rename(&root, until, |epoch| {
+                    reader.unchanged_during_rename(&page, epoch)
+                })? {
                     worker::request(&root);
                 } else {
                     return Err(PublicationPending::Listing(

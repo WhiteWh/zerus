@@ -857,6 +857,11 @@ class TechnicalReviewDelivery(DeliveryFixture):
 
     def setUp(self):
         super().setUp()
+        import helper_custody
+        # Both service generations can start detached listing workers. Stop
+        # the services first, then drain their helpers before deleting state.
+        self.helpers = helper_custody.HelperCustody()
+        self.run_fixture = helper_custody.fixture_runner(self, HGS, helpers=self.helpers)
         self.reporter_root = self.root / "reporter"
         self.reporter_root.mkdir()
         (self.reporter_root / "commands").mkdir()
@@ -885,13 +890,14 @@ class TechnicalReviewDelivery(DeliveryFixture):
                    XDG_RUNTIME_DIR=str(self.root), XDG_SESSION_TYPE="wayland",
                    WAYLAND_DISPLAY="missing-wayland")
         service = subprocess.Popen([str(HGS), "desktop", "serve", "--background"], env=env,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                                   pass_fds=(self.helpers.writer,), stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.stop_service, service)
         def ready():
             if service.poll() is not None:
                 self.fail(service.communicate()[1])
-            status = subprocess.run([str(HGS), "desktop", "status", "--json"], env=env,
-                                    capture_output=True, text=True, timeout=5)
+            status = self.run_fixture([str(HGS), "desktop", "status", "--json"], env=env,
+                                      capture_output=True, text=True, timeout=5)
             return status.returncode == 0 and json.loads(status.stdout).get("writers_enabled")
         self.eventually(ready)
         return service

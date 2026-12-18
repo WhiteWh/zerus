@@ -11,7 +11,9 @@ use std::{
 use objc2::rc::autoreleasepool;
 
 mod original_child;
+mod same_image;
 pub use original_child::OriginalChildIdentity;
+pub use same_image::SameImage;
 mod service;
 pub use service::{select_for_service, ChildObservation, ServiceSelection};
 
@@ -489,7 +491,7 @@ fn info_unique(info: &Cf) -> Result<Vec<u8>, Refusal> {
     // SAFETY: checked 20-byte CFData retained by info.
     Ok(unsafe { std::slice::from_raw_parts(p, 20) }.to_vec())
 }
-fn static_signature(path: &Path, anchor: *const c_void) -> Result<Signature, Refusal> {
+fn static_code(path: &Path, anchor: *const c_void) -> Result<Cf, Refusal> {
     let bytes = path.as_os_str().as_encoded_bytes();
     // SAFETY: bounded existing absolute UTF-8 path bytes; Create owns return.
     let url = unsafe {
@@ -511,6 +513,11 @@ fn static_signature(path: &Path, anchor: *const c_void) -> Result<Signature, Ref
     if unsafe { SecStaticCodeCheckValidity(code.ptr(), STRICT, anchor) } != 0 {
         return Err(Refusal::Signature);
     }
+    Ok(code)
+}
+
+fn static_signature(path: &Path, anchor: *const c_void) -> Result<Signature, Refusal> {
+    let code = static_code(path, anchor)?;
     let info = information(code.ptr())?;
     let flags = field(&info, unsafe { kSecCodeInfoFlags }, unsafe {
         CFNumberGetTypeID()

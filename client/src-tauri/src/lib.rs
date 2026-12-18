@@ -20,6 +20,8 @@ mod analytics;
 #[cfg(feature = "live")]
 mod approvals;
 #[cfg(feature = "live")]
+mod child_trust;
+#[cfg(feature = "live")]
 // The path-shared child_environment module must use the linked core gate,
 // never a second copy of unix_spawn.rs and its process-local mutex.
 #[cfg(unix)]
@@ -893,6 +895,12 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
     let builder = builder.activate_ignoring_other_apps(!menu_bar);
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let builder = builder.manage(instance::InstanceState(std::sync::Mutex::new(listening)));
+    #[cfg(all(feature = "live", target_os = "linux"))]
+    let (context, builder) = {
+        let mut context = context;
+        let videos = session_files::video::Server::configure(context.config_mut());
+        (context, builder.manage(videos))
+    };
     // A page that loads (again) takes what the menu bar sent once it asks,
     // with the number it learns when it has loaded.
     #[cfg(feature = "live")]
@@ -902,7 +910,11 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
             return;
         }
         match payload.event() {
-            tauri::webview::PageLoadEvent::Started => desk::page_loading(webview.app_handle()),
+            tauri::webview::PageLoadEvent::Started => {
+                #[cfg(target_os = "linux")]
+                webview.state::<session_files::video::Server>().clear();
+                desk::page_loading(webview.app_handle());
+            }
             tauri::webview::PageLoadEvent::Finished => desk::page_loaded(webview),
         }
     });
@@ -934,6 +946,13 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
             }
         })
         .on_window_event(|window, event| {
+            #[cfg(all(feature = "live", target_os = "macos"))]
+            if window.label() == MAIN_WINDOW && matches!(event, tauri::WindowEvent::Focused(true)) {
+                use tauri::Manager;
+                if let Some(updates) = window.try_state::<updates::Updates>() {
+                    updates.probe_installation();
+                }
+            }
             #[cfg(feature = "live")]
             if matches!(event,tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Destroyed) {
                 use tauri::Manager;
@@ -944,6 +963,8 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
             #[cfg(feature = "live")]
             if window.label() == MAIN_WINDOW && matches!(event, tauri::WindowEvent::Destroyed) {
                 use tauri::Manager;
+                #[cfg(target_os = "linux")]
+                window.state::<session_files::video::Server>().clear();
                 if let Some(delays) = window.try_state::<action_delay::Delays>() {
                     delays.cancel_all(false);
                 }
@@ -1349,9 +1370,7 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                         }),
                     });
                 }
-                // Sends the desktop service takes (deferred_send) on Linux and
-                // macOS in desktop-service mode; every other Send stays direct.
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                // The selected service must advertise and admit each handoff.
                 if desktop_service::mode() {
                     let (sending, checking) = (app.handle().clone(), app.handle().clone());
                     composers.set_deferred(composer::DeferredRoute {
@@ -1973,6 +1992,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::dashboard_watch,
         commands::next_batch,
         commands::session_list_preview,
+        commands::catalog_demand,
         commands::git_rows,
         commands::follow,
         commands::activity_older,
@@ -1990,6 +2010,10 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::perf_away,
         commands::perf_resize,
         desktop_service::desktop_service_mode,
+        #[cfg(windows)]
+        desktop_service::mode_transition::setup::windows_service_setup_status,
+        #[cfg(windows)]
+        desktop_service::mode_transition::setup::windows_service_setup,
         desktop_service::desktop_service_retry,
         desktop_service::desktop_service_repair,
         desktop_service::desktop_service_check_status,
@@ -2066,6 +2090,8 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         approvals::approvals_list,
         approvals::approvals_detail,
         keep_warm::keep_warm_set,
+        child_trust::child_startup_view,
+        child_trust::child_startup_change,
         claude_gateway::claude_gateway,
         worktree_policy::worktree_policy_view,
         worktree_policy::worktree_policy_read,
@@ -2420,6 +2446,10 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         session_files::session_file_close,
         session_files::media::session_media,
         session_files::media::session_media_external,
+        #[cfg(target_os = "linux")]
+        session_files::video::session_video_open,
+        #[cfg(target_os = "linux")]
+        session_files::video::session_video_control,
         composer::saved::saved_drafts,
         composer::saved::saved_draft,
         composer::saved::draft_conflicts,
@@ -2506,6 +2536,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         commands::fleet_refresh,
         commands::dashboard_watch,
         commands::next_batch,
+        commands::catalog_demand,
         commands::git_rows,
         commands::follow,
         commands::activity_older,

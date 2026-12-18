@@ -247,7 +247,8 @@ internal suspend fun RelayApi.encryptedEvents(connection:Connection,after:Long,w
     return WorkspaceNotifications.events(connection,records,page,after,System.currentTimeMillis()/1000.0)
 }
 
-internal suspend fun RelayApi.encryptedPost(connection:Connection,body:JSONObject,attempt:SendAttempt):JSONObject=withContext(Dispatchers.IO) {
+internal suspend fun RelayApi.encryptedPost(connection:Connection,body:JSONObject,attempt:SendAttempt,
+    inspectionHint: JSONObject? = null):JSONObject=withContext(Dispatchers.IO) {
     val state=synchronizeWorkspace(connection);val membership=state.requireActive();val journal=journal()
     val id=WorkspaceProtocol.string(body,"request_id");WorkspaceProtocol.identifier(id)
     val computer=WorkspaceProtocol.string(body,"computer_id");val previous=journal.recordedRequest(connection,id)
@@ -256,6 +257,10 @@ internal suspend fun RelayApi.encryptedPost(connection:Connection,body:JSONObjec
     val recipient=membership.members[route.gatewayId] ?: error("The executing gateway is no longer enrolled.")
     require(recipient.role=="computer")
     val boundBody=JSONObject(body.toString()).put("encrypted_transport",JSONObject().put("gateway_id",route.gatewayId).put("route_id",route.routeId).put("machine_id",route.machineId))
+    if (inspectionHint != null) {
+        require(body.string("operation") == "inspect" && body.getJSONObject("payload").length() == 0)
+        boundBody.getJSONObject("encrypted_transport").put(ChatSync.FIELD, inspectionHint)
+    }
     val plaintext=boundBody.toString().toByteArray();require(plaintext.size<=WorkspaceProtocol.MAX_PAYLOAD)
     // Retain every identity at the endpoint; read hints never authorize native replay.
     val header=WorkspaceHeader(membership.workspaceId,state.identity.device.deviceId,recipient.deviceId,state.identity.device.keyGeneration,

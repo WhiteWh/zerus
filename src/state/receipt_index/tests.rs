@@ -1796,6 +1796,13 @@ fn terminal_outbox_refusal_only_recovers_the_exact_untyped_original() {
     permanent["outbox_waiting"] = json!(true);
     persist(&path, &permanent).unwrap();
     assert_eq!(status(name, &query).unwrap()["status"], "waiting_for_idle");
+    // A public terminal diagnostic cannot enroll a new desktop outbox provider.
+    for session in ["agy/project/fixture", "qwen/project/fixture", "hermes/project/fixture"] {
+        let mut diagnostic = permanent.clone();
+        diagnostic["name"] = json!(session);
+        persist(&path, &diagnostic).unwrap();
+        assert!(status(session, &query).is_err(), "{session}");
+    }
     for state in ["preparing", "pending", "submitted", "not_offered"] {
         let mut changed = original.clone();
         changed["status"] = json!(state);

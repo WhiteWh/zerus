@@ -83,23 +83,21 @@ impl Fixture {
                 &epoch,
                 owner.clone(),
             ),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             creation: crate::desktop::creation_clone::Runtime::new(&config, &epoch, owner.clone())
                 .unwrap(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             worktree: crate::desktop::creation_worktree::Runtime::new(
                 &config,
                 &epoch,
                 owner.clone(),
             )
             .unwrap(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             launch: crate::desktop::creation_launch::Runtime::new(&config, &epoch, owner.clone())
                 .unwrap(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             message: crate::desktop::task_message::Runtime::new(&config, &epoch, owner.clone())
                 .unwrap(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             send: crate::desktop::deferred_send::Runtime::new(
                 &config,
                 &epoch,
@@ -107,7 +105,6 @@ impl Fixture {
                 Default::default(),
             )
             .unwrap(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             answer: crate::desktop::deferred_answer::Runtime::new(
                 &config,
                 &epoch,
@@ -115,7 +112,6 @@ impl Fixture {
                 Default::default(),
             )
             .unwrap(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             compact: crate::desktop::compact_to_send::Runtime::new(
                 &config,
                 &epoch,
@@ -123,7 +119,6 @@ impl Fixture {
                 Default::default(),
             )
             .unwrap(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             resume: crate::desktop::session_resume::Runtime::new(
                 &config,
                 &epoch,
@@ -138,7 +133,6 @@ impl Fixture {
                 owner.clone(),
             )
             .unwrap(),
-            #[cfg(target_os = "linux")]
             route: crate::desktop::question_route::Runtime::new(&config, &epoch),
             state: config.state.clone(),
         };
@@ -152,6 +146,58 @@ impl Fixture {
             runtime,
         }
     }
+}
+
+#[test]
+fn a_waiting_request_runs_between_catalog_pages_without_losing_the_tail() {
+    use zerus_watch_protocol::{topic, Body, Frame, Hello, Limits, Snapshot};
+
+    let _serial = preparation::TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    let (release, resume) = mpsc::sync_channel(1);
+    f.runtime.notifications.block_selection_for_test(resume);
+    let mut seq = 0;
+    let packet = |seq, body| feed::Packet::Watch {
+        computer: "fresh".into(),
+        generation: 1,
+        frame: Box::new(Frame { v: 1, seq, body }),
+    };
+    let hello = Body::Hello(Hello {
+        machine_id: Some("example".into()),
+        host: "fresh".into(),
+        hgs_version: "1.56.0".into(),
+        stream: "fixture".into(),
+        heartbeat_ms: 1000,
+        max_frame_bytes: zerus_watch_protocol::MAX_FRAME_BYTES,
+        topics: vec![topic::CATALOG.into()],
+        limits: Limits::default(),
+    });
+    f.runtime.fleet.enqueue_for_test(packet(1, hello));
+    for page in 0..3 {
+        let body = Body::Snapshot(Snapshot {
+            topic: topic::CATALOG.into(),
+            page,
+            last: page == 2,
+            cursor: 0,
+            key: None,
+            value: None,
+            items: Some(Vec::new()),
+        });
+        f.runtime.fleet.enqueue_for_test(packet(u64::from(page) + 2, body));
+    }
+    let (_, full) = f.runtime.poll(&mut f.store, &mut f.broker, &mut seq, || true);
+    assert!(full && f.broker.available("fresh") && !f.broker.coverage("fresh"));
+    let mut checks = 0;
+    f.runtime.poll(&mut f.store, &mut f.broker, &mut seq, || {
+        checks += 1;
+        false
+    });
+    assert_eq!(checks, 2);
+    assert!(f.broker.coverage("fresh"));
+    release.send(()).unwrap();
+    f.runtime.drain(&mut f.store, Duration::from_secs(3)).unwrap();
 }
 
 #[test]
@@ -272,7 +318,7 @@ fn slow_replacement_keeps_draining_on_actor_turns_without_a_client_retry() {
     let mut seq = 0;
     while !runtime.drained() {
         assert!(Instant::now() < until, "original selection did not join");
-        runtime.poll(&mut store, &mut broker, &mut seq);
+        runtime.poll(&mut store, &mut broker, &mut seq, || false);
         thread::sleep(Duration::from_millis(2));
     }
     assert!(location.handoff_lock().is_ok());
@@ -363,9 +409,8 @@ fn a_cache_stop_database_error_still_stops_every_other_component() {
     );
     assert_eq!(f.runtime.cache.status()["stopping"], true);
     assert_eq!(f.runtime.notifications.status()["stopping"], true);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     assert_eq!(f.runtime.creation.status()["code"], "draining");
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert_eq!(f.runtime.worktree.status()["code"], "draining");
     let presence = f.runtime.presence.as_ref().unwrap();
     assert_eq!(presence.status()["code"], "draining");
@@ -487,7 +532,6 @@ fn a_compact_to_send_reaches_its_actor_which_refuses_without_a_lease() {
     };
     let authority = crate::desktop::ui_authority::Validated::fixture(&serde_json::json!(request));
     let answer = f.runtime.frontend_request(&mut f.store, authority);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let admission: zerus_client_core::desktop::compact_to_send::Admission =
             serde_json::from_value(answer).unwrap();
@@ -495,15 +539,9 @@ fn a_compact_to_send_reaches_its_actor_which_refuses_without_a_lease() {
         assert!(!admission.accepted && !admission.durable && admission.receipt.is_none());
         #[cfg(target_os = "linux")]
         assert_eq!(admission.code, "compact_to_send_unavailable");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         assert_eq!(admission.code, "compact_to_send_native_image_unavailable");
     }
-    #[cfg(windows)]
-    assert_eq!(
-        answer,
-        serde_json::json!({"request_id": intent.request_id, "accepted": false,
-            "durable": false, "code": "compact_to_send_unsupported"})
-    );
     let rows: i64 = f
         .store
         .db
@@ -569,7 +607,6 @@ fn a_session_resume_reaches_its_actor_which_refuses_without_a_lease() {
     };
     let authority = crate::desktop::ui_authority::Validated::fixture(&serde_json::json!(request));
     let answer = f.runtime.frontend_request(&mut f.store, authority);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let admission: zerus_client_core::desktop::session_resume::Admission =
             serde_json::from_value(answer).unwrap();
@@ -577,15 +614,9 @@ fn a_session_resume_reaches_its_actor_which_refuses_without_a_lease() {
         assert!(!admission.accepted && !admission.durable && admission.receipt.is_none());
         #[cfg(target_os = "linux")]
         assert_eq!(admission.code, "session_resume_unavailable");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         assert_eq!(admission.code, "session_resume_native_image_unavailable");
     }
-    #[cfg(windows)]
-    assert_eq!(
-        answer,
-        serde_json::json!({"request_id": intent.request_id, "accepted": false,
-            "durable": false, "code": "session_resume_unsupported"})
-    );
     let rows: i64 = f
         .store
         .db
@@ -611,7 +642,6 @@ fn a_deferred_answer_reaches_its_actor_which_refuses_without_a_lease() {
     let answer = f.runtime.frontend_request(&mut f.store, authority);
     // The actor's own typed refusal: no fleet source, so no lease; nothing
     // is admitted and no row exists.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let admission: zerus_client_core::desktop::deferred_answer::Admission =
             serde_json::from_value(answer).unwrap();
@@ -619,16 +649,9 @@ fn a_deferred_answer_reaches_its_actor_which_refuses_without_a_lease() {
         assert!(!admission.accepted && !admission.durable && admission.receipt.is_none());
         #[cfg(target_os = "linux")]
         assert_eq!(admission.code, "deferred_answer_unavailable");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         assert_eq!(admission.code, "deferred_answer_native_image_unavailable");
     }
-    // Windows has no executor.
-    #[cfg(windows)]
-    assert_eq!(
-        answer,
-        serde_json::json!({"request_id": intent.request_id, "accepted": false,
-            "durable": false, "code": "deferred_answer_unsupported"})
-    );
     let rows: i64 = f
         .store
         .db
@@ -679,7 +702,6 @@ fn a_deferred_send_reaches_its_actor_which_refuses_without_a_lease() {
     let answer = f.runtime.frontend_request(&mut f.store, authority);
     // The actor's own typed refusal: no fleet source, so no lease; nothing
     // is admitted and no row exists.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let admission: zerus_client_core::desktop::deferred_send::Admission =
             serde_json::from_value(answer).unwrap();
@@ -687,20 +709,27 @@ fn a_deferred_send_reaches_its_actor_which_refuses_without_a_lease() {
         assert!(!admission.accepted && !admission.durable && admission.receipt.is_none());
         #[cfg(target_os = "linux")]
         assert_eq!(admission.code, "deferred_send_unavailable");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         assert_eq!(admission.code, "deferred_send_native_image_unavailable");
     }
-    // Windows has no executor.
-    #[cfg(windows)]
-    assert_eq!(
-        answer,
-        serde_json::json!({"request_id": reserved.request_id, "accepted": false,
-            "durable": false, "code": "deferred_send_unsupported"})
-    );
     let rows: i64 = f
         .store
         .db
         .query_row("SELECT count(*) FROM desktop_deferred_sends", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 0);
+}
+
+// An elevated SSH test token normally gives new files to Administrators.
+// Match the CLI's creation owner inside this disposable test process only.
+#[cfg(windows)]
+#[test]
+#[ignore="explicit Windows SSH qualification in a private test home"]
+fn windows_ssh_background_admission() {
+    assert_eq!(std::env::var("ZERUS_TEST_WINDOWS_LOOPBACK").as_deref(), Ok("1"));
+    zerus_windows_private::own_new_files().unwrap();
+    a_compact_to_send_reaches_its_actor_which_refuses_without_a_lease();
+    a_deferred_send_reaches_its_actor_which_refuses_without_a_lease();
+    a_deferred_answer_reaches_its_actor_which_refuses_without_a_lease();
+    a_session_resume_reaches_its_actor_which_refuses_without_a_lease();
 }

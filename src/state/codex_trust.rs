@@ -335,7 +335,11 @@ mod tests {
             assert_eq!(produced(&record, captured).unwrap(), original);
             assert!(!settled(captured));
             assert!(!settled(&captured.replace(TITLE, "Trust this folder?")));
-            for footer in ["enter continue · esc back · ^c quit", "Ctrl+C to quit · Escape to back · Return to continue"] {
+            for footer in [
+                "enter continue · esc back · ^c quit",
+                "enter continue · esc back · ⌃c quit", // Codex 0.178 on macOS
+                "Ctrl+C to quit · Escape to back · Return to continue",
+            ] {
                 let updated = screen.replace("enter continue · esc back", footer);
                 assert_eq!(produced(&record, &updated).unwrap(), original);
                 assert!(!settled(footer));
@@ -345,6 +349,8 @@ mod tests {
         assert!(settled("Agent command center"));
         for footer in [
             "enter continue · esc quit · ^c quit", "enter continue · esc back · ^d quit",
+            "enter continue · esc back · ⌃d quit", "enter continue · esc back · ⌃c confirm",
+            "enter continue · esc back · ⌘c quit", "enter continue · esc back · ⌃c quit…",
             "enter continue · esc back · enter quit", "enter continue · esc back · esc back",
             "enter continue · esc back · ^c", "enter continue · esc back ·",
             "enter continue · esc back · ^c quit…", "enter/space continue · esc back",

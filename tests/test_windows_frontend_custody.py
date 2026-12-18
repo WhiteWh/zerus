@@ -1,4 +1,5 @@
 """Portable controls for original-child custody in the Windows native fixture."""
+import json
 import subprocess
 from types import SimpleNamespace
 import unittest
@@ -102,6 +103,43 @@ class WindowsTaskModeCustody(unittest.TestCase):
         case.env = {}
         case.task_may_remain = False
         return case
+
+    def test_early_frontend_exit_reports_the_original_cli_refusal_without_replay(self):
+        case = self.fixture()
+        case.config = case.root / 'config'
+        case.task_may_remain = True
+        reply = dict(ok=False, outcome='unknown', error='Original still busy',
+                     pending_transition=dict(phase='prepared', request_id='request-1'),
+                     unrelated='private fixture data')
+        result = dict(code=0, stdout=json.dumps(reply), stderr='')
+        child = mock.Mock()
+        child.poll.return_value = 0
+        child.communicate.return_value = ('MODE_CALLER_RESULT ' + json.dumps(result) + '\n', '')
+        with mock.patch.object(native_fixture.subprocess, 'Popen') as spawn, \
+                self.assertRaises(AssertionError) as caught:
+            case.held_helper('request-1', child)
+        message = str(caught.exception)
+        for field in ('before Held', 'Original still busy', 'unknown', 'prepared', 'request-1'):
+            self.assertIn(field, message)
+        self.assertNotIn('private fixture data', message)
+        child.communicate.assert_called_once()
+        spawn.assert_not_called()
+        case.retain_task_custody()
+        with self.assertRaises(unittest.SkipTest):
+            case.fixture_fence.check()
+
+    def test_early_cli_failure_with_no_json_is_bounded_and_stays_failed(self):
+        case = self.fixture()
+        case.config = case.root / 'config'
+        result = dict(code=7, stdout='', stderr='caller failed ' + 'x' * 65536)
+        child = mock.Mock()
+        child.poll.return_value = 0
+        child.communicate.return_value = ('MODE_CALLER_RESULT ' + json.dumps(result) + '\n', '')
+        with self.assertRaises(AssertionError) as caught:
+            case.held_helper('request-2', child)
+        self.assertIn('caller failed', str(caught.exception))
+        self.assertLess(len(str(caught.exception)), 4096)
+        child.communicate.assert_called_once()
 
     def test_retained_task_fences_setup_before_any_probe_or_path_allocation(self):
         first = self.fixture()

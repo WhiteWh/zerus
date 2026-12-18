@@ -8,7 +8,7 @@ import { composing } from "../lib/keys";
 import { launchWindows, type AccountRow } from "./newsession-ui";
 import "../styles/newsession.css";
 
-const AGENTS = new Set(["codex", "claude", "kimi", "qwen", "hermes", "agy", "dsh", "opencode"]);
+const AGENTS = new Set(["codex", "claude", "kimi", "qwen", "hermes", "cursor", "agy", "dsh", "opencode"]);
 
 export type AccountPickerRow = Pick<AccountRow, "key" | "provider" | "shell" | "usage" | "name" | "summary" | "tone" | "tooltip" | "accessible">
   & { disabled?: boolean; mark?: string };

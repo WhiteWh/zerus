@@ -140,8 +140,7 @@ struct Inner {
 }
 #[derive(Clone, Default)]
 pub struct TaskEditor(Arc<Inner>);
-/// The selected desktop service's task message route: Linux and macOS in
-/// desktop-service mode only.
+/// Task message delivery and lookup in desktop-service mode.
 pub(crate) struct Route<'a> {
     /// Sends the record reserved by this same Submit, once: its one-use
     /// consent is that reservation.
@@ -960,9 +959,8 @@ pub async fn task_editor_submit(
     let editor = state.inner().clone();
     let composers = composers.inner().clone();
     let fetcher = Arc::clone(fetcher.inner());
-    // Task messages go to the desktop service only on Linux and macOS, in the
-    // selected desktop-service mode; never mixed with the direct path.
-    let service = (cfg!(any(target_os = "linux", target_os = "macos"))
+    // A selected service owns the entire request, including recovery.
+    let service = (cfg!(any(target_os = "linux", target_os = "macos", windows))
         && crate::desktop_service::mode())
     .then(|| app.desktop_service());
     let Submission {
@@ -1116,6 +1114,7 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
+    mod restart;
     const ID: &str = "11111111-1111-4111-8111-111111111111";
     fn slot(mode: Mode) -> Slot {
         Slot {

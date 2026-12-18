@@ -86,8 +86,8 @@ impl Runtime {
         seq: u64,
     ) {
         let id = authority.id().to_owned();
-        if self.mac_fence {
-            let value = self.refusal(&id, MAC_UNAVAILABLE);
+        if self.image_unavailable {
+            let value = self.refusal(&id, IMAGE_UNAVAILABLE);
             return self.answer(&queue, seq, value);
         }
         self.refresh(store, exclusion);

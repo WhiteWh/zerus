@@ -697,7 +697,7 @@ for line in sys.stdin:
             program.write_text('#!/bin/sh\ntouch "' + str(self.root/'started') + '"\nexit 99\n')
             program.chmod(0o755)
         catalog = self.ls()
-        self.assertEqual(set(catalog['agent_setup']), {'codex', 'claude', 'kimi', 'dsh', 'opencode', 'agy', 'qwen', 'hermes'})
+        self.assertEqual(set(catalog['agent_setup']), {'codex', 'claude', 'kimi', 'dsh', 'opencode', 'agy', 'qwen', 'hermes', 'cursor'})
         for name in ('agy', 'qwen', 'hermes'):
             self.assertEqual(catalog['agent_setup'][name], dict(installed=True, enabled=False, installable=True))
             self.assertFalse(any(row['provider'] == name for row in catalog['profiles']))

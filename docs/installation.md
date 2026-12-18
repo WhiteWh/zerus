@@ -108,7 +108,8 @@ An explicit passive choice or retained revoke instead offers **Resume background
 work**. One explicit Resume performs the required Rearm and maintained background
 selection. Automatic reconnect never repeats those actions. `=0` requests the
 guarded Native/rollback path; it cannot override ownership or drain checks.
-Windows stays explicit `=1` opt-in. Helper refusal, Grant timeout and service-crash
+On Windows, opt in through **Settings → Background service → Windows integration →
+Connect at startup…** or explicitly select `=1`. Helper refusal, Grant timeout and service-crash
 recovery remain usable through the explicit actions in
 [Service consumer activation](desktop-consumer-activation.md).
 For a persistent desktop rollback use that page's maintained previous-version
@@ -273,14 +274,14 @@ Apple signature and notarization. All install the same `Zerus.app`, so only one 
 Settings, agents and conversations are shared. Switch between Stable and Nightly with:
 
 ```sh
-brew uninstall --cask zerus && brew install --cask ufna/zerus/zerus@nightly
-brew uninstall --cask zerus@nightly && brew install --cask ufna/zerus/zerus
+brew fetch --cask ufna/zerus/zerus@nightly && brew uninstall --cask zerus && brew install --cask ufna/zerus/zerus@nightly
+brew fetch --cask ufna/zerus/zerus && brew uninstall --cask zerus@nightly && brew install --cask ufna/zerus/zerus
 ```
 
 For Dev, install `brew install --cask ufna/zerus/zerus@dev`. To switch from nightly:
 
 ```sh
-brew uninstall --cask zerus@nightly && brew install --cask ufna/zerus/zerus@dev
+brew fetch --cask ufna/zerus/zerus@dev && brew uninstall --cask zerus@nightly && brew install --cask ufna/zerus/zerus@dev
 ```
 
 Zerus checks its installed channel unless you choose another one in
@@ -318,7 +319,24 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.hgdev.hgs-tray.pli
 `brew upgrade --cask zerus` (or the installed nightly/dev cask) replaces the application but never
 quits it, unloads its LaunchAgents or stops tmux and native agents. When the
 installed bundle is another build than the running GUI, Zerus shows **Restart to
-finish update**; drafts are kept. Background workers finish their current round
+finish update**; drafts are kept. This local check runs on focus, when opening Updates and
+every 30 seconds, including when automatic release checks are disabled.
+Restart checks that the same replacement and both executables are still
+present before saving drafts and quitting. Wait for installation to finish
+if either executable is missing. If a channel switch fails after removing
+the old cask, reinstall it with the original fully qualified cask name.
+
+**Settings → Updates** shows the running application, installed Mac bundle,
+connected service CLI version and revision when available, and service status.
+A replacement CLI can take time to drain its current operations. Keep the
+window open while it reconnects. If the GUI and service still report different
+revisions, finish installing both from the same package or source checkout.
+For a source installation run `./install.sh` and `bash tray/install.sh` from
+that checkout with the same build settings. A GUI rollback retains the
+installed CLI. **Service settings** opens the existing status and recovery
+controls. A paused service stays paused until explicitly resumed.
+
+Background workers finish their current round
 and exit when an upgrade replaces their executable, and launchd starts the new
 version. A worker that `launchctl print "gui/$(id -u)/com.hgdev.hgs-swarm"` shows
 without a `pid` and with `last exit code = 78: EX_CONFIG` cannot be started: the
@@ -333,6 +351,38 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.hgdev.hgs-swarm.pl
 ```
 
 Use `com.hgdev.hgs-recovery` the same way.
+
+If macOS reports that **Zerus is damaged** after setup, check the installed app
+with `codesign --verify --deep --strict --verbose=2 /Applications/Zerus.app`.
+On affected builds including Stable 0.49.0 and Dev 0.49.1-dev.5899, Python
+can add `.pyc` files under `Contents/Resources/setup/__pycache__`. This breaks
+the app signature even on a clean installation.
+
+If those added files are the only changes reported, quit Zerus and reinstall
+your current cask. For Dev, replace `ufna/zerus/zerus` with
+`ufna/zerus/zerus@dev`. These commands keep Gatekeeper enabled and prevent
+Python from writing bytecode during setup.
+
+```sh
+brew reinstall --cask ufna/zerus/zerus &&
+  codesign --verify --deep --strict /Applications/Zerus.app &&
+  spctl --assess --type execute /Applications/Zerus.app &&
+  PYTHONDONTWRITEBYTECODE=1 zerus-setup
+```
+
+Keep the quarantine attribute. If verification fails or reports other changes,
+leave the app closed and report the verification output and cask version.
+
+If the signature is valid but Zerus will only open once after setup, an older
+notification process may still receive launches after Command-Q. Ask macOS
+to start the GUI explicitly. Zerus will show the existing workspace if it
+is already running.
+
+```sh
+open -n /Applications/Zerus.app --args --sessions
+```
+
+This leaves the background service and agent sessions running.
 
 If the session list stays on **Background service unavailable** after switching
 Homebrew channels, choose **Restore service** when offered. You can also run
@@ -442,6 +492,16 @@ Install and start:
    owned Windows Toast identity. Neither step starts the service or grants
    background consent. UI-only uninstall removes the separate UI login entry
    and preserves the staged CLI, service task and Toast identity.
+   For a portable ZIP or an incomplete installation, open **Settings →
+   Background service → Windows integration**. If **Repair folder ownership…**
+   appears, [review the paths](desktop-windows-mode.md#recover-folders-from-older-installations)
+   before continuing. Choose **Set up background
+   service…** to add missing registrations. Choose **Connect at startup…** to
+   use the service when Zerus opens. If the task is new, save your work and
+   sign out and back in to Windows. If the service is already running,
+   **Restart Zerus** reopens the app. Follow the separate access and background
+   mode prompts in Settings. [Windows setup](desktop-windows-mode.md#windows-integration)
+   explains the choices and what to do if a check fails.
 4. To manage remote machines, add them in **Machines**. Accept a new host key once
    with **Open SSH terminal**, then use **Test connection**.
    **Install / update HGS…** builds `hgs` on the remote machine from a Zerus source
@@ -562,16 +622,19 @@ stops an idle session host without disabling anything.
   for remote sessions. DeepSeek sessions have no Terminal tab.
 - Windows DeepSeek tool calls cannot prove which session issued a command.
   Operations that require a verified caller stay unavailable to those tools.
-- Voice messages cannot be sent to sessions on the Windows computer.
+- Local voice messages require the [optional speech service](../services/speech/README.md#windows-local-service)
+  and local sessions. A service handoff requires a separately selected and
+  authorized [desktop service](desktop-windows-mode.md).
 - Mobile connection runs the bundled Rust connector on this PC. Configure its
   HTTPS relay and computer credential, choose Start connector, then refresh
   Phones and pair by QR code. No other gateway is needed. After that first
   start, Zerus starts the connector each time Zerus starts; Stop connector turns
   that off until the next Start connector. Closing the GUI keeps it and native
   agents running. See [Windows gateway](mobile-deployment.md#windows-gateway).
-  The first Windows gateway controls existing local Codex/Claude/Kimi sessions;
-  mobile creation, folder/worktree/Git/file operations, peer routing and
-  voice/speech are unavailable. Stop drains the current request and keeps
+  With a matching CLI, the gateway supports local Codex, Claude and Kimi,
+  session creation, drive folders, worktrees, documents and attachments.
+  Peer routing and profile editing remain unavailable.
+  Stop drains the current request and keeps
   the independent session host and native agents running. It's refused for a
   connector Zerus can't prove it started.
 - Other computers reach this one over Windows OpenSSH once local sessions are
@@ -626,8 +689,9 @@ stops an idle session host without disabling anything.
   `com.hgdev.hgs-tray` AppUserModelID and Toast activator as the native registry
   registration. `hgs` does not create or modify shortcuts; portable ZIP users
   use the existing registry-based notification registration.
-- For service-owned Windows alerts, install the passive service registration
-  first, then run `hgs.exe desktop notification-registration install --json`.
+- For service-owned Windows alerts use **Windows integration** above. For CLI
+  setup, install the passive service registration first, then run
+  `hgs.exe desktop notification-registration install --json`.
   `status --json` reports only registration, not service readiness or delivered
   alerts. These commands keep the `com.hgdev.hgs-tray` identity and bind its COM
   activation registration to the exact selected stable CLI/configuration. A
@@ -711,6 +775,20 @@ instructions** opens this guide at the section for your system:
 on other Linux systems, [Homebrew](#macos-homebrew) on macOS and [Windows](#windows)
 on Windows. These actions do not install an update automatically. A local build
 remains separate from an optional AUR installation.
+
+### Recovering an interrupted Mac update
+
+Keep Zerus open while the installer is working. **Settings → Updates** checks
+the app executable, bundled CLI and release metadata at the original location.
+If installation stopped, use **Copy recovery command** when offered to restore
+the original Homebrew cask in Terminal. It reinstalls the cask if its receipt
+still exists and installs it if the channel switch already removed it.
+For a manual app install, restore the complete bundle with the original installer.
+
+Use **Check installation again** to check local files without querying the feed.
+**Restart to finish update** appears for a complete replacement with a different
+release. Wait for a busy service to reconnect. Use **Restore service** only
+when offered. Keep the saved drafts and running agent sessions in place.
 
 ## Other machines
 

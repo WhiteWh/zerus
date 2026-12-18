@@ -221,8 +221,29 @@ The first, `deferred_send` (`desktop::deferred_send`, ABI
 - **Lookup.** A scoped read-only lookup by session, request ID and plan
   fingerprint.
 
-The service actor executes it on Linux. The native frontend lane carries the
-request on its own ordered lane. The actor consumes the permit after BEGIN
+On Linux, macOS and Windows the service can run the original while the window is closed.
+Linux executes the sealed image descriptor. On macOS the service starts its
+own CLI with only an inert entry flag. The child waits for a bounded argument
+frame before ordinary dispatch. A worker checks the original child's birth,
+parent, audit token and live code against the service's running CDHash and
+checks the executable generation again. A refusal closes the original writer
+without releasing arguments or message data. The same guard covers task
+messages, observations, answers, compaction, resume and subsequent sends.
+After spawn, a failed check leaves the result unconfirmed and never retries it.
+
+On Windows the service pins its loaded CLI image again before each spawn.
+It starts the exact executable suspended, checks its loaded image and duplicates
+the exclusive custody handle into that child before resuming it. The duplicate
+is non-inheritable. Readers drain both output pipes and retain the original
+resources while they remain open. After a restart the actor must reacquire
+exclusive access to the exact private file, including its creation time,
+file ID and ticket digest. A missing or replaced file cannot prove release.
+The receipt reader retains the private folder and the original file without
+write or delete sharing through settlement. This applies to deferred sends,
+answers, compaction and resume. A missing or uncertain result never starts a
+second child for the original request.
+
+The native frontend carries the request on its own ordered lane. The actor consumes the permit after BEGIN
 IMMEDIATE, under its current lease and scope, and keeps live consent for
 that admission alone: restart, import or reconnect retires a queued original
 (`deferred_send_interrupted`) and never rebuilds consent. Before any child,
@@ -250,9 +271,7 @@ from the exact `submitted` record, Failed as above, and Unknown otherwise,
 with the receipt's or the child's reason. A moved, replaced or changing
 store, a late read, and an original of an earlier run, whose store
 observation went with it, are Unknown and never a safe absence. The same
-original admitted again gets only its own receipt. macOS refuses every
-original before any row (`deferred_send_native_image_unavailable`), Windows
-refuses it too (`deferred_send_unsupported`), and only Linux advertises the
+original admitted again gets only its own receipt. Linux, macOS and Windows advertise the
 help marker. An unauthenticated hello naming it gets
 `frontend_authentication_required`, like its siblings.
 
@@ -340,7 +359,7 @@ The second kind, `deferred_answer` (`desktop::deferred_answer`, ABI
 - **Lookup.** A scoped read-only lookup by session, request ID and plan
   fingerprint.
 
-The service actor executes it on Linux, as it executes a deferred send:
+The service actor executes it on Linux, macOS and Windows using the same rules as a deferred send.
 the same native lane, admission after BEGIN IMMEDIATE under the current
 lease and scope, live consent for that admission alone (restart, import or
 reconnect retires a queued original as `deferred_answer_interrupted`), the
@@ -365,10 +384,8 @@ deadline. It settles Recorded from the exact `answered` or `submitted`
 record, Failed from the exact `rejected` record (`deferred_answer_rejected`)
 or at the no-spawn boundary when no record exists
 (`deferred_answer_not_started`), and Unknown otherwise; an original of an
-earlier run is Unknown however exact its record. macOS refuses every
-original before any row (`deferred_answer_native_image_unavailable`),
-Windows refuses it too (`deferred_answer_unsupported`), and only Linux
-advertises the help marker. Linux also advertises
+earlier run is Unknown however exact its record. Linux, macOS and Windows advertise the
+help marker and
 `desktop-deferred-answer-update-phase-v1`. The client offers a Codex update
 answer only to a service with that line, checked on the same route before
 any offer, and keeps it direct otherwise. A Recorded update answer shows its
@@ -428,7 +445,7 @@ frozen stdin names that compaction:
   compaction's identity. A send that may have started is unknown. The lookup
   is read-only and keyed by the compaction request and the plan fingerprint.
 
-The request has its own ordered lane. On Linux the service actor runs the
+The request has its own ordered lane. On Linux, macOS and Windows the service actor runs the
 compaction the way it runs a deferred send:
 - Admission happens after BEGIN IMMEDIATE, under the current lease and scope,
   with live consent for that admission alone.
@@ -496,9 +513,7 @@ Once the slot completes:
 - The send is Recorded only from its exact `submitted` input receipt; a
   refusal printed after a possible start stays Unknown.
 
-Linux advertises `desktop-deferred-compact-to-send-v1`. macOS refuses every
-original before any row (`compact_to_send_native_image_unavailable`) and
-Windows refuses it too (`compact_to_send_unsupported`).
+Linux, macOS and Windows advertise `desktop-deferred-compact-to-send-v1`.
 
 The fourth kind, `session_resume` (`desktop::session_resume`, ABI
 `desktop-deferred-session-resume-v1`), defines its closed wire for one
@@ -550,7 +565,7 @@ one `hgs send <session> --json` bound to the run that resume returned:
   may have started is unknown. The lookup is read-only and keyed by the resume
   request and the plan fingerprint (`session_resume_result`).
 
-On Linux the service actor runs the resume the way it runs a compaction:
+On Linux, macOS and Windows the service actor runs the resume the way it runs a compaction:
 admission after BEGIN IMMEDIATE under the current lease and scope, with live
 consent for that admission alone, which covers both children; the
 `action_receipts` folder and the state root opened before the child; the
@@ -652,11 +667,9 @@ send's `input_receipts` folder is opened under the same held root, its custody
 is reserved, and in its spawn turn the resumed run's record and its readiness
 are read again from the held root before the consent veto and the runner's
 deadline, bounded by the operation's own. A restart never resumes a wait or
-starts the send. Linux advertises `desktop-deferred-session-resume-v1` and,
+starts the send. Linux, macOS and Windows advertise `desktop-deferred-session-resume-v1` and,
 for the Codex observation,
-`desktop-deferred-session-resume-codex-v1`; macOS refuses every original
-before any row (`session_resume_native_image_unavailable`) and Windows refuses
-it too (`session_resume_unsupported`).
+`desktop-deferred-session-resume-codex-v1`.
 
 The composer offers it only from a "Resume and send" of a stopped local
 Claude, Kimi or Codex session, while the desktop service route is set (Linux

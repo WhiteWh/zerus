@@ -7,8 +7,12 @@ internal data class ComputerFileReference(val path: String, val location: String
     val name: String get() = path.substringAfterLast('/').ifBlank { "File" }
 
     companion object {
-        /** POSIX file destinations, with the same line suffixes as desktop file references. */
-        fun parse(destination: String): ComputerFileReference? {
+        /** Drive paths travel in the same form as file:///C:/ links. */
+        fun parse(raw: String): ComputerFileReference? {
+            val destination = if (raw.length >= 3 && (raw[0] in 'a'..'z' || raw[0] in 'A'..'Z') &&
+                raw[1] == ':' && (raw[2] == '/' || raw[2] == '\\')) {
+                "/" + raw.replace('\\', '/')
+            } else raw
             if (destination.isBlank() || destination.any { it.isISOControl() || it == '\\' }) return null
             return runCatching {
                 val uri = URI(destination.replace(" ", "%20"))

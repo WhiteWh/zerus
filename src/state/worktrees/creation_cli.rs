@@ -16,7 +16,7 @@ pub(super) fn outcome(receipt: Value) -> Result<Value> {
             zerus_client_core::creation::WORKTREE_STORE_REFUSED
         );
         if cfg!(target_os = "macos") {
-            message.push_str(" For an older store, use hgs worktrees recover-receipts --start-fresh --json from a terminal on this Mac.");
+            message.push_str(" For an older store, open a separate store in Zerus or run hgs worktrees recover-receipts --start-fresh --json on the Mac that owns it.");
         }
         return Err(message);
     }

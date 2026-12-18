@@ -21,6 +21,8 @@ final class ComputerFileTests: XCTestCase {
         for path in ["docs/report.xlsx", "./report.xlsx", "../report.xlsx", "~/reports/report.xlsx"] {
             XCTAssertEqual(ComputerFileReference(path: path), ComputerFileReference.parse(path), path)
         }
+        XCTAssertEqual(ComputerFileReference(path: "/C:/work/report.xlsx", location: ":12"), ComputerFileReference.parse("C:\\work\\report.xlsx:12"))
+        XCTAssertEqual(ComputerFileReference(path: "/d:/docs/a b.md"), ComputerFileReference.parse("d:/docs/a%20b.md"))
         XCTAssertEqual(ComputerFileReference(path: "src/example.rs", location: ":12:3"), ComputerFileReference.parse("src/example.rs:12:3"))
         XCTAssertEqual(ComputerFileReference(path: "/work/example/a.md", location: "#L12"), ComputerFileReference.parse("/work/example/a.md#L12"))
     }
@@ -28,7 +30,7 @@ final class ComputerFileTests: XCTestCase {
     func testWebAppAndNetworkDestinationsAreNeverComputerFiles() {
         for value in ["", "#section", "https://example.com/a.xlsx", "http://example.com/a", "//example.com/a", "file://example.com/a.xlsx",
                       "content://documents/file", "javascript:alert(1)", "mailto:user@example.com", "sandbox:/mnt/data/report.xlsx",
-                      "C:\\work\\report.xlsx", "file:///C:/work/report.xlsx?query", "/work/a?query", "/work/%00.xlsx", "/work/%0a.xlsx",
+                      "C:report.xlsx", "\\\\server\\share\\report.xlsx", "file:///C:/work/report.xlsx?query", "/work/a?query", "/work/%00.xlsx", "/work/%0a.xlsx",
                       "/work/%5c.xlsx", "/work/%zz", "/work/a\n.xlsx"] {
             XCTAssertNil(ComputerFileReference.parse(value), value)
         }

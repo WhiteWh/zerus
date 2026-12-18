@@ -222,8 +222,13 @@ impl Fixture {
     }
 
     fn stream(&self, point: &str) -> Stream {
-        let mut child = self
-            .command("stream_fixture")
+        let mut command = self.command("stream_fixture");
+        if self.root.path().join("profile").exists() {
+            command
+                .env("ZERUS_WATCH_PROFILE", "1")
+                .stderr(fs::File::create(self.root.path().join("profile")).unwrap());
+        }
+        let mut child = command
             .env("ZERUS_WATCH_PAGING_PAUSE", point)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -406,6 +411,33 @@ fn resident_cut_keeps_its_generation_when_only_directory_timestamps_change() {
 }
 
 #[test]
+fn timestamp_census_checks_each_pinned_namespace_and_refuses_a_replaced_parent() {
+    let mut fixture = Fixture::new(1);
+    let bindings = fixture.state.join("bindings");
+    fs::create_dir_all(&bindings).unwrap();
+    let second = fixture.add(1);
+    let original = fixture.binding(&second);
+    let nested = bindings.join(original.file_name().unwrap());
+    fs::rename(&original, &nested).unwrap();
+    fixture.publish(0);
+    let reader = fixture.reader();
+    let recorded = repair::directories(&reader).unwrap();
+    for path in [&fixture.state, &bindings] {
+        let directory = File::open(path).unwrap();
+        let modified = directory.metadata().unwrap().modified().unwrap();
+        directory.set_modified(modified + Duration::from_secs(2)).unwrap();
+    }
+    assert!(repair::directories_match(&reader, &recorded).unwrap());
+
+    // Keep the exact file and name, but replace the directory containing it.
+    let old = fixture.root.path().join("old-bindings");
+    fs::rename(&bindings, &old).unwrap();
+    fs::create_dir(&bindings).unwrap();
+    fs::rename(old.join(nested.file_name().unwrap()), &nested).unwrap();
+    assert!(!repair::directories_match(&reader, &recorded).unwrap());
+}
+
+#[test]
 fn selected_overlay_uses_the_newer_record_with_the_same_identity() {
     let mut fixture = Fixture::new(1);
     // Kimi's saved rows always require the canonical overlay.
@@ -454,7 +486,7 @@ fn watch_waits_for_a_matching_certificate_before_opening_a_walk() {
     let state = fixture.state.clone();
     let started = Instant::now();
     let mut current_revision = None;
-    let walk = WatchWalk::start_with_retry(&state, || {
+    let walk = WatchWalk::start_with_retry(&state, true, || {
         // The rejected read has closed its SQLite transaction. Complete the
         // writer before reopening so they cannot race to recover the WAL.
         assert!(started.elapsed() >= Duration::from_millis(20));
@@ -471,12 +503,12 @@ fn watch_waits_for_a_matching_certificate_before_opening_a_walk() {
     assert_eq!(listed, fixture.names);
     let row = page.rows.iter().find(|(_, seed)| seed["record"]["name"] == name).unwrap();
     assert_eq!(row.1["record"]["prompt"], record["prompt"]);
-    assert_eq!(walk.finish(&state).unwrap().revision(), current_revision);
+    assert_eq!(walk.finish(&state).unwrap().0.revision(), current_revision);
 }
 
 #[test]
 fn watch_refuses_an_unresolved_gap_or_intent_after_the_admission_wait() {
-    for gap_lost in [true, false] {
+    for (gap_lost, initial) in [(true, true), (false, true), (true, false)] {
         let mut fixture = Fixture::new(1);
         fixture.publish(0);
         if gap_lost {
@@ -486,12 +518,19 @@ fn watch_refuses_an_unresolved_gap_or_intent_after_the_admission_wait() {
             Store::open(&fixture.state).unwrap().reserve(&key, None).unwrap();
         }
         let started = Instant::now();
-        let error = match WatchWalk::start(&fixture.state) {
+        let mut retries = 0;
+        let error = match WatchWalk::start_with_retry(&fixture.state, initial, || retries += 1) {
             Ok(_) => panic!("Watch opened a walk without current coverage"),
             Err(error) => error,
         };
         assert!(publication_pending(&error), "{error}");
         let elapsed = started.elapsed();
+        let slept = WatchWalk::admission_sleep(&error);
+        assert_eq!(slept > Duration::ZERO, initial);
+        assert!(slept <= elapsed);
+        if initial {
+            assert!(retries <= 6, "too many cold retries: {retries}");
+        }
         eprintln!("Watch admission timed out after {elapsed:?}");
         assert!(elapsed >= Duration::from_millis(350), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
@@ -517,6 +556,38 @@ fn watch_keeps_the_certified_roster_after_a_same_identity_write_before_admission
     assert_eq!(rows.len(), fixture.names.len());
     let row = rows.iter().find(|item| item["row"]["name"] == name).unwrap();
     assert_eq!(row["row"]["prompt"], "New record before the walk");
+}
+
+#[test]
+fn a_certified_saved_write_at_the_first_publication_repairs_only_its_row() {
+    let mut fixture = Fixture::new(3);
+    fixture.publish(0);
+    let initial = fixture.reader().active_cut().unwrap().unwrap();
+    fixture.write_gate("profile", "");
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("final");
+    fixture.held("final", &mut stream);
+    let name = fixture.names.first().unwrap().clone();
+    fixture.replace_prompt(&name, "Changed before the first publication");
+    fixture.publish_point(&initial);
+    fixture.write_gate("final-release", "");
+    let frame = loop {
+        let next = stream.frame();
+        if next["t"] != "heartbeat" {
+            break next;
+        }
+    };
+    assert_eq!(frame["t"], "snapshot", "{frame}");
+    let rows = frame["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let changed = rows.iter().find(|r| r["row"]["name"] == name).unwrap();
+    assert_eq!(
+        changed["row"]["prompt"],
+        "Changed before the first publication"
+    );
+    let profile = fs::read_to_string(fixture.root.path().join("profile")).unwrap();
+    assert!(profile.contains("\"reprojected\":1"), "{profile}");
+    assert_eq!(profile.matches("\"stage\":\"finish\"").count(), 1);
 }
 
 #[test]
@@ -1473,4 +1544,86 @@ fn ordinary_listing_retries_a_new_canonical_source_before_publication() {
     let mut names: Vec<_> = rows.iter().map(|row| row["name"].as_str().unwrap()).collect();
     names.sort_unstable();
     assert_eq!(names, ["codex/example/row-0000", "codex/example/row-0001"]);
+}
+
+#[test]
+fn startup_preview_precedes_the_authoritative_catalog_only_when_requested() {
+    let mut fixture = Fixture::new(ROWS);
+    fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("initial");
+    fixture.held("initial", &mut stream);
+    writeln!(
+        stream.child.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"op":"subscribe","topic":"catalog.preview"})
+    )
+    .unwrap();
+    stream.ping();
+    stream.quiescent_through_pong();
+    fixture.write_gate("initial-release", "");
+    let preview = loop {
+        let frame = stream.frame();
+        if frame["t"] != "heartbeat" {
+            break frame;
+        }
+    };
+    assert_eq!(preview["topic"], "catalog.preview");
+    assert_eq!(preview["cursor"], 0);
+    assert_eq!(preview["last"], true);
+    let sample = preview["items"].as_array().unwrap();
+    assert!(!sample.is_empty() && sample.len() <= zerus_watch_protocol::PREVIEW_ROWS);
+    let (_, roster) = stream.snapshot(&fixture.names);
+    for item in sample {
+        let row = &item["row"];
+        assert!(row.get(crate::state::WATCH_SAVED_SOURCE).is_none());
+        assert_eq!(item["key"], roster[string(row, "name")]);
+    }
+}
+
+#[test]
+fn census_releases_its_snapshot_and_publisher_gate_between_slices() {
+    let mut fixture = Fixture::new(ROWS);
+    for _ in 0..64 {
+        let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+        assert!(!step.done);
+        if step.rows > 0 {
+            break;
+        }
+    }
+    let reader = fixture.work.as_ref().unwrap().census_connection().unwrap();
+    assert!(reader.is_autocommit());
+    assert!(reader.is_readonly(rusqlite::MAIN_DB).unwrap());
+    await_writer_release(&fixture.state);
+    let writer = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
+    let busy: i64 = writer.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).unwrap();
+    assert_eq!(busy, 0);
+    drop(writer);
+    fixture.publish(0);
+    assert!(fixture.work.as_ref().unwrap().census_connection().is_none());
+}
+
+#[test]
+fn startup_hints_require_the_unchanged_binding_and_never_admit_a_cut() {
+    let mut fixture = Fixture::new(ROWS);
+    for _ in 0..64 {
+        let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+        assert!(!step.complete);
+        if step.rows > 0 {
+            break;
+        }
+    }
+    let sample = WatchWalk::startup_rows(&fixture.state).unwrap().unwrap();
+    assert!(!sample.is_empty() && sample.len() <= 32);
+    for row in &sample {
+        assert!(row.get("git_metadata_state").is_none());
+        assert!(public_listing::SELECTED_ONLY_FIELDS
+            .iter()
+            .all(|field| row.get(*field).is_none()));
+    }
+    let name = string(&sample[0], "name");
+    assert!(fixture.names.contains(name));
+    assert!(fixture.reader().active_cut().unwrap().is_none());
+    fixture.replace_prompt(name, "newer record");
+    assert!(WatchWalk::startup_rows(&fixture.state).is_err());
 }

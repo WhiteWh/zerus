@@ -97,6 +97,18 @@
       "target": "npm",
       "url": "https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.3.0-rc.2.tgz",
       "integrity": "sha512-BJ0uIr5IzKTt3ngON6wwzl1SNTTmU4PMFmPO3lpaxOGgfk7Mrk765Xie+Wptmm7lK9wWVs004+iVaTmuPkAM/A=="
+    },
+    {
+      "version": "0.3.0-rc.3",
+      "target": "npm",
+      "url": "https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.3.0-rc.3.tgz",
+      "integrity": "sha512-ASBp5S7iLwPiXq4F2ieQm7dxuXJllid2BcKgxkI2kkOUBIZBXbXblhIBP44Oes+Uq/j5189J6/nIPgcXTNPxUA=="
+    },
+    {
+      "version": "0.3.0-rc.4",
+      "target": "npm",
+      "url": "https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.3.0-rc.4.tgz",
+      "integrity": "sha512-oFCpk2UMNSwwVECCq7HIbOD7zwg7z9CXkaDKXhUd00AdsE7fG6WFd4P32AN+qmO+uwvloK5QqHMReu1823p37Q=="
     }
   ],
   "upstream": [
@@ -134,7 +146,7 @@
       "url": "https://registry.npmjs.org/@deepseek-ai/dsh/latest",
       "version_path": ["version"],
       "notes": "https://github.com/deepseek-ai/deepseek-harness/releases",
-      "reviewed_versions": ["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1", "0.2.2-rc.5", "0.3.0-rc.1", "0.3.0-rc.2"]
+      "reviewed_versions": ["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1", "0.2.2-rc.5", "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4"]
     }
   ]
 }

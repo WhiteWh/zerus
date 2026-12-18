@@ -18,8 +18,8 @@ pub const NO_COLOR: &str = crate::source!(
 );
 
 /// The agents the composer sends to; any other is typed into in Terminal.
-pub const MESSAGE_AGENTS: [&str; 8] = [
-    "codex", "claude", "kimi", "qwen", "hermes", "agy", "dsh", "opencode",
+pub const MESSAGE_AGENTS: [&str; 9] = [
+    "codex", "claude", "kimi", "qwen", "hermes", "cursor", "agy", "dsh", "opencode",
 ];
 
 /// Whether ordinary terminal message input starts with a slash or shell command.
@@ -131,6 +131,16 @@ pub fn block_reason_with_readiness(
         Some(details) if details.as_object().is_some_and(|object| !object.is_empty()) => details,
         _ => return block("Checking the session…"),
     };
+    if facts.cmd == "cursor" {
+        if let Some(reason) = agent_gate(
+            details,
+            "cursor_message_can_send",
+            "cursor_message_reason",
+            "Cursor is not ready. Open Terminal.",
+        ) {
+            return Some(reason);
+        }
+    }
     if !flag(details, "tracked") {
         return block("This session has no HGS tracking. Use Terminal to send a message.");
     }
@@ -291,7 +301,7 @@ pub fn can_start_stopped(session: &Session, busy: bool) -> bool {
         && matches!(session.process_state.as_str(), "" | "exited")
         && (matches!(
             session.cmd.as_str(),
-            "codex" | "claude" | "kimi" | "qwen" | "hermes" | "agy"
+            "codex" | "claude" | "kimi" | "qwen" | "hermes" | "cursor" | "agy"
         ) || (session.native_resume
             && session.resumable
             && !session.conversation_id.is_empty()))
@@ -913,6 +923,29 @@ mod tests {
                    "runtime_state": "live", "process_state": "running",
                    "phase": "idle", "activity": "idle"}),
         )
+    }
+
+    #[test]
+    fn cursor_uses_native_readiness_and_keeps_shared_offline_guard() {
+        let (mut facts, mut details) = ready();
+        facts.cmd = "cursor".into();
+        assert_eq!(
+            block_reason(&facts, Some(&details)),
+            Some("Cursor is not ready. Open Terminal.".into())
+        );
+        details["cursor_message_can_send"] = json!(true);
+        assert_eq!(block_reason(&facts, Some(&details)), None);
+        details["cursor_message_can_send"] = json!(false);
+        details["cursor_message_reason"] = json!("Waiting for your explicit permission");
+        assert_eq!(
+            block_reason(&facts, Some(&details)),
+            Some("Waiting for your explicit permission".into())
+        );
+        facts.online = false;
+        assert_eq!(
+            block_reason(&facts, Some(&details)),
+            Some("Machine unavailable. Your draft stays here.".into())
+        );
     }
 
     /// Clears the rule that answered.

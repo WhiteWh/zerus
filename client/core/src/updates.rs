@@ -618,7 +618,7 @@ pub fn update_command(installation: &Installation, channel: Channel) -> String {
             format!("brew upgrade --cask {wanted}")
         } else {
             format!(
-                "brew uninstall --cask {} && brew install --cask ufna/zerus/{wanted}",
+                "brew fetch --cask ufna/zerus/{wanted} && brew uninstall --cask {} && brew install --cask ufna/zerus/{wanted}",
                 installation.package
             )
         };
@@ -630,11 +630,13 @@ pub fn update_command(installation: &Installation, channel: Channel) -> String {
         if !PACKAGES.contains(&installation.package.as_str()) {
             return String::new();
         }
-        return if installation.package == "zerus-git" {
-            format!("{} -Syu --devel", installation.helper)
-        } else {
-            format!("{} -Syu {}", installation.helper, installation.package)
+        let package = match (installation.package.as_str(), channel) {
+            ("zerus-git", _) => return format!("{} -Syu --devel", installation.helper),
+            ("zerus-ade-nightly-bin", Channel::Stable) => "zerus-ade-bin",
+            (_, Channel::Nightly) => "zerus-ade-nightly-bin",
+            (name, _) => name,
         };
+        return format!("{} -Syu {package}", installation.helper);
     }
     if !installation.arch || installation.kind == "checking" {
         return String::new();
@@ -648,6 +650,14 @@ pub fn update_command(installation: &Installation, channel: Channel) -> String {
             "zerus-ade-bin"
         }
     )
+}
+
+fn arch_switch(installation: &Installation, channel: Channel) -> bool {
+    installation.kind == "package"
+        && installation.package != "zerus-git"
+        && PACKAGES.contains(&installation.package.as_str())
+        && channel != Channel::Dev
+        && preferred_channel(installation) != Some(channel)
 }
 
 pub fn installation_guide(
@@ -707,7 +717,11 @@ pub fn installation_guide(
         }
         guide.command = Some(crate::text!("Homebrew: %1", value));
         guide.copy_name = Some(crate::text!("Copy Homebrew command"));
-        guide.instructions = Some(crate::text!("Run this in Terminal. Homebrew replaces Zerus.app without quitting Zerus, agents or tmux; then choose Restart to finish update."));
+        guide.instructions = Some(if preferred_channel(installation) != Some(channel) {
+            crate::text!("Run this in Terminal. Homebrew downloads the new cask before removing the current one. If installation fails, reinstall the previous cask with brew install --cask ufna/zerus/%1.", installation.package.clone())
+        } else {
+            crate::text!("Run this in Terminal. Homebrew replaces Zerus.app without quitting Zerus, agents or tmux; then choose Restart to finish update.")
+        });
         return guide;
     }
     if windows_build(installation) {
@@ -727,6 +741,8 @@ pub fn installation_guide(
         });
         guide.instructions = Some(if optional {
             crate::text!("This installs an AUR package; the current local build remains separate. Review the full system upgrade and your executable path.")
+        } else if arch_switch(installation, channel) {
+            crate::text!("Switching channels replaces the installed package and may install an older version. Review the replacement and full system upgrade before confirming.")
         } else {
             crate::text!("Run this through your AUR helper and review the full system upgrade before confirming.")
         });
@@ -830,16 +846,79 @@ pub fn installer_record(data: &[u8]) -> bool {
         && string(&record, "product") == "Zerus"
 }
 
-pub fn installer_record_path(path: &Path) -> bool {
+fn windows_record(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
-        .and_then(|file| {
-            file.take(INSTALLER_RECORD_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)
+        .ok()?
+        .take(INSTALLER_RECORD_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= INSTALLER_RECORD_LIMIT).then_some(bytes)
+}
+
+/// Match the release stamp to the running GUI, even when a different CLI
+/// owns the background check. Legacy ZIPs have no sequence to compare.
+pub fn windows_installation(executable: &Path, product: &str, commit: &str) -> Installation {
+    let dir = executable.parent().unwrap_or(executable);
+    let installer =
+        windows_record(&dir.join("installation.json")).filter(|data| installer_record(data));
+    let setup = installer.is_some();
+    let data = installer.or_else(|| windows_record(&dir.join("build-info.json")));
+    let version = data
+        .and_then(|data| {
+            let record = serde_json::from_slice::<Map<String, Value>>(&data).ok()?;
+            let (base, release) = if setup {
+                (
+                    string(&record, "product_version"),
+                    string(&record, "version"),
+                )
+            } else {
+                if string(&record, "platform") != "Windows" {
+                    return None;
+                }
+                (
+                    string(&record, "version"),
+                    string(&record, "release_version"),
+                )
+            };
+            if !hex(commit, 40)
+                || string(&record, "product") != "Zerus"
+                || string(&record, "source_commit") != commit
+                || base != product
+            {
+                return None;
+            }
+            let (name, run) = nightly_parts(&release)?;
+            let (_, tail) = release.split_once(".g")?;
+            (name == product && run > 0 && tail.starts_with(&commit[..7])).then_some(release)
         })
-        .is_ok()
-        && installer_record(&bytes)
+        .unwrap_or_default();
+    Installation {
+        kind: if setup { "installer" } else { "portable" }.into(),
+        package: if setup {
+            String::new()
+        } else {
+            winget_package(&executable.to_string_lossy())
+        },
+        version,
+        ..Default::default()
+    }
+}
+
+pub fn windows_update_available(
+    installation: &Installation,
+    app_version: &str,
+    feed: &Feed,
+) -> bool {
+    if feed.valid
+        && feed.build_number == 0
+        && nightly_parts(&installation.version).is_some()
+        && nightly_parts(&feed.version).is_some()
+    {
+        return nightly_is_newer(&installation.version, &feed.version);
+    }
+    portable_update_available(app_version, feed)
 }
 
 pub fn stable_has_windows_build(version: &str) -> bool {
@@ -956,7 +1035,8 @@ pub fn nightly_is_newer(installed: &str, released: &str) -> bool {
 }
 
 pub fn prefers_nightly(installation: &Installation) -> bool {
-    installation.package == "zerus-ade-nightly-bin"
+    (windows_build(installation) && nightly_parts(&installation.version).is_some())
+        || installation.package == "zerus-ade-nightly-bin"
         || (installation.kind == "homebrew-cask" && installation.package == "zerus@nightly")
 }
 
@@ -986,8 +1066,16 @@ pub fn comparison_message(
         if feed.build_number > 0 {
             return crate::text!("Dev builds do not include a Windows build yet. Choose the stable or nightly channel to hear about newer Windows builds.");
         }
+        if installation.kind == "installer"
+            && windows_update_available(installation, app_version, feed)
+        {
+            return crate::text!(
+                "Zerus %1 is available. Download and run Windows Setup from the release page.",
+                feed.version.clone()
+            );
+        }
         if stable_version(&feed.version) {
-            if portable_update_available(app_version, feed) {
+            if windows_update_available(installation, app_version, feed) {
                 return crate::text!(
                     "Zerus %1 is available. Download its Windows zip from the release page.",
                     feed.version.clone()
@@ -1004,14 +1092,19 @@ pub fn comparison_message(
                 crate::text!("Portable Windows build: there is no self-update, and no newer stable release is published.")
             };
         }
-        if portable_update_available(app_version, feed) {
+        if windows_update_available(installation, app_version, feed) {
             return crate::text!(
                 "Zerus nightly %1 is available. Download its Windows zip from the release page.",
                 feed.version.clone()
             );
         }
+        if nightly_parts(&installation.version).is_some() {
+            return crate::text!(
+                "The installed Windows Nightly is at least as new as this release."
+            );
+        }
         return if installation.kind == "installer" {
-            crate::text!("This Windows build does not update itself yet, and nightly builds of the same version cannot be compared. The release page has the newest Windows zip.")
+            crate::text!("This installation has no comparable Nightly number. The release page has the latest Windows Setup.")
         } else {
             crate::text!("Portable Windows build: there is no self-update, and nightly builds of the same version cannot be compared. The release page has the newest Windows zip.")
         };
@@ -1068,6 +1161,10 @@ pub fn comparison_message(
         return crate::text!("Local build: release freshness is unconfirmed. Rebuild deliberately, or install the Homebrew cask: %1", cask);
     }
     if installation.kind == "package" {
+        if release_channel(&feed.version).is_some_and(|channel| arch_switch(installation, channel))
+        {
+            return crate::text!("The installed package follows another channel. Review the channel switch in the installation instructions.");
+        }
         if installation.package == "zerus-git" {
             return crate::text!("VCS package: check main through your AUR helper with --devel.");
         }
@@ -1147,6 +1244,16 @@ pub fn packaged_bundle_release(info_plist: &Path) -> String {
 }
 
 pub fn macos_bundle_installation(executable: &Path) -> Installation {
+    macos_app(executable, false)
+}
+
+/// The maintained local installer uses hgs-tray.app with the same bundle
+/// metadata. It must remain a source installation in the public catalog.
+pub fn installed_app_release(executable: &Path) -> String {
+    macos_app(executable, true).version
+}
+
+fn macos_app(executable: &Path, include_local: bool) -> Installation {
     let mut installation = Installation::default();
     let Some(contents) = bundle_directory(executable) else {
         return installation;
@@ -1154,7 +1261,10 @@ pub fn macos_bundle_installation(executable: &Path) -> Installation {
     let Some(bundle) = contents.parent() else {
         return installation;
     };
-    if bundle.file_name().is_none_or(|name| name != "Zerus.app") {
+    if bundle
+        .file_name()
+        .is_none_or(|name| name != "Zerus.app" && !(include_local && name == "hgs-tray.app"))
+    {
         return installation;
     }
     let values = bundle_values(&contents.join("Info.plist"));

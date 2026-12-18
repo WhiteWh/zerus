@@ -33,12 +33,17 @@ export interface Source {
 export interface Coverage extends Omit<Status, "daily" | "retention" | "mib" | "bytes"> {
   machine_id?: string | null;
   sources?: Source[];
+  limits?: import("./forecast").LimitProfile[];
 }
-export interface Page extends Coverage {
+export interface Page extends Omit<Coverage, "limits"> {
   rows: Fact[];
   next?: unknown;
+  evicted?: number;
 }
 export interface Label {
+  // An index into the UI's transient account readings. No credentials or
+  // account identities travel back with the worker's aggregation.
+  slot?: number;
   id: string;
   name: string;
   agent?: string;
@@ -59,6 +64,7 @@ export type Group = Dimension | "component";
 export type Filters = Partial<Record<Group, string[]>>;
 export interface Query {
   time: number[];
+  interval: import("./time").Interval;
   focus: number;
   group: Dimension;
   color: "component" | "session" | "account";
@@ -85,6 +91,7 @@ export interface Entry extends Sum {
   label: Label;
 }
 export interface Result {
+  limitSlots: number[];
   total: Sum;
   full: Sum;
   top?: Entry;
@@ -226,6 +233,7 @@ export function project(facts: Fact[], names: Names, q: Query) {
 }
 
 function aggregate(facts: Fact[], names: Names, q: Query) {
+  const limitSlots = new Set<number>();
   const full = zero(),
     total = zero(),
     bins: Sum[] = q.time.slice(1).map(zero);
@@ -275,6 +283,8 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
       }
     }
     if (!sum.parts.some((n) => n != null)) continue;
+    const slot = names.account.get(f[3])?.slot;
+    if (slot !== undefined) limitSlots.add(slot);
     merge(bins[lo], sum);
     if (q.color !== "component") {
       const id = key(f, q.color, names);
@@ -320,6 +330,7 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
         a.label.id.localeCompare(b.label.id),
     );
   return {
+    limitSlots: [...limitSlots],
     total,
     full,
     top: top ? { label: label("session", top[0]), ...top[1] } : undefined,

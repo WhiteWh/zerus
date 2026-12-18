@@ -661,7 +661,7 @@ fn record(tx: &Transaction<'_>, row: &Row, exit: Option<&wire::Exited>, code: &s
 
 /// Takes the transaction and exact acquired lock so it cannot be released
 /// before commit. Process exit or missing PIDs never calls this in its place.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) fn drained(
     tx: Transaction<'_>,
     row: Row,

@@ -65,9 +65,22 @@ pub(super) fn spawn(
     run_id: &str,
     gateway: Option<&crate::claude_gateway::Launch>,
 ) -> Result<Spawned> {
+    spawn_checked(argv, name, run_id, gateway, |_| Ok(()))
+}
+
+/// Keep authorization for an in-pane restart and the actual spawn in one
+/// state-lock interval, including the last check against Pause/Terminate.
+pub(super) fn spawn_checked(
+    argv: &[String],
+    name: &str,
+    run_id: &str,
+    gateway: Option<&crate::claude_gateway::Launch>,
+    check: impl FnOnce(&mut Value) -> Result<()>,
+) -> Result<Spawned> {
     let _guard = lock(None)?;
     let mut record = read_own_run(name, run_id)?.ok_or("session changed while launching agent")?;
     terminating::check_mutation(&record)?;
+    check(&mut record)?;
     let child = match gateway {
         Some(launch) if record["claude_gateway"] == "omniroute" => {
             if owned_pending(&record)
@@ -81,6 +94,8 @@ pub(super) fn spawn(
         None => {
             check_relaunch(&record)?;
             // Windows finds the program and reads npm shims itself (spec D8).
+            let cursor_argv;
+            let argv = if record["agent"] == "cursor" { cursor_argv = cursor::wrapped(argv)?; &cursor_argv[..] } else { argv };
             let mut command = crate::platform::agent_command(argv).map_err(|error| format!("{}: {error}",argv[0]))?;
             super::model_servers::prepare_child(&mut command,&record)?;
             zerus_client_core::child_environment::spawn(&mut command)
@@ -94,6 +109,8 @@ pub(super) fn spawn(
     record["process_start"] = json!(process_start(child.id()));
     record["supervisor"] =
         json!({"pid": std::process::id(), "start": process_start(std::process::id())});
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    codex_update::prepare(&mut record);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(identity) = &identity {
         super::process_index_writer::capture_spawn(&mut record, identity);

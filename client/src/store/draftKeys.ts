@@ -2,7 +2,8 @@
  * Draft keys (src-tauri `composer::session_draft_key`). Pure, so views that
  * compare a composer's key need no store.
  */
-import type { SessionRef } from "../types";
+import type { Session } from "../ui/sessions/types";
+import type { ComposerView, SessionRef } from "../types";
 
 const keyed = (s: SessionRef, part: string) => s.subagent
   ? `${s.computer}\n${part}\n${s.subagent.parent_conversation_id}\n${s.subagent.agent_id}`
@@ -20,3 +21,17 @@ export const draftKey = (s: SessionRef) =>
   keyed(s, s.session_id && canonical(s.session_id) && !archivedRef(s) ? `id:${s.session_id}` : s.name);
 /** The name key a session's drafts had before its ID was known (src-tauri `legacy_draft_key`). */
 export const nameDraftKey = (s: SessionRef) => keyed(s, s.name);
+
+type DraftOwner = Pick<Session, "computer" | "catalogKey" | "name" | "sessionId">;
+export const liveDraftKey = (s: DraftOwner) =>
+  draftKey({ computer: s.computer, key: s.catalogKey, name: s.name, archive_id: null, session_id: s.sessionId ?? null });
+
+/**
+ * Whether the composer is delivering to session `s`: sending, waiting, a
+ * desktop-service delivery pending or a local row still sending. The composer
+ * names its session by draft key, not by the list row's key (G1 of #2094).
+ */
+export function delivering(view: ComposerView | undefined, s: DraftOwner): boolean {
+  if (!view) return false;
+  return view.key === liveDraftKey(s) && (view.sending || !!view.delivery_pending || !!view.waiting || view.local.some((m) => m.status === "sending"));
+}

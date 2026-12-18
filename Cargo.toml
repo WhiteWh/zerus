@@ -1,6 +1,6 @@
 [package]
 name = "hgs"
-version = "1.58.0"
+version = "1.60.0"
 edition = "2021"
 rust-version = "1.100"
 description = "Persistent local and remote agent sessions for Zerus"
@@ -77,6 +77,7 @@ zerus-freedesktop-notify = { path = "crates/freedesktop-notify" }
 zerus-client-core = { path = "client/core", default-features = false, features = ["macos-native-peer"] }
 
 [target.'cfg(windows)'.dependencies]
+zerus-windows-private = { path = "services/mobile/windows-private" }
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
     "Data_Xml_Dom",

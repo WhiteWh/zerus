@@ -313,6 +313,18 @@ trust and broader persistent permission changes remain manual: the person
 answers them, or an agent does at the person's request, a standing one included.
 An agent may turn this opt-in on at the person's request.
 
+Settings > Automatic approvals > Child sessions is a separate standing
+choice on the computer running the child. Trust everything (dangerous)
+is the default for new detached Claude Code, Codex and Kimi children of
+a proven agent launcher. It covers working folders, verified Git roots
+and the account and project command hooks Codex lists before launch.
+Trusted folders covers selected folders only. Trusted startup adds the
+installed Zerus hooks for Codex in those folders.
+Manual delegates nothing. Only the original launcher may act, with a
+private reservation for each grant. A forwarded link alone grants nothing.
+Never answer a remaining prompt on the strength of this setting, including
+Codex hook review. See docs/reference.md.
+
 A team's standing confirmations are a separate bounded exception with their
 own audit categories: the startup folder trust prompt of a member whose
 worktree Zerus created for that team; under the same delegation, the Codex

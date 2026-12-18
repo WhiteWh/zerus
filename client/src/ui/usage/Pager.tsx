@@ -4,7 +4,7 @@ import { Icon } from "../lib/icons";
 export function Pager(p: { count: number; at: number; size: number; move: (n: number) => void }) {
   return (
     <span class="tu-pager">
-      {p.count ? p.at + 1 + "–" + Math.min(p.count, p.at + p.size) + " / " + p.count : "0"}
+      {p.count ? p.at + 1 + (p.size === 1 ? "" : "–" + Math.min(p.count, p.at + p.size)) + " / " + p.count : "0"}
       <button
         class="icon-btn"
         disabled={p.at === 0}

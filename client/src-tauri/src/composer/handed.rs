@@ -279,9 +279,8 @@ impl Composers {
         (route.send)(target, &delivery.session.name, &checkpoint, &stdin)
     }
 
-    /// Sets the route (the app, at start): Linux and macOS in
+    /// Sets the route at startup in
     /// desktop-service mode. Without one every Send goes direct.
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub fn set_deferred(&self, route: DeferredRoute) {
         *lock(&self.0.deferred) = Some(Arc::new(route));
     }
@@ -290,10 +289,9 @@ impl Composers {
         lock(&self.0.deferred).clone()
     }
 
-    /// Sets the compact-to-send route (the app, at start): Linux and macOS
+    /// Sets the compact-to-send route at startup
     /// in desktop-service mode. Without one every "Compact and continue"
     /// goes direct.
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub fn set_compact(&self, route: CompactRoute) {
         *lock(&self.0.compact) = Some(Arc::new(route));
     }
@@ -302,10 +300,9 @@ impl Composers {
         lock(&self.0.compact).clone()
     }
 
-    /// Sets the session resume route (the app, at start): Linux and macOS in
+    /// Sets the session resume route at startup in
     /// desktop-service mode. Without one every "Resume and send" goes
     /// direct.
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub fn set_resume(&self, route: ResumeRoute) {
         *lock(&self.0.resume) = Some(Arc::new(route));
     }

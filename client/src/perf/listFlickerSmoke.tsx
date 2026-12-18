@@ -7,18 +7,21 @@
 // in its own private Xvfb by default, or with --real-display under
 // flock -w 1800 /tmp/zerus-arch-display.lock.
 import "../ui/styles/base.css";
-import { Suspense } from "solid-js";
+import { batch, Suspense } from "solid-js";
 import { render } from "solid-js/web";
 import { SessionList } from "../ui/sessions/SessionList";
+import { filterCounts, listRows } from "../ui/sessions/model";
 import { Inspector } from "../ui/sessions/Inspector";
 import { creationRowId } from "../ui/sessions/creations-ui";
 import { applyBatch } from "../store/catalog";
 import { defaultProject } from "../store/organization";
 import { receive } from "../store/session";
+import { composerView } from "../store/testing";
+import { projectListFixture } from "../store/projectListFixture";
 import { creationAdmitted, creations } from "../store/creations";
 import { setInspectorOpen, setInspectorTab } from "../store/inspector";
 import { restoreSettings, setSetting } from "../store/settings";
-import { selectedKey, setCompactRows, setSelectedKey } from "../store/ui";
+import { selectedKey, setCompactRows, setSelectedKey, setStateFilter } from "../store/ui";
 import type { AdvisorBinding, AdvisorSettings } from "../bridge";
 import { emptyBatch, type Batch, type CreationCard, type ViewRow } from "../types";
 import { applySkin, skins } from "../skin/runtime";
@@ -193,7 +196,7 @@ async function lifecycle() {
 
   const creation: CreationCard = {
     id: "fixture-launch", launch_id: "launch-25", tag: "session-25", state: "launching",
-    caption: "Starting", error: "", created: now, group: "", host: "", machine: "workstation",
+    caption: "Starting", error: "", created: now, group: "p0", host: "", machine: "workstation",
     cmd: "codex", account: "", target: "/srv/example/25", show_pending: true, launch_dispatched: true,
     stop_requested: false, worktree_receipts: false, can_resume: false, can_edit: false, bound_session: "",
   };
@@ -212,6 +215,52 @@ async function lifecycle() {
   check(Math.abs(topAtLaunch - scroller.scrollTop) <= 1, "the live handoff scrolled the list a second time");
   cases.push({ name: "session launch and archive", before: visible.top, archived: archived?.top, launched: launched?.top,
     pendingTop: topAtLaunch, boundTop: scroller.scrollTop });
+}
+
+// Replay the still-open launch after the resnapshot. The native catalog
+// supplies the default assignment before the creation worker's project edit.
+async function groupedLaunch() {
+  const creation = creations().find(c => c.id === "fixture-launch")!;
+  const { initial, rows } = projectListFixture(50, 5);
+  const scroller = document.querySelector<HTMLElement>(".sp-scroll")!;
+  batch(() => {
+    receive(batchOf(initial));
+    for (const { key } of rows.slice(0, 45)) setCompactRows(`\n${key}`, true);
+    creationAdmitted(creation.id, { group: creation.group });
+  });
+  await sleep(350);
+  const before = snapshot();
+  const pending = before.get(creationRowId(creation.id))!;
+  const header = before.get("h:p1")!;
+  const offset = scroller.scrollTop;
+  const key = "run:run-25";
+  const live = `\n${key}`;
+  const place = (group: string) => ({ computer: "", key, group, rank: 100_000 });
+  receive(batchOf({ upserts: [{ computer: "", key, row: view(25, { launch_id: creation.launch_id }) }],
+    groups: [place("ungrouped")] }));
+  let shifted = 0, overlaps = 0;
+  for (let i = 0; i < 24; i++) {
+    if (i === 6) receive(batchOf({ groups: [place(creation.group)] }));
+    await frame();
+    const current = snapshot();
+    if (scroller.scrollTop !== offset || current.get("h:p1")?.node !== header.node
+        || current.get("h:p1")?.top !== header.top || current.get(live)?.top !== pending.top) shifted++;
+    let bottom = -Infinity;
+    for (const { top, node } of current.values()) {
+      if (top < bottom - 1) overlaps++;
+      bottom = node.getBoundingClientRect().bottom;
+    }
+    if (scroller.querySelector(".sp-exiting-row")) overlaps++;
+  }
+  check(selectedKey() === live && !shifted && !overlaps, `grouped launch: ${shifted} shifted frames, ${overlaps} overlaps`);
+  // Even a small reorder may not animate two neighbouring compact rows
+  // through one another.
+  receive(batchOf({ groups: [{ ...initial.groups[5], rank: 1 }] }));
+  await frame();
+  const moved = snapshot();
+  check(moved.get("\nrun:5")?.top === before.get("\nrun:0")?.top && moved.get("\nrun:0")?.top === before.get("\nrun:5")?.top,
+    "compact neighbours crossed during a reorder");
+  cases.push({ name: "launch across project batches and compact reorder", shifted, overlaps });
 }
 
 async function visibleChanges() {
@@ -237,6 +286,9 @@ async function visibleChanges() {
   const entering = live(added);
   check(!!entering && entering.getAnimations().length > 0, "visible insertion skipped its animation");
   const intermediate = anchor?.getBoundingClientRect().top ?? 0;
+  const box = anchor!.getBoundingClientRect();
+  check(!document.elementsFromPoint(box.left + 24, box.top + 6).includes(entering!),
+    "the entering card covered the moving neighbour");
   check(steady(), "insertion repainted or replaced an unrelated row");
   await sleep(260);
   const inserted = anchor?.getBoundingClientRect().top ?? 0;
@@ -258,6 +310,50 @@ async function visibleChanges() {
   archive();
   check(Math.abs(midway - before) <= 1 && Math.abs(anchor!.getBoundingClientRect().top - before) <= 1, "same-turn reversal flashed the inserted position");
   await sleep(280);
+
+  // A second lifecycle change can arrive while the first row is still
+  // sliding. Sample both sides of that commit, including the Git glyphs.
+  const second = "run:second-insert";
+  const checkout = "/srv/example/0";
+  receive(batchOf({ git: [{ computer: "", key: checkout, kind: "state", payload: { rev: 1, value: {
+    state: "ok", root: checkout, branch: "main", changed_files: 4, ahead: 2, behind: 0,
+    upstream: "origin/main", remote_state: "verified", remote_age_seconds: 1,
+  } } }] }));
+  const glyphs = Array.from(anchor!.querySelectorAll(".gmark svg, .sc-meta-ico"));
+  const intact = () => steady() && glyphs.length === 3 && glyphs.every(node => anchor!.contains(node))
+    && anchor!.querySelector(".gmarks")?.textContent === "42" && !anchor!.querySelector(".gmark.t-muted");
+  const top = () => anchor!.getBoundingClientRect().top;
+  const interrupt = (name: string, change: Partial<Batch>) => {
+    // Sample the same instant even when WebKit's compositor advances
+    // during the synchronous catalog update on a loaded machine.
+    for (const animation of scroller.getAnimations({ subtree: true })) {
+      if (animation.effect instanceof KeyframeEffect && animation.effect.target?.matches(".vrow")) {
+        animation.pause();
+        animation.currentTime = 35;
+      }
+    }
+    const from = top();
+    check(from > before && from < before + 2 * (inserted - before), `${name}: no glide to interrupt`);
+    receive(batchOf(change));
+    const jump = Math.abs(top() - from);
+    check(jump <= 1 && intact(), `${name}: jumped ${jump}px or lost a Git mark`);
+    cases.push({ name, jump });
+  };
+  insert();
+  await frame(); await frame();
+  interrupt("overlapping launches", {
+    upserts: [{ computer: "", key: second, row: view(42, { run_id: "second-insert" }) }],
+    groups: [{ computer: "", key: second, group: defaultProject(), rank: 0 }],
+  });
+  await sleep(300);
+  check(intact() && Math.abs(top() - (before + 2 * (inserted - before))) <= 1, "launch burst did not settle");
+  archive();
+  await frame(); await frame();
+  interrupt("overlapping archives", { removes: [{ computer: "", key: second, reason: "archived" }] });
+  await sleep(300);
+  check(intact() && Math.abs(top() - before) <= 1 && !scroller.querySelector(".sp-exiting-row"),
+    "archive burst left a gap, a stale copy or a missing Git mark");
+
   const badge = anchor!.querySelector<HTMLElement>(".sbadge")!;
   const update = (row: ViewRow) => applyBatch(batchOf({ upserts: [{ computer: "", key: anchorKey, row }] }));
   const working = view(0, { status: "working", caption: "Working", turn_started: now - 30, phase: "working", activity: "busy" });
@@ -397,6 +493,40 @@ async function details(host: HTMLElement) {
   cases.push({ name: "Details while Advisor settings are delayed" });
 }
 
+/** Delayed foreground detection must leave both card bounds and the next row unchanged. */
+async function terminalGeometry() {
+  const key = "name:terminal";
+  const observed = (program: string) => ({ computer: "", key, row: {
+    name: "terminal", machine: "workstation", agent: "tmux", created: now, tracked: false, state: "running",
+    discovered_terminal: { id: `42:1:${now}`, program },
+  } as ViewRow });
+  applyBatch(batchOf({ upserts: [observed("unknown"), rows("done")[1]] }));
+  // Let both arriving cards finish their entrance before testing detection.
+  await sleep(300);
+  const id = "\n" + key, next = "\nrun:run-1";
+  const before = snapshot(), original = before.get(id);
+  const height = before.get("\nrun:run-0")?.node.getBoundingClientRect().height;
+  if (!original || !height || !before.has(next)) throw Error("terminal fixture did not render");
+  original.node.querySelector<HTMLElement>(".rowhit")?.click();
+  check(selectedKey() === id, "terminal click did not select its row");
+  for (const program of ["sh", "codex", "unknown"]) {
+    await frame();
+    applyBatch(batchOf({ upserts: [observed(program)] }));
+    await frame();
+    const after = snapshot(), current = after.get(id);
+    check(current?.node === original.node && current.node.getBoundingClientRect().height === height,
+      `terminal card changed size or identity while detecting ${program}`);
+    check(current?.node.querySelector(".sc-l3")?.textContent?.trim() === "—"
+      && current.node.querySelectorAll(".sc-foot .sc-missing svg").length === 2,
+      `terminal fields disappeared while detecting ${program}`);
+    check(after.get(next)?.top === before.get(next)?.top, `the next row moved while detecting ${program}`);
+  }
+  cases.push({ name: "discovered terminal selection and detection", height });
+  setSelectedKey("\nrun:run-0");
+  applyBatch(batchOf({ removes: [key, "run:run-1"].map(key => ({ computer: "", key, reason: null })) }));
+  await frame(); await frame();
+}
+
 async function run() {
   await document.fonts.ready;
   applySkin(skins[0]);
@@ -441,6 +571,27 @@ async function run() {
     applyBatch(batchOf({ computers: [{ computer: "", status: "live", attempt: 0 }] }));
   }, true);
 
+  // The composer consumes an old session's draft before the first working
+  // status arrives. Leave enough time for a spurious exit to finish.
+  const idle = view(3, { run_id: "compact", updated_at: now - 604800 });
+  const draft = "\n" + idle.name;
+  receive(batchOf({ upserts: [{ computer: "", key: COMPACTING, row: idle }], draft_keys: [draft] }));
+  setStateFilter("active");
+  await sleep(350);
+  const count = filterCounts().active;
+  const layout = listRows();
+  check(snapshot().has("\n" + COMPACTING), "drafted session was not visible in Active");
+  await sample("send from a dormant session in Active", async () => {
+    const composer = { ...composerView(draft), sending: true };
+    receive(batchOf({ draft_keys: [], composer }));
+    await sleep(300);
+    check(filterCounts().active === count, "Active count dropped during delivery");
+    check(listRows() === layout, "sending rebuilt the Active list");
+    receive(batchOf({ composer: { ...composer, sending: false }, upserts: rows("done").filter(r => r.key === COMPACTING) }));
+    check(listRows() === layout, "first working status rebuilt the Active list");
+  });
+  setStateFilter("all");
+  await sleep(350);
   await visibleChanges();
   await anchoredBatches();
   await lifecycle();
@@ -456,6 +607,8 @@ async function run() {
   applyBatch(batchOf({ upserts: rows("done").slice(0, 1) }));
   await frame(); await frame();
   check(document.querySelector(".sp-scroll") === scroller && snapshot().has("\nrun:run-0"), "the first new row replaced the scroller or did not render");
+  await terminalGeometry();
+  await groupedLaunch();
 
   const report = { failures, cases, userAgent: navigator.userAgent };
   document.body.textContent = JSON.stringify(report);

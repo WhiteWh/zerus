@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 const TITLE: &str = "Accessing workspace:";
 const HINT: &str = "Enter to confirm · Esc to cancel";
 const GUIDE: &str = "Security guide";
+const LINKED_GUIDE: &str = "Security guide: https://code.claude.com/docs/en/security";
 const LABELS: [&str; 2] = ["No, exit", "Yes, I trust this folder"];
 
 struct Panel {
@@ -66,7 +67,8 @@ fn parse(screen: &str) -> Option<Panel> {
     // The folder and at least one row of disclosure stand under the title.
     if rows[2..guide].iter().filter(|row| !row.is_empty()).count() < 2 { return None; }
     let mut disclosure: Vec<_> = rows[2..guide].iter().map(|row| row.to_string()).collect();
-    if rows[guide] != GUIDE {
+    // Claude Code 2.1.348 prints the guide URL on its own labeled row.
+    if !matches!(rows[guide], GUIDE | LINKED_GUIDE) {
         // Claude Code 2.1.347 puts the guide directly after this warning.
         // Keep the warning in both the displayed disclosure and its identity.
         let warning = rows[guide].strip_suffix(GUIDE)?.strip_suffix(' ')?;
@@ -256,6 +258,29 @@ mod tests {
                 inline.replace(GUIDE, "Security"),
                 inline.replace("Yes, I trust this folder", "Continue"),
                 format!("Quoted text:\n{inline}"),
+            ] {
+                assert!(parse(&invalid).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn claude_2_1_348_linked_guide_keeps_the_warning_and_exact_folder() {
+        let warning = "Files here can run code and change settings without asking.";
+        for screen in [SCREEN_2_1_341, COMPACT] {
+            let linked = screen.replace(GUIDE, &format!("{warning}\n {LINKED_GUIDE}"));
+            let question = produced(&record(), &linked).unwrap();
+            assert_eq!(snapshot(&record(), &linked).unwrap().1, 0);
+            assert!(string(&question["questions"][0], "body").ends_with(warning));
+            assert_ne!(snapshot(&record(), screen), snapshot(&record(), &linked));
+            let mut other = record();
+            other["launch_dir"] = json!("/other");
+            assert!(produced(&other, &linked).is_none());
+            for invalid in [
+                linked.replace("code.claude.com", "example.invalid"),
+                linked.replace("/security", "/secur"),
+                linked.replace("Yes, I trust this folder", "Continue"),
+                format!("{linked}\n> "),
             ] {
                 assert!(parse(&invalid).is_none());
             }

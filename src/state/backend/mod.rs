@@ -141,6 +141,15 @@ pub(crate) struct SessionRow {
     pub attached: u64,
     pub created: u64,
     pub launch_id: String,
+    pub discovery: Option<serde_json::Value>,
+}
+
+/// One active pane and its Zerus launch, read together for a folder click.
+/// A shell does not have a conversation or an agent run.
+pub(crate) struct ShellFolder {
+    pub launch_id: String,
+    pub created: u64,
+    pub cwd: String,
 }
 
 /// Task #14 (P2.4): what changed in the terminal, as counters a reader
@@ -239,6 +248,7 @@ pub(crate) enum PaneField {
     CurrentCommand,
     Dead,
     RunMarker,
+    ManagedTerminal,
     /// "1" when the application enabled bracketed paste.
     BracketedPaste,
     Tty,
@@ -434,6 +444,9 @@ pub(crate) trait TerminalBackend: Sync {
     }
     fn pane_paths(&self) -> Result<Vec<PanePath>> {
         Err(UNSUPPORTED.into())
+    }
+    fn shell_folder(&self, _name: &str) -> Option<ShellFolder> {
+        None
     }
 
     fn session_exists(&self, _name: &str) -> bool {

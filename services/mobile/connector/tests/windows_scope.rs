@@ -166,6 +166,16 @@ impl Native for Providers {
             }
             return Ok(Output::Json(detail));
         }
+        if call.argv.first().map(String::as_str) == Some("file-read") {
+            let input = call.payload.unwrap();
+            return Ok(Output::Json(json!({
+                "name":"codex/project/test","request_id":input["request_id"],
+                "run_id":"run","conversation_id":"conversation",
+                "requested_path":input["path"],"path":r"C:\work\file.txt",
+                "file_name":"file.txt","mime":"text/plain","bytes":3,
+                "data_base64":"YWJj","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            })));
+        }
         assert_eq!(call.argv.first().map(String::as_str), Some("send"));
         self.writes.set(self.writes.get() + 1);
         Ok(Output::Json(json!({"status":"submitted"})))
@@ -653,4 +663,101 @@ async fn unix_mutations_do_not_gain_a_windows_fresh_inspection_or_payload_rewrit
             fresh_payload_unchanged(&connector, &request);
         }
     }
+}
+
+#[test]
+fn windows_speech_requires_an_explicit_local_contract_and_matching_commands() {
+    use zerus_mobile_connector::capabilities::{SPEECH, SPEECH_CONFIG, VOICE, WINDOWS_SPEECH};
+    let help = format!("{WINDOWS_HELP_MARKER}\nhgs speech --json\nhgs voice <session> --json");
+    let old = Flags::from_help(&help);
+    let marker = Flags::from_help(&format!("{WINDOWS_HELP_MARKER}\n{WINDOWS_SPEECH}"));
+    let current = Flags::from_help(&format!("{help}\n{WINDOWS_SPEECH}"));
+    let advertised = current.advertised(true);
+    let operations = advertised["operations"].as_array().unwrap();
+    for op in SPEECH.iter().chain(VOICE) {
+        assert!(!old.windows_accepts(op));
+        assert!(!marker.windows_accepts(op));
+        assert!(current.windows_accepts(op));
+        assert!(operations.contains(&json!(op)));
+    }
+    for op in SPEECH_CONFIG {
+        assert!(!current.windows_accepts(op));
+        assert!(!operations.contains(&json!(op)));
+    }
+    assert!(!current.peers);
+}
+
+#[test]
+fn windows_document_reads_require_both_cli_contracts() {
+    use zerus_mobile_connector::capabilities::WINDOWS_READS;
+    let help = format!("{WINDOWS_HELP_MARKER}\nhgs file-read <session> --json\nhgs attachment <session> --request ID --index N");
+    let old = Flags::from_help(&help);
+    let current = Flags::from_help(&format!("{help}\n{WINDOWS_READS}"));
+    for op in ["file_read", "attachment_read"] {
+        assert!(!old.windows_accepts(op));
+        assert!(current.windows_accepts(op));
+        assert!(current.advertised(true)["operations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(op)));
+    }
+    assert!(
+        !Flags::from_help(&format!("{WINDOWS_HELP_MARKER}\n{WINDOWS_READS}"))
+            .windows_accepts("file_read")
+    );
+    assert!(!current.windows_accepts("voice_submit"));
+    assert!(!current.peers);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn windows_document_range_rechecks_the_target_before_cache_and_retains_native_identity() {
+    let scratch = Scratch::new("windows-document");
+    let connector = providers(&scratch, true, json!("codex"), vec![]);
+    connector.flags.set(
+        Flags {
+            windows_reads: true,
+            file_read: true,
+            archive: true,
+            ..Flags::default()
+        }
+        .windows_local(),
+    );
+    let request = |index: u8| {
+        let id = format!("00000000-0000-4000-8000-{index:012}");
+        json!({"request_id":id, "operation":"file_read", "session":"codex/project/test",
+            "payload":{"request_id":id,"expected_run_id":"run","expected_conversation_id":"conversation",
+            "path":"file.txt","offset":0,"length":2}})
+    };
+    let first = finished(connector.execute(request(1)).await.unwrap());
+    assert_eq!(first["result"]["requested_path"], "file.txt", "{first}");
+    assert_eq!(first["result"]["path"], "/C:/work/file.txt");
+    assert_eq!(first["result"]["data_base64"], "YWI=");
+    let mut second = request(2);
+    second["payload"]["sha256"] = first["result"]["sha256"].clone();
+    second["payload"]["offset"] = json!(2);
+    *connector.native.provider.borrow_mut() = json!("opencode");
+    for item in [second.clone(), {
+        let mut archive = request(3);
+        archive["payload"]["archive_id"] = json!(ARCHIVE);
+        archive
+    }] {
+        let refused = finished(connector.execute(item).await.unwrap());
+        assert_eq!(refused["state"], "failed", "{refused}");
+        assert_eq!(
+            refused["error"],
+            zerus_mobile_connector::capabilities::WINDOWS_PROVIDER_REFUSAL
+        );
+    }
+    *connector.native.provider.borrow_mut() = json!("codex");
+    assert_eq!(connector.execute(second).await.unwrap(), Outcome::Replayed);
+    assert_eq!(
+        connector
+            .native
+            .calls
+            .borrow()
+            .iter()
+            .filter(|argv| argv[0] == "file-read")
+            .count(),
+        1
+    );
 }

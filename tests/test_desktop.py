@@ -59,6 +59,20 @@ def current_store_schema(sources=None):
 SCHEMA = current_store_schema()
 
 
+def cleanup_desktop(temp):
+    # Windows can still report a nonempty directory while deletion of
+    # the service's last files is pending, even after the process exits.
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            temp.cleanup()
+            return
+        except OSError as error:
+            if getattr(error, 'winerror', None) != 145 or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 class Desktop(unittest.TestCase):
     @unittest.skipUnless(os.name == 'posix', 'Unix directory mode migration')
     def test_native_startup_preparation_repairs_only_the_owned_state_directory(self):
@@ -275,8 +289,9 @@ finally:
         status = self.cli('desktop', 'status', '--json')
         scope = dict(configuration=status['configuration'], service_epoch=status['epoch'])
         creation, clone = str(uuid.uuid4()), str(uuid.uuid4())
+        parent = 'C:/srv' if os.name == 'nt' else '/srv'
         original = dict(id=creation, creation_schema=1, created=1, revision=4, cmd='codex', tag='example',
-                        host='', state='cloning', repository=True, parent='/srv', target='/srv/repo',
+                        host='', state='cloning', repository=True, parent=parent, target=parent + '/repo',
                         repository_name='repo', url='https://example.invalid/repo.git', clone_id=clone,
                         expected_machine='22222222-2222-4222-8222-222222222222')
         intent = dict(scope=scope, creation_id=creation, clone_request_id=clone, revision=4,
@@ -298,6 +313,9 @@ finally:
             self.assertEqual(db.execute('SELECT count(*) FROM desktop_creation_clones').fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT rows,bytes,active FROM desktop_creation_clone_budget').fetchone(), (0, 0, 0))
         self.assertEqual(status['operation_queue']['kinds']['creation_clone']['undrained'], 0)
+        if sys.platform.startswith(('linux', 'darwin', 'win32')):
+            usage = subprocess.check_output([str(HGS), '--help'], env=self.env, text=True, timeout=10)
+            self.assertIn('Desktop creation clone ABI: desktop-creation-clone-v1', usage)
 
     def test_creation_worktree_is_a_closed_native_intent_with_scoped_read_only_lookup(self):
         self.serve()
@@ -330,8 +348,7 @@ finally:
         status = self.cli('desktop', 'status', '--json')
         self.assertEqual(status['operation_queue']['kinds']['creation_worktree']['undrained'], 0)
         help_text = subprocess.run([str(HGS), '--help'], env=self.env, capture_output=True, text=True).stdout
-        # Only Linux binds the owned checkout's Git to a descriptor link.
-        if sys.platform.startswith('linux'):
+        if sys.platform.startswith(('linux', 'darwin', 'win32')):
             self.assertIn('Desktop creation worktree ABI: desktop-creation-worktree-v1', help_text)
         else:
             self.assertNotIn('desktop-creation-worktree', help_text)
@@ -396,7 +413,11 @@ finally:
             self.assertEqual(db.execute('SELECT count(*) FROM desktop_operation_attempts').fetchone()[0], 0)
 
     def test_task_message_is_a_closed_native_intent_with_scoped_read_only_lookup(self):
-        self.serve()
+        # Exercise the real staging root under the temporary Windows profile.
+        # Its inherited OWNER RIGHTS grant differs from an explicitly created
+        # service directory. A passive service alone would miss this failure.
+        self.env['HGS_PEERS'] = ''
+        self.serve(background=os.name == 'nt')
         status = self.cli('desktop', 'status', '--json')
         scope = dict(configuration=status['configuration'], service_epoch=status['epoch'])
         request = str(uuid.uuid4())
@@ -429,8 +450,7 @@ finally:
         self.assertEqual(status['operation_queue']['kinds']['task_message']['inputs'],
                          dict(charged=0, bytes=0, review=0, full=False))
         help_text = subprocess.run([str(HGS), '--help'], env=self.env, capture_output=True, text=True).stdout
-        # macOS refuses every original until a qualified child seam exists.
-        if sys.platform.startswith('linux'):
+        if sys.platform.startswith(('linux', 'darwin', 'win32')):
             self.assertIn('Desktop task message ABI: desktop-task-message-v1', help_text)
             self.assertIn('Desktop task message references: desktop-task-message-reference-v1', help_text)
             self.assertIn('Desktop task message input review: desktop-task-message-input-review-v1', help_text)
@@ -441,16 +461,47 @@ finally:
         # Only an existing private directory, which the actor creates when it
         # starts, is ever named.
         held = self.desktop / 'task-message-staging'
-        if (sys.platform.startswith('linux') or sys.platform == 'darwin') and held.is_dir():
+        if os.name == 'nt':
+            self.assertTrue(held.is_dir())
+            self.assertTrue((self.desktop / 'task-message-inputs').is_dir())
+        if sys.platform.startswith(('linux', 'darwin', 'win32')) and held.is_dir():
             self.assertEqual(staging['scope'], scope)
             self.assertTrue(staging['read_only'])
-            self.assertEqual(Path(staging['staging']), held)
-            self.assertEqual(held.stat().st_mode & 0o777, 0o700)
+            self.assertTrue(held.samefile(staging['staging']))
+            if os.name == 'posix':
+                self.assertEqual(held.stat().st_mode & 0o777, 0o700)
         else:
             self.assertEqual(staging['code'], 'task_message_staging_unavailable')
         moved = dict(scope, service_epoch=str(uuid.uuid4()))
         self.assertEqual(self.cli('desktop', 'request', '--json', data=dict(op='task_message_staging', scope=moved))['code'],
                          'task_message_staging_unavailable')
+
+    def test_service_reports_its_running_cli_and_disk_state(self):
+        self.serve()
+        status = self.cli('desktop', 'status', '--json')
+        installation = status['cli_installation']
+        self.assertEqual(installation['version'], status['version'])
+        self.assertRegex(installation['source'], r'^(?:[0-9a-f]{40})?$')
+        self.assertEqual(installation['disk'], 'current')
+        if sys.platform.startswith(('linux', 'darwin', 'win32')):
+            self.assertIsInstance(status['question_routes'], bool)
+            usage = subprocess.check_output([str(HGS), '--help'], env=self.env, text=True, timeout=10)
+            self.assertIn('Desktop question route: route-questions-v1', usage)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mac original child transport')
+    def test_mac_original_rejects_an_incomplete_frame_and_preserves_observation_stdin(self):
+        def run(args, data):
+            return subprocess.run([str(HGS), *args], env=self.env, input=data, capture_output=True, timeout=10)
+        entry = ['--desktop-original-stdin']
+        for invalid in [b'', b'\xff' * 4, b'\0\0\0\x05[', b'\0\0\0\x08["help"]']:
+            self.assertEqual(run(entry, invalid).returncode, 2)
+        args = ['answer', 'claude/example', '--observe', '--json']
+        payload = b'{"question_id":"example"}'
+        direct = run(args, payload)
+        header = json.dumps(args).encode()
+        framed = run(entry, len(header).to_bytes(4, 'big') + header + payload)
+        self.assertEqual((direct.returncode, direct.stdout, direct.stderr),
+                         (framed.returncode, framed.stdout, framed.stderr))
 
     def test_deferred_send_is_a_closed_native_intent_with_scoped_read_only_lookup(self):
         self.serve()
@@ -484,8 +535,7 @@ finally:
         self.assertEqual(status['operation_queue']['kinds']['deferred_send']['undrained'], 0)
         self.assertFalse(status['operation_queue']['kinds']['deferred_send']['authority'])
         help_text = subprocess.run([str(HGS), '--help'], env=self.env, capture_output=True, text=True).stdout
-        # macOS refuses every original until a qualified child seam exists.
-        if sys.platform.startswith('linux'):
+        if sys.platform.startswith(('linux', 'darwin', 'win32')):
             self.assertIn('Desktop deferred send ABI: desktop-deferred-send-v1',
                           [line.strip() for line in help_text.splitlines()])
         else:
@@ -526,8 +576,7 @@ finally:
         self.assertEqual(status['operation_queue']['kinds']['deferred_answer']['undrained'], 0)
         self.assertFalse(status['operation_queue']['kinds']['deferred_answer']['authority'])
         help_text = subprocess.run([str(HGS), '--help'], env=self.env, capture_output=True, text=True).stdout
-        # macOS refuses every original until a qualified child seam exists.
-        if sys.platform.startswith('linux'):
+        if sys.platform.startswith(('linux', 'darwin', 'win32')):
             self.assertIn('Desktop deferred answer ABI: desktop-deferred-answer-v1',
                           [line.strip() for line in help_text.splitlines()])
             self.assertIn('Desktop deferred answer update phase: desktop-deferred-answer-update-phase-v1',
@@ -568,8 +617,7 @@ finally:
         self.assertEqual(status['operation_queue']['kinds']['compact_to_send']['undrained'], 0)
         self.assertFalse(status['operation_queue']['kinds']['compact_to_send']['authority'])
         help_text = subprocess.run([str(HGS), '--help'], env=self.env, capture_output=True, text=True).stdout
-        # macOS refuses every original until a qualified child seam exists.
-        if sys.platform.startswith('linux'):
+        if sys.platform.startswith(('linux', 'darwin', 'win32')):
             self.assertIn('Desktop deferred compact to send ABI: desktop-deferred-compact-to-send-v1',
                           [line.strip() for line in help_text.splitlines()])
         else:
@@ -616,8 +664,7 @@ finally:
         self.assertEqual(status['operation_queue']['kinds']['session_resume']['undrained'], 0)
         self.assertFalse(status['operation_queue']['kinds']['session_resume']['authority'])
         help_text = subprocess.run([str(HGS), '--help'], env=self.env, capture_output=True, text=True).stdout
-        # macOS refuses every original until a qualified child seam exists.
-        if sys.platform.startswith('linux'):
+        if sys.platform.startswith(('linux', 'darwin', 'win32')):
             self.assertIn('Desktop deferred session resume ABI: desktop-deferred-session-resume-v1',
                           [line.strip() for line in help_text.splitlines()])
             # A client offers a Codex session only to a service with this marker.
@@ -632,8 +679,9 @@ finally:
         status = self.cli('desktop', 'status', '--json')
         scope = dict(configuration=status['configuration'], service_epoch=status['epoch'])
         creation = str(uuid.uuid4())
+        parent = 'C:/srv' if os.name == 'nt' else '/srv'
         original = dict(id=creation, creation_schema=1, created=1, revision=6, cmd='codex', tag='example',
-                        host='', state='launching', auto=False, target='/srv/repo', launch_id=creation,
+                        host='', state='launching', auto=False, target=parent + '/repo', launch_id=creation,
                         launch_dispatched=True, expected_machine='22222222-2222-4222-8222-222222222222')
         intent = dict(scope=scope, creation_id=creation, launch_id=creation, revision=6,
                       original=json.dumps(original, separators=(',', ':')))
@@ -657,7 +705,7 @@ finally:
         status = self.cli('desktop', 'status', '--json')
         self.assertEqual(status['operation_queue']['kinds']['creation_launch']['undrained'], 0)
         help_text = subprocess.run([str(HGS), '--help'], env=self.env, capture_output=True, text=True).stdout
-        if sys.platform.startswith('linux') or sys.platform == 'darwin':
+        if sys.platform.startswith(('linux', 'darwin', 'win32')):
             self.assertIn('Desktop creation launch ABI: desktop-creation-launch-v1', help_text)
         else:
             self.assertNotIn('desktop-creation-launch', help_text)
@@ -967,7 +1015,7 @@ finally:
         # macOS's per-user TMPDIR (/var/folders/...) leaves too little of the
         # 104-byte socket path for the desktop service under nested state dirs.
         temp = tempfile.TemporaryDirectory(prefix='hgs-desk-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR', '/tmp') if sys.platform == 'darwin' else None)
-        self.addCleanup(temp.cleanup)
+        self.addCleanup(cleanup_desktop, temp)
         self.root = Path(temp.name).resolve()
         self.state = self.root / 'state'
         self.desktop = self.state / 'desktop'
@@ -1677,6 +1725,23 @@ finally:
         marker_path = self.desktop / 'handoff-v1.json'
         marker_path.write_text(json.dumps(marker))
         marker_path.chmod(0o600)
+        if os.name == 'nt':
+            # Elevated Python can create files owned by Administrators. Match
+            # the user-owned files the native writer produces, keeping the ACL.
+            shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+            subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', """
+                $ErrorActionPreference = 'Stop'
+                $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+                foreach ($path in ($env:FIXTURE_PATHS | ConvertFrom-Json)) {
+                    $acl = Get-Acl -LiteralPath $path
+                    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $user) {
+                        $acl.SetOwner($user)
+                        Set-Acl -LiteralPath $path -AclObject $acl
+                    }
+                }
+            """], env=dict(self.env, FIXTURE_PATHS=json.dumps([
+                str(path) for path in (self.state, self.desktop, folder.parent, folder, record_path, marker_path)
+            ])), timeout=15, check=True)
         return marker_path, record_path, marker
 
     def assert_passive_import(self, reason):

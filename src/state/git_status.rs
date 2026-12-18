@@ -232,10 +232,18 @@ struct Remote {
     cached: Option<Value>,
 }
 
+// Start renewing verified evidence before the desktop's 60 s deadline.
+// Leave time for the three-second check and queueing. Failures still use
+// the full cache interval, as do one-shot CLI reads.
+const REMOTE_TTL: f64 = 60.0;
+pub(crate) fn watch_remote_interval(state: &Value) -> f64 {
+    if state == "verified" { REMOTE_TTL - 5.0 } else { REMOTE_TTL }
+}
+
 // Resolve all local evidence before the expensive file inventory. On a
 // cache hit the inventory is the final checkout check. On a network miss
 // compare two inventories, one on each side of the remote request.
-fn local_remote(path: &Path, branch: &str, common: &str, data: &mut Value) -> Option<Remote> {
+fn local_remote(path: &Path, branch: &str, common: &str, data: &mut Value, watching: bool) -> Option<Remote> {
     // A failed or timed-out lookup is no evidence that no upstream is
     // configured: keep remote_state unknown.
     let upstream = text(path, &["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)", branch], local())?;
@@ -263,7 +271,10 @@ fn local_remote(path: &Path, branch: &str, common: &str, data: &mut Value) -> Op
     let cache = root().join("git-status-cache").join(format!("{:x}.json", Sha256::digest(identity.as_bytes())));
     let cached = fs::metadata(&cache).ok().filter(|m| m.len() < 4096)
         .and_then(|_| fs::read(&cache).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .filter(|value| (0.0..60.0).contains(&(now() - value["at"].as_f64().unwrap_or(0.0))));
+        .filter(|value| {
+            let ttl = if watching { watch_remote_interval(&value["state"]) } else { REMOTE_TTL };
+            (0.0..ttl).contains(&(now() - value["at"].as_f64().unwrap_or(0.0)))
+        });
     Some(Remote { cache, tracking, cached })
 }
 
@@ -285,7 +296,7 @@ fn remote_check(cwd: &Path, remote: &str, reference: &str, tracking: &str, cache
     result
 }
 
-pub(super) fn inspect(path: &Path) -> Value {
+pub(super) fn inspect(path: &Path, watching: bool) -> Value {
     let mut data = json!({"state":"unavailable","path":path,"sampled_at":now(),"remote_state":"unknown"});
     let Some(path) = crate::platform::canonical(path).ok().filter(|p| p.is_dir()) else {
         data["state"] = json!("folder_unavailable"); return data;
@@ -296,7 +307,7 @@ pub(super) fn inspect(path: &Path) -> Value {
     let branch = text(&path, &["symbolic-ref", "--quiet", "HEAD"], local());
     let lookup = match (branch.as_deref(), common.as_deref()) {
         (Some(branch), Some(common)) if branch.starts_with("refs/heads/") =>
-            local_remote(&path, branch, common, &mut data),
+            local_remote(&path, branch, common, &mut data, watching),
         _ => None,
     };
     // Each read has its own bound: a stalled tracking query does not consume
@@ -348,7 +359,7 @@ pub(super) fn inspect(path: &Path) -> Value {
 }
 
 pub(super) fn dispatch(args: &[String]) -> Result<i32> {
-    println!("{}", inspect(Path::new(&folder(args, "git-status")?)));
+    println!("{}", inspect(Path::new(&folder(args, "git-status")?), false));
     Ok(0)
 }
 
@@ -440,7 +451,7 @@ mod tests {
         let bound = PATIENT / 2;
         let status = with_bound(bound, || {
             SLOW_CHANGES.with(|slow| slow.set(bound + Duration::from_millis(500)));
-            inspect(&repo)
+            inspect(&repo, false)
         });
         assert_eq!(status["state"], "ok", "{status}");
         assert!(status["root"].is_string() && status["common_dir"].is_string(), "{status}");
@@ -496,7 +507,7 @@ mod tests {
             assert!(status.success(), "{args:?}");
         };
         let index = fs::read(repo.join(".git").join("index")).unwrap();
-        let status = with_bound(PATIENT, || inspect(&repo));
+        let status = with_bound(PATIENT, || inspect(&repo, false));
         assert_eq!(status["state"], "ok", "{status}");
         let changes = &status["changes"];
         assert_eq!((changes["added"].as_u64(), changes["deleted"].as_u64()), (Some(2), Some(1)), "{status}");
@@ -513,7 +524,7 @@ mod tests {
         // A clean checkout has no changes entry; a missing folder says so.
         fs::remove_file(repo.join("new.txt")).unwrap();
         run(&["checkout", "-q", "--", "a.txt"]);
-        let clean = with_bound(PATIENT, || inspect(&repo));
+        let clean = with_bound(PATIENT, || inspect(&repo, false));
         assert!(clean["state"] == "ok" && clean.get("changes").is_none(), "{clean}");
         assert_eq!(super::diff(&dir.path().join("missing"))["state"], "folder_unavailable");
     }

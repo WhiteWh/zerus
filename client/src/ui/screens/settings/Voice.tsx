@@ -1,5 +1,6 @@
 import { TextInput } from "../../lib/TextField";
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { inTauri } from "../../../bridge";
@@ -39,8 +40,18 @@ interface Microphone { id: string; name: string; default: boolean }
 
 const [view, setShown] = createSignal<View | undefined>();
 /** Shows `next` unless a newer view already arrived (answers and events race). */
-const setView = (next: View) => { if (next.seq > (view()?.seq ?? 0)) setShown(next); };
-const [media, setMedia] = createSignal(false);
+const setView = (next: View) => {
+  const previous = view();
+  if (next.seq <= (previous?.seq ?? 0)) return;
+  // The core clears the details during a refresh. Retain them only while
+  // re-reading the same selection. A failed read must clear them again.
+  const selected = (v: View) => v.selected == null ? undefined : v.profiles[v.selected]?.id;
+  if (!next.loaded && !next.can_refresh && previous?.details && previous.host === next.host
+      && selected(previous) && selected(previous) === selected(next)) {
+    setShown({ ...next, details: previous.details });
+  } else setShown(next);
+};
+const [media, setMedia] = createSignal<boolean>();
 const [microphones, setMicrophones] = createSignal<Microphone[]>([]);
 
 /** One action on the page; the answer is the page as the core now has it. */
@@ -98,9 +109,15 @@ export function VoiceSection() {
     // for the next one.
     listen<View>("speech-settings", (e) => setView(e.payload)).then((off) => { if (gone) off(); else { stop = off; void input("show"); } }, () => {});
     onCleanup(() => { gone = true; stop?.(); });
-    void input("show");
   });
   const v = () => view();
+  const [profiles, setProfiles] = createStore<(ProfileRow & { key: string })[]>([]);
+  createEffect(() => {
+    const current = v();
+    setProfiles(reconcile(current?.profiles.map((p) => ({
+      ...p, key: JSON.stringify([current.host, p.id]),
+    })) ?? [], { key: "key" }));
+  });
   const microphone = () => text("speech/microphone");
   const microphoneOptions = createMemo<Option[]>(() => {
     const options = [{ value: "", label: tr("System default microphone") }, ...microphones().map((m) => ({ value: m.id, label: m.name }))];
@@ -129,7 +146,7 @@ export function VoiceSection() {
           </div>
         </div>
         <div class="voice-list" role="listbox" aria-label={tr("Speech providers")} aria-disabled={!v()?.loaded}>
-          <For each={v()?.profiles ?? []}>
+          <For each={profiles}>
             {(p, index) => (
               <button type="button" role="option" class="voice-item" classList={{ on: v()?.selected === index() }} aria-selected={v()?.selected === index()}
                 title={p.reason || undefined} disabled={!v()?.loaded}
@@ -145,7 +162,9 @@ export function VoiceSection() {
             )}
           </For>
         </div>
-        <Show when={v()?.details}>{(details) => <Lines class="muted" text={details()} />}</Show>
+        <div class="voice-details">
+          <Show when={v()?.details}>{(details) => <Lines class="muted" text={details()} />}</Show>
+        </div>
         <div class="set-actions">
           <button type="button" class="btn" disabled={!v()?.can_add} onClick={() => void input("open_editor", { create: true })}><Icon name="plus" size={13} />{tr("Add")}</button>
           <button type="button" class="btn" disabled={!v()?.can_edit} onClick={() => void input("open_editor", { create: false })}><Icon name="pencil" size={13} />{tr("Edit")}</button>
@@ -155,8 +174,10 @@ export function VoiceSection() {
           <button type="button" class="btn" disabled={!v()?.can_use_default} onClick={() => void input("use_default")}><Icon name="star" size={13} />{tr("Use as default")}</button>
         </div>
         <p class="set-group-hint">{tr("Test sends a short synthetic recording from the selected computer. It may load a prepared model or use the remote API; it does not use your microphone or send anything to an agent.")}</p>
-        <Show when={v()?.default_text}>{(text) => <Status>{text()}</Status>}</Show>
-        <Show when={v()?.status}>{(text) => <Status kind={v()?.can_refresh ? "muted" : "busy"}>{text()}</Status>}</Show>
+        <div class="voice-status">
+          <Show when={v()?.default_text}>{(text) => <Status>{text()}</Status>}</Show>
+          <Show when={v()?.status}>{(text) => <Status kind={v()?.can_refresh ? "muted" : "busy"}>{text()}</Status>}</Show>
+        </div>
         <Show when={v()?.result}>{(text) => <Status kind={v()?.result_failed ? "error" : "ok"}>{text()}</Status>}</Show>
         <Show when={v()?.pending}>{(text) => <Status kind="warn">{text()}</Status>}</Show>
         <div class="set-actions">
@@ -173,16 +194,16 @@ export function VoiceSection() {
         <Show when={documentationFailure()}>{(failure) => <Lines class="dlg-error" text={failure()} />}</Show>
       </Group>
       <Group anchor="microphone" title={trNoop("This device")}>
-        <Show when={media()}>
+        <Show when={media() ?? inTauri()}>
           <div class="set-row">
             <div class="set-row-text"><label class="set-label" for="voice-mic">{tr("Microphone on this device")}</label></div>
             <div class="set-row-control">
-              <Select id="voice-mic" value={microphone()} options={microphoneOptions()} onChange={(id) => void setSetting("speech/microphone", id)} />
+              <Select id="voice-mic" disabled={!media()} value={microphone()} options={microphoneOptions()} onChange={(id) => void setSetting("speech/microphone", id)} />
             </div>
           </div>
         </Show>
         <p class="set-group-hint">{tr("Provider settings and credentials stay on their processing computer. Recordings are limited to two minutes. Original audio and recognized text remain in conversation history; your typed draft stays separate.")}</p>
-        <Show when={v()?.statistics}>{(text) => <Lines class="muted voice-stats" text={trText(text())} />}</Show>
+        <Lines class="muted voice-stats" text={v()?.statistics ? trText(v()!.statistics!) : ""} />
       </Group>
       <Show when={v()?.editor}>{(editor) => <ProviderEditor editor={editor()} />}</Show>
       <Show when={ask()}>{(asked) => <RemoveQuestion text={asked().text} answer={removeAnswer} />}</Show>

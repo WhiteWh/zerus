@@ -28,7 +28,7 @@ use zerus_client_core::attachments;
 
 use super::{lock, Composers, Spawn};
 
-const APP_ORIGIN: &str = if cfg!(windows) {
+pub(crate) const APP_ORIGIN: &str = if cfg!(windows) {
     "http://tauri.localhost"
 } else {
     "tauri://localhost"
@@ -254,7 +254,7 @@ fn decode(path: &str) -> Option<String> {
 
 /// What a request's `Range` asks of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Wanted {
+pub(crate) enum Wanted {
     /// No range, an `If-Range`, or a unit other than bytes (RFC 9110 §14.2).
     Whole,
     /// Bytes `start..=end`, the end clamped to the last byte.
@@ -281,7 +281,7 @@ fn wanted(headers: &tauri::http::HeaderMap, len: usize) -> Wanted {
 /// One `Range` field: a unit other than `bytes` is ignored (RFC 9110
 /// §14.2); a field without a unit token is unsatisfiable, and so is a
 /// bytes range `byte_range` refuses.
-fn range(spec: &str, len: usize) -> Wanted {
+pub(crate) fn range(spec: &str, len: usize) -> Wanted {
     let Some((unit, set)) = spec.trim().split_once('=') else {
         return Wanted::Unsatisfiable;
     };
@@ -433,7 +433,7 @@ pub(super) fn waiting_file(composers: &Composers, rest: &str) -> Option<Arc<[u8]
 }
 
 /// The bytes a type is sniffed from.
-const HEAD_BYTES: usize = 64 * 1024;
+pub(crate) const HEAD_BYTES: usize = 64 * 1024;
 
 /// A cached copy, opened once, and its size, taken from the open handle: a
 /// regular file of at most 10 MiB.
@@ -549,9 +549,15 @@ fn media_answer(request: &Request<Vec<u8>>, file: &Path) -> Response<Vec<u8>> {
     if handle.seek(SeekFrom::Start(start as u64)).is_err() || handle.take(count as u64).read_to_end(&mut body).is_err() || body.len() != count {
         return status(StatusCode::NOT_FOUND);
     }
-    let builder = guarded(Response::builder())
-        .header(header::CONTENT_TYPE, mime)
+    let mut builder = guarded(Response::builder())
+        .header(header::CONTENT_TYPE, mime.as_str())
         .header(header::ACCEPT_RANGES, "bytes");
+    // WebKitGTK refuses custom protocols as a video source. Allow only the
+    // app origin already checked by respond_with to fetch a bounded video
+    // for a Blob. Keep image, partial and ungranted responses unchanged.
+    if part.is_none() && mime.starts_with("video/") && request.headers().contains_key(header::ORIGIN) {
+        builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, APP_ORIGIN);
+    }
     match part {
         Some((start, end)) => finish(
             builder
@@ -838,6 +844,41 @@ mod tests {
             request = request.header("range", range);
         }
         request.body(Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn media_video_fetch_is_limited_to_the_app_and_granted_whole_video() {
+        let root = dir("media-video");
+        let (c, _) = hub(&root);
+        let file = root.join("clip.mp4");
+        let mp4 = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41";
+        std::fs::write(&file, mp4).unwrap();
+        let token = "b".repeat(32);
+        let url = format!("media%2F{token}");
+        let serve = |request: &Request<Vec<u8>>| {
+            respond_with(&c, "main", request, |_, _, _| None, |key| (key == token).then(|| file.clone()))
+        };
+        let mut req = get(&url, None);
+        let cors = header::ACCESS_CONTROL_ALLOW_ORIGIN;
+        assert!(!serve(&req).headers().contains_key(&cors));
+        req.headers_mut().insert(header::ORIGIN, APP_ORIGIN.parse().unwrap());
+        let ok = serve(&req);
+        assert_eq!(ok.status(), 200);
+        assert_eq!(ok.headers()[&cors], APP_ORIGIN);
+        assert_eq!(ok.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(ok.body().as_slice(), mp4);
+        req.headers_mut().insert(header::RANGE, "bytes=0-1".parse().unwrap());
+        let partial = serve(&req);
+        assert_eq!(partial.status(), 206);
+        assert!(!partial.headers().contains_key(&cors));
+        req.headers_mut().remove(header::RANGE);
+        req.headers_mut().insert(header::ORIGIN, "https://example.org".parse().unwrap());
+        assert_eq!(serve(&req).status(), 403);
+        req.headers_mut().insert(header::ORIGIN, APP_ORIGIN.parse().unwrap());
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(!serve(&req).headers().contains_key(&cors));
+        std::fs::File::create(&file).unwrap().set_len(MEDIA_WHOLE as u64 + 1).unwrap();
+        assert_eq!(serve(&req).status(), 413);
     }
 
     #[test]

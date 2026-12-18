@@ -61,7 +61,11 @@ pub struct CatalogPage {
     pub last_known: bool,
     pub stale: bool,
     pub complete: bool,
+    #[serde(default)]
+    pub loading: bool,
     pub items: Vec<CatalogItem>,
+    #[serde(default)]
+    pub preview: Vec<CatalogItem>,
     pub next_cursor: Option<String>,
 }
 fn envelope(value: &Value, request: &str, epoch: &str, computer: &str) -> bool {
@@ -97,6 +101,46 @@ impl CatalogPage {
             return Err("invalid_catalog_page");
         }
         let page: Self = serde_json::from_value(value).map_err(|_| "invalid_catalog_page")?;
+        if page.loading {
+            let mut keys = std::collections::BTreeSet::new();
+            if !page.last_known
+                || !page.preview.is_empty()
+                || page.complete
+                || page.stale
+                || page.identity.projection.is_some()
+                || page.revision.is_some()
+                || page.start_revision.is_some()
+                || !page.online
+                || page.items.len() > CATALOG_ROWS
+                || page.items.iter().any(|i| {
+                    !keys.insert(&i.key)
+                        || zerus_watch_protocol::catalog_key(&i.row).as_ref() != Some(&i.key)
+                })
+            {
+                return Err("invalid_catalog_prefix");
+            }
+        }
+        if !page.preview.is_empty() {
+            let mut keys = std::collections::BTreeSet::new();
+            if !page.online
+                || !page.last_known
+                || page.stale
+                || page.complete
+                || page.identity.projection.is_some()
+                || page.start_revision.is_some()
+                || page.revision.is_some()
+                || page.next_cursor.is_some()
+                || !page.items.is_empty()
+                || page.preview.len() > zerus_watch_protocol::PREVIEW_ROWS
+                || page.preview.iter().any(|i| {
+                    !keys.insert(&i.key)
+                        || !key_valid(&i.key)
+                        || zerus_watch_protocol::preview_key(&i.row).as_ref() != Some(&i.key)
+                })
+            {
+                return Err("invalid_catalog_preview");
+            }
+        }
         if !page.identity.valid()
             || page.items.len() > CATALOG_ROWS
             || page
@@ -176,5 +220,53 @@ impl ChangePage {
             return Err("invalid_catalog_changes");
         }
         Ok(page)
+    }
+}
+
+/// Only affects which rows arrive first. The client owns local marks, draft
+/// visibility, project membership, manual ordering and action eligibility.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CatalogWindow {
+    pub filter: WindowFilter,
+    pub query: String,
+    pub accounts: Vec<String>,
+    pub folder: Option<WindowFolder>,
+    /// Ranked names from the local project layout, scoped to this computer.
+    pub names: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowFilter {
+    #[default]
+    All,
+    Attention,
+    Active,
+    Paused,
+    Archived,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowFolder {
+    pub computer: String,
+    pub path: String,
+    pub checkout: bool,
+    pub style: crate::paths::Style,
+}
+
+impl CatalogWindow {
+    pub fn valid(&self) -> bool {
+        let text = |s: &str, max| s.len() <= max && !s.chars().any(char::is_control);
+        text(&self.query, 512)
+            && self.accounts.len() <= 64
+            && self.accounts.iter().all(|s| !s.is_empty() && text(s, 4096))
+            && self.names.len() <= 48
+            && self.names.iter().all(|s| !s.is_empty() && text(s, 1024))
+            && self
+                .folder
+                .as_ref()
+                .is_none_or(|f| text(&f.computer, 255) && !f.path.is_empty() && text(&f.path, 4096))
     }
 }

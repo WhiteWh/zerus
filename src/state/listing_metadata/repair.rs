@@ -1,7 +1,7 @@
 use super::*;
 mod decode;
 use anyhow::Context;
-use std::{collections::BTreeSet, fs, io::Read};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read};
 
 const STEP_BYTES: usize = 16 << 20;
 const STEP_ENTRIES: usize = 256;
@@ -19,8 +19,12 @@ pub(in crate::state) struct Background {
     iterator: Option<(i64, i64, fs::ReadDir)>,
     changes: Option<changes::Changes>,
     covered_cut: Option<coverage::Cut>,
-    deferred_rename: Option<PendingRename>,
+    deferred_rename: Option<DeferredRename>,
     decoders: decode::Pool,
+    // Keep SQLite from checkpointing and recreating the WAL on every
+    // short census slice. This connection holds neither a snapshot nor
+    // the publisher gate. All work still uses a freshly verified Store.
+    census_reader: Option<Store>,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) before_point_commit: Option<PointCommitHook>,
     #[cfg(all(test, target_os = "linux"))]
@@ -104,7 +108,7 @@ fn recorded_membership_matches(
     }
     let until = Instant::now() + budget;
     let until = storage::listing_scope::deadline().map_or(until, |deadline| until.min(deadline));
-    let mut affected = BTreeSet::new();
+    let mut affected = BTreeMap::new();
     let mut names = BTreeSet::new();
     let mut entries = 0;
     for (folder, (old, new)) in storage::BINDING_DIRS.into_iter().zip(before.iter().zip(&after)) {
@@ -117,12 +121,20 @@ fn recorded_membership_matches(
         if old.len() != 6 || new.len() != 6 || old[..2] != new[..2] {
             return Ok(false);
         }
-        affected.insert(folder);
-        let directory = match fs::read_dir(store.root.path.join(folder)) {
+        // Pin each changed namespace for this census only. Walking from the
+        // filesystem root twice per row can exhaust the resident worker's
+        // budget even when all 20,000 bindings are unchanged.
+        let parent = checked(Directory::open_listing(&store.root.path.join(folder)))?;
+        let (device, inode) = checked(parent.object())?;
+        if new[0].as_u64() != Some(device) || new[1].as_u64() != Some(inode) {
+            return Ok(false);
+        }
+        let directory = match fs::read_dir(&parent.path) {
             Ok(directory) => directory,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
         };
+        affected.insert(folder, parent);
         for entry in directory {
             if entries == MEMBERSHIP_ENTRIES || Instant::now() >= until {
                 return Ok(false);
@@ -151,11 +163,13 @@ fn recorded_membership_matches(
         }
         recorded_entries += 1;
         let source: String = row.get(0)?;
-        if row.get::<_, bool>(1)?
-            || !Path::new(&source).parent().and_then(Path::to_str).is_some_and(|p| affected.contains(p))
-        {
+        if row.get::<_, bool>(1)? {
             continue;
         }
+        let Some(parent) = Path::new(&source).parent().and_then(Path::to_str)
+            .and_then(|folder| affected.get(folder)) else {
+            continue;
+        };
         if !names.remove(&source) {
             return Ok(false);
         }
@@ -165,11 +179,18 @@ fn recorded_membership_matches(
             continue;
         }
         let stamp: Option<String> = row.get(2)?;
-        if !stamp.as_deref().is_some_and(store::valid_version)
-            || store.source_stamp(&Key(source))? != stamp
-        {
+        let key = Key(source);
+        key.validate()?;
+        let name = Path::new(&key.0).file_name().unwrap().to_str().unwrap();
+        let Some(file) = checked(parent.open_existing_optional(name))? else {
+            return Ok(false);
+        };
+        if !stamp.as_deref().is_some_and(store::valid_version) || Some(store::version(&file)?) != stamp {
             return Ok(false);
         }
+    }
+    for parent in affected.values() {
+        checked(parent.verify_listing())?;
     }
     Ok(names.is_empty() && directories(store)? == current && Instant::now() < until)
 }
@@ -191,9 +212,11 @@ pub(super) struct PendingRename {
     path: PathBuf,
     stamp: String,
     pub epoch: String,
+    #[cfg(target_os = "linux")]
+    object: (u64, u64),
 }
 
-fn pending_rename(root: &Path) -> anyhow::Result<Option<PendingRename>> {
+fn sole_rename_entry(root: &Path) -> anyhow::Result<Option<fs::DirEntry>> {
     let mut entries = match fs::read_dir(root.join("renames")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -205,6 +228,13 @@ fn pending_rename(root: &Path) -> anyhow::Result<Option<PendingRename>> {
     if entries.next().transpose()?.is_some() {
         return Ok(None);
     }
+    Ok(Some(first))
+}
+
+fn pending_rename(root: &Path) -> anyhow::Result<Option<PendingRename>> {
+    let Some(first) = sole_rename_entry(root)? else {
+        return Ok(None);
+    };
     let name = first.file_name();
     let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
         return Ok(None);
@@ -214,7 +244,8 @@ fn pending_rename(root: &Path) -> anyhow::Result<Option<PendingRename>> {
     }
     let path = first.path();
     let file = crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Ok(None);
     }
     let stamp = store::version(&file)?;
@@ -242,6 +273,8 @@ fn pending_rename(root: &Path) -> anyhow::Result<Option<PendingRename>> {
         path,
         stamp,
         epoch: epoch.into(),
+        #[cfg(target_os = "linux")]
+        object: rename_object(&metadata),
     }))
 }
 
@@ -256,6 +289,67 @@ pub(super) fn rename_writer_active(root: &Path) -> anyhow::Result<Option<Pending
     Ok(pending_rename(root)?.and_then(|current| {
         (current.path == original.path && current.stamp == original.stamp).then_some(original)
     }))
+}
+
+// IN_CREATE can precede both the journal bytes and the atomic persist. Only
+// the resident worker may defer invalidation for that object. Readers still
+// require a stable, published journal and a matching pinned cut.
+enum DeferredRename {
+    #[cfg(target_os = "linux")]
+    Staging((u64, u64)),
+    Published(PendingRename),
+}
+
+#[cfg(target_os = "linux")]
+fn rename_object(metadata: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(target_os = "linux")]
+fn staging_rename(root: &Path) -> anyhow::Result<Option<(u64, u64)>> {
+    let Some(entry) = sole_rename_entry(root)? else {
+        return Ok(None);
+    };
+    if !entry.file_name().as_encoded_bytes().starts_with(storage::ATOMIC_PREFIX.as_bytes()) {
+        return Ok(None);
+    }
+    let metadata = match entry.metadata() {
+        Ok(metadata) => metadata,
+        // Persist may already have moved the file. Check the journal next.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !metadata.is_file()
+        || checked(storage::lock_until(&root.join(".lock"), Instant::now()))?.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(rename_object(&metadata)))
+}
+
+fn defer_rename(
+    root: &Path,
+    previous: Option<&DeferredRename>,
+) -> anyhow::Result<Option<DeferredRename>> {
+    #[cfg(target_os = "linux")]
+    if !matches!(previous, Some(DeferredRename::Published(_))) {
+        if let Some(object) = staging_rename(root)? {
+            if matches!(previous, Some(DeferredRename::Staging(old)) if *old != object) {
+                return Ok(None);
+            }
+            return Ok(Some(DeferredRename::Staging(object)));
+        }
+    }
+    let Some(active) = rename_writer_active(root)? else {
+        return Ok(None);
+    };
+    match previous {
+        #[cfg(target_os = "linux")]
+        Some(DeferredRename::Staging(object)) if *object != active.object => Ok(None),
+        Some(DeferredRename::Published(old)) if *old != active => Ok(None),
+        _ => Ok(Some(DeferredRename::Published(active))),
+    }
 }
 
 pub(super) fn directories_match_without_rename(
@@ -362,7 +456,7 @@ fn save(store: &Store, s: &Scan) -> anyhow::Result<()> {
     Ok(())
 }
 enum Observation {
-    Pending(decode::ResultSlot, String),
+    Pending(decode::ResultSlot),
     Known {
         seed: Option<String>,
         stamp: Option<String>,
@@ -375,15 +469,16 @@ enum Observation {
 fn current_route(
     store: &Store,
     key: &Key,
-    record: &Value,
+    name: &Value,
+    shadow: bool,
     stats: &mut Stats,
 ) -> anyhow::Result<bool> {
-    if key.0.contains("/") && !key.0.starts_with("bindings/") || record["rename_shadow"] == true {
+    if key.0.contains("/") && !key.0.starts_with("bindings/") || shadow {
         return Ok(true);
     }
     let path = store.root.path.join("name_routes").join(format!(
         "{}.json",
-        storage::label_key(string(record, "name"))
+        storage::label_key(name.as_str().unwrap_or_default())
     ));
     let mut file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(path) {
         Ok(file) => file,
@@ -404,7 +499,7 @@ fn current_route(
     result?;
     let route: Value = serde_json::from_slice(&raw)?;
     anyhow::ensure!(
-        route["version"] == 1 && route["name"] == record["name"],
+        route["version"] == 1 && route["name"] == *name,
         "Legacy display route identity changed"
     );
     anyhow::bail!("Legacy alias requires canonical reconciliation before display");
@@ -475,7 +570,7 @@ fn observe(
         parent = checked(parent.child(name))?;
     }
     let path = parent.path.join(relative.file_name().unwrap());
-    let mut file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path) {
+    let file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             checked(parent.verify_listing())?;
@@ -497,7 +592,9 @@ fn observe(
     {
         if projected.get("damaged").is_some() {
             damage::legacy_route_absent(&store.root, key)?;
-        } else if !current_route(store, key, &projected["record"], stats)? {
+        } else if !current_route(
+            store, key, &projected["record"]["name"], projected["record"]["rename_shadow"] == true, stats,
+        )? {
             return Ok(Observation::Later);
         }
         checked(parent.verify_listing())?;
@@ -515,29 +612,24 @@ fn observe(
     if length as usize > STEP_BYTES - stats.bytes {
         return Ok(Observation::Later);
     }
-    let mut bytes = Vec::with_capacity(length as usize);
-    let read = Read::by_ref(&mut file).take(length).read_to_end(&mut bytes);
-    stats.bytes += bytes.len();
-    read?;
-    anyhow::ensure!(
-        bytes.len() as u64 == length && store::version(&file)? == stamp,
-        "Display source changed during bounded read"
-    );
-    checked(parent.verify_listing())?;
-    let current = crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path)?;
-    anyhow::ensure!(
-        store::version(&current)? == stamp,
-        "Display source route changed during bounded read"
-    );
-    let bytes = if let Some((_, pool)) = census {
-        match pool.submit(bytes) {
-            Ok(result) => return Ok(Observation::Pending(result, stamp)),
-            Err(bytes) => bytes,
+    let input = decode::Input { parent, path, file, length, stamp };
+    let input = if let Some((_, pool)) = census {
+        match pool.submit(key, input) {
+            decode::Submission::Queued(slot) => {
+                // Charge the entire reservation before scheduling the next
+                // source, even if this read fails or its result is discarded.
+                stats.bytes += length as usize;
+                return Ok(Observation::Pending(slot));
+            }
+            decode::Submission::Inline(input) => input,
         }
     } else {
-        bytes
+        input
     };
-    decoded(store, key, stats, stamp, serde_json::from_slice(&bytes))
+    let mut bytes = Vec::with_capacity(length as usize);
+    let read = input.read(&mut bytes);
+    stats.bytes += bytes.len();
+    decoded(store, key, stats, read?, decode::prepare(key, &bytes))
 }
 
 fn decoded(
@@ -545,7 +637,7 @@ fn decoded(
     key: &Key,
     stats: &mut Stats,
     stamp: String,
-    result: serde_json::Result<Value>,
+    result: serde_json::Result<decode::Prepared>,
 ) -> anyhow::Result<Observation> {
     let value = match result {
         Ok(value) => value,
@@ -555,14 +647,13 @@ fn decoded(
         }
         Err(error) => return Err(error.into()),
     };
-    if !current_route(store, key, &value, stats)? {
+    if !current_route(store, key, &value.name, value.shadow, stats)? {
         return Ok(Observation::Later);
     }
-    let seed = Seed::encode(key, &value)?;
     Ok(Observation::Known {
-        seed: Some(seed),
+        seed: Some(value.seed?),
         stamp: Some(stamp),
-        shadow: value["rename_shadow"] == true,
+        shadow: value.shadow,
     })
 }
 fn project(
@@ -572,13 +663,7 @@ fn project(
     stats: &mut Stats,
     item: anyhow::Result<Observation>,
 ) -> anyhow::Result<bool> {
-    let observed = match item {
-        Ok(Observation::Pending(result, stamp)) => {
-            decoded(store, key, stats, stamp, result.recv().context("Catalog decoder stopped")?)
-        }
-        other => other,
-    };
-    match observed {
+    match item {
         Ok(Observation::Pending(..)) => unreachable!("a completed decode cannot be pending"),
         Ok(Observation::Later) => return Ok(false),
         Ok(Observation::Known { seed, stamp, shadow }) => {
@@ -650,6 +735,13 @@ fn project_queue(
         }
         let Some((key, item)) = pending.pop_front() else {
             return Ok(true);
+        };
+        let item = match item {
+            Ok(Observation::Pending(slot)) => slot
+                .receive()
+                .context("Catalog decoder stopped")?
+                .and_then(|(stamp, parsed)| decoded(store, &key, stats, stamp, parsed)),
+            other => other,
         };
         if !project(store, s, &key, stats, item)? {
             return Ok(false);
@@ -952,7 +1044,26 @@ fn try_point(
 }
 
 impl Background {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn census_connection(&self) -> Option<&Connection> {
+        self.census_reader.as_ref().map(|reader| &reader.db)
+    }
+
+    fn keep_census_wal(&mut self, store: &Store) {
+        if self.storage != store::Index::Certified {
+            return;
+        }
+        let Ok(object) = store.object() else { return };
+        if self.census_reader.as_ref().is_some_and(|r| r.object().ok() == Some(object)) {
+            return;
+        }
+        self.census_reader = Store::read_watch_index(&self.root, Some(object))
+            .ok()
+            .filter(|reader| reader.db.execute_batch("ROLLBACK").is_ok() && reader.db.is_autocommit());
+    }
+
     fn reset_feed(&mut self) {
+        self.census_reader = None;
         self.decoders = decode::Pool::default();
         self.iterator = None;
         self.changes = None;
@@ -960,17 +1071,17 @@ impl Background {
         self.index = None;
         self.deferred_rename = None;
     }
-    fn deferred_step(&mut self, store: &Store) -> anyhow::Result<Stats> {
-        let batch = self.changes.as_mut().unwrap().drain(STEP_ENTRIES)?;
-        let active = rename_writer_active(&self.root)?;
-        let same = active.as_ref() == self.deferred_rename.as_ref();
-        if same && batch.keys.is_empty() && (!batch.restart || batch.rename) {
-            return Ok(Stats {
-                entries: batch.entries,
-                done: true,
-                complete: true,
-                ..Stats::default()
-            });
+    fn control_step(&mut self, store: &Store, batch: changes::Batch) -> anyhow::Result<Stats> {
+        if batch.keys.is_empty() && (!batch.restart || batch.rename) {
+            if let Some(next) = defer_rename(&self.root, self.deferred_rename.as_ref())? {
+                self.deferred_rename = Some(next);
+                return Ok(Stats {
+                    entries: batch.entries,
+                    done: true,
+                    complete: true,
+                    ..Stats::default()
+                });
+            }
         }
         store.db.execute("UPDATE meta SET ready=0 WHERE id=1", [])?;
         self.reset_feed();
@@ -1004,12 +1115,14 @@ impl Background {
         }
         Ok((batch.caught_up, false))
     }
-    fn step(&mut self) -> anyhow::Result<Stats> {
+    fn step(&mut self, skip_seeds: bool) -> anyhow::Result<Stats> {
         let store = match Store::open_index(&self.root, self.storage) {
             Ok(store) => store,
-            // No event has been consumed. Dropping this stream on ordinary
-            // publisher contention would restart discovery at the prefix.
-            Err(error) if error.is::<store::PublisherBusy>() => return Ok(Stats::default()),
+            // No event has been consumed. Preserve discovery progress while a
+            // publisher holds the lease or a status reader recovers the WAL.
+            Err(error) if error.is::<store::PublisherBusy>() || sqlite_busy(&error) => {
+                return Ok(Stats::default());
+            }
             Err(error) => return Err(error),
         };
         store.verify()?;
@@ -1022,7 +1135,8 @@ impl Background {
             .as_ref()
             .is_some_and(|covered| active.as_ref() != Some(covered));
         if self.deferred_rename.is_some() && !coverage_mismatch {
-            return self.deferred_step(&store);
+            let batch = self.changes.as_mut().unwrap().drain(STEP_ENTRIES)?;
+            return self.control_step(&store, batch);
         }
         // Initialize the separate directory before capturing the root's
         // membership stamp. Subsequent certificates only change that child.
@@ -1135,23 +1249,7 @@ impl Background {
                 return Ok(point_stats);
             }
             if batch.restart {
-                if batch.rename && batch.keys.is_empty() {
-                    if let Some(pending) = rename_writer_active(&self.root)? {
-                        self.deferred_rename = Some(pending);
-                        return Ok(Stats {
-                            entries: batch.entries,
-                            done: true,
-                            complete: true,
-                            ..Stats::default()
-                        });
-                    }
-                }
-                store.db.execute("UPDATE meta SET ready=0 WHERE id=1", [])?;
-                self.reset_feed();
-                return Ok(Stats {
-                    entries: batch.entries,
-                    ..Stats::default()
-                });
+                return self.control_step(&store, batch);
             }
             let idle_cut = batch.caught_up
                 && batch.keys.is_empty()
@@ -1197,6 +1295,7 @@ impl Background {
         } else {
             None
         };
+        self.keep_census_wal(&store);
         store.db.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<Stats> {
             let until = Instant::now() + Duration::from_millis(50);
@@ -1222,7 +1321,11 @@ impl Background {
             if restart {
                 return Ok(stats);
             }
-            let writers = WriterSeeds::default();
+            let writers = if skip_seeds {
+                WriterSeeds(std::cell::OnceCell::from(None))
+            } else {
+                WriterSeeds::default()
+            };
             while stats.entries < STEP_ENTRIES && stats.rows < STEP_ROWS && Instant::now() < until {
                 match s.phase {
                     0 => {
@@ -1295,40 +1398,48 @@ impl Background {
                             stats.entries += 1;
                         }
                     }
-                    2 | 3 => {
-                        let sql = if s.phase == 2 {
-                            "SELECT source FROM queue WHERE generation=?1 AND source>?2 ORDER BY source LIMIT 128"
-                        } else {
-                            "SELECT source FROM sources WHERE ?1>=0 AND source>?2 ORDER BY source LIMIT 128"
-                        };
-                        let names = keys(&store, sql, s.generation, &s.after)?;
+                    2 => {
+                        let names = keys(
+                            &store,
+                            "SELECT source FROM queue WHERE generation=?1 AND source>?2 ORDER BY source LIMIT 128",
+                            s.generation, &s.after,
+                        )?;
                         if names.is_empty() {
-                            if s.phase == 2 {
-                                self.decoders = decode::Pool::default();
-                            }
+                            self.decoders = decode::Pool::default();
                             s.phase += 1;
                             s.after.clear();
                             continue;
                         }
-                        if s.phase == 2 {
-                            if !project_queue(
-                                &store, &mut s, names, &mut stats, &writers, &mut self.decoders, until,
-                            )? {
-                                save(&store, &s)?;
-                                return Ok(stats);
-                            }
+                        if !project_queue(
+                            &store, &mut s, names, &mut stats, &writers, &mut self.decoders, until,
+                        )? {
+                            save(&store, &s)?;
+                            return Ok(stats);
+                        }
+                    }
+                    3 => {
+                        // Limit the sources examined, including matching ones.
+                        // Filtering with NOT EXISTS before LIMIT could scan
+                        // the whole catalogue in one slice.
+                        let names = store.db.prepare_cached(
+                            "SELECT s.source, EXISTS(SELECT 1 FROM queue q
+                               WHERE q.generation=?1 AND q.source=s.source)
+                             FROM sources s WHERE s.source>?2 ORDER BY s.source LIMIT 128",
+                        )?.query_map(params![s.generation, s.after], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+                        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        if names.is_empty() {
+                            s.phase += 1;
+                            s.after.clear();
                             continue;
                         }
-                        for name in names {
+                        for (name, visited) in names {
                             if stats.entries == STEP_ENTRIES
                                 || stats.rows == STEP_ROWS
                                 || Instant::now() >= until
                             {
                                 break;
                             }
-                            let visited: bool = store.db.prepare_cached(
-                                "SELECT EXISTS(SELECT 1 FROM queue WHERE generation=?1 AND source=?2)",
-                            )?.query_row(params![s.generation, name], |r| r.get(0))?;
                             if visited {
                                 s.after = name;
                                 stats.entries += 1;
@@ -1514,6 +1625,7 @@ impl Background {
                     .execute_batch("COMMIT")
                     .context("Display repair COMMIT failed")?;
                 if stats.done {
+                    self.census_reader = None;
                     self.covered_cut = stats.published_cut.clone().filter(|_| self.changes.is_some());
                 }
                 Ok(stats)
@@ -1537,6 +1649,15 @@ pub(super) fn background_for(
     storage: store::Index,
     state: &mut Option<Background>,
 ) -> anyhow::Result<Stats> {
+    background_with_hint(root, storage, state, false)
+}
+
+pub(super) fn background_with_hint(
+    root: &Path,
+    storage: store::Index,
+    state: &mut Option<Background>,
+    skip_seeds: bool,
+) -> anyhow::Result<Stats> {
     if !enabled(root) {
         *state = None;
         return Ok(Stats::default());
@@ -1552,6 +1673,7 @@ pub(super) fn background_for(
             covered_cut: None,
             deferred_rename: None,
             decoders: decode::Pool::default(),
+            census_reader: None,
             #[cfg(all(test, target_os = "linux"))]
             before_point_commit: None,
             #[cfg(all(test, target_os = "linux"))]
@@ -1560,7 +1682,7 @@ pub(super) fn background_for(
             after_idle_drain: None,
         });
     }
-    let mut result = state.as_mut().unwrap().step();
+    let mut result = state.as_mut().unwrap().step(skip_seeds);
     if let Err(error) = &result {
         let selected = state.as_ref().unwrap().root.clone();
         // An unexpected step may already have consumed native events. Discard

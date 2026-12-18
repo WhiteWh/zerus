@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch, call
 import urllib.error
@@ -193,6 +194,80 @@ class GitHubDiscovery(unittest.TestCase):
             self.assertEqual(text.count('GITHUB_TOKEN:'), len(re.findall(
                 r'python -s -B scripts/ci/kimi-(?:native|approvals)\.py --', text)))
         self.assertEqual(found, 4)
+
+
+class QwenArchive(unittest.TestCase):
+    url = 'https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-0.30.3.tgz'
+
+    def failure(self, code=404, url=None):
+        return urllib.error.HTTPError(url or self.url, code, 'unavailable', headers([]), io.BytesIO())
+
+    def setUp(self):
+        self.elapsed = 0
+        self.get = self.enterContext(patch.object(hermes.urllib.request, 'urlopen'))
+        self.sleep = self.enterContext(patch.object(hermes.time, 'sleep', side_effect=self.advance))
+        self.enterContext(patch.object(hermes.time, 'monotonic', side_effect=lambda: self.elapsed))
+        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def advance(self, seconds):
+        self.elapsed += seconds
+
+    def test_delayed_publication_retries_only_the_selected_archive(self):
+        errors = [self.failure() for _ in range(5)]
+        self.get.side_effect = [*errors, Response(self.url, b'archive')]
+        with hermes.qwen_archive_response(self.url) as response:
+            self.assertEqual(response.read(), b'archive')
+        self.assertTrue(all(error.closed for error in errors))
+        self.assertEqual(self.get.call_args_list, [call(self.url, timeout=90)] * 6)
+        self.assertEqual(self.elapsed, 315)
+
+    def test_persistent_404_has_bounded_attempts_and_remaining_timeout(self):
+        self.get.side_effect = [self.failure() for _ in range(8)]
+        with self.assertRaises(urllib.error.HTTPError):
+            hermes.qwen_archive_response(self.url)
+        self.assertEqual(self.get.call_count, 8)
+        self.get.assert_called_with(self.url, timeout=45)
+        self.assertEqual(self.elapsed, 555)
+
+    def test_late_wakeup_does_not_open_another_request(self):
+        self.get.side_effect = self.failure()
+        self.sleep.side_effect = lambda _: self.advance(601)
+        with self.assertRaises(TimeoutError):
+            hermes.qwen_archive_response(self.url)
+        self.get.assert_called_once()
+
+    def test_partial_archive_is_not_retried(self):
+        response = Response(self.url, b'')
+        self.get.return_value = response
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(response, 'read', side_effect=[b'prefix', self.failure()]):
+            with self.assertRaises(urllib.error.HTTPError):
+                hermes.download(self.url, Path(directory) / 'qwen.tgz', open_archive=hermes.qwen_archive_response)
+        self.get.assert_called_once()
+        self.sleep.assert_not_called()
+        self.assertTrue(response.closed)
+
+    def test_other_status_or_redirected_404_fails_immediately(self):
+        for error in [self.failure(403), self.failure(500), self.failure(url=self.url + '?other')]:
+            with self.subTest(error=error):
+                self.get.reset_mock()
+                self.get.side_effect = error
+                with self.assertRaises(urllib.error.HTTPError):
+                    hermes.qwen_archive_response(self.url)
+                self.get.assert_called_once()
+                self.sleep.assert_not_called()
+
+    def test_bad_bytes_after_delay_fail_original_integrity_before_extraction(self):
+        selected = dict(name='@qwen-code/qwen-code', version='0.30.3',
+                        dist=dict(tarball=self.url, integrity='sha512-original'))
+        self.get.side_effect = [self.failure(), Response(self.url, b'wrong package')]
+        with tempfile.TemporaryDirectory() as directory, patch.object(hermes, 'extract') as extract, \
+                patch.object(hermes, 'metadata', return_value=selected) as read:
+            with self.assertRaisesRegex(ValueError, 'integrity mismatch'):
+                hermes.qwen(Path(directory), {})
+            read.assert_called_once()
+            self.assertEqual(self.get.call_count, 2)
+            extract.assert_not_called()
 
 
 class HermesDiscovery(unittest.TestCase):

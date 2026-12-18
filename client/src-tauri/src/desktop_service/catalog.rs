@@ -1,5 +1,6 @@
 //! Two independent walkers, with at most one cursor owner per computer.
 use super::*;
+mod demand;
 
 pub(super) async fn catalog_loop(
     shared: Arc<Shared>,
@@ -24,6 +25,7 @@ impl Dirty {
     pub(super) fn take_next(
         &mut self,
         last: Option<&str>,
+        preferred: Option<&str>,
     ) -> Option<(String, SourceVersion, Option<Revision>)> {
         let Dirty {
             sources,
@@ -36,12 +38,13 @@ impl Dirty {
         failures.retain(|computer, _| sources.contains_key(computer));
         pending.retain(|computer| sources.contains_key(computer));
         let eligible = |id: &&String| !running.contains(*id);
-        let computer = last
+        let first = preferred.and_then(|id| pending.get(id)).filter(eligible);
+        let computer = first.or_else(|| last
             .and_then(|id| {
                 pending
                     .range::<str, _>((std::ops::Bound::Excluded(id), std::ops::Bound::Unbounded))
                     .find(eligible)
-            })
+            }))
             .or_else(|| pending.iter().find(eligible))?
             .clone();
         pending.remove(&computer);
@@ -73,7 +76,10 @@ async fn catalog_worker(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let work = admission(&shared.dirty).take_next(last.as_deref());
+        // Only bias admission once, before normal round-robin scheduling.
+        // Never nest the pump and source locks.
+        let preferred = if last.is_none() { shared.pump.preferred_host() } else { None };
+        let work = admission(&shared.dirty).take_next(last.as_deref(), preferred.as_deref());
         if let Some((computer, source, since)) = work {
             let _slot = WalkSlot(shared, &computer);
             last = Some(computer.clone());
@@ -449,20 +455,77 @@ async fn walk(
         let mut staging = false;
         if since.is_none() {
             let mut first = true;
+            let mut loading = false;
+            let mut loading_reads = 0;
+            let mut hints = true;
+            let mut windows = demand::Windows::default();
             loop {
                 if stop.load(Ordering::Acquire) || !shared.current(computer, &source, epoch) { return Ok(()); }
                 let id = uuid::Uuid::new_v4().to_string();
-                let value = relay.request(shared, configuration, json!({"op":"catalog_page","request_id":id,"computer":computer,"cursor":cursor}), &stop).await?;
+                let mut request = json!({"op":"catalog_page","request_id":id,"computer":computer,"cursor":cursor});
+                if first && !refresh && source.online && source.projection.is_none() {
+                    request["progressive"] = json!(true);
+                }
+                if hints {
+                    let keys = shared.pump.preferred_keys(computer);
+                    if !keys.is_empty() {
+                        hints = false;
+                        request["preferred"] = json!(keys);
+                        if request.to_string().len() + 1 > zerus_watch_protocol::CONTROL_LINE_BYTES {
+                            request.as_object_mut().unwrap().remove("preferred");
+                        }
+                    }
+                }
+                if !refresh { windows.prepare(&shared.pump, computer, &mut request); }
+                let mut value = relay.request(shared, configuration, request.clone(), &stop).await?;
+                // Older actors reject unknown fields before consuming the
+                // cursor. Only that explicit refusal permits a plain read.
+                if request.get("progressive").is_some() && value["accepted"] == false && value["code"] == "invalid_catalog_request" {
+                    request.as_object_mut().unwrap().remove("progressive");
+                    value = relay.request(shared, configuration, request.clone(), &stop).await?;
+                }
+                if request.get("preferred").is_some() && value["accepted"] == false && value["code"] == "invalid_catalog_request" {
+                    request.as_object_mut().unwrap().remove("preferred");
+                    value = relay.request(shared, configuration, request, &stop).await?;
+                }
+                windows.observe(&value);
                 let page = CatalogPage::checked(value, &id, epoch, computer)?;
                 cursor = page.next_cursor.clone();
                 if !shared.current(computer, &source, epoch) { return Ok(()); }
                 if first {
+                    loading = page.loading;
+                    if loading && (refresh || source.projection.is_some()) {
+                        return Err("unexpected_catalog_prefix");
+                    }
                     let Some(bound) = shared.page_source(computer, &source, &page) else { return Ok(()); };
                     source = bound; start = page.start_revision; staging = page.last_known; first = false;
-                } else if page.identity != source.identity() || page.online != source.online || page.start_revision != start {
+                } else if page.loading != loading || page.identity != source.identity() || page.online != source.online || page.start_revision != start {
                     return Err("catalog_scope_changed");
                 }
+                if loading {
+                    // This is a separate, bounded display walk. Never finish
+                    // membership, consume the publish hint or advance deltas.
+                    loading_reads += 1;
+                    if page.items.is_empty() {
+                        if cursor.is_some() {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    } else {
+                        let rows = page.items.into_iter()
+                            .map(|item| (item.key, project(shared, computer, &source, &item.row)))
+                            .collect();
+                        deliver(shared, computer, &source, epoch, &stop, CatalogValue::Loading(rows)).await?;
+                    }
+                    if cursor.is_none() || loading_reads >= 32 { return Ok(()); }
+                    continue;
+                }
                 if let Some(head) = page.revision { shared.catalog_head(computer, &source, head); }
+                if !refresh && page.identity.projection.is_none() {
+                    let sample = page.preview.into_iter().map(|item| {
+                        (item.key, project(shared, computer, &source, &item.row))
+                    }).collect();
+                    deliver(shared, computer, &source, epoch, &stop, CatalogValue::Preview(sample)).await?;
+                }
                 for item in page.items {
                     baseline.as_mut().expect("baseline owns membership").insert(&item.key, page.revision)?;
                     row(shared, computer, &source, epoch, &stop, Change::Upsert { computer: ComputerId::from(computer),

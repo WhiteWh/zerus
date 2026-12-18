@@ -220,17 +220,18 @@ class SpeechService(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already running"):
             Jobs(self.config)
         bad = self.root / "public"
-        bad.mkdir(mode=0o755)
+        bad.mkdir()
+        bad.chmod(0o755)  # Keep the negative case public even with umask 077.
         with self.assertRaisesRegex(ValueError, "private"):
             Jobs(self.config | {"state_dir": bad})
 
     def test_guarded_peer_dispatch_preserves_speech_job_and_machine_identity(self):
         # Reuse the project's isolated SSH transport. Both hgs boundary checks
         # run normally; only the SSH process itself is synthetic.
-        from test_mobile_peers import MobilePeers
-        peer = MobilePeers("test_payload_reaches_existing_scoped_json_dispatch")
+        from test_mobile_peers import PeerFixture
+        peer = PeerFixture()
+        self.addCleanup(lambda: self.assertTrue(peer.doCleanups(), "peer fixture cleanup failed"))
         peer.setUp()
-        self.addCleanup(peer.doCleanups)
         (peer.root / "b/speech.json").write_text(self.config_path.read_text())
         server = Server(self.config, test_mode=True)
         worker = threading.Thread(target=server.serve_forever, daemon=True)

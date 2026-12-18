@@ -1,12 +1,9 @@
 //! The one original `hgs task message` child and the custody it holds.
 //!
-//! The child is this computer's own `hgs` with the plan's exact arguments, in
-//! its own process group. Its stdin is exactly the record's frozen input; its
-//! output is drained, stdout kept within a bound for the exact reply and
-//! stderr discarded. It inherits the effect's close-only custody lock and,
-//! before anything else, marks it close-on-exec ([`adopt_custody`]): the lock
-//! lives exactly as long as the child, and nothing it starts inherits it. Only
-//! that child is ever signalled, and only at the deadline.
+//! This computer's own `hgs` reads the frozen input. The runner drains both
+//! outputs, retaining only bounded stdout for the exact reply. Only the child
+//! holds the inherited Unix descriptor or the duplicated Windows handle.
+//! The deadline never targets its descendants.
 //!
 //! The caller's resources guard (the same custody lock and the original's
 //! consent, with its lease and serve-owner loan) outlives every original pipe:
@@ -15,9 +12,6 @@
 //! signalled for it. An end that can never be observed (a failed read or an
 //! unverified wait) pins a guard copy until this process exits. The runner
 //! itself is shared ([`crate::desktop::original_child`]).
-// macOS admission refuses every original until a qualified child seam attests
-// the code its child runs, so only tests start this runner there.
-#![cfg_attr(target_os = "macos", allow(dead_code))]
 use crate::desktop::original_child::{self, Codes, Input, Output, Retain, Spec};
 use std::path::Path;
 use std::process::Command;
@@ -69,7 +63,7 @@ pub(super) enum Ended {
     Unknown(&'static str),
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) use original_child::{
     READ_ERROR, REFUSE_PRE_EXEC, SPAWNED, WAIT_ERROR, WAIT_ERROR_AFTER_OUTPUT,
 };
@@ -81,7 +75,7 @@ pub(super) use original_child::AFTER_FINAL_CHECK;
 /// guard that every still-open original pipe keeps until its real end.
 /// `final_check` runs inside the spawn turn, last before the spawn: its
 /// refusal means that no child ever existed.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn run(
     program: &Path,
     args: &[String],

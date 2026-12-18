@@ -6,6 +6,8 @@ use std::io::Write;
 
 pub(super) mod listing_scope;
 
+pub(super) const ATOMIC_PREFIX: &str = ".hgs-";
+
 // Read-only selected-slot source fences for saved Resume, Start fresh and terminal Fork.
 pub(super) mod selected_source;
 #[cfg(test)]
@@ -214,7 +216,7 @@ fn write_atomic(
     cut_write()?;
     private_dir(parent)?;
     let mut temp = tempfile::Builder::new()
-        .prefix(".hgs-")
+        .prefix(ATOMIC_PREFIX)
         .tempfile_in(parent)
         .map_err(|e| e.to_string())?;
     if private {

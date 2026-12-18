@@ -89,6 +89,15 @@ describe("the creation rows (SessionsWindowRows.cpp 300-341)", () => {
     expect(shape(placeCreations(sessionRows(folded, members), scopeOf(folded, members), stateOf([card("a"), card("b")])))).toEqual(["#alpha:4", "#ungrouped:1", "s3"]);
   });
 
+  it("keeps a collapsed project's favorite path in place throughout a launch", () => {
+    const folded = grouping([header("alpha", true), header("ungrouped")]);
+    const kept = sessionRows(folded, members);
+    kept.splice(1, 0, ...rows.slice(1, 3));
+    const out = placeCreations(kept, scopeOf(folded, members), stateOf([card("a", { group: "ungrouped" })]));
+    expect(shape(out)).toEqual(["#alpha:2", "s1", "s2", "#ungrouped:2", "s3", "+a"]);
+    expect(out[1]).toBe(kept[1]);
+  });
+
   it("walk the operations in id order, as Qt's QJsonObject does", () => {
     const out = placeCreations(rows, scopeOf(g, members), stateOf([card("c", { created: 9 }), card("a", { created: 1 }), card("b", { created: 5 })]));
     expect(shape(out).filter((s) => s.startsWith("+"))).toEqual(["+a", "+b", "+c"]);

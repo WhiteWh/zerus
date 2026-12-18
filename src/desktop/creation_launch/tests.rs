@@ -1,3 +1,4 @@
+const REPO: &str = if cfg!(windows) { "C:/srv/repo" } else { "/srv/repo" };
 use super::*;
 use crate::desktop::store::{Location, Store};
 use rusqlite::TransactionBehavior;
@@ -10,7 +11,7 @@ fn original(configuration: &str, epoch: &str) -> Verified {
     let creation = uuid::Uuid::new_v4().to_string();
     let value = json!({"id":creation,"creation_schema":1,"created":1,"revision":6,
         "cmd":"codex","tag":"example","host":"","state":"launching","auto":false,
-        "target":"/srv/repo","launch_id":creation,"launch_dispatched":true,
+        "target":REPO,"launch_id":creation,"launch_dispatched":true,
         "expected_machine":MACHINE});
     Intent {
         scope: wire::Scope {
@@ -26,6 +27,8 @@ fn original(configuration: &str, epoch: &str) -> Verified {
     .unwrap()
 }
 fn fixture() -> (tempfile::TempDir, Location, Store, String) {
+    #[cfg(windows)]
+    zerus_windows_private::own_new_files().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let location = Location {
         root: temp.path().canonicalize().unwrap().join("state/desktop"),
@@ -669,7 +672,7 @@ print("custody: inherited" if f"{seen.st_dev}:{seen.st_ino}" == want else "custo
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod actor {
     use super::super::child::Ended;
     use super::*;
@@ -717,6 +720,8 @@ mod actor {
                 >,
             >,
         ) -> Self {
+            #[cfg(windows)]
+            zerus_windows_private::own_new_files().unwrap();
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let config = Config {
@@ -799,6 +804,7 @@ mod actor {
 
     #[test]
     fn an_admitted_launch_runs_once_without_gui_and_waits_for_its_own_custody() {
+        #[cfg(unix)]
         use std::process::{Command, Stdio};
         let launches = Arc::new(AtomicUsize::new(0));
         let count = launches.clone();
@@ -808,22 +814,25 @@ mod actor {
         let go = release.path().join("go");
         let mut f = Fixture::new(move |_plan, custody| {
             count.fetch_add(1, Ordering::SeqCst);
-            // A helper keeps the exact close-only lock across exec until told.
-            let mut command = Command::new("python3");
-            command
-                .args([
-                    "-c",
-                    "import os,sys,time\nuntil=time.monotonic()+10\nwhile not os.path.exists(sys.argv[1]) and time.monotonic()<until: time.sleep(.005)",
-                ])
-                .arg(&go)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            #[cfg(unix)]
             let mut child = {
+                // A helper keeps the exact close-only lock across exec until told.
+                let mut command = Command::new("python3");
+                command
+                    .args([
+                        "-c",
+                        "import os,sys,time\nuntil=time.monotonic()+10\nwhile not os.path.exists(sys.argv[1]) and time.monotonic()<until: time.sleep(.005)",
+                    ])
+                    .arg(&go)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
                 let _spawn = crate::platform::spawn_turn();
                 custody.inherit(&mut command).unwrap();
                 command.spawn().unwrap()
             };
+            #[cfg(windows)]
+            let mut child = crate::desktop::custody::test_holder(custody, &go);
             held.lock()
                 .unwrap()
                 .push(std::thread::spawn(move || child.wait().unwrap().success()));
@@ -954,6 +963,7 @@ mod actor {
 
     /// Reports OS cleanup separately: a worker assertion could panic into the
     /// SAME unobserved fallback and otherwise conceal a broken kill/wait path.
+    #[cfg(unix)]
     fn child_fault(read: bool) {
         use super::super::child;
         use std::sync::atomic::AtomicBool;
@@ -1034,11 +1044,13 @@ mod actor {
     }
 
     #[test]
+    #[cfg(unix)]
     fn post_child_output_read_error_is_unknown_and_never_replayed() {
         child_fault(true);
     }
 
     #[test]
+    #[cfg(unix)]
     fn post_child_try_wait_error_is_unknown_and_never_replayed() {
         child_fault(false);
     }

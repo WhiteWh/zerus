@@ -40,7 +40,7 @@ impl Terminal {
             || self.status != "not_offered"
             || self.transport != "terminal"
             || self.first_message != self.conversation_id.is_empty()
-            || !identity.valid()
+            || !identity.valid_for_desktop()
             || !binding.valid()
             || !matches!(binding.provider.as_str(), "claude" | "codex" | "kimi")
         {

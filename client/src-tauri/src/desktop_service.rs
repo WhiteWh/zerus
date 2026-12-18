@@ -47,33 +47,22 @@ mod cache;
 mod catalog;
 mod catalog_relay;
 /// The composer's "Compact and continue" handed to the service
-/// (zerus-5wmh.66.4.8, slice 3). Only Linux and macOS route it; Windows
-/// keeps it direct.
-#[cfg_attr(windows, allow(dead_code))]
+/// (zerus-5wmh.66.4.8, slice 3).
 pub(crate) mod compact_to_send;
 pub(crate) mod creation_clone;
 pub(crate) mod creation_launch;
 pub(crate) mod creation_worktree;
 pub(crate) mod team_person;
 pub(crate) mod team_person_actions;
-// Its one caller, the task editor's Service-mode routing, lands together with
-// attachments by reference (zerus-5wmh.66.4.4.2); until then it is unused.
 /// A question card's answer handed to the service (zerus-5wmh.66.4.7,
-/// slice 3). Only Linux and macOS route it; Windows keeps every answer direct.
-#[cfg_attr(windows, allow(dead_code))]
+/// slice 3).
 pub(crate) mod deferred_answer;
 /// The composer's Send handed to the service (zerus-5wmh.66.4.4, slice 3).
-/// Only Linux and macOS route it; Windows keeps every Send direct.
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) mod deferred_send;
 /// The composer's "Resume and send" handed to the service
-/// (zerus-5wmh.66.4.9, slice 3). Only Linux and macOS route it; Windows
-/// keeps it direct.
-#[cfg_attr(windows, allow(dead_code))]
+/// (zerus-5wmh.66.4.9, slice 3).
 pub(crate) mod session_resume;
-#[allow(dead_code)]
 pub(crate) mod task_message;
-// Only Linux advertises the review; elsewhere its probe refuses.
 pub(crate) mod task_message_inputs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod task_start_reconcile;
@@ -81,7 +70,7 @@ use catalog::catalog_loop;
 mod details;
 mod fleet_requests;
 pub mod frontend;
-mod mode_transition;
+pub(crate) mod mode_transition;
 pub(crate) mod notification_controls;
 mod question_route_activity;
 mod question_route_child;
@@ -106,6 +95,10 @@ static MODE: OnceLock<bool> = OnceLock::new();
 pub(crate) fn prepare_mode(eligible: bool) {
     MODE.get_or_init(|| {
         let value = std::env::var_os(service::MODE_ENV);
+        #[cfg(windows)]
+        if mode_transition::setup::prepare(eligible, value.as_deref()) {
+            return true;
+        }
         startup_mode(
             value.as_deref(),
             eligible,
@@ -308,6 +301,8 @@ pub struct CatalogDelivery {
     value: CatalogValue,
 }
 enum CatalogValue {
+    Preview(Vec<(String, zerus_client_core::ViewRow)>),
+    Loading(Vec<(String, zerus_client_core::ViewRow)>),
     Row(Box<Change>),
     /// A delta removal after its revision's upserts. One revision is one
     /// native catalog frame, whose removal is `replaced` when that frame lists
@@ -356,6 +351,8 @@ impl CatalogDelivery {
             );
         }
         match self.value {
+            CatalogValue::Preview(sample) => pump.startup_preview(&self.computer, sample),
+            CatalogValue::Loading(rows) => pump.loading_rows(&self.computer, rows),
             CatalogValue::Row(mut change) => {
                 if let Change::Upsert { row, .. } = change.as_mut() {
                     row.catalog_source = Some((
@@ -1675,6 +1672,11 @@ impl Shared {
         if !scope_changed && dirty.halted.contains(computer) {
             return Ok(false);
         }
+        if scope_changed && dirty.sources.contains_key(computer) {
+            self.pump.startup_preview(computer, Vec::new());
+        } else if reset {
+            self.pump.reset_loading(computer);
+        }
         let replaced = reset || scope_changed;
         if replaced {
             dirty.next = dirty
@@ -1718,6 +1720,9 @@ impl Shared {
     }
     fn invalidate(&self) -> Vec<String> {
         let mut dirty = admission(&self.dirty);
+        for computer in dirty.sources.keys() {
+            self.pump.startup_preview(computer, Vec::new());
+        }
         let computers = dirty.sources.keys().cloned().collect();
         dirty.heads.clear();
         dirty.progress.clear();
@@ -2665,10 +2670,12 @@ pub async fn desktop_service_refresh(
         .ok_or("refresh_service_unavailable")?;
     let fence = service.refresh_fence(&display).map_err(str::to_owned)?;
     let window = crate::main_window(&app).ok_or("The main window is unavailable.")?;
+    #[cfg(windows)]
+    let reopen = app.clone();
     let prepared = service.shared.mode_transition.confirm_refresh(display, fence, move |display| {
         let text = |message: zerus_client_core::text::Text| crate::native_text::render(&message);
         let title = text(zerus_client_core::text!("Refresh background service"));
-        let body = text(zerus_client_core::text!("Zerus will stop the original background service after its work has drained, then start the updated CLI in the same mode. Background access and the selected mode stay unchanged. After the refresh, close and reopen Zerus to reconnect."));
+        let body = text(zerus_client_core::text!("Zerus will stop the original background service after its work has drained, then start the updated CLI in the same mode. Background access and the selected mode stay unchanged. After a confirmed refresh, Zerus will save your drafts and restart to reconnect."));
         app.dialog().message(format!("{body}\n\n{}: {}\n{}: {}",
             text(zerus_client_core::text!("Original service")), display.epoch,
             text(zerus_client_core::text!("Configuration")), display.configuration))
@@ -2676,12 +2683,21 @@ pub async fn desktop_service_refresh(
             .buttons(MessageDialogButtons::OkCancelCustom(title, text(zerus_client_core::text!("Cancel")))).blocking_show()
     }).await.map_err(str::to_owned)?;
     if let Some(prepared) = prepared {
-        service
+        let result = service
             .shared
             .mode_transition
             .apply_refresh(prepared)
             .await
-            .map_err(str::to_owned)
+            .map_err(str::to_owned)?;
+        // Only this confirmed submission may restart automatically. Status
+        // checks (including lost-reply recovery) are always observation only.
+        #[cfg(windows)]
+        if result.settled {
+            if let Err(error) = crate::platform::windows::restart::request(&reopen) {
+                eprintln!("zerus-client: service refreshed, cannot restart window: {error}");
+            }
+        }
+        Ok(result)
     } else {
         Ok(service.shared.mode_transition.refresh_view())
     }

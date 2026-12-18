@@ -437,6 +437,9 @@ pub enum Operation {
     Resume,
     Stop,
     Archive,
+    DeleteArchived {
+        targets: Vec<zerus_team_plan::model::ArchivedTeam>,
+    },
     /// Person-only: advance the default for future hand-outs, without a Git write.
     AdvanceBase {
         commit: String,

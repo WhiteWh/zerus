@@ -482,6 +482,20 @@ class PackageTests(unittest.TestCase):
         report = self.run_script("check-windows-portable.py", str(output))
         self.assertEqual(report.returncode, 0, report.stderr)
         self.assertNotEqual(self.run_script("check-windows-portable.py", str(output), "--commit", "b" * 40).returncode, 0)
+        refused = self.run_script("check-windows-portable.py", str(output), "--dev-build-number", "123")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("--run --selftest", refused.stderr)
+
+    def test_local_dev_check_uses_the_selected_ci_number_and_keeps_release_defaults(self):
+        spec = importlib.util.spec_from_file_location("check_portable", ROOT / "scripts/check-windows-portable.py")
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        self.assertEqual(check.desktop_version(VERSION, None), VERSION)
+        base = (ROOT / "DEV_VERSION").read_text().strip()
+        self.assertEqual(check.desktop_version(VERSION, 123), f"{base}-dev.123")
+        for number in [0, -1]:
+            with self.assertRaises(ValueError):
+                check.desktop_version(VERSION, number)
 
     def test_shared_frontend_collector_keeps_vite_notice_in_the_windows_zip(self):
         spec = importlib.util.spec_from_file_location("shared_notices", ROOT / "client/scripts/collect-notices.py")

@@ -11,7 +11,7 @@ mod counts;
 mod creation_clone;
 mod creation_worktree;
 pub(crate) mod creation_launch;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod custody;
 mod delivery;
 mod details;
@@ -28,16 +28,20 @@ mod notifications;
 #[allow(dead_code)]
 mod operations;
 // The never-renewed overall deadline of a multi-child operation.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod operation_clock;
 // One bounded original-child runner for the launch and task message leaves.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg_attr(windows, path = "original_child/windows.rs")]
 mod original_child;
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_original;
 // The CLI state store one deferred original holds and reads.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg_attr(windows, path = "original_store_windows.rs")]
 mod original_store;
 // The deferred-input kinds' sealed negatives, owned by the service epoch.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod not_admitted;
 mod owner;
 mod ownership;
@@ -129,7 +133,7 @@ pub(crate) mod creation_test {
     }
 }
 
-const USAGE: &str = "usage: hgs desktop serve [--config-dir DIR --state-dir DIR] [--background] | status [--json] | startup --json | owner-status --json | ownership-status --json | ownership-result --json | swarm-restart --json (Windows) | watch --json | feed --json | request --json | catalog-relay --json | registration --json [--background] | registration install|remove|status --json (Windows) | registration install --mode background|passive --json [--after-review UUID --request-id NEW_UUID] (Windows) | registration install --mode background --json --request-id NEW_UUID (Windows first choice) | registration cancel-rollback --json --request-id UUID (Windows) | registration review-mode --json --request-id UUID (Windows) | registration mode-result --json --request-id UUID (Windows) | notification-registration install|status --json | notification-registration remove --json --request-id UUID (Windows) | revoke --json [--request-id UUID] [--reason rollback] | import-evidence --json | import-status --json --import-id UUID";
+const USAGE: &str = "usage: hgs desktop serve [--config-dir DIR --state-dir DIR] [--background] | status [--json] | startup --json | owner-status --json | ownership-status --json | ownership-result --json | swarm-restart --json (Windows) | watch --json | feed --json | request --json | catalog-relay --json | registration --json [--background] | folder-ownership status --json (Windows) | registration install|remove|status --json (Windows) | registration install --mode background|passive --json [--after-review UUID --request-id NEW_UUID] (Windows) | registration install --mode background --json --request-id NEW_UUID (Windows first choice) | registration cancel-rollback --json --request-id UUID (Windows) | registration review-mode --json --request-id UUID (Windows) | registration mode-result --json --request-id UUID (Windows) | notification-registration install|status --json | notification-registration remove --json --request-id UUID (Windows) | revoke --json [--request-id UUID] [--reason rollback] | import-evidence --json | import-status --json --import-id UUID";
 const HEARTBEAT: Duration = Duration::from_secs(10);
 pub const STARTUP_REFUSED: i32 = 78;
 
@@ -231,6 +235,23 @@ pub fn dispatch(config: &Config, target: &str, args: &[String], dry: bool) -> cl
             .collect::<Vec<_>>()
             .as_slice()
         {
+            #[cfg(windows)]
+            ["folder-ownership", "status", "--json"] => {
+                let plan = platform::FolderOwnership::inspect(config, &location.configuration)?;
+                println!("{}", plan.status()?);
+                Ok(())
+            }
+            #[cfg(windows)]
+            ["folder-ownership", "repair", "--review", review, "--json"] => {
+                let scope = ui_authority::Scope::new(config, &location);
+                let caller = ui_authority::registration::Caller::capture(&scope)?;
+                ensure!(caller.source() == "installed_frontend", "Use Windows integration in Settings");
+                let mut plan = platform::FolderOwnership::inspect(config, &location.configuration)?;
+                plan.apply(review, || caller.check(&scope))?;
+                location.check_existing()?;
+                println!("{}", json!({"schema":1,"configuration":location.configuration,"repaired":review}));
+                Ok(())
+            }
             ["serve"] => serve(config, location, false, false),
             ["serve", "--background"] => serve(config, location, true, false),
             ["serve", "--config-dir", dir, "--state-dir", state]
@@ -713,7 +734,7 @@ fn serve(
     let active = Arc::new(AtomicUsize::new(0));
     // The sealed negatives of this epoch (zerus-tlb9q): every background
     // runtime this epoch starts, the first and each later one, gets them.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let fences = Arc::new(not_admitted::Fences::default());
     let mut feed = feed::Broker::new(&epoch);
     let mut reads = catalog_read::Reader::default();
@@ -780,6 +801,14 @@ fn serve(
                             );
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            #[cfg(unix)]
+                            if listener.wait_readable(50).is_err() {
+                                if !stopped.load(Ordering::SeqCst) {
+                                    let _ = send.try_send(Event::ListenerFailed);
+                                }
+                                break;
+                            }
+                            #[cfg(windows)]
                             thread::sleep(Duration::from_millis(50))
                         }
                         Err(_) if stopped.load(Ordering::SeqCst) => break,
@@ -817,7 +846,7 @@ fn serve(
                     &epoch,
                     &mut feed,
                     owner.clone(),
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     fences.clone(),
                 )
                 .context(StartupRefused)?,
@@ -898,7 +927,7 @@ fn serve(
                         &epoch,
                         &mut feed,
                         owner.clone(),
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                         fences.clone(),
                     )?);
                     background.as_mut().unwrap().start_presence(&location)?;
@@ -906,13 +935,17 @@ fn serve(
                 }
             }
             let mut full_batch = false;
+            let mut ready = None;
             if let Some(runtime) = background.as_mut().filter(|_| !upgrade.requested()) {
                 let previous = seq;
                 runtime.notification_controls(
                     notification_controls.preferences(),
                     notification_controls.foreground_until(),
                 );
-                let (changes, full) = runtime.poll(&mut store, &mut feed, &mut seq);
+                let (changes, full) = runtime.poll(&mut store, &mut feed, &mut seq, || {
+                    ready = receive.try_recv().ok();
+                    ready.is_some()
+                });
                 full_batch = full || previous != seq;
                 for mut change in changes {
                     seq += 1;
@@ -959,11 +992,8 @@ fn serve(
             }
             #[cfg(all(test, target_os = "linux"))]
             upgrade::actor_tests::replacement_error(&upgrade, &fault_send, &active);
-            match receive.recv_timeout(if full_batch {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(200)
-            }) {
+            let timeout = if full_batch { Duration::ZERO } else { Duration::from_millis(200) };
+            match ready.map(Ok).unwrap_or_else(|| receive.recv_timeout(timeout)) {
                 Ok(Event::TaskControl(incoming)) => {
                     if let Some(runtime) = task_runtime.as_mut() {
                         let custody = if !upgrade.requested() {
@@ -1282,7 +1312,7 @@ fn serve(
                                     }
                                     // The reference form prepares off the actor and
                                     // answers later on this same connection.
-                                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                                     Ok(request)
                                         if request.operation() == "task_message"
                                             && request
@@ -1301,7 +1331,7 @@ fn serve(
                                     }
                                     // A reviewed input release answers once its
                                     // worker joined, on this same connection.
-                                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                                     Ok(request)
                                         if request.operation() == "task_message_input_release" =>
                                     {
@@ -1572,7 +1602,7 @@ fn serve(
                         {
                             // Read-only: one bounded page, observed off the
                             // actor, answered on this same connection.
-                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                             match &mut background {
                                 Some(runtime) => {
                                     runtime.task_message_inputs(
@@ -1589,7 +1619,7 @@ fn serve(
                                     json!({"read_only":true,"code":"task_message_inputs_unavailable"})
                                 }
                             }
-                            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                             {
                                 json!({"read_only":true,"code":"task_message_inputs_unavailable"})
                             }

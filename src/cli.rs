@@ -126,6 +126,8 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs analytics --json --token-usage   local token usage (JSON stdin; usage-defaults-v1)
        hgs [@host] mobile phones|invite|revoke-phone <id> [--workspace ID --server URL] --json   phones paired through this mobile connection
        Speech profile management v1
+       hgs [@host] cursor <folder> --new [-n name] [-d] [--account native-cursor|native-grok] [-- --model ID]
+       Cursor ACP v1: cursor-native-v1; native fallback: -- --zerus-terminal
        hgs [@host] a <session>        attach by full name (see hgs ls)
        hgs [@host] a <session> --existing [--run-id ID]   attach only to this live run
        hgs [@host] ls                 sessions here and on peers
@@ -264,6 +266,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] worktrees create ... --request-id UUID --receipt --json   durable creation, no replay
        hgs [@host] worktrees status|cancel --request-id UUID --json   original creation receipt
        hgs worktrees recover-receipts --start-fresh --json   start a separate Mac receipt store for future requests
+       hgs @host --expect-machine ID worktrees recover-receipts --start-fresh --json   recover on the verified Mac
        hgs [@host] worktrees issue-request --json   issue an ID in the separate receipt store
        Worktree creation ABI: worktree-requests-v1
        hgs [@host] worktrees review --path PATH [--worktree WORKTREE] [--json]   cleanup verdicts and fingerprints
@@ -314,6 +317,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        session-parent-v1
        session-parent-project-v1
        launch-parent-v1
+       child-startup-trust-v1
        claimed-parent-v1
        hgs [@host] dirs [--hidden] [path]   directories as JSON (default: home)
        hgs [@host] dirs --create <path> [--request-id UUID]   create one folder (existing parent)
@@ -349,7 +353,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs preview qwen|hermes on|off|status [--json]   per-computer agent preview switches
        hgs clip                       PNG from this box's clipboard to stdout (rc 1: no image)
        hgs paste <session> <pane> [client]   the tmux C-v binding; not for hand use
-  cmd      claude | codex | kimi | qwen | hermes (know --resume) | opencode (native API) | sh (login shell) | any command
+  cmd      claude | codex | kimi | qwen | hermes | cursor (know --resume) | opencode (native API) | sh (login shell) | any command
   project  name from ~/.config/hgs/projects, a path, or omitted = current dir
   -c       resume the dir's last conversation (claude/kimi/qwen -c, codex resume --last)
   -c ID    resume this exact conversation UUID; --resume=ID is also accepted
@@ -759,25 +763,11 @@ fn unix_only_usage(line: &str) -> bool {
         return true;
     }
     if [
-        zerus_client_core::desktop::creation_clone::HELP_MARKER,
-        zerus_client_core::desktop::creation_worktree::HELP_MARKER,
-        zerus_client_core::desktop::creation_worktree::CONTROL_HELP_MARKER,
-        zerus_client_core::desktop::creation_launch::HELP_MARKER,
-        zerus_client_core::desktop::task_message::HELP_MARKER,
-        zerus_client_core::desktop::task_message::REFERENCE_HELP_MARKER,
-        zerus_client_core::desktop::task_message::review::HELP_MARKER,
-        zerus_client_core::desktop::deferred_send::HELP_MARKER,
-        zerus_client_core::desktop::question_route::HELP_MARKER,
-        zerus_client_core::desktop::deferred_answer::HELP_MARKER,
         zerus_client_core::desktop::team_person::HELP_MARKER,
         zerus_client_core::desktop::team_person_actions::HELP_MARKER,
         zerus_client_core::desktop::team_person_actions::PLACEMENT_MARKER,
         zerus_client_core::desktop::team_person_actions::NEW_TASK_ROUTE_MARKER,
         zerus_client_core::desktop::team_person_actions::LEAD_CONTACT_MARKER,
-        zerus_client_core::desktop::deferred_answer::UPDATE_PHASE_MARKER,
-        zerus_client_core::desktop::compact_to_send::HELP_MARKER,
-        zerus_client_core::desktop::session_resume::HELP_MARKER,
-        zerus_client_core::desktop::session_resume::OBSERVE_MARKER,
         zerus_client_core::desktop::task_start_reconcile::HELP_MARKER,
         zerus_client_core::worktree_programs::custody::HELP_MARKER,
         zerus_client_core::worktree_programs::presentation::HELP_MARKER,
@@ -810,13 +800,10 @@ fn unix_only(command: &str, unix: bool) -> Result<()> {
 /// has no tmux C-v binding, which pulls a peer's image through `hgs paste` and
 /// `hgs clip`, no `hgs notify`, and its dry runs print the session host's
 /// requests, so its text tells of none of them and does not name tmux.
-/// What this computer's `hgs --help` prints. The creation worktree executor
-/// binds Git to a `/proc/self/fd` link, and no qualified seam yet attests the
-/// code a macOS task message, deferred send or deferred answer child runs, so
-/// only Linux advertises those ABIs.
+/// What this computer's `hgs --help` prints, including its native executors.
 fn help_text() -> Cow<'static, str> {
     let usage = advertised(usage_text(cfg!(unix)), std::env::consts::OS);
-    let usage = if cfg!(target_os = "linux") {
+    let usage = if cfg!(any(target_os = "linux", target_os = "macos")) {
         Cow::Owned(format!("{usage}\n{}\n", state::LISTING_METADATA_MARKER))
     } else {
         usage
@@ -832,15 +819,17 @@ fn help_text() -> Cow<'static, str> {
     }
 }
 fn advertised(usage: Cow<'static, str>, platform: &str) -> Cow<'static, str> {
-    if platform == "linux" {
+    if matches!(platform, "linux" | "macos") {
         return usage;
     }
-    let markers = [
-        zerus_client_core::desktop::creation_worktree::HELP_MARKER,
-        zerus_client_core::desktop::creation_worktree::CONTROL_HELP_MARKER,
+    let local_actions = [
+        zerus_client_core::desktop::creation_clone::HELP_MARKER,
+        zerus_client_core::desktop::creation_launch::HELP_MARKER,
         zerus_client_core::desktop::task_message::HELP_MARKER,
         zerus_client_core::desktop::task_message::REFERENCE_HELP_MARKER,
         zerus_client_core::desktop::task_message::review::HELP_MARKER,
+        zerus_client_core::desktop::creation_worktree::HELP_MARKER,
+        zerus_client_core::desktop::creation_worktree::CONTROL_HELP_MARKER,
         zerus_client_core::desktop::deferred_send::HELP_MARKER,
         zerus_client_core::desktop::question_route::HELP_MARKER,
         zerus_client_core::desktop::deferred_answer::HELP_MARKER,
@@ -853,8 +842,8 @@ fn advertised(usage: Cow<'static, str>, platform: &str) -> Cow<'static, str> {
         .lines()
         .filter(|line| {
             let marker = line.trim();
-            !markers.contains(&marker)
-                && (platform == "macos" || marker != "desktop-claude-outbox-status-v1")
+            (platform == "windows" || !local_actions.contains(&marker))
+                && marker != "desktop-claude-outbox-status-v1"
         })
         .map(|line| format!("{line}\n"))
         .collect::<String>()
@@ -877,12 +866,12 @@ fn usage_text(tmux: bool) -> Cow<'static, str> {
 mod swarm_restart;
 
 pub(crate) const VERIFIED_SEND_USAGE: &str =
-    "use local Linux hgs send-verified <codex session> [--observe] --json as a direct command";
+    "use local Linux or macOS hgs send-verified <codex session> [--observe] --json as a direct command";
 
 /// The executable's distinct local route. This is not Person authority.
 /// The direct route excludes tracked and hosted callers. Internal and forwarded
 /// dispatch cannot mint this token.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct VerifiedCodexInput(());
 
 #[cfg(not(windows))]
@@ -908,7 +897,7 @@ pub(crate) fn dispatch_process(args: Vec<String>) -> Result<i32> {
         return crate::desktop::verified_send::dispatch(true).map_err(|err| Error::new(1, err.to_string()));
     }
     if args.first().is_some_and(|arg| arg == "send-verified") {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let (name, observe) = match args.as_slice() {
                 [_, name, json] if json == "--json" => (name, false),
@@ -942,7 +931,7 @@ pub(crate) fn dispatch_process(args: Vec<String>) -> Result<i32> {
             return state::send_verified(&VerifiedCodexInput(()), name, observe)
                 .map_err(|e| Error::new(1, e));
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         return Err(Error::new(2, VERIFIED_SEND_USAGE));
     }
     dispatch(args)
@@ -1001,6 +990,14 @@ pub(crate) fn dispatch_at(args: Vec<String>, entered: Instant) -> Result<i32> {
 }
 
 fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if args.first().is_some_and(|s| s == "__state") && args.get(1).is_some_and(|s| s == "child-launch-proof-v1") {
+        if args.len() == 4 && state::child_trust::proof::redeem(&Config::load()?.state, &args[2], &args[3]).is_some() {
+            println!("verified");
+            return Ok(0);
+        }
+        return Ok(1);
+    }
     // This self-image owner inherits the original caller's already-selected
     // executable search/locale context. Repeating prepare_environment would
     // prepend PATH again before its exact context check. The shared state
@@ -1377,8 +1374,8 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
                 return remote(&config, &target, "--help", args, dry);
             }
             print!("{}", help_text());
-            #[cfg(target_os = "linux")]
-            println!("       hgs send-verified <codex session> [--observe] --json   use an exact local Linux launch proof");
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            println!("       hgs send-verified <codex session> [--observe] --json   use an exact local launch proof");
             #[cfg(target_os = "linux")]
             println!("{}", zerus_client_core::desktop::verified_send::HELP_MARKER);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1391,7 +1388,9 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             println!("Account transfer ABI: revision-copy-v1");
             println!("{}", crate::host_access::gate::MARKER);
             #[cfg(windows)]
-            print!("{}\nMobile gateway ABI: windows-local-v1\n", crate::host::admin::HELP);
+            print!("{}\nMobile gateway ABI: windows-local-v1\nMobile Windows reads ABI: local-files-v1\n", crate::host::admin::HELP);
+            #[cfg(windows)]
+            println!("Mobile Windows folders ABI: drive-folders-v1\nMobile Windows speech ABI: local-speech-v1");
             return Ok(0);
         }
         "path-ref" => {
@@ -1749,7 +1748,7 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             if command == "dirs" && has(args, "--create") && dry {
                 return Err(Error::new(1, "folder creation does not support --dry-run"));
             }
-            if command == "worktrees" && args.first().is_some_and(|s| s == "create" || s == "cancel" || s == "remove" || s == "sweep" || s == "policy" && args.get(1).is_some_and(|s|s=="set")) && dry {
+            if command == "worktrees" && args.first().is_some_and(|s| matches!(s.as_str(), "create" | "cancel" | "remove" | "sweep" | "recover-receipts" | "issue-request") || s == "policy" && args.get(1).is_some_and(|s|s=="set")) && dry {
                 return Err(Error::new(1, "worktree creation, removal and policy changes do not support --dry-run"));
             }
             if (matches!(command.as_str(), "processes" | "send" | "send-now" | "send-cancel" | "session-action" | "terminal" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "recovery" | "read" | "favorite" | "notifications" | "keep-warm" | "question-routing" | "voice" | "schedules" | "parent") || (command=="attachment" && has(args,"--stage"))) && dry {
@@ -2496,7 +2495,7 @@ fn bound_terminal(session: &str) -> Result<Option<(String, String)>> {
 /// Commands that start a session, one list for the hosted forwarding refusal,
 /// the claimed-parent gate (`fork` takes no `--parent`) and the forwarded
 /// parent link; with `--parent` a launch names its parent.
-const LAUNCH_COMMANDS: &[&str] = &["claude", "codex", "kimi", "qwen", "hermes", "agy", "dsh", "opencode", "fork"];
+const LAUNCH_COMMANDS: &[&str] = &["claude", "codex", "kimi", "qwen", "hermes", "cursor", "agy", "dsh", "opencode", "fork"];
 
 /// Why forwarding `command` to another computer is refused for a resident
 /// DeepSeek host's tool call (`HGS_AGENT=dsh`) without its hosted proof, or
@@ -2738,7 +2737,7 @@ fn local_preview_writer() -> Error {
 /// computer, before anything is forwarded (zerus-ppd26.9).
 fn person_only_forwarding(command: &str, args: &[String]) -> Result<()> {
     if command == "worktrees" && args.first().is_some_and(|action| action == "recover-receipts") {
-        return Err(Error::new(1, "Open a terminal on this Mac to start a separate worktree receipt store"));
+        return Err(Error::new(1, "Use hgs @host --expect-machine ID worktrees recover-receipts --start-fresh --json to select the original Mac"));
     }
     let Some(verb) =
         routed_command(command, args).filter(|verb| PERSON_ONLY_FORWARDED.contains(verb))
@@ -3055,6 +3054,8 @@ fn remote_via(
         None => remote_args,
     };
     let wrapped_path_info = command == "--expect-machine" && args.get(1).is_some_and(|actual| actual == "path-info");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut _startup_proof = None;
     let remote = if let Some(markers) = selector_markers(command, &args)? {
         // An older peer must refuse before it sees a new selector or stop flag.
         if markers.iter().any(|marker| matches!(marker, Marker::Line(STOP_SAVED))) {
@@ -3174,15 +3175,25 @@ fn remote_via(
         .then(state::parent_link::forwarded_argument)
         .flatten()
     {
-        // The peer records this agent as the new session's parent only if it
-        // advertises launch-parent-v1; an older peer launches without it.
-        let mut with = remote_args.clone();
-        let at = with.iter().position(|arg| arg == "--").unwrap_or(with.len());
-        with.splice(at..at, ["--parent-link".to_owned(), link]);
+        // A legacy peer must never receive the one-use identifier in a
+        // parent link it may save verbatim. Check both markers in one read.
+        let at = remote_args.iter().position(|arg| arg == "--").unwrap_or(remote_args.len());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let upgrade = {
+            let mut proof = link.clone();
+            if !global_dry {
+                _startup_proof = state::child_trust::proof::issue(config, target, command, &args, &mut proof);
+            }
+            if _startup_proof.is_some() {
+                format!(r#"if printf '%s\n' "$caps" | grep -qEx '[[:space:]]*child-startup-trust-v1[[:space:]]*'; then set -- --parent-link {proof}; fi;"#)
+            } else { String::new() }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let upgrade = "";
         platform::remote_sh(&format!(
-            "if ~/.local/bin/hgs --help 2>/dev/null | grep -qEx '[[:space:]]*launch-parent-v1[[:space:]]*'; then exec ~/.local/bin/hgs {}; else exec ~/.local/bin/hgs {}; fi",
-            platform::join(&with),
-            platform::join(&remote_args)
+            r#"caps=$(~/.local/bin/hgs --help 2>/dev/null); set --; if printf '%s\n' "$caps" | grep -qEx '[[:space:]]*launch-parent-v1[[:space:]]*'; then set -- --parent-link {link}; {upgrade} fi; exec ~/.local/bin/hgs {} "$@" {}"#,
+            platform::join(&remote_args[..at]),
+            platform::join(&remote_args[at..])
         ))
     } else {
         format!("~/.local/bin/hgs {}", platform::remote_join(&remote_args))
@@ -3224,7 +3235,7 @@ fn remote_via(
             "path-info" => vec![("hgs [@host] path-info --path", false)],
             "watch" => vec![(zerus_watch_protocol::HELP_MARKER, false)],
             "guide" => vec![("hgs [@host] guide", false)],
-            "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy" | "dsh" | "opencode" if args.iter().take_while(|s| s.as_str() != "--").any(|s| s == "--parent") => vec![("claimed-parent-v1", true)],
+            "claude" | "codex" | "kimi" | "qwen" | "hermes" | "cursor" | "agy" | "dsh" | "opencode" if args.iter().take_while(|s| s.as_str() != "--").any(|s| s == "--parent") => vec![("claimed-parent-v1", true)],
             _ => vec![],
         };
         if let Some(selected) = selector_markers(command, &args)? {
@@ -3496,7 +3507,7 @@ fn run_with_input(ssh: &mut std::process::Command, mut flags: Vec<String>, targe
     Ok(rc)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn local_json(config: &Config) -> Result<Value> { local_json_archives(config, true) }
 /// #569: the private stores refused now (path, reason, fix), read from the
 /// small current set only; absent when none is refused.
@@ -3535,7 +3546,7 @@ pub(crate) fn worker_listing(config: &Config, peers: bool) -> Result<Value> {
     Ok(json!(fleet))
 }
 /// Only the status reducer's counts, through the same fresh listing observation.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn local_status_counts(_config: &Config) -> Result<Value> {
     if !platform::local_sessions() {
         return Ok(crate::status::Counts::default().render());
@@ -3561,13 +3572,29 @@ pub(crate) fn local_status_counts(_config: &Config) -> Result<Value> {
 // This rank rides only the internal page rows. The complete catalog strips it.
 const WATCH_TERMINAL_RANK: &str = "_watch_terminal_rank";
 
+pub(crate) struct IndexedListing {
+    pub listing: Value,
+    pub cut: state::WatchCut,
+    pub changes: Vec<(String, Value)>,
+}
+
 pub(crate) fn local_indexed_listing(
     config: &Config,
+    initial: bool,
+    startup: &crate::watch::Startup,
+    mut send_preview: impl FnMut(String),
     mut save: impl FnMut(&mut Value, Box<serde_json::value::RawValue>) -> anyhow::Result<()>,
-) -> anyhow::Result<(Value, state::WatchCut)> {
+) -> anyhow::Result<IndexedListing> {
     const MAX_PAGES: usize = 4096;
     let root = state::watch_source::state_root();
-    let walk = state::WatchWalk::start(&root)?;
+    // The first page cannot open until the worker has published a cut.
+    // Request it once on this listing thread, before the admission wait.
+    state::repair_listing_watch(&root);
+    let walk = state::WatchWalk::start(&root, initial).inspect_err(|error| {
+        if initial && state::listing_publication_pending(error) {
+            startup.publish(startup.sample(&root), &mut send_preview);
+        }
+    })?;
     let launches = state::launches::Evidence::read();
     let terminal_listing = terminal().listing().map_err(|error| Error::new(1, error))?;
     let mut cursor = None;
@@ -3612,11 +3639,25 @@ pub(crate) fn local_indexed_listing(
         // for catalog assembly in memory while fetching subsequent pages.
         let wires = walk.take_wires();
         anyhow::ensure!(wires.len() == rows.len(), "Mismatched indexed page bodies");
-        for (row, wire) in rows.iter_mut().zip(wires) {
-            if row.get(state::WATCH_SAVED_SOURCE).is_some()
+        let saved = |row: &Value| {
+            row.get(state::WATCH_SAVED_SOURCE).is_some()
                 && row.get(WATCH_TERMINAL_RANK).is_none()
                 && row.get(state::watch_source::UNCLAIMED_TERMINAL).is_none()
-            {
+        };
+        if initial && cursor.is_none() && next.is_some() && startup.pending() {
+            let sample = rows
+                .iter()
+                .zip(&wires)
+                .filter(|(row, _)| saved(row))
+                .filter_map(|(_, wire)| serde_json::from_str(wire.as_ref()?.get()).ok())
+                .take(zerus_watch_protocol::PREVIEW_ROWS)
+                .collect::<Vec<_>>();
+            if !sample.is_empty() && walk.verify_first_page(&root).is_ok() {
+                startup.publish(sample, &mut send_preview);
+            }
+        }
+        for (row, wire) in rows.iter_mut().zip(wires) {
+            if saved(row) {
                 save(row, wire.ok_or_else(|| anyhow::anyhow!("Missing indexed row body"))?)?;
             }
         }
@@ -3672,7 +3713,7 @@ pub(crate) fn local_indexed_listing(
                 if sessions.iter().any(|row| row["parent"].is_object()) {
                     state::parent_link::decorate(&mut sessions);
                 }
-                let cut = walk.finish(&root)?;
+                let (cut, changes) = walk.finish(&root)?;
                 let ended = launches.ended(&sessions);
                 if !ended.is_empty() {
                     result["ended_launches"] = json!(ended);
@@ -3684,7 +3725,11 @@ pub(crate) fn local_indexed_listing(
                 if issues_truncated {
                     result["session_issues_truncated"] = Value::Bool(true);
                 }
-                return Ok((result, cut));
+                return Ok(IndexedListing {
+                    listing: result,
+                    cut,
+                    changes: changes.into_iter().map(|r| (r.source, r.row)).collect(),
+                });
             }
         }
     }
@@ -3799,14 +3844,9 @@ fn local_json_archives_attempt(
     // A session renamed before merge_listing reads the panes keeps its ID.
     let ids = state::listed_ids(listing);
     let mut merged = match ordinary {
-        // The Mac public list has no certified index. It can still read
-        // canonical bindings without performing lifecycle reconciliation.
-        Some(query) if cfg!(target_os = "macos") && query.watch.is_none() => {
-            state::merge_canonical_listing(raw, &ids, archives, until, replies, state::CanonicalListing::Display)
-        }
         Some(query) => state::merge_ordinary_listing(raw, &ids, archives, query, until, replies),
         None => state::merge_canonical_listing(
-            raw, &ids, archives, until, replies, state::CanonicalListing::Reconcile,
+            raw, &ids, archives, until, replies,
         ),
     }?;
     phases.mark("merge");
@@ -3829,7 +3869,7 @@ fn local_list(config: &Config) -> Result<()> {
         println!("  (control console: sessions run on remote machines)");
         return Ok(());
     }
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         let value = local_json_archives_with(config, false, Some(&state::ListingQuery::default()))?;
         let native = terminal()
             .attached_counts()
@@ -3963,7 +4003,7 @@ fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
             watch: None,
         };
         let local = || {
-            if cfg!(target_os = "linux") || (cfg!(target_os = "macos") && !paged) {
+            if cfg!(any(target_os = "linux", target_os = "macos")) {
                 local_json_archives_with(config, archives, Some(&query))
             } else if paged {
                 Err(Error::new(
@@ -4934,7 +4974,7 @@ fn launch(
         return Err(Error::new(1, "Enable this provider's preview on the owning computer first."));
     }
     if options.require_creation
-        && (!options.new_only || !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy"))
+        && (!options.new_only || !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "cursor" | "agy"))
     {
         return Err(Error::new(1, state::launch_identity::WRITER_CLOSED));
     }
@@ -4963,7 +5003,7 @@ fn launch(
             return Err(Error::new(1, "choose --permissions or the agent's own permission flags, not both"));
         }
     }
-    if state::parent_link::claimed_launch() && !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy" | "dsh" | "opencode") {
+    if state::parent_link::claimed_launch() && !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "cursor" | "agy" | "dsh" | "opencode") {
         return Err(Error::new(1, "--parent is available for Claude, Codex, Kimi, Qwen Code, Hermes, Antigravity, DeepSeek and OpenCode launches"));
     }
     if command_name=="opencode" {
@@ -5069,10 +5109,10 @@ fn launch(
         Vec::new()
     };
     let requested_session = if let Some(id) = &options.resume_id {
-        if !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy") {
+        if !matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "cursor" | "agy") {
             return Err(Error::new(
                 1,
-                "resuming a conversation ID requires claude, codex, kimi, qwen, hermes or agy",
+                "resuming a conversation ID requires claude, codex, kimi, qwen, hermes, cursor or agy",
             ));
         }
         if options.tag.is_empty() {
@@ -5101,7 +5141,7 @@ fn launch(
             }
         )
     });
-    let tracked = matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "agy")
+    let tracked = matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes" | "cursor" | "agy")
         && env::var("HGS_TRACKING").as_deref() != Ok("0");
     let terminal_exists = session_exists(&session);
     let creation = if options.new_only
@@ -5238,6 +5278,16 @@ fn launch(
         // WhiteWh fork: Hermes's `-c` continues its newest session anywhere,
         // not this folder's; a resume names the exact session instead.
         "hermes" => (vec!["hermes".into()], Vec::new()),
+        "cursor" => {
+            let id = options.account.as_deref().unwrap_or(crate::cursor::CURSOR);
+            if options.extra.iter().take_while(|a| *a != "--").any(|a| a == "--api-key" || a.starts_with("--api-key=")) {
+                return Err(Error::new(1, "Use the CLI's native login. API keys cannot be stored in a session recipe."));
+            }
+            let program = crate::cursor::executable(id)
+                .or_else(|| (existing || options.dry).then(|| crate::cursor::program(id).into()))
+                .ok_or_else(|| Error::new(1, format!("Install {} or select another account.", crate::cursor::label(id))))?;
+            (vec![program.to_string_lossy().into_owned()], Vec::new())
+        }
         "codex" => (
             vec!["codex".into()],
             vec!["codex".into(), "resume".into(), "--last".into()],
@@ -5298,7 +5348,7 @@ fn launch(
         base.extend([
             match command_name.as_str() {
                 "codex" => "resume",
-                "claude" | "agy" | "qwen" | "hermes" => "--resume",
+                "claude" | "agy" | "qwen" | "hermes" | "cursor" => "--resume",
                 "kimi" => "--session",
                 "qwen" | "hermes" => "--resume",
                 _ => unreachable!(),
@@ -5388,7 +5438,7 @@ fn launch(
         && !auto
         && options.resume_id.is_none()
         && (creation.is_some() || options.fresh || !binding_exists(config, &session)?)
-        && ["codex", "claude", "kimi", "qwen", "agy"].contains(&command_name.as_str()) {
+        && ["codex", "claude", "kimi", "qwen", "agy", "cursor"].contains(&command_name.as_str()) {
         crate::accounts::apply_model_defaults(config, options.account.as_deref().unwrap_or(""), &command_name, &mut base)?;
     }
     if options.remote_control {
@@ -5539,6 +5589,10 @@ fn launch(
     // runs under `--run` as well: the host starts every root process as a new
     // process group, which ignores Ctrl+C together with everything it starts,
     // and only the supervisor turns Ctrl+C back on for its child (spec D11).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let child_candidate = options.new_only && !experimental && !auto && options.model_server.is_none()
+        && matches!(command, "codex" | "claude" | "kimi")
+        && options.extra.len() <= 1 && options.extra.iter().all(|arg| !arg.starts_with('-'));
     let command = if command_name == "sh" && cfg!(unix) {
         base
     } else {
@@ -5590,6 +5644,20 @@ fn launch(
         spec.env.push(format!("HGS_MODEL_SERVER_ENV={}", path.display()));
         secret_path = Some(path);
     }
+    let parent = if tracked {
+        state::parent_link::launcher_value().map_err(|e| Error::new(1, e))?
+    } else { String::new() };
+    // A shell has no conversation record. Preserve a proven local launcher
+    // for display only, independently of native parent or routing authority.
+    #[cfg(unix)]
+    if !tracked && command_name == "sh" && options.launch_id.is_none() {
+        if let Some(caller) = state::session_graph::caller_record() {
+            let uuid = |key: &str| caller[key].as_str().filter(|s| zerus_client_core::creation::canonical_uuid(s));
+            if let (Some(id), Some(run)) = (uuid("session_id"), uuid("run_id")) {
+                spec.env.push(format!("HGS_DISPLAY_PARENT={id}:{run}"));
+            }
+        }
+    }
     if tracked {
         if let Some(mode) = options.permissions.as_deref() {
             spec.env.push(format!("HGS_PERMISSION_MODE={mode}"));
@@ -5606,7 +5674,7 @@ fn launch(
             format!("HGS_EXECUTABLE={executable}"),
             // An explicit live parent claim, otherwise the process-proven
             // launcher; empty without either (zerus-sa9qn.2, zerus-cgl5w).
-            format!("{}={}", state::parent_link::ENV, state::parent_link::launcher_value().map_err(|e| Error::new(1, e))?),
+            format!("{}={parent}", state::parent_link::ENV),
             "HGS_RESUME_SESSION_ID=".into(),
             "HGS_EXPECTED_ID=".into(),
             "HGS_ARCHIVE_ID=".into(),
@@ -5638,6 +5706,14 @@ fn launch(
         }
     }
     if options.detached {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let startup = allocation.as_ref().filter(|_| child_candidate && !parent.is_empty()).and_then(|allocation| {
+            state::child_trust::Launch {
+                config, agent: &command_name, account: options.account.as_deref().unwrap_or(""),
+                name: &session, folder: &spec.cwd, allocation,
+                id_layout: creation == Some(state::launch_identity::Layout::Id),
+            }.prepare(&parent, args)
+        });
         let rc = match terminal().launch(&spec) {
             Ok(exit) => exit.code,
             Err(error) => {
@@ -5659,6 +5735,8 @@ fn launch(
                     eprintln!("hgs: cannot record launch {id}: {error}");
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(startup) = startup { startup.started(); }
             println!("hgs: started {session}");
         }
         return Ok(rc);
@@ -6123,7 +6201,7 @@ mod tests {
             "history-projection", "processes", "terminal", "session-action", "interrupt",
             "clear-context", "compact-context", "answer", "effort", "settings", "recovery",
             "read", "notifications", "voice", "schedules", "attachment", "file-read",
-            "claude", "codex", "kimi", "qwen", "hermes", "sh", "resume", "pause", "fork", "reference",
+            "claude", "codex", "kimi", "qwen", "hermes", "cursor", "sh", "resume", "pause", "fork", "reference",
             "archive", "terminate", "dirs", "worktrees", "git-status", "__state", "__host",
             "repository-git-worker", "Repository", "repository-extra", ""] {
             assert!(needs_local_sessions(command), "{command}");
@@ -6432,7 +6510,7 @@ mod tests {
         let observe_marker = zerus_client_core::desktop::session_resume::OBSERVE_MARKER;
         assert!(USAGE.lines().any(|line| line.trim() == observe_marker));
         // Windows has no `hgs paste`, `hgs clip` or `hgs notify`, no Ctrl+V
-        // that pulls a peer's image, and no POSIX creation-clone executor.
+        // that pulls a peer's image.
         // Its dry runs print the host's requests; every other line stays as is.
         let neutral = usage_text(false);
         assert!(!neutral.contains("tmux"), "{neutral}");
@@ -6442,15 +6520,15 @@ mod tests {
             assert!(USAGE.lines().any(|line| line.trim() == marker));
             assert!(!neutral.lines().any(|line| line.trim() == marker));
         }
-        assert!(!neutral.lines().any(|line| line.trim() == clone_marker));
-        assert!(!neutral.lines().any(|line| line.trim() == worktree_marker));
+        assert!(neutral.lines().any(|line| line.trim() == clone_marker));
+        assert!(neutral.lines().any(|line| line.trim() == worktree_marker));
         assert!(!neutral.lines().any(|line| line.trim() == task_marker));
-        assert!(!neutral.lines().any(|line| line.trim() == send_marker));
-        assert!(!neutral.lines().any(|line| line.trim() == answer_marker));
+        assert!(neutral.lines().any(|line| line.trim() == send_marker));
+        assert!(neutral.lines().any(|line| line.trim() == answer_marker));
         assert!(!neutral.lines().any(|line| line.trim() == teams_person));
         assert!(!neutral.lines().any(|line| line.trim() == teams_person_actions));
-        assert!(!neutral.lines().any(|line| line.trim() == phase_marker));
-        assert!(!neutral.lines().any(|line| line.trim() == compact_marker));
+        assert!(neutral.lines().any(|line| line.trim() == phase_marker));
+        assert!(neutral.lines().any(|line| line.trim() == compact_marker));
         assert_eq!(
             neutral,
             USAGE
@@ -6464,46 +6542,6 @@ mod tests {
                 )
                 .replace(
                     "       hgs notify [--bell] <session> [text]   event for the tray (no tray = no-op)\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop creation clone ABI: desktop-creation-clone-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop Teams Person ABI: desktop-team-person-v1\n       Desktop Teams Person actions ABI: desktop-team-person-actions-v2\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop creation worktree ABI: desktop-creation-worktree-v1\n       Desktop creation worktree receipt control: future-fence-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop creation launch ABI: desktop-creation-launch-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop task message ABI: desktop-task-message-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop task message references: desktop-task-message-reference-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop task message input review: desktop-task-message-input-review-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred send ABI: desktop-deferred-send-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop question route: route-questions-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred answer ABI: desktop-deferred-answer-v1\n",
                     ""
                 )
                 .replace(
@@ -6524,22 +6562,6 @@ mod tests {
                 )
                 .replace(
                     "       Desktop Teams lead contact: desktop-team-lead-contact-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred answer update phase: desktop-deferred-answer-update-phase-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred compact to send ABI: desktop-deferred-compact-to-send-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred session resume ABI: desktop-deferred-session-resume-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred session resume Codex readiness: desktop-deferred-session-resume-codex-v1\n",
                     ""
                 )
                 .replace(
@@ -6590,7 +6612,7 @@ mod tests {
     }
 
     #[test]
-    fn only_linux_advertises_the_creation_worktree_and_task_message_executors() {
+    fn desktop_help_matches_each_platform_executor() {
         let marker = zerus_client_core::desktop::creation_worktree::HELP_MARKER;
         let message = zerus_client_core::desktop::task_message::HELP_MARKER;
         let references = zerus_client_core::desktop::task_message::REFERENCE_HELP_MARKER;
@@ -6614,74 +6636,18 @@ mod tests {
         for usage in [&mac, &windows] {
             assert!(usage.lines().any(|line| line.trim() == "delivery-receipt-v1"));
         }
-        assert!(!mac.lines().any(|line| line.trim() == marker));
-        assert!(!mac.lines().any(|line| line.trim() == message));
-        assert!(!mac.lines().any(|line| line.trim() == references));
-        assert!(!mac.lines().any(|line| line.trim() == review));
-        assert!(!mac.lines().any(|line| line.trim() == send));
-        assert!(!mac.lines().any(|line| line.trim() == route));
-        assert!(!mac.lines().any(|line| line.trim() == answer));
-        assert!(!mac.lines().any(|line| line.trim() == phase));
-        assert!(!mac.lines().any(|line| line.trim() == compact));
-        assert!(!mac.lines().any(|line| line.trim() == resume));
-        assert!(!mac.lines().any(|line| line.trim() == observe));
-        assert!(mac.lines().any(|line| line.trim() == clone), "clone stays POSIX");
-        assert_eq!(
-            mac,
-            USAGE
-                .replace(
-                    "       Desktop creation worktree ABI: desktop-creation-worktree-v1\n       Desktop creation worktree receipt control: future-fence-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop task message ABI: desktop-task-message-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop task message references: desktop-task-message-reference-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop task message input review: desktop-task-message-input-review-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred send ABI: desktop-deferred-send-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop question route: route-questions-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred answer ABI: desktop-deferred-answer-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred answer update phase: desktop-deferred-answer-update-phase-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred compact to send ABI: desktop-deferred-compact-to-send-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred session resume ABI: desktop-deferred-session-resume-v1\n",
-                    ""
-                )
-                .replace(
-                    "       Desktop deferred session resume Codex readiness: desktop-deferred-session-resume-codex-v1\n",
-                    ""
-                )
-        );
-        for marker in [
-            marker, message, references, review, send, answer, phase, compact, resume, observe,
-        ] {
-            assert_eq!(
-                help_text().lines().any(|line| line.trim() == marker),
-                cfg!(target_os = "linux")
-            );
+        assert!(mac.lines().any(|line| line.trim() == marker));
+        for original in [marker, send, route, answer, phase, compact, resume, observe] {
+            for usage in [&mac, &windows] {
+                assert!(usage.lines().any(|line| line.trim() == original), "{original}");
+            }
         }
+        for original in [message, references, review, clone, zerus_client_core::desktop::creation_launch::HELP_MARKER] {
+            assert!(mac.lines().any(|line| line.trim() == original));
+            assert!(windows.lines().any(|line| line.trim() == original));
+        }
+        assert_eq!(mac, USAGE);
+        assert!(help_text().lines().any(|line| line.trim() == marker));
         assert_eq!(
             help_text().lines().any(|line| line.trim() == check_delivery),
             cfg!(any(target_os = "linux", target_os = "macos"))

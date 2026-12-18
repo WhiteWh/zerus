@@ -125,6 +125,11 @@ def submit_cleared_terminal(case, text):
     case.assertEqual(case.received(), before)
     case.tmux("send-keys", "-t", case.pane, "-l", text)
     case.tmux("send-keys", "-t", case.pane, "Enter")
+    # RESUMED_CODEX appends the text and its terminating newline separately.
+    # An existing file may contain only the first part of the submission.
+    submitted = case.root / "submitted"
+    case.wait_for(lambda: submitted.exists() and submitted.read_bytes().endswith(b"\n"))
+    case.assertEqual(submitted.read_bytes(), (text + "\n").encode())
 
 
 class ClearContext(unittest.TestCase):
@@ -581,8 +586,6 @@ class ResumedClearContext(unittest.TestCase):
   self.clear(request,False);self.assertEqual(self.received(),b'/clear\r')
   fresh=self.inspect();self.assertFalse(fresh['clear_context_supported'])
   submit_cleared_terminal(self, 'Fresh restored fixture request')
-  self.wait_for(lambda:(self.root/'submitted').exists())
-  self.assertEqual((self.root/'submitted').read_text(),'Fresh restored fixture request\n')
   self.assert_cleared(self.started())
   current=json.loads(self.record_path.read_text())
   self.assertFalse(self.archive_path.exists())
@@ -692,7 +695,6 @@ class ResumedClearContext(unittest.TestCase):
   # The next message starts the cleared conversation, whose SessionStart names it.
   self.assertTrue(fresh['resume_message_can_send'],fresh.get('resume_message_reason'))
   submit_cleared_terminal(self, 'Fresh request')
-  self.wait_for(lambda:(self.root/'submitted').exists());self.assertEqual((self.root/'submitted').read_text(),'Fresh request\n')
   started=self.assert_cleared(self.started())
   self.assertEqual(started['session_clear']['at'],fresh['session_clear']['at'])
  def test_terminal_clear_is_confirmed_by_the_process_that_owns_the_saved_conversation(self):
@@ -743,8 +745,6 @@ class ResumedClearContext(unittest.TestCase):
   self.assertFalse(info['clear_context_supported']);self.assertFalse(info['compact_context_supported'])
   self.assertEqual(info['conversation_id'],self.conversation_id)
   submit_cleared_terminal(self, 'Fresh request after end')
-  self.wait_for(lambda:(self.root/'submitted').exists())
-  self.assertEqual((self.root/'submitted').read_text(),'Fresh request after end\n')
   self.assert_cleared(self.started())
  def test_inspection_observes_a_terminal_clear_only_while_codex_owns_the_saved_conversation(self):
   self.resumed();initial=self.record.copy()

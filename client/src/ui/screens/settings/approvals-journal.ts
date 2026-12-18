@@ -12,13 +12,18 @@ export interface Entry { id: number; at: number; host: string; session: string; 
  * trust; anything else says trust was requested. A team's Codex hook-trust
  * record says what it covered, by the same rule (zerus-f67qp). */
 export function trustSentence(entry: Entry): string | null {
+  if (entry.standing === "child_hook_trust") {
+    return entry.result === "Approved once"
+      ? tr("Codex recorded trust for the startup hooks listed in this entry")
+      : tr("Codex hook trust was requested; it was not confirmed");
+  }
   if (entry.standing === "team_hook_trust") {
     return entry.result === "Approved once"
       ? tr("Codex hook trust recorded before start for Zerus's own and the team's committed hooks")
       : tr("Codex hook trust was requested; it was not confirmed");
   }
   const scope = entry.scope?.trim();
-  if (!scope || entry.standing !== "team_folder_trust") return null;
+  if (!scope || (entry.standing !== "team_folder_trust" && entry.standing !== "child_folder_trust")) return null;
   return entry.result === "Approved once"
     ? tr("Trusted for %1 and its subfolders on this account", scope)
     : tr("Trust was requested for %1 and its subfolders; it was not confirmed", scope);
@@ -27,6 +32,10 @@ export function trustSentence(entry: Entry): string | null {
  * English (zerus-f67qp review): each translated where shown. The agent's
  * question and choices, and any other recorded text, stay as recorded. */
 const DETAIL_SENTENCES: readonly string[] = [
+  trNoop("Codex recorded trust for the startup hooks listed in this entry"),
+  trNoop("Codex recorded trust for the installed Zerus hooks"),
+  trNoop("Trust Codex account and project hooks for this launch"),
+  trNoop("Trust installed Zerus hooks for this Codex account"),
   trNoop("Approved once"), trNoop("Failed"), trNoop("Cancelled"), trNoop("Unconfirmed"),
   trNoop("Codex hook trust recorded before start for Zerus's own and the team's committed hooks"),
   trNoop("Codex hook trust was requested; it was not confirmed"),
@@ -80,18 +89,24 @@ export function createJournal(io: JournalIo, filters: () => { host: string; sess
   let scope: JournalScope | undefined;
   let busy = false;
   let again = false;
+  let filterRevision = 0;
   let detailRequest = 0;
   const update = (change: Partial<JournalState>) => { state = { ...state, ...change }; show(state); };
 
-  const refresh = () => {
+  const pending = () => {
     detailRequest++;
-    update({ status: tr("Loading approval journal…"), loading: true, selected: undefined, detail: undefined, detailHint: tr(PLACEHOLDER) });
+    update({ status: state.page.entries.length ? state.status : tr("Loading approval journal…"),
+      loading: true, selected: undefined, detail: undefined, detailHint: tr(PLACEHOLDER) });
+  };
+  const refresh = () => {
+    pending();
     if (busy) { again = true; return; }
+    const revision = filterRevision;
     busy = true;
     const done = (finish: () => void) => {
       busy = false;
       if (again) { again = false; refresh(); return; }
-      finish();
+      if (revision === filterRevision) finish();
     };
     io.list({ ...filters(), before, after, ...(scope ? { scope } : {}) }).then(
       (page) => done(() => update({
@@ -108,6 +123,9 @@ export function createJournal(io: JournalIo, filters: () => { host: string; sess
 
   return {
     state: () => state,
+    // Lock the old page immediately, even during the input debounce. An
+    // in-flight reply must not publish a page for the previous filter.
+    filterEdited() { filterRevision++; again = false; pending(); },
     firstPage() { before = 0; after = 0; scope = undefined; refresh(); },
     newer() { if (state.loading || state.page.previous <= 0) return; after = state.page.previous; before = 0; scope = state.page.scope; refresh(); },
     older() { if (state.loading || state.page.next <= 0) return; before = state.page.next; after = 0; scope = state.page.scope; refresh(); },

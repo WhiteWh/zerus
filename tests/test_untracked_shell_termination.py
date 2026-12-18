@@ -166,6 +166,64 @@ class UntrackedShellTermination(test_pause.Harness):
         self.assertIn('exit', result['untracked_terminal_reason'])
         self.assertTrue(self.alive())
 
+    def test_attaching_a_client_never_converts_a_terminal_to_a_managed_agent(self):
+        def listing():
+            rows = json.loads(self.hgs('ls', '--json', '--no-archives'))[0]['sessions']
+            return next(row for row in rows if row['name'] == self.name)
+
+        initial = listing()['discovered_terminal']
+        # hgs a writes this to the tmux environment before each attach.
+        self.t('set-environment', '-t', '='+self.name, 'HGS_CLIENT', 'fixture')
+        self.assertEqual(listing().get('discovered_terminal'), initial)
+        self.t('set-environment', '-t', '='+self.name, 'HGS_SESSION', 'codex/project/managed')
+        self.assertNotIn('discovered_terminal', listing())
+        self.t('set-environment', '-u', '-t', '='+self.name, 'HGS_SESSION')
+        self.t('set-option', '-t', self.identity()['session_id'], '@hgs_run', str(uuid.uuid4()))
+        self.assertNotIn('discovered_terminal', listing())
+
+    def test_discovered_program_requires_a_current_terminal_and_unchanged_program(self):
+        def listing():
+            rows = json.loads(self.hgs('ls', '--json', '--no-archives'))[0]['sessions']
+            return next(row['discovered_terminal'] for row in rows if row['name'] == self.name)
+
+        initial = listing()
+        self.assertEqual(initial['program'], 'sh')
+        self.t('send-keys', '-t', '='+self.name+':', 'sleep 60', 'Enter')
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            value = json.loads(self.hgs('inspect', self.name, '--after', str(2**63-1), '--skip-processes'))
+            if value.get('discovered_program', {}).get('shell') == 'sleep':
+                break
+        identity = value['discovered_program']
+        self.assertEqual(identity['version'], 2)
+        self.assertEqual(listing(), dict(initial, program='unknown'))
+        self.t('send-keys', '-t', '='+self.name+':', 'C-c')
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and listing()['program'] != 'sh':
+            time.sleep(.02)
+        self.assertEqual(listing(), initial)
+        self.request(identity, ok=False)
+        self.assertTrue(self.alive())
+
+    def test_discovered_program_can_close_only_its_original_terminal(self):
+        self.name = 'private-program'
+        self.t('new-session', '-d', '-s', self.name, 'sleep', '60')
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            value = json.loads(self.hgs('inspect', self.name, '--after', str(2**63-1), '--skip-processes'))
+            if value.get('discovered_program', {}).get('shell') == 'sleep':
+                break
+        identity = value['discovered_program']
+        self.assertEqual(identity['version'], 2)
+        self.t('set-environment', '-t', '='+self.name, 'HGS_CLIENT', 'fixture')
+        self.t('set-environment', '-t', '='+self.name, 'HGS_SESSION', 'codex/project/managed')
+        self.request(identity, ok=False)
+        self.assertTrue(self.alive())
+        self.t('set-environment', '-u', '-t', '='+self.name, 'HGS_SESSION')
+        self.assertTrue(self.request(identity)['terminal_closed'])
+        self.assertFalse(self.alive())
+        self.assertTrue(self.alive('private-neighbour'))
+
     def test_an_untracked_non_shell_program_has_no_shell_admission(self):
         name = 'private-program'
         self.t('new-session', '-d', '-s', name, 'python3', '-c', 'import time; time.sleep(60)')

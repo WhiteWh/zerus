@@ -633,7 +633,7 @@ impl<N: Native + 'static> Connector<N> {
             }
         }
         let directory = self
-            .call(Call::new(["dirs", text("directory")]).timeout(CATALOG_TIMEOUT))
+            .folder_call(Call::new(["dirs", text("directory")]).timeout(CATALOG_TIMEOUT))
             .await?;
         let directory = match directory.get("path") {
             Some(Value::String(path)) if path.starts_with('/') => path.clone(),
@@ -652,6 +652,14 @@ impl<N: Native + 'static> Connector<N> {
             }
             self.project_preflight(payload, &directory).await?;
         }
+        let directory = if self.flags.get().windows_gateway {
+            if directory != text("directory") {
+                return Err(Failure::text(FOLDER_CHANGED));
+            }
+            crate::windows_paths::native_path(&directory)?
+        } else {
+            directory
+        };
         started.set(true);
         if directory.contains('\0') {
             // Python's subprocess raises ValueError, outside every handler.
@@ -865,9 +873,12 @@ impl<N: Native + 'static> Connector<N> {
         started: &Cell<bool>,
     ) -> Result<Value, Failure> {
         let path = payload["path"].as_str().unwrap_or_default();
+        if self.flags.get().windows_gateway {
+            crate::windows_paths::native_path(path)?;
+        }
         let parent = PurePath::new(path).parent().to_string();
         let catalog = self
-            .call(Call::new(["dirs", parent.as_str()]).timeout(CATALOG_TIMEOUT))
+            .folder_call(Call::new(["dirs", parent.as_str()]).timeout(CATALOG_TIMEOUT))
             .await?;
         if !catalog.is_object() {
             return Err(Failure::text("native directory parent catalog is invalid"));
@@ -875,7 +886,9 @@ impl<N: Native + 'static> Connector<N> {
         let parent = canonical_directory(catalog.get("path")).map_err(py)?;
         started.set(true);
         let argv = ["dirs", "--create", path, "--request-id", request_id];
-        let raw = self.call(Call::new(argv).timeout(CATALOG_TIMEOUT)).await?;
+        let raw = self
+            .folder_call(Call::new(argv).timeout(CATALOG_TIMEOUT))
+            .await?;
         directory_created(&raw, path, request_id, &parent).map_err(py)
     }
 
@@ -892,20 +905,27 @@ impl<N: Native + 'static> Connector<N> {
     ) -> Result<Value, Failure> {
         let text = |key: &str| payload[key].as_str().unwrap_or_default();
         let destination = PurePath::new(text("destination"));
+        if self.flags.get().windows_gateway {
+            for key in ["path", "destination", "common_dir"] {
+                crate::windows_paths::native_path(text(key))?;
+            }
+        }
         let name = destination.name();
         if matches!(name, "" | "." | "..") {
             return Err(Failure::text("invalid worktree destination"));
         }
         let parent = destination.parent().to_string();
         let parent = self
-            .call(Call::new(["dirs", parent.as_str()]).timeout(CATALOG_TIMEOUT))
+            .folder_call(Call::new(["dirs", parent.as_str()]).timeout(CATALOG_TIMEOUT))
             .await?;
         let parent = parent.as_object().ok_or(Failure::Generic)?;
         let parent = absolute(parent.get("path")).map_err(|_| Failure::Generic)?;
         let confirmed = PurePath::new(&parent).join(name).to_string();
         let path = text("path");
         let argv = ["worktrees", "--path", path, "--refresh", "--json"];
-        let raw = self.call(Call::new(argv).timeout(CATALOG_TIMEOUT)).await?;
+        let raw = self
+            .folder_call(Call::new(argv).timeout(CATALOG_TIMEOUT))
+            .await?;
         let fresh = worktree_catalog(&raw, path).map_err(|_| Failure::Generic)?;
         let current = is_str(fresh.get("state"), "ok")
             && !fresh.get("stale").is_some_and(truthy)
@@ -935,7 +955,7 @@ impl<N: Native + 'static> Connector<N> {
             "--mobile",
         ];
         let raw = self
-            .call(Call::new(argv).timeout(WORKTREE_CREATE_TIMEOUT))
+            .folder_call(Call::new(argv).timeout(WORKTREE_CREATE_TIMEOUT))
             .await?;
         worktree_created(&raw, payload, request_id, &confirmed).map_err(|_| Failure::Generic)
     }

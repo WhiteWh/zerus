@@ -5,7 +5,8 @@
 //! Both directories live under this service's own desktop state root and are
 //! held open from startup. Every open, create and delete is anchored on a held
 //! directory, with `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` at open, never a later
-//! fixup. Every object must be owner-only: a directory `0700` of this user,
+//! fixup on Unix. Windows uses pinned private directories and deletes by
+//! verified handle. Unix requires a directory `0700` of this user,
 //! a regular file `0600` of this user with exactly one link. A replaced
 //! directory, an unsafe mode, another owner, a special file or a hard link is
 //! refused, never followed or repaired.
@@ -18,13 +19,25 @@
 // Preparation runs on a bounded worker and its caller lands with the runtime
 // integration; until then only the tests use it.
 #![cfg_attr(not(test), allow(dead_code))]
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::*;
+#[cfg(windows)]
+pub(super) use windows::{Roots, remove_staged};
+#[cfg(unix)]
+type Folder = File;
 use crate::platform;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zerus_client_core::desktop::task_message::Verified;
@@ -45,12 +58,12 @@ pub(super) const EXPIRED: &str = "task_message_preparation_expired";
 
 /// Test-only preparation delays, by request ID: a permit can then expire, or a
 /// writer be revoked, while preparation runs.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) static DELAYS: std::sync::Mutex<Vec<(String, std::time::Duration)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Test-only faults after the custody input was published, by request ID.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fault {
     /// Its identity cannot be read: the new file stays.
@@ -60,12 +73,12 @@ pub(super) enum Fault {
     /// The preparing thread panics: the new file stays.
     Panic,
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) static FAULTS: std::sync::Mutex<Vec<(String, Fault)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Test-only points inside one preparation on this thread.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Point {
     /// Right before the custody input is created.
@@ -73,14 +86,14 @@ pub(super) enum Point {
     /// Right after the custody input was written and synced.
     AfterWrite,
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type Hook = Box<dyn FnOnce()>;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     pub(super) static HOOKS: std::cell::RefCell<Vec<(Point, Hook)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn hook(point: Point) {
     let hook = HOOKS.with(|hooks| {
         let mut hooks = hooks.borrow_mut();
@@ -95,12 +108,14 @@ fn hook(point: Point) {
 /// A device and inode: what a name must still denote.
 pub(super) type Identity = (u64, u64);
 
+#[cfg(unix)]
 fn identity(file: &File) -> io::Result<Identity> {
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
 }
 
 /// One path component, never `.`, `..` or anything with a separator.
+#[cfg(unix)]
 fn component(name: &str) -> io::Result<CString> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -109,6 +124,7 @@ fn component(name: &str) -> io::Result<CString> {
 }
 
 /// `openat` relative to a held directory, with the flags at open.
+#[cfg(unix)]
 fn open_at(parent: &File, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
     let name = component(name)?;
     // SAFETY: the parent is a held descriptor and the name one NUL-free
@@ -128,6 +144,7 @@ fn open_at(parent: &File, name: &str, flags: libc::c_int, mode: libc::mode_t) ->
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
 fn unlink_at(parent: &File, name: &str, flags: libc::c_int) -> io::Result<()> {
     let name = component(name)?;
     // SAFETY: as in `open_at`; unlinkat creates no descriptor.
@@ -138,11 +155,13 @@ fn unlink_at(parent: &File, name: &str, flags: libc::c_int) -> io::Result<()> {
 }
 
 /// A held owner-only directory under the service root.
+#[cfg(unix)]
 pub(super) struct Held {
     path: PathBuf,
     file: File,
     identity: Identity,
 }
+#[cfg(unix)]
 impl Held {
     /// Creates the directory `0700` if it is missing, then holds it. An
     /// existing one must already be a private directory of this user.
@@ -174,12 +193,14 @@ impl Held {
 }
 
 /// The two held directories of this service.
+#[cfg(unix)]
 pub(super) struct Roots {
     root: File,
     root_path: PathBuf,
     pub(super) staging: Held,
     pub(super) inputs: Held,
 }
+#[cfg(unix)]
 impl Roots {
     /// Holds (creating if missing) both directories under `root`, which must
     /// itself be a private directory of this user.
@@ -239,11 +260,16 @@ pub(super) struct Prepared {
     pub(super) staged: Vec<(String, File)>,
 }
 
+#[cfg(unix)]
+fn read_file(dir: &File, name: &str) -> io::Result<File> {
+    open_at(dir, name, libc::O_RDONLY | libc::O_NOCTTY, 0)
+}
+
 /// Reads one staged attachment: a private regular file of exactly `size`
 /// bytes whose digest is `sha256`.
-fn staged(dir: &File, sha256: &str, size: u64) -> Result<(Vec<u8>, File), &'static str> {
+fn staged(dir: &Folder, sha256: &str, size: u64) -> Result<(Vec<u8>, File), &'static str> {
     let mut file =
-        open_at(dir, sha256, libc::O_RDONLY | libc::O_NOCTTY, 0).map_err(|_| UNAVAILABLE)?;
+        read_file(dir, sha256).map_err(|_| UNAVAILABLE)?;
     if !platform::verify_private_file(&file).unwrap_or(false) {
         return Err(UNAVAILABLE);
     }
@@ -273,7 +299,7 @@ pub(super) fn prepare(
     deadline: Instant,
 ) -> Result<Prepared, &'static str> {
     let expired = || Instant::now() >= deadline;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     {
         let delay = DELAYS
             .lock()
@@ -289,6 +315,9 @@ pub(super) fn prepare(
         return Err(UNAVAILABLE);
     }
     let request = &verified.plan.request_id;
+    #[cfg(windows)]
+    let dir = roots.staging.file.folder(request, false).map_err(|_| UNAVAILABLE)?;
+    #[cfg(unix)]
     let dir = open_at(
         &roots.staging.file,
         request,
@@ -296,6 +325,7 @@ pub(super) fn prepare(
         0,
     )
     .map_err(|_| UNAVAILABLE)?;
+    #[cfg(unix)]
     if !platform::verify_private_directory(&dir).unwrap_or(false) {
         return Err(UNAVAILABLE);
     }
@@ -319,7 +349,7 @@ pub(super) fn prepare(
     {
         return Err(MISMATCH);
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     hook(Point::BeforeCreate);
     if !roots.current() {
         return Err(UNAVAILABLE);
@@ -327,13 +357,16 @@ pub(super) fn prepare(
     if expired() {
         return Err(EXPIRED);
     }
-    let mut file = open_at(
+    #[cfg(unix)]
+    let created = open_at(
         &roots.inputs.file,
         request,
         libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
         0o600,
-    )
-    .map_err(|error| {
+    );
+    #[cfg(windows)]
+    let created = roots.inputs.file.create(request);
+    let mut file = created.map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
             EXISTS
         } else {
@@ -342,19 +375,19 @@ pub(super) fn prepare(
     })?;
     // From here on the input may outlive a refusal: the caller keeps its
     // reservation until the file is known to be gone.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let fault = FAULTS
         .lock()
         .unwrap()
         .iter()
         .find(|(id, _)| id == request)
         .map(|(_, fault)| *fault);
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if fault == Some(Fault::Identity) {
         return Err(UNAVAILABLE);
     }
     let created = identity(&file).map_err(|_| UNAVAILABLE)?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if fault == Some(Fault::Panic) {
         panic!("injected preparation panic");
     }
@@ -362,9 +395,9 @@ pub(super) fn prepare(
         .write_all(call.input.as_bytes())
         .and_then(|()| file.sync_all())
         .and_then(|()| roots.inputs.sync());
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     hook(Point::AfterWrite);
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let written = match fault {
         Some(Fault::Removal) => Err(io::ErrorKind::Other.into()),
         _ => written,
@@ -372,7 +405,7 @@ pub(super) fn prepare(
     if written.is_err() || expired() {
         // Exactly the file this call created, never another one. A failed
         // removal leaves it to the caller's reservation sweep.
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if fault == Some(Fault::Removal) {
             return Err(UNAVAILABLE);
         }
@@ -400,6 +433,7 @@ pub(super) fn prepare(
 /// Removes exactly the staged copies a preparation read, each only while its
 /// name still denotes the same object as the copy it still holds, then the
 /// request's directory if it is empty. Anything else in it stays.
+#[cfg(unix)]
 pub(super) fn remove_staged(
     roots: &Roots,
     request: &str,
@@ -413,7 +447,7 @@ pub(super) fn remove_staged(
     )?;
     for (name, held) in staged {
         let expected = identity(held)?;
-        match open_at(&dir, name, libc::O_RDONLY | libc::O_NOCTTY, 0) {
+        match read_file(&dir, name) {
             Ok(file) if identity(&file)? == expected => unlink_at(&dir, name, 0)?,
             Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -441,7 +475,7 @@ pub(super) struct Expected {
 pub(super) const REMOVAL_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Test-only points inside one custody-input removal.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RemovalPoint {
     /// After the read, before the opened file is checked again.
@@ -454,12 +488,12 @@ pub(super) enum RemovalPoint {
 }
 /// Test-only removal hooks, by request ID and point, run on the removal
 /// worker.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type RemovalHook = Box<dyn FnOnce() + Send>;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) static REMOVAL_HOOKS: std::sync::Mutex<Vec<(String, RemovalPoint, RemovalHook)>> =
     std::sync::Mutex::new(Vec::new());
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn removal_hook(request: &str, point: RemovalPoint) {
     let hook = {
         let mut hooks = REMOVAL_HOOKS.lock().unwrap();
@@ -473,13 +507,13 @@ fn removal_hook(request: &str, point: RemovalPoint) {
     }
 }
 /// Test-only removal deadlines, by request ID, in place of [`REMOVAL_TIME`].
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) static REMOVAL_TIMES: std::sync::Mutex<Vec<(String, std::time::Duration)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// The deadline of one removal of `request`, fixed when it starts.
 pub(super) fn removal_deadline(request: &str) -> Instant {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some((_, time)) = REMOVAL_TIMES
         .lock()
         .unwrap()
@@ -494,6 +528,7 @@ pub(super) fn removal_deadline(request: &str) -> Instant {
 
 /// A file's exact native version: what must not change across a removal.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 struct FileVersion {
     identity: Identity,
     size: u64,
@@ -502,6 +537,7 @@ struct FileVersion {
     modified: (i64, i64),
     changed: (i64, i64),
 }
+#[cfg(unix)]
 fn file_version(file: &File) -> io::Result<FileVersion> {
     let metadata = file.metadata()?;
     Ok(FileVersion {
@@ -546,46 +582,45 @@ pub(super) fn remove_input(
         return Err(refused());
     }
     let digest = content_digest(held, expected.bytes, deadline)?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     removal_hook(request, RemovalPoint::Read);
     // Its mode and links are part of the version, so it is still private.
     if file_version(held)? != before || digest.as_deref() != Some(expected.sha256.as_str()) {
         return Err(refused());
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     removal_hook(request, RemovalPoint::BeforeName);
     if !roots.current() {
         return Err(refused());
     }
     // The canonical name still denotes that same held, unchanged object.
-    let named = open_at(
-        &roots.inputs.file,
-        request,
-        libc::O_RDONLY | libc::O_NOCTTY,
-        0,
-    );
-    if named.and_then(|now| file_version(&now)).ok() != Some(before) {
+    #[cfg(windows)]
+    let deletion = roots.inputs.file.deletion(request, false)?;
+    #[cfg(windows)]
+    let same = deletion.observed == before;
+    #[cfg(unix)]
+    let same = read_file(&roots.inputs.file, request).and_then(|now| file_version(&now)).ok() == Some(before);
+    if !same {
         return Err(refused());
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     removal_hook(request, RemovalPoint::BeforeUnlink);
     if Instant::now() >= deadline {
         return Err(refused());
     }
+    #[cfg(unix)]
     unlink_at(&roots.inputs.file, request, 0)?;
+    #[cfg(windows)]
+    deletion.unlink()?;
     roots.inputs.sync()
 }
 
 /// Removes the custody input of `request` only while its name still denotes
 /// the object `held` keeps open, whose inode therefore cannot be reused.
+#[cfg(unix)]
 fn remove_held(roots: &Roots, request: &str, held: &File) -> io::Result<()> {
     let expected = identity(held)?;
-    match open_at(
-        &roots.inputs.file,
-        request,
-        libc::O_RDONLY | libc::O_NOCTTY,
-        0,
-    ) {
+    match read_file(&roots.inputs.file, request) {
         Ok(file) if identity(&file)? == expected => unlink_at(&roots.inputs.file, request, 0)?,
         Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -598,7 +633,10 @@ fn remove_held(roots: &Roots, request: &str, held: &File) -> io::Result<()> {
 /// by position (its offset is untouched), before `deadline`, or `None` when
 /// it holds another amount.
 fn content_digest(file: &File, size: u64, deadline: Instant) -> io::Result<Option<String>> {
+    #[cfg(unix)]
     use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
     let mut hasher = Sha256::new();
     let mut read = 0u64;
     let mut buffer = vec![0u8; 64 << 10];
@@ -606,6 +644,9 @@ fn content_digest(file: &File, size: u64, deadline: Instant) -> io::Result<Optio
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        #[cfg(windows)]
+        let n = file.seek_read(&mut buffer, read)?;
+        #[cfg(unix)]
         let n = file.read_at(&mut buffer, read)?;
         if n == 0 {
             break;
@@ -622,12 +663,7 @@ fn content_digest(file: &File, size: u64, deadline: Instant) -> io::Result<Optio
 /// Whether `request` has a custody input: what a restart checks for a
 /// reservation that never reached admission. It never reads the file.
 pub(super) fn input_exists(roots: &Roots, request: &str) -> io::Result<bool> {
-    match open_at(
-        &roots.inputs.file,
-        request,
-        libc::O_RDONLY | libc::O_NOCTTY,
-        0,
-    ) {
+    match read_file(&roots.inputs.file, request) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
@@ -673,7 +709,7 @@ pub(super) enum Effect {
 }
 
 /// Test-only points inside one review on its worker thread, by request ID.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReviewPoint {
     /// Before the worker fixes its review deadline (a delayed worker start).
@@ -690,16 +726,16 @@ pub(super) enum ReviewPoint {
     Scanned,
 }
 /// Test-only review time limits, by request ID.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) static REVIEW_TIMES: std::sync::Mutex<Vec<(String, std::time::Duration)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// The deadline of one review of `request`, fixed when its worker starts and
 /// never renewed: `time` unless a test shortens it.
 pub(super) fn review_deadline(request: &str, time: std::time::Duration) -> Instant {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     review_hook(request, ReviewPoint::BeforeDeadline);
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some((_, time)) = REVIEW_TIMES
         .lock()
         .unwrap()
@@ -711,12 +747,12 @@ pub(super) fn review_deadline(request: &str, time: std::time::Duration) -> Insta
     let _ = request;
     Instant::now() + time
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type ReviewHook = Box<dyn FnOnce() + Send>;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) static REVIEW_HOOKS: std::sync::Mutex<Vec<(String, ReviewPoint, ReviewHook)>> =
     std::sync::Mutex::new(Vec::new());
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn review_hook(request: &str, point: ReviewPoint) {
     let hook = {
         let mut hooks = REVIEW_HOOKS.lock().unwrap();
@@ -730,6 +766,7 @@ fn review_hook(request: &str, point: ReviewPoint) {
     }
 }
 
+#[cfg(unix)]
 fn version_of(metadata: &std::fs::Metadata) -> Version {
     Version {
         device: metadata.dev(),
@@ -744,6 +781,7 @@ fn version_of(metadata: &std::fs::Metadata) -> Version {
 
 /// The exact version of a private regular file of this user with one link,
 /// or `None` for anything else.
+#[cfg(unix)]
 fn private_version(file: &File) -> Option<Version> {
     if !platform::verify_private_file(file).unwrap_or(false) {
         return None;
@@ -756,12 +794,7 @@ pub(super) fn observe(roots: &Roots, request: &str) -> Observation {
     if !roots.current() {
         return Observation::Unsafe;
     }
-    match open_at(
-        &roots.inputs.file,
-        request,
-        libc::O_RDONLY | libc::O_NOCTTY,
-        0,
-    ) {
+    match read_file(&roots.inputs.file, request) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Observation::Absent,
         Err(_) => Observation::Unsafe,
         Ok(file) => match private_version(&file) {
@@ -795,12 +828,7 @@ pub(super) fn remove_reviewed(
     if !roots.current() {
         return Effect::Kept(REVIEW_CHANGED);
     }
-    let Ok(mut file) = open_at(
-        &roots.inputs.file,
-        request,
-        libc::O_RDONLY | libc::O_NOCTTY,
-        0,
-    ) else {
+    let Ok(mut file) = read_file(&roots.inputs.file, request) else {
         return Effect::Kept(REVIEW_CHANGED);
     };
     // The opened object is the reviewed one, before and after the read.
@@ -808,7 +836,7 @@ pub(super) fn remove_reviewed(
         return Effect::Kept(REVIEW_CHANGED);
     }
     let digest = digest_of(&mut file, bytes, deadline);
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     review_hook(request, ReviewPoint::Hashed);
     if private_version(&file) != Some(reviewed) || digest.as_deref() != Some(sha256) {
         return Effect::Kept(REVIEW_CHANGED);
@@ -819,19 +847,21 @@ pub(super) fn remove_reviewed(
     if Instant::now() >= deadline {
         return Effect::Kept(REVIEW_BOUND);
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     review_hook(request, ReviewPoint::BeforeName);
     // The held folder and the current name still denote that same version.
-    let named = open_at(
-        &roots.inputs.file,
-        request,
-        libc::O_RDONLY | libc::O_NOCTTY,
-        0,
-    );
-    if !roots.current() || named.ok().and_then(|now| private_version(&now)) != Some(reviewed) {
+    #[cfg(windows)]
+    let Ok(deletion) = roots.inputs.file.deletion(request, false) else {
+        return Effect::Kept(REVIEW_CHANGED);
+    };
+    #[cfg(windows)]
+    let named = Some(review_version(deletion.observed));
+    #[cfg(unix)]
+    let named = read_file(&roots.inputs.file, request).ok().and_then(|now| private_version(&now));
+    if !roots.current() || named != Some(reviewed) {
         return Effect::Kept(REVIEW_CHANGED);
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     review_hook(request, ReviewPoint::BeforeUnlink);
     // The final fence and deadline, after every observation: nothing but
     // the unlink follows.
@@ -841,7 +871,11 @@ pub(super) fn remove_reviewed(
     if Instant::now() >= deadline {
         return Effect::Kept(REVIEW_BOUND);
     }
-    if unlink_at(&roots.inputs.file, request, 0).is_err() {
+    #[cfg(unix)]
+    let removed = unlink_at(&roots.inputs.file, request, 0);
+    #[cfg(windows)]
+    let removed = deletion.unlink();
+    if removed.is_err() {
         return Effect::Kept(REVIEW_CHANGED);
     }
     match roots.inputs.sync() {
@@ -863,6 +897,7 @@ unsafe fn errno() -> *mut libc::c_int {
 /// The folder's entry names through the held descriptor, at most `limit + 1`
 /// of them (one more proves the bound was reached), sorted. Reaching
 /// `deadline` ends the read with `TimedOut`.
+#[cfg(unix)]
 fn entries(dir: &File, limit: usize, deadline: Instant) -> io::Result<Vec<String>> {
     // SAFETY: dup returns a new descriptor that fdopendir then owns; closedir
     // releases both, and readdir's pointers are used before the next call.
@@ -914,6 +949,7 @@ fn entries(dir: &File, limit: usize, deadline: Instant) -> io::Result<Vec<String
 
 /// A folder's own version through the held descriptor: any entry added,
 /// removed or renamed changes it.
+#[cfg(unix)]
 fn folder_version(dir: &File) -> Option<Version> {
     dir.metadata().ok().map(|metadata| version_of(&metadata))
 }
@@ -942,7 +978,7 @@ pub(super) fn release_reviewed(
     let absent = || {
         roots.current()
             && matches!(
-                open_at(&roots.inputs.file, request, libc::O_RDONLY | libc::O_NOCTTY, 0),
+                read_file(&roots.inputs.file, request),
                 Err(ref error) if error.kind() == io::ErrorKind::NotFound
             )
     };
@@ -972,7 +1008,7 @@ pub(super) fn release_reviewed(
         if name == request {
             return Effect::Kept(REVIEW_CHANGED);
         }
-        let mut file = match open_at(folder, name, libc::O_RDONLY | libc::O_NOCTTY, 0) {
+        let mut file = match read_file(folder, name) {
             Ok(file) => file,
             // An entry that went away while the folder was read: churn.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -996,7 +1032,7 @@ pub(super) fn release_reviewed(
         }
         held.push((file, version));
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     review_hook(request, ReviewPoint::Scanned);
     // The final observations: the same folder version and names, each name
     // still denoting its held object, and no held object changed.
@@ -1008,7 +1044,7 @@ pub(super) fn release_reviewed(
         return Effect::Kept(REVIEW_CHANGED);
     }
     for (name, (file, version)) in names.iter().zip(&held) {
-        let named = open_at(folder, name, libc::O_RDONLY | libc::O_NOCTTY, 0);
+        let named = read_file(folder, name);
         if private_version(file) != Some(*version)
             || named.ok().and_then(|now| private_version(&now)) != Some(*version)
         {
@@ -1018,7 +1054,7 @@ pub(super) fn release_reviewed(
     if folder_version(folder) != Some(before) || !absent() {
         return Effect::Kept(REVIEW_CHANGED);
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     review_hook(request, ReviewPoint::BeforeUnlink);
     // The final fence and deadline, after every observation: nothing but
     // the release follows.

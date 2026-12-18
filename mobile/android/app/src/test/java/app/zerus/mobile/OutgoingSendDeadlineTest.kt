@@ -119,4 +119,28 @@ class OutgoingSendDeadlineTest {
         assertEquals("uncertain", failure?.first)
         assertTrue(job.isCancelled)
     }
+
+    @Test fun attachmentPreparationHasItsOwnClock() = runBlocking {
+        var posts = 0
+        var settled = false
+        OutgoingSend(SendAttempt(), timeoutMillis = 500, preparationMillis = 2_000,
+            prepareAttachments = { delay(600) },
+            submit = { it.enqueued(); posts++; receipt() }, await = { it },
+            settle = { settled = true }, failed = { _, _ -> fail("unexpected failure") },
+            release = { fail("unexpected release") }).run()
+        assertTrue(settled)
+        assertEquals(1, posts)
+    }
+
+    @Test fun failedPreparationNeverStartsTransportAndKeepsOriginalRecoverable() = runBlocking {
+        var released = 0
+        var status = ""
+        OutgoingSend(SendAttempt(), preparationMillis = 50,
+            prepareAttachments = { delay(5_000) },
+            submit = { error("must not post") }, await = { error("no receipt") },
+            settle = { fail("must not settle") }, failed = { result, _ -> status = result },
+            release = { released++ }).run()
+        assertEquals("failed", status)
+        assertEquals(1, released)
+    }
 }

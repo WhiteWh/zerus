@@ -3336,6 +3336,29 @@ class GitContext(Harness):
         for key in ("pid", "run_id", "conversation_id"):
             self.assertEqual(self.binding(name)[key], before[key], key)
 
+    def test_live_shell_folder_is_bound_to_the_launch_and_active_pane(self):
+        name = "sh/p/folder"
+        directory = self.root / "folder with spaces"
+        directory.mkdir()
+        self.t("new-session", "-d", "-s", name, "-c", str(directory), "sleep 60")
+
+        def inspect():
+            return json.loads(self.hgs("inspect", name, "--after", "0", "--skip-processes"))
+
+        self.assertNotIn("folder_launch", inspect())
+        launch = "7e24925e-68c8-478a-8204-e008c7c40e33"
+        self.t("set-environment", "-t", "=" + name, "HGS_LAUNCH_ID", launch)
+        row = self.row(name)
+        self.assertEqual(row["launch_id"], launch)
+        fresh = inspect()
+        self.assertEqual(fresh["folder_launch"], {"id": launch, "created": row["created"]})
+        self.assertEqual(Path(fresh["cwd"]).resolve(), directory.resolve())
+        self.assertFalse(fresh["tracked"])
+        self.t("new-window", "-t", "=" + name + ":", "-c", str(self.project), "sleep 60")
+        self.assertEqual(Path(inspect()["cwd"]).resolve(), self.project.resolve())
+        self.t("set-option", "-t", "=" + name + ":", "@hgs_run", "replacement")
+        self.assertNotIn("folder_launch", inspect())
+
     def test_non_repository_and_untracked_terminal_metadata_are_explicit(self):
         directory = self.root / "plain"
         directory.mkdir()
@@ -4490,6 +4513,16 @@ while True:
 
     def test_terminal_ctrl_c_reaches_agent_once_and_keeps_supervisor_alive(self):
         (self.root / "record-interrupts").touch()
+        # A terminal SIGINT may wake the hook thread. Python runs its handler
+        # on the main thread, which must not wait forever for a line of input
+        # in this interrupt-only case. Keep the actual tty and SIGINT handler.
+        loop = "for line in sys.stdin:"
+        self.assertEqual(AGENT.count(loop), 1)
+        self.script("codex", AGENT.replace(loop, (
+            "import select\n"
+            "while not select.select([sys.stdin], [], [], 0.02)[0]:\n"
+            "    pass\n" + loop
+        )))
         name = self.start("codex")
         before = self.binding(name)
         log = self.root / ("interrupts-" + before["conversation_id"])
@@ -4733,6 +4766,13 @@ while True:
 class Rename(Harness):
     def rows(self):
         return json.loads(self.hgs("ls", "--local", "--json"))["sessions"]
+
+    def run_probe(self, *command, **flags):
+        # A probe can be the first listing to launch the detached worker.
+        # Keep its lifetime pipe open through that worker just as hgs() does.
+        run = self.custody.run if self.custody is not None else subprocess.run
+        return run([str(HGS), *command], env=dict(self.env, **flags),
+                   capture_output=True, text=True, timeout=20)
 
     def pane_identity(self, name):
         return self.t("display-message", "-p", "-t", "=" + name + ":",
@@ -5034,9 +5074,7 @@ exec {tmux} "$@"
 ''')
         armed.touch()
         try:
-            listing = subprocess.run([str(HGS), "ls", "--local", "--json"],
-                                     env=dict(self.env, LISTING_PROBE="1"),
-                                     capture_output=True, text=True, timeout=20)
+            listing = self.run_probe("ls", "--local", "--json", LISTING_PROBE="1")
         finally:
             release.touch()
             if not armed.exists():
@@ -5103,9 +5141,7 @@ exec {tmux} "$@"
 ''')
         armed.touch()
         try:
-            result = subprocess.run([str(HGS), *command],
-                                    env=dict(self.env, FOLDER_PROBE="1"),
-                                    capture_output=True, text=True, timeout=20)
+            result = self.run_probe(*command, FOLDER_PROBE="1")
         finally:
             release.touch()
             if not armed.exists():
@@ -5182,9 +5218,7 @@ exec {tmux} "$@"
 ''')
         armed.touch()
         try:
-            listing = subprocess.run([str(HGS), "ls", "--local", "--json"],
-                                     env=dict(self.env, STALE_WRITER_PROBE="1"),
-                                     capture_output=True, text=True, timeout=20)
+            listing = self.run_probe("ls", "--local", "--json", STALE_WRITER_PROBE="1")
         finally:
             release.touch()
             if not armed.exists():
@@ -5237,8 +5271,7 @@ exec {tmux} "$@"
             collect_output()
             output.clear()
             self.env["HGS_TAB"] = "1"
-            result = subprocess.run([str(HGS), "rename", old_name, new_name], env=self.env,
-                                    capture_output=True, text=True, timeout=20)
+            result = self.run_probe("rename", old_name, new_name)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             deadline = time.monotonic() + 6
             while not collect_output() and time.monotonic() < deadline:

@@ -687,6 +687,28 @@ class DeliveryGraph(unittest.TestCase):
         finally:
             os.chdir(old)
 
+    def test_stable_checks_the_preflight_commit_before_starting_any_matrix(self):
+        release = (ROOT / '.github/workflows/release.yml').read_text()
+        gate = job(release, 'version')
+        code = compile(inline_python(gate), 'stable-version-gate', 'exec')
+        env = dict(REQUESTED_VERSION=(ROOT / 'VERSION').read_text().strip(),
+                   RUN_MACOS='true', GITHUB_SHA='b' * 40)
+        old = os.getcwd()
+        try:
+            os.chdir(ROOT)
+            for expected in ('a' * 40, 'b' * 7, 'b' * 40 + '\n', 'main'):
+                with self.subTest(expected=expected), patch.dict(os.environ, {**env, 'EXPECTED_COMMIT': expected}):
+                    with self.assertRaisesRegex(SystemExit, 'preflight'):
+                        exec(code, {})
+            for expected in ('', env['GITHUB_SHA']):
+                with self.subTest(expected=expected), patch.dict(os.environ, {**env, 'EXPECTED_COMMIT': expected}):
+                    exec(code, {})
+        finally:
+            os.chdir(old)
+        self.assertIn('EXPECTED_COMMIT: ${{ inputs.expected_commit }}', gate)
+        for downstream in ('source', 'verify', 'macos-unsigned'):
+            self.assertEqual(field(job(release, downstream), 'needs'), 'version')
+
     def test_stable_cannot_disable_desktop_mac_and_ios_is_independent(self):
         release = (ROOT / '.github/workflows/release.yml').read_text()
         verify = job(release, 'verify')

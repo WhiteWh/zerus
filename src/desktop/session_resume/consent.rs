@@ -46,7 +46,7 @@ impl Consent {
         self.clock.deadline()
     }
     /// Observe the clock without starting it.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_chain_started(&self) -> Option<Instant> {
         self.clock.fixture_started()
     }

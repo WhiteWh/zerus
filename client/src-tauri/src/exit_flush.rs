@@ -185,6 +185,14 @@ impl ExitFlush {
 
 /// All quits the client originates come here. Waiting never blocks the run loop.
 pub(crate) fn quit_with_flush(app: &AppHandle, code: i32) {
+    quit_with_flush_then(app, code, |_| {});
+}
+
+pub(crate) fn quit_with_flush_then(
+    app: &AppHandle,
+    code: i32,
+    before_exit: impl Fn(&AppHandle) + Clone + Send + 'static,
+) {
     #[cfg(feature = "live")]
     if let Some(delays) = app.try_state::<crate::action_delay::Delays>() {
         delays.cancel_all(true);
@@ -196,7 +204,10 @@ pub(crate) fn quit_with_flush(app: &AppHandle, code: i32) {
         |nonce| {
             let _ = app.emit_to(crate::MAIN_WINDOW, "exit-flush", nonce);
         },
-        move |code| finish_exit(end.clone(), code),
+        move |code| {
+            before_exit(&end);
+            finish_exit(end.clone(), code);
+        },
     );
 }
 

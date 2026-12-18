@@ -35,6 +35,38 @@ rows during traversal; this is bounded keyset paging, not a frozen transactional
 snapshot. A replacement invalidates the old continuation. Service restart
 discards every continuation. Numeric internal cursors never cross IPC.
 
+## Reading the first snapshot during startup
+
+A client can send `"progressive":true` on the first `catalog_page` request
+without a cursor. Only an online Watch source with no visible generation and
+at least one staged page can return `"loading":true`. Otherwise the ordinary
+read contract applies. On an older service only an explicit
+`invalid_catalog_request` refusal allows retry without the new field.
+
+Loading pages are for display. They carry `items`, `last_known:true`,
+`complete:false`, `authority:false` and null projection, revision and start
+revision. They cannot establish membership, delete an unseen row, advance
+the change cursor or supply an action target. The optional initial preview
+remains separate. A client must keep its existing list during a refresh.
+
+The one-use loading cursor pins the first SQLite staging generation. Each
+read can include newly committed rows of that same generation. It uses
+the normal page bounds, viewport hints and indexed selection. A selection
+leaves the sequential position intact. An empty page with a continuation
+can mean that the reader has caught up with the writer. The native client
+backs off on empty reads. A walk ends after at most 32 reads, 2,048 rows
+or 6 MiB of charged row data. A gap, replacement, disconnect or publication
+prevents the cursor from reaching another snapshot.
+
+Publication starts the ordinary baseline and change catch-up from scratch.
+Regular rows replace matching provisional keys individually. Only a
+completed walk with contiguous change coverage can reconcile membership.
+The desktop clears remaining provisional rows on invalidation or completion.
+The bounded overlap avoids depending on a provisional row for the identity
+or content of a published one.
+
+## Closing a cursor
+
 To abandon a retained continuation explicitly:
 
 ```json

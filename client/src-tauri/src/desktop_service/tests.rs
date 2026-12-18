@@ -280,15 +280,110 @@ fn catalog_workers_skip_busy_sources_and_keep_one_pending_successor() {
         dirty.sources.insert(computer.into(), SourceVersion::default());
         dirty.pending.insert(computer.into());
     }
-    assert_eq!(dirty.take_next(None).unwrap().0, "a");
+    assert_eq!(dirty.take_next(None, Some("c")).unwrap().0, "c");
+    dirty.running.remove("c");
+    dirty.pending.insert("c".into());
+    assert_eq!(dirty.take_next(None, Some("missing")).unwrap().0, "a");
     dirty.pending.insert("a".into());
-    assert_eq!(dirty.take_next(None).unwrap().0, "b");
+    assert_eq!(dirty.take_next(None, Some("a")).unwrap().0, "b");
     dirty.running.remove("b");
-    assert_eq!(dirty.take_next(Some("b")).unwrap().0, "c");
-    assert!(dirty.take_next(None).is_none());
+    assert_eq!(dirty.take_next(Some("b"), None).unwrap().0, "c");
+    assert!(dirty.take_next(None, None).is_none());
     dirty.running.remove("a");
-    assert_eq!(dirty.take_next(Some("c")).unwrap().0, "a");
+    assert_eq!(dirty.take_next(Some("c"), None).unwrap().0, "a");
     assert!(dirty.pending.is_empty());
+}
+
+#[test]
+fn window_reaches_the_pump_while_the_plain_cursor_is_blocked() {
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(json!({"window_walk":true}));
+        let _release = ReleaseFixtureGate(fixture.0.join("release-tail"));
+        let pump = crate::pump::Pump::default();
+        pump.set_demand(Some(crate::pump::CatalogDemand {
+            window: service::CatalogWindow {
+                query: "wanted".into(),
+                ..Default::default()
+            },
+            machines: vec![],
+            projects: vec![],
+            limit: 48,
+        }));
+        let (service, pump) = fixture.start_with_pump(true, pump, None);
+        eventually("window upsert", || {
+            fixture.0.join("tail-started").exists() && pump.row("", "wanted").is_some()
+        })
+        .await;
+        assert!(pump
+            .take(Duration::ZERO)
+            .upserts
+            .iter()
+            .any(|r| r.key == "wanted"));
+        assert!(pump.row("", "last").is_none());
+        assert!(!pump.live(""));
+        fs::write(fixture.0.join("release-tail"), []).unwrap();
+        eventually("finished membership", || {
+            pump.live("") && pump.row("", "last").is_some()
+        })
+        .await;
+        for key in ["first", "wanted", "last"] {
+            assert!(pump.row("", key).is_some());
+        }
+        service.join().await.unwrap();
+    });
+}
+
+#[test]
+fn progressive_catalog_shows_each_page_without_arming_actions_or_finishing_membership() {
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(json!({"progressive":true}));
+        let (service, pump) = fixture.start(true);
+        eventually("first loading row", || {
+            fixture.0.join("loading-second").exists()
+                && pump.take(Duration::ZERO).upserts.iter().any(|r| r.key == "run:row")
+        }).await;
+        assert!(pump.row("", "run:row").is_none());
+        assert!(!pump.live(""));
+        fs::write(fixture.0.join("release-second"), []).unwrap();
+        eventually("second loading row", || {
+            pump.take(Duration::ZERO).upserts.iter().any(|r| r.key == "run:prefix-only")
+        }).await;
+        assert!(pump.row("", "run:prefix-only").is_none());
+        assert!(!fixture.0.join("delta-number").exists());
+        fs::write(fixture.0.join("publish"), []).unwrap();
+        eventually("published baseline", || pump.live("") && pump.row("", "run:row").is_some()).await;
+        let final_batch = pump.take(Duration::ZERO);
+        assert!(final_batch.removes.iter().any(|r| r.key == "run:prefix-only"));
+        assert!(!final_batch.removes.iter().any(|r| r.key == "run:row"));
+        service.join().await.unwrap();
+    });
+}
+
+#[test]
+fn startup_preview_reaches_the_window_without_arming_actions() {
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(json!({"startup_preview":true}));
+        let _release = ReleaseFixtureGate(fixture.0.join("publish"));
+        let (service, pump) = fixture.start(true);
+        eventually("early display sample", || {
+            pump.take(Duration::ZERO)
+                .upserts
+                .iter()
+                .any(|r| r.key == "run:pending")
+        })
+        .await;
+        assert!(pump.row("", "run:pending").is_none());
+        assert!(!pump.live(""));
+        assert!(!fixture.0.join("delta-number").exists());
+        fs::write(fixture.0.join("publish"), []).unwrap();
+        eventually("complete view", || pump.live("") && pump.row("", "row").is_some()).await;
+        let final_batch = pump.take(Duration::ZERO);
+        assert!(final_batch.removes.iter().any(|r| r.key == "run:pending"));
+        service.join().await.unwrap();
+    });
 }
 
 #[test]
@@ -1254,6 +1349,60 @@ fn local_catalog_failure_keeps_connectivity(failure: &str) {
 #[test]
 fn refused_local_catalog_keeps_service_online() {
     local_catalog_failure_keeps_connectivity("refused");
+}
+
+#[test]
+fn online_resnapshot_keeps_the_existing_git_route_until_its_row_leaves() {
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        let fixture = Fixture::new(json!({
+            "online_resync":true, "details":true, "catalog_git_delay":true,
+        }));
+        let (service, pump) = fixture.start(true);
+        eventually("complete initial catalog", || {
+            pump.live("") && pump.row("", "row").is_some()
+        })
+        .await;
+        let visible = || {
+            service
+                .git_rows(vec![zerus_client_core::git::RowInterest {
+                    computer: String::new(),
+                    key: "row".into(),
+                }])
+                .unwrap();
+        };
+        visible();
+        eventually("initial Git status", || {
+            pump.take(Duration::ZERO)
+                .git
+                .iter()
+                .any(|g| g.kind == "state" && g.payload["value"]["changed_files"] == 4)
+        })
+        .await;
+        fs::write(fixture.0.join("release-staging"), []).unwrap();
+        eventually("staging page requested", || {
+            fixture.0.join("staging-page").exists()
+        })
+        .await;
+        // A selection or viewport update also reconciles during the slow walk.
+        visible();
+        let staging = pump.take(Duration::ZERO).git;
+        fs::write(fixture.0.join("release-resync"), []).unwrap();
+        eventually("original checkout left the catalog", || {
+            pump.row("", "replacement").is_some() && pump.row("", "row").is_none()
+        })
+        .await;
+        visible();
+        let removed = pump.take(Duration::ZERO).git;
+        service.join().await.unwrap();
+        assert!(
+            staging.is_empty(),
+            "online refresh invalidated Git: {staging:?}"
+        );
+        assert!(removed
+            .iter()
+            .any(|g| g.payload["code"] == "git_interest_retired"));
+    });
 }
 
 #[test]
@@ -2250,11 +2399,15 @@ fn repeated_catalog_failure_retires_only_its_peer_until_manual_retry_or_a_new_sc
             }));
             // Install the one-shot halt observer and cached row before startup.
             let (service, pump) = fixture.start_with_pump(true, pump, None);
-            eventually("only broken catalog exhausted its two walks", || {
-                statuses.lock().unwrap().contains(&(
+            // The two walkers can finish in either order. The peer halt
+            // alone says nothing about publication of the local baseline.
+            eventually("broken peer halted and local baseline committed", || {
+                let halted = statuses.lock().unwrap().contains(&(
                     ComputerId::from("broken"),
                     ComputerStatus::Reconnecting { attempt: 2 },
-                ))
+                ));
+                let dirty = service.shared.dirty.lock().unwrap();
+                halted && dirty.progress.contains_key("")
             })
             .await;
             assert!(service.snapshot().connected);
@@ -2281,12 +2434,13 @@ fn repeated_catalog_failure_retires_only_its_peer_until_manual_retry_or_a_new_sc
                 || service.snapshot().generation == Some(2) && pump.row("", "after-peer").is_some(),
             )
             .await;
-            // The serial walker has processed its pending work; no time-based
-            // assertion can accidentally pass before the final peer hint.
+            // A walker can take the last pending source before admitting
+            // its RPC. Wait for both workers to release their slots.
             eventually("pending work drained without another peer RPC", || {
                 let drained = {
                     let dirty = service.shared.dirty.lock().unwrap();
                     dirty.pending.is_empty()
+                        && dirty.running.is_empty()
                         && dirty.progress.get("")
                             == Some(&Revision::try_from("1".to_owned()).unwrap())
                 };

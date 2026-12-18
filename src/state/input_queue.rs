@@ -16,6 +16,16 @@ pub(super) fn kimi_queue_hint(row: &str) -> bool {
     row.starts_with("↑ to edit") && (row.contains("ctrl-s to steer immediately") || row.contains("will send after"))
 }
 
+// Plain terminal capture. A line of dashes by itself can be message text.
+// Only a matching pair around a prompt and its continuations bounds the input.
+fn codex_composer_border(top: &str, rest: &[&str]) -> bool {
+    let Some((prompt, below)) = rest.split_first() else { return false };
+    top.len() >= 12 * '─'.len_utf8()
+        && top.chars().all(|ch| ch == '─')
+        && input::codex_prompt(prompt).is_some_and(|s| s.is_empty() || s.starts_with(' '))
+        && below.iter().copied().find(|row| !row.is_empty() && !row.starts_with("  ")) == Some(top)
+}
+
 fn parse(agent: &str, screen: &str) -> Option<Queue> {
     let rows: Vec<_> = screen.lines().collect();
     if agent == "codex" {
@@ -35,7 +45,12 @@ fn parse(agent: &str, screen: &str) -> Option<Queue> {
             }
         }
         let start = first;
-        let end = rows[start+1..].iter().position(|r|r.trim_start().starts_with('›') || r.trim_start().starts_with('»') || r.trim_start().starts_with('╭')).map(|i|start+1+i).unwrap_or(rows.len());
+        let mut end = rows[start+1..].iter().position(|r|r.trim_start().starts_with('›') || r.trim_start().starts_with('»') || r.trim_start().starts_with('╭')).map(|i|start+1+i).unwrap_or(rows.len());
+        if rows[start].trim() == "• Queued follow-up inputs"
+            && codex_composer_border(rows[end - 1], &rows[end..])
+        {
+            end -= 1;
+        }
         let block = rows[start..end].join("\n");
         if !block.contains('↳') { return None; }
         let normalized = block.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -77,7 +92,10 @@ fn ordinary_follow_ups(screen: &str) -> Option<String> {
     let queue = parse("codex", screen).filter(|queue| queue.keys.is_empty())?;
     let rows: Vec<&str> = queue.text.lines().map(str::trim_end).collect();
     let [header, items @ .., hint] = &rows[..] else { return None };
-    if *header != "• Queued follow-up inputs" || *hint != "    shift+← edit last queued message"
+    // The Mac TUI labels Shift with a glyph. Both terminal layouts can be
+    // inspected remotely, independent of the desktop's operating system.
+    if *header != "• Queued follow-up inputs"
+        || !matches!(*hint, "    shift+← edit last queued message" | "    ⇧← edit last queued message")
         || !items.first()?.starts_with("  ↳ ") { return None; }
     let mut text = String::new();
     for row in items {
@@ -101,7 +119,8 @@ pub(super) fn note_stop(record: &mut Value) {
 /// The digest of the whole draft in Codex's input once no queue is shown.
 fn returned_draft(record: &Value, screen: &str, cursor_y: usize) -> Option<String> {
     if parse("codex", screen).is_some() { return None; }
-    input::codex_draft(record, screen, cursor_y).map(|draft| digest(&interrupt::squash(&draft)))
+    input::codex_draft(record, screen, cursor_y, input::CodexRead::AfterStop)
+        .map(|draft| digest(&interrupt::squash(&draft)))
 }
 /// Whether Codex reported this turn interrupted and its input holds exactly the
 /// follow-ups Stop noted for it: nothing added, removed or changed but wrapping.
@@ -229,6 +248,67 @@ mod tests {
     // Panel captured from the pinned Codex 0.160.1 and 0.162.0 (110x35).
     const ORDINARY:&str="• Working (1s • esc to interrupt)\n\n• Queued follow-up inputs\n  ↳ Queued follow-up one\n  ↳ Queued follow-up two\n    shift+← edit last queued message\n\n\n› Ask Codex to do anything\n";
     #[test]
+    fn returned_draft_allows_a_wrapped_thread_title_only_after_stop() {
+        let record = json!({"agent":"codex","cwd":"/tmp/abcdefgh/hgs-input-12345678"});
+        let rule = "─".repeat(95);
+        let draft = format!("{rule}\n› First queued fixture message.\n  Second queued fixture message.\n{rule}");
+        let title = "  GPT-6.1-Sol default · /tmp/abcdefgh/hgs-input-12345678 · Start the private busy queue\n  fixture.";
+        let screen = format!("{draft}\n{title}\n  ⚠ 2 warnings · f2 to view");
+        let noted = digest("Firstqueuedfixturemessage.Secondqueuedfixturemessage.");
+        for frame in [&screen, &format!("{draft}\n{title}")] {
+            assert_eq!(returned_draft(&record, frame, 2).as_ref(), Some(&noted));
+            for mode in [input::CodexRead::Listing, input::CodexRead::Interactive(32)] {
+                assert_eq!(input::codex_draft(&record, frame, 2, mode), None);
+            }
+        }
+        assert_ne!(returned_draft(&record, &screen.replace("Second", "Edited"), 2), Some(noted));
+        for other in [
+            screen.replace("abcdefgh", "elsewhere"),
+            screen.replace("private busy queue", "short"),
+            screen.replace("  fixture.", "fixture."),
+            screen.replace("  fixture.", "  fixture.\n  another row"),
+            screen.replace("⚠ 2 warnings · f2 to view", "Unknown dialog"),
+        ] {
+            assert_eq!(returned_draft(&record, &other, 2), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn codex_bordered_follow_ups_end_at_the_edit_hint_and_return_as_one_draft() {
+        let panel = ORDINARY.split_once("\n›").unwrap().0;
+        let rule = "─".repeat(110);
+        let status = "  GPT-6.1-Sol default · ~ · Fixture turn\n  ⚠ 2 warnings · f2 to view";
+        let screen = format!("{panel}\n{rule}\n› Ask Codex to do anything\n{rule}\n{status}");
+        let queue = parse("codex", &screen).unwrap();
+        assert!(queue.keys.is_empty());
+        assert_eq!(queue.text, parse("codex", ORDINARY).unwrap().text);
+        let noted = ordinary_follow_ups(&screen).unwrap();
+        assert_eq!(noted, "Queuedfollow-uponeQueuedfollow-uptwo");
+        let mac = screen.replace("shift+←", "⇧←");
+        assert_eq!(ordinary_follow_ups(&mac).as_ref(), Some(&noted));
+        assert_eq!(ordinary_follow_ups(&mac.replace("⇧←", "⇧→")), None);
+        let stopped = format!("{rule}\n› Queued follow-up one\n  Queued follow-up two\n{rule}\n{status}");
+        for y in [1, 2] {
+            assert_eq!(returned_draft(&json!({}), &stopped, y), Some(digest(&noted)));
+        }
+        for y in [0, 3, 4] {
+            assert_eq!(returned_draft(&json!({}), &stopped, y), None);
+        }
+        let edited = stopped.replace("two", "two edited");
+        assert_ne!(returned_draft(&json!({}), &edited, 2), Some(digest(&noted)));
+        assert_eq!(input::codex_draft(&json!({}), &stopped, 2, input::CodexRead::Listing), None);
+        assert_eq!(returned_draft(&json!({}), &stopped.replace('~', "~other"), 2), None);
+        for top in ["  ────────────", "────────────", "───", "───────────── text"] {
+            let broken = screen.replacen(&rule, top, 1);
+            assert_eq!(ordinary_follow_ups(&broken), None, "{top}");
+        }
+        let missing = format!("{panel}\n{rule}\n› Ask Codex to do anything");
+        assert_eq!(ordinary_follow_ups(&missing), None);
+        let continuation = screen.replace("    shift+", &format!("    {rule}\n    shift+"));
+        assert!(ordinary_follow_ups(&continuation).unwrap().ends_with(&rule));
+    }
+
+    #[test]
     fn codex_ordinary_follow_ups_stay_read_only() {
         // Ordinary (Tab) follow-ups offer only "edit last queued message", which pops the
         // last one into the composer over any draft. Escape interrupts and leaves them all
@@ -299,7 +379,7 @@ mod tests {
             let noted=ordinary_follow_ups(&queued).unwrap();
             assert_eq!(noted,"Queuedfollow-uponeQueuedfollow-uptwo","{version}");
             assert_eq!(ordinary_follow_ups(ORDINARY).as_deref(),Some(noted.as_str()));
-            assert_eq!(input::codex_draft(&record,&stopped,31).as_deref(),Some("Queued follow-up one\nQueued follow-up two"),"{version}");
+            assert_eq!(input::codex_draft(&record,&stopped,31,input::CodexRead::AfterStop).as_deref(),Some("Queued follow-up one\nQueued follow-up two"),"{version}");
             for y in [30,31] {assert_eq!(returned_draft(&record,&stopped,y),Some(digest(&noted)),"{version} {y}");}
             // While the panel is shown, or with the cursor outside the draft, nothing is read.
             assert_eq!(returned_draft(&record,&queued,31),None,"{version}");

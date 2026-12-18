@@ -119,6 +119,16 @@ class SwitchBundle(unittest.TestCase):
         native = manifest.split('[target.\'cfg(target_os = "macos")\'.dependencies]', 1)[1].split('\n[', 1)[0]
         self.assertIn('zerus-client-core = { path = "../core", features = ["macos-native-peer"] }', native)
 
+    def test_notification_host_never_registers_a_second_application(self):
+        # A prohibited NSApplication still becomes a LaunchServices target.
+        # With the host left after Cmd+Q, Finder then reopens the host instead
+        # of launching the GUI. Keep the whole headless entry off AppKit.
+        root = ROOT / "client/src-tauri/src"
+        host = root / "notification_host"
+        for path in [host.with_suffix(".rs"), *host.rglob("*.rs")]:
+            with self.subTest(path=path.name):
+                self.assertNotIn("objc2_app_kit", path.read_text())
+
     def bundle(self, root, **changes):
         app = Path(root) / "Zerus.app"
         info = dict(SWITCH_INFO, CFBundleIdentifier="com.hgdev.hgs-tray.local", CFBundleExecutable="hgs-tray",

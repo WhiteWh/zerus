@@ -1,22 +1,15 @@
 #!/usr/bin/env python3
 """Late direct-peer dispatch cannot orphan its target-owned Git checkout."""
-import importlib.util
-import json
-import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
 import unittest
 
-spec=importlib.util.spec_from_file_location('peer_fixture',Path(__file__).with_name('test_mobile_peers.py'))
-fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
-class WorktreeTransport(unittest.TestCase):
-    call=fixture.MobilePeers.call
-    request=fixture.MobilePeers.request
-    running=staticmethod(fixture.MobilePeers.running)
-    def setUp(self):fixture.MobilePeers.setUp(self)
+import test_mobile_peers
+
+
+class WorktreeTransport(test_mobile_peers.PeerFixture):
     def test_late_dispatch_target_cleans_after_gateway_deadline(self):
         repo=self.root/'repo';subprocess.run([shutil.which('git'),'init','-q','-b','main',str(repo)],check=True)
         subprocess.run([shutil.which('git'),'-C',str(repo),'-c','user.name=Fixture','-c','user.email=fixture@example.test','commit','--allow-empty','-qm','initial'],check=True)

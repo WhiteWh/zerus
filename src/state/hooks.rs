@@ -1451,6 +1451,7 @@ pub(super) fn claude_version(program: &str) -> Option<(u64, u64, u64)> {
 /// Install hgs's tracking hooks into the configuration of `agent`, whose
 /// executable is `program` (spec D12 on Windows).
 pub(super) fn install_hooks(agent: &str, program: &str) -> Result<()> {
+    if agent == "cursor" { return Ok(()); }
     if agent == hermes::AGENT {
         return hermes::prepare(&runner_executable()?);
     }

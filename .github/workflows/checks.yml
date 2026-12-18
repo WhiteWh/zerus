@@ -104,6 +104,173 @@ jobs:
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           python3 scripts/ci/select-coverage.py
 
+  # A completed producer, not an early upload from a still-running CLI job.
+  cli-macos-debug:
+    name: macOS CLI unit and debug build
+    needs: source
+    if: needs.source.outputs.run_macos == 'true'
+    runs-on: macos-15
+    # Cold unit and debug builds alone took 52 minutes on macos-15.
+    # Allow the same-source Effort build and artifact checks to finish too.
+    timeout-minutes: 90
+    outputs:
+      artifact_id: ${{ steps.debug-upload.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.seal.outputs.manifest_sha256 }}
+      producer_attempt: ${{ steps.seal.outputs.producer_attempt }}
+      rust_release: ${{ steps.seal.outputs.rust_release }}
+    env:
+      # Match the private Effort test profile and avoid a second libtest link.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - name: macOS test dependencies
+        run: brew install tmux python
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Rust cache identity
+        id: rust
+        run: |
+          echo "rustc=$(rustc -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}debug
+          restore-keys: |
+            cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}complete
+            cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}
+            cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
+      - name: Complete original unit, debug and fake-agent builds
+        run: bash scripts/ci/cli.sh debug ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}
+      - name: Seal the private same-source native Effort test image
+        run: |
+          python3 scripts/ci/native-effort-seed.py build --source-sha "$SOURCE_COMMIT" \
+            --hgs "$GITHUB_WORKSPACE/target/debug/hgs" --image "$GITHUB_WORKSPACE/target/debug/hgs-effort-seed" \
+            --receipt "$GITHUB_WORKSPACE/target/debug/hgs-effort-seed.json"
+      - name: Seal the tested debug executables and their provenance
+        id: seal
+        run: python3 scripts/ci/macos-debug-artifact.py seal --directory artifacts/mac-cli-debug
+      - name: Publish only the fixed minimal debug handoff
+        id: debug-upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-cli-debug-${{ needs.source.outputs.commit }}-a${{ github.run_attempt }}
+          path: |
+            artifacts/mac-cli-debug/hgs
+            artifacts/mac-cli-debug/fake_agent
+            artifacts/mac-cli-debug/effort_seed
+            artifacts/mac-cli-debug/manifest.json
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'schedule' && 3 || 7 }}
+      # Save tested unit/debug fingerprints under a separate immutable key;
+      # the core consumer saves its complete build without racing this writer.
+      - name: Save Rust debug cache
+        if: inputs.save_caches && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+      - name: Retain test logs
+        if: always() && (github.event_name != 'schedule' || failure())
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-debug-results-macOS-${{ runner.arch }}
+          path: artifacts/test-results
+          retention-days: ${{ github.event_name == 'schedule' && 3 || 7 }}
+
+  # Independent checks for Stable and its rehearsal. The native script
+  # builds and verifies the CLI and Effort test image at this exact source.
+  cli-parallel:
+    name: ${{ matrix.suite }} (${{ matrix.os }})
+    needs: source
+    if: inputs.parallel_cli_tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            suite: CLI Rust tests
+          - os: macos-15
+            suite: CLI Rust tests
+          - os: ubuntu-24.04
+            suite: CLI native contracts
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      # Match the private Effort test profile and avoid a second libtest link.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - name: Linux test dependencies
+        if: runner.os == 'Linux'
+        run: bash scripts/ci/install-tmux-deps.sh fish
+      - name: Pinned tmux with verified input-mode support
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash scripts/ci/install-tmux.sh "$RUNNER_TEMP/tmux"
+          echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
+      - name: macOS test dependencies
+        if: runner.os == 'macOS'
+        run: brew install tmux python
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Rust cache identity
+        id: rust
+        run: |
+          echo "rustc=$(rustc -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
+      - name: Run CLI Rust tests
+        if: matrix.suite == 'CLI Rust tests'
+        run: bash scripts/ci/cli.sh units
+      - name: Keyless latest Codex, Claude Code and OpenCode compatibility
+        if: matrix.suite == 'CLI native contracts'
+        run: bash scripts/ci/native-compatibility.sh '${{ needs.source.outputs.commit }}'
+      - name: Retain CLI test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-parallel-results-${{ strategy.job-index }}-${{ runner.os }}-${{ runner.arch }}
+          path: artifacts/test-results
+          retention-days: 7
+
   fast:
     name: Fast checks
     needs: source
@@ -131,7 +298,7 @@ jobs:
         run: python3 -m unittest discover -s tests -p 'test_*publication.py'
       - name: Credential-free release scheduling and archive controls
         working-directory: tests
-        run: python3 -m unittest test_release_source test_regression_overlap test_release_test_scheduling test_ci_health
+        run: python3 -m unittest test_release_source test_regression_overlap test_release_test_scheduling test_ci_health test_release_control
       - name: Windows installer and runtime prerequisite contracts
         working-directory: tests
         run: python3 -m unittest test_windows_installer test_webview2_ci
@@ -691,8 +858,11 @@ jobs:
   # journal handoffs run this tree's Python connector beside it.
   connector-macos:
     name: Rust mobile connector on macOS (smoke)
-    needs: source
-    if: needs.source.outputs.run_macos == 'true'
+    # Let the debug producer and long Rust suite enter the Mac queue first.
+    # A red fast check must not hide independent failures.
+    needs: [source, fast]
+    if: >-
+      !cancelled() && needs.source.result == 'success' && needs.source.outputs.run_macos == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -725,9 +895,12 @@ jobs:
   # an unsigned simulator build of the app. No signing identity reaches this job.
   ios:
     name: iOS core tests and simulator build
-    needs: source
-    if: needs.source.outputs.run_ios == 'true'
-    runs-on: macos-15
+    # Let the debug producer and long Rust suite enter the Mac queue first.
+    # A red fast check must not hide independent failures.
+    needs: [source, fast]
+    if: >-
+      !cancelled() && needs.source.result == 'success' && needs.source.outputs.run_ios == 'true'
+    runs-on: xcode-27
     timeout-minutes: 60
     env:
       SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
@@ -736,7 +909,7 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
-      - name: Select Xcode 26 or later
+      - name: Select release Xcode and verify the iOS SDK
         run: bash mobile/ios/scripts/select-xcode.sh
       - name: Rust for the project task replica
         run: rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
@@ -1097,77 +1270,6 @@ jobs:
             ~/.cargo/git
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
-  # Independent checks for Stable and its rehearsal. The native script
-  # builds and verifies the CLI and Effort test image at this exact source.
-  cli-parallel:
-    name: ${{ matrix.suite }} (${{ matrix.os }})
-    needs: source
-    if: inputs.parallel_cli_tests
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            suite: CLI Rust tests
-          - os: macos-15
-            suite: CLI Rust tests
-          - os: ubuntu-24.04
-            suite: CLI native contracts
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    env:
-      CARGO_TERM_COLOR: always
-      HOMEBREW_NO_AUTO_UPDATE: 1
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.source.outputs.commit }}
-          persist-credentials: false
-      - name: Linux test dependencies
-        if: runner.os == 'Linux'
-        run: bash scripts/ci/install-tmux-deps.sh fish
-      - name: Pinned tmux with verified input-mode support
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          bash scripts/ci/install-tmux.sh "$RUNNER_TEMP/tmux"
-          echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
-      - name: macOS test dependencies
-        if: runner.os == 'macOS'
-        run: brew install tmux python
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24'
-      - name: Rust cache identity
-        id: rust
-        run: |
-          echo "rustc=$(rustc -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
-          echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
-      - name: Restore Rust cache
-        id: rust-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
-      - name: Run CLI Rust tests
-        if: matrix.suite == 'CLI Rust tests'
-        run: bash scripts/ci/cli.sh units
-      - name: Keyless latest Codex, Claude Code and OpenCode compatibility
-        if: matrix.suite == 'CLI native contracts'
-        run: bash scripts/ci/native-compatibility.sh '${{ needs.source.outputs.commit }}'
-      - name: Retain CLI test logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cli-parallel-results-${{ strategy.job-index }}-${{ runner.os }}-${{ runner.arch }}
-          path: artifacts/test-results
-          retention-days: 7
-
   cli:
     name: CLI (ubuntu-24.04)
     needs: source
@@ -1246,6 +1348,8 @@ jobs:
       - name: Keyless latest Codex, Claude Code and OpenCode compatibility
         if: ${{ !inputs.parallel_cli_tests }}
         run: bash scripts/ci/native-compatibility.sh '${{ needs.source.outputs.commit }}'
+      - name: Keyless latest Cursor CLI and Grok Build ACP compatibility
+        run: python3 scripts/ci/cursor-native.py --hgs "$GITHUB_WORKSPACE/target/debug/hgs"
       - name: Keyless latest Antigravity terminal compatibility
         run: python3 scripts/ci/agy-native.py --hgs "$PWD/target/debug/hgs" --output artifacts/test-results/agy.json
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -1267,94 +1371,6 @@ jobs:
           path: artifacts/test-results
           retention-days: ${{ github.event_name == 'schedule' && 3 || 7 }}
 
-  # A completed producer, not an early upload from a still-running CLI job.
-  cli-macos-debug:
-    name: macOS CLI unit and debug build
-    needs: source
-    if: needs.source.outputs.run_macos == 'true'
-    runs-on: macos-15
-    # Cold unit and debug builds alone took 52 minutes on macos-15.
-    # Allow the same-source Effort build and artifact checks to finish too.
-    timeout-minutes: 90
-    outputs:
-      artifact_id: ${{ steps.debug-upload.outputs.artifact-id }}
-      manifest_sha256: ${{ steps.seal.outputs.manifest_sha256 }}
-      producer_attempt: ${{ steps.seal.outputs.producer_attempt }}
-      rust_release: ${{ steps.seal.outputs.rust_release }}
-    env:
-      CARGO_TERM_COLOR: always
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.source.outputs.commit }}
-          persist-credentials: false
-      - name: macOS test dependencies
-        run: brew install tmux python
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24'
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Rust cache identity
-        id: rust
-        run: |
-          echo "rustc=$(rustc -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
-          echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
-      - name: Restore Rust cache
-        id: rust-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}debug
-          restore-keys: |
-            cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}complete
-            cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}
-            cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
-      - name: Complete original unit, debug and fake-agent builds
-        run: bash scripts/ci/cli.sh debug ${{ inputs.parallel_cli_tests && 'separate' || 'inline' }}
-      - name: Seal the private same-source native Effort test image
-        run: |
-          python3 scripts/ci/native-effort-seed.py build --source-sha "$SOURCE_COMMIT" \
-            --hgs "$GITHUB_WORKSPACE/target/debug/hgs" --image "$GITHUB_WORKSPACE/target/debug/hgs-effort-seed" \
-            --receipt "$GITHUB_WORKSPACE/target/debug/hgs-effort-seed.json"
-      - name: Seal the tested debug executables and their provenance
-        id: seal
-        run: python3 scripts/ci/macos-debug-artifact.py seal --directory artifacts/mac-cli-debug
-      - name: Publish only the fixed minimal debug handoff
-        id: debug-upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mac-cli-debug-${{ needs.source.outputs.commit }}-a${{ github.run_attempt }}
-          path: |
-            artifacts/mac-cli-debug/hgs
-            artifacts/mac-cli-debug/fake_agent
-            artifacts/mac-cli-debug/effort_seed
-            artifacts/mac-cli-debug/manifest.json
-          if-no-files-found: error
-          retention-days: ${{ github.event_name == 'schedule' && 3 || 7 }}
-      # Save tested unit/debug fingerprints under a separate immutable key;
-      # the core consumer saves its complete build without racing this writer.
-      - name: Save Rust debug cache
-        if: inputs.save_caches && steps.rust-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-      - name: Retain test logs
-        if: always() && (github.event_name != 'schedule' || failure())
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cli-debug-results-macOS-${{ runner.arch }}
-          path: artifacts/test-results
-          retention-days: ${{ github.event_name == 'schedule' && 3 || 7 }}
-
   cli-macos-core:
     name: macOS CLI integration and release
     needs: [source, cli-macos-debug]
@@ -1363,6 +1379,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 75
     env:
+      # Match the private Effort test profile and avoid a second libtest link.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
       HOMEBREW_NO_AUTO_UPDATE: 1
       ZERUS_PYTHON_JOBS: 3
@@ -1473,6 +1493,8 @@ jobs:
           python3 scripts/ci/macos-debug-artifact.py install --directory "$RUNNER_TEMP/mac-cli-debug" \
             --artifact-id "$MAC_DEBUG_ID" --manifest-sha256 "$MAC_DEBUG_SHA" \
             --producer-attempt "$MAC_DEBUG_ATTEMPT" --rust-release "$MAC_DEBUG_RUST"
+      - name: Keyless latest Cursor CLI and Grok Build ACP compatibility
+        run: python3 scripts/ci/cursor-native.py --hgs "$GITHUB_WORKSPACE/target/debug/hgs"
       - name: Keyless latest Codex, Claude Code and OpenCode compatibility
         run: python3 scripts/ci/agent-compatibility.py --hgs "$GITHUB_WORKSPACE/target/debug/hgs"
       - name: Retain test logs
@@ -1511,8 +1533,11 @@ jobs:
   # admits nothing.
   clippy-macos:
     name: macOS CLI Clippy (check only)
-    needs: source
-    if: needs.source.outputs.run_macos == 'true'
+    # Let the debug producer and long Rust suite enter the Mac queue first.
+    # A red fast check must not hide independent failures.
+    needs: [source, fast]
+    if: >-
+      !cancelled() && needs.source.result == 'success' && needs.source.outputs.run_macos == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -1975,7 +2000,7 @@ jobs:
           python ../scripts/ci/outside-job.py --timeout 900 --end "$HGS_TEST_BIN" --end '*\hgs-host-*\hgs.exe' \
             --log ../artifacts/test-results/windows-host.log -- \
             python -m unittest -v test_windows_host test_windows_host_conpty test_windows_host_survival \
-            test_windows_lifecycle test_windows_hooks test_backend_contract </dev/null
+            test_windows_lifecycle test_windows_hooks test_windows_speech test_backend_contract </dev/null
       # A detached connector has fixture-owned handle custody. Keep this gate
       # outside the legacy host harness's PID/tree and wildcard image cleanup.
       - name: Windows mobile gateway isolated custody gate

@@ -651,6 +651,59 @@ fn only_this_originals_exact_submitted_cli_receipt_is_an_outcome() {
 }
 
 #[test]
+fn cursor_receipts_require_the_exact_direct_acp_submission() {
+    let mut plan = intent().verify().unwrap().plan;
+    let bytes = |value: &Value| serde_json::to_vec(value).unwrap();
+    let mut foreign = cli_receipt(&plan, SUBMITTED);
+    foreign["transport"] = json!("cursor_acp");
+    assert_eq!(
+        Outcome::from_receipt(&plan, &bytes(&foreign)),
+        Err(RECEIPT_MISMATCH)
+    );
+
+    plan.session = "cursor/example/lead".into();
+    assert!(!plan.valid(), "Cursor does not use deferred terminal input");
+    let mut receipt = cli_receipt(&plan, SUBMITTED);
+    receipt["transport"] = json!("cursor_acp");
+    let submitted = Outcome::from_receipt(&plan, &bytes(&receipt)).unwrap();
+    assert!(submitted.matches(&plan));
+    assert!(submitted.claude_native_input.is_none());
+    for (field, value) in [
+        ("request_id", json!("00000000-0000-4000-8000-000000000001")),
+        ("name", json!("cursor/example/other")),
+        ("run_id", json!("another-run")),
+        ("conversation_id", json!("another-conversation")),
+        ("digest", json!("0".repeat(64))),
+        ("transport", json!("terminal")),
+        (
+            "native_queued_message_id",
+            json!("11111111-1111-4111-8111-111111111111"),
+        ),
+        ("refusal_schema", json!(1)),
+    ] {
+        let mut changed = receipt.clone();
+        changed[field] = value;
+        assert_eq!(
+            Outcome::from_receipt(&plan, &bytes(&changed)),
+            Err(RECEIPT_MISMATCH),
+            "{field}"
+        );
+    }
+    receipt["status"] = json!("in_progress");
+    assert_eq!(
+        Outcome::from_receipt(&plan, &bytes(&receipt)),
+        Err(RECEIPT_IN_PROGRESS)
+    );
+    plan.conversation_id.clear();
+    receipt["status"] = json!(SUBMITTED);
+    receipt["conversation_id"] = json!("");
+    assert_eq!(
+        Outcome::from_receipt(&plan, &bytes(&receipt)),
+        Err(RECEIPT_MISMATCH)
+    );
+}
+
+#[test]
 fn exact_native_queue_receipt_is_recorded_without_reinterpreting_unknown_routes() {
     let verified = intent().verify().unwrap();
     let plan = &verified.plan;

@@ -12,8 +12,8 @@ import { cancelRestoreFollow, forgetArchived, refreshArchiveWhenDone, restoreSes
 import type { MenuEntry } from "../../store/ui";
 import type { Details, Outcome } from "../../types";
 import { isRetiredAgy, type Session } from "./types";
-import { FRESH_CHANGED, STATE_CHANGED, archiveNameOccupied, canStartStopped, FRESH_TIP, copyState, dialogReducer, freshCopy, freshEntry, freshStillValid, menuState, notificationsState, renameParts, renameProblem, forgetArchivedCopy, forgetCopy, forgetOpening, snapshotOf, terminateCopy, terminates, type ForgetScope, type ActionRow, type DialogEvent } from "./actions-ui";
-import type { BatchConfirmation, SelectionRow } from "./selection";
+import { FRESH_CHANGED, STATE_CHANGED, archiveNameOccupied, canStartStopped, FRESH_TIP, copyState, shellLaunch, dialogReducer, freshCopy, freshEntry, freshStillValid, menuState, notificationsState, renameParts, renameProblem, forgetArchivedCopy, forgetCopy, forgetOpening, snapshotOf, terminateCopy, terminates, type ForgetScope, type ActionRow, type DialogEvent } from "./actions-ui";
+import { archiveFolder, canKeepOnArchive, type BatchAnswer, type BatchConfirmation, type SelectionRow } from "./selection";
 import { childChoiceText, childHintText, childKillText, childLineText, childStayText, childStoppedText, killedByTerminate, stoppedChild, type ChildAction, type ChildOffer } from "./end-children";
 import { terminationCleanupOffer, terminationCleanupCancel } from "../../bridge";
 import { targetOf } from "../../store/actions";
@@ -54,10 +54,10 @@ bindResumeTerminalConfirm((row) => new Promise<boolean>((resolve) => {
   send({ type: "open", kind: "resume_terminal", row, answer });
 }));
 
-// A selection's Forget or Terminate asks here; any way out but the confirm button is a Cancel.
-bindBatchConfirm((copy) => new Promise<boolean>((resolve) => {
+// A selection's end actions share one confirmation. Closing always cancels.
+bindBatchConfirm((copy) => new Promise<BatchAnswer>((resolve) => {
   let answered = false;
-  const answer = (confirmed: boolean) => { if (!answered) { answered = true; resolve(confirmed); } };
+  const answer = (confirmed: BatchAnswer) => { if (!answered) { answered = true; resolve(confirmed); } };
   send({ type: "open", kind: "batch", copy, answer });
 }));
 
@@ -105,7 +105,7 @@ export function actionEntries(s: Session, details?: Details, options: { context?
       ? { label: trc("session action", "Archive"), icon: "archive", disabled: !m.archive.enabled, hint: hint(m.archive.enabled, m.archive.reason), action: () => {
         // A parent with live child sessions confirms first and may end them too.
         const children = childOfferFor(row, "archive");
-        if (children.ending.length || children.staying.length || impactProject(row)) { send({ type: "open", kind: "archive", row }); return; }
+        if (children.ending.length || children.staying.length || impactProject(row) || archiveFolder(row)) { send({ type: "open", kind: "archive", row }); return; }
         void perform(row, { kind: "archive" }).then(refreshArchiveWhenDone);
       } }
       : undefined,
@@ -124,6 +124,15 @@ export function actionEntries(s: Session, details?: Details, options: { context?
       },
     },
   };
+}
+
+/** Keep the same bottom target in the session list and the detail header. */
+export function sessionEndEntries(act: ReturnType<typeof actionEntries>): MenuEntry[] {
+  return [
+    ...(act.stopSaved ? [act.stopSaved] : []),
+    act.end,
+    ...(act.archive ? [{ separator: true } as const, act.archive] : []),
+  ];
 }
 
 /** Switch: a new session with another agent or account continues this session's work. */
@@ -154,9 +163,11 @@ export function forkEntry(s: Session, details?: Details): Item {
 export function copyEntries(s: Session, details?: Details): { command: Item; id: Item; name: Item; reference: Item; folder: Item } {
   const row = snapshotOf(s);
   const c = copyState(row, !computerOffline(s.computer), details);
+  const launch = shellLaunch(row);
   return {
     command: { label: tr(c.command.label), icon: "link", disabled: !c.command.enabled, action: () => { void copyCommand(row); } },
-    id: { label: tr("Copy session ID"), icon: "copy", disabled: !row.conversationId, hint: row.conversationId ? undefined : tr("This session has no recorded conversation ID."), action: () => { void copySessionId(row); } },
+    id: { label: launch ? tr("Copy launch ID") : tr("Copy session ID"), icon: "copy", disabled: !row.conversationId && !launch,
+      hint: row.conversationId || launch ? undefined : tr("This session has no recorded conversation ID."), action: () => { void copySessionId(row); } },
     name: { label: tr("Copy session name"), icon: "copy", action: () => { void copyName(row); } },
     reference: { label: tr("Copy session reference"), icon: "link", disabled: !c.reference, action: () => { void copyReference(row, details); } },
     folder: { label: tr("Copy folder path"), icon: "copy", disabled: !c.folder.enabled, action: () => { void copyFolder(row, details); } },
@@ -518,6 +529,28 @@ function ChildSessions(props: { action: ChildAction; offer: ChildOffer; checked:
   );
 }
 
+function ArchiveFolders(props: { keep: boolean; change: (keep: boolean) => void }) {
+  return (
+    <fieldset class="archive-folders">
+      <legend>{tr("Working folders")}</legend>
+      <label>
+        <input type="radio" name="archive-folders" value="cleanup" checked={!props.keep} onChange={() => props.change(false)} />
+        <span><strong>{tr("Clean up working folders")}</strong>
+          <small>{tr("Remove clean, unused worktrees created by Zerus where automatic cleanup is enabled. Folders with local files or changes stay for review.")}</small>
+        </span>
+      </label>
+      <label>
+        <input type="radio" name="archive-folders" value="keep" checked={props.keep} onChange={() => props.change(true)} />
+        <span><strong>{tr("Keep working folders")}</strong>
+          <small>{tr("Exclude these worktrees from automatic cleanup now and in future checks.")}</small>
+        </span>
+      </label>
+    </fieldset>
+  );
+}
+
+const archiveLabel = (keep: boolean) => keep ? tr("Archive and keep folders") : tr("Archive and clean up");
+
 /**
  * Move to archive of a parent with live child sessions (zerus-sa9qn.17): the
  * archive runs as from the menu, then, only when chosen, each listed child
@@ -527,26 +560,41 @@ export function ArchiveDialog(props: { row: ActionRow; close: () => void }) {
   const impact = createTaskImpact(props.row);
   const children = untrack(() => childOfferFor(props.row, "archive"));
   const [alsoChildren, setAlsoChildren] = createSignal(false);
+  const [keep, setKeep] = createSignal(false);
+  const folders = () => archiveFolder(props.row) || (alsoChildren() && children.ending.some(archiveFolder));
   const submit = () => {
     const chosen = alsoChildren() ? children.ending : [];
     if (impact.blocked()) return;
+    const protect = folders() && keep();
     const settle = impact.capture();
     props.close();
-    void perform(props.row, { kind: "archive" }).then(refreshArchiveWhenDone).then((out) => { void settle(out); return endAfter("archive", props.row, out, chosen); });
+    const archive = protect && canKeepOnArchive(props.row)
+      ? perform(props.row, { kind: "archive" }, { folder: { choice: "keep" } })
+      : perform(props.row, { kind: "archive" });
+    void archive.then(refreshArchiveWhenDone).then((out) => {
+      void settle(out);
+      return protect ? endAfter("archive", props.row, out, chosen, true) : endAfter("archive", props.row, out, chosen);
+    });
   };
   return (
     <>
       <div class="dlg-head"><Icon name="archive" size={18} class="accent" /><h2 id="action-dlg-title">{tr("Move to archive?")}</h2></div>
       <div class="dlg-body">
-        <div class="confirm-body" id="action-dlg-body">{children.ending.length || children.staying.length ? tr("Move %1 to Archive? Its live child sessions stay listed under it until they end too.", props.row.name) : tr("Move %1 to Archive?", props.row.name)}</div>
+        <div class="confirm-body" id="action-dlg-body">{tr("Move %1 to Archive?", props.row.name)}</div>
         <div class="dlg-detail">{tr("Computer: %1", props.row.machine)}</div>
         <ChildSessions action="archive" offer={children} checked={alsoChildren()} onChange={setAlsoChildren} />
+        <Show when={folders()}>
+          <Show when={archiveFolder(props.row)}><bdi class="archive-folder-path">{props.row.gitRoot || props.row.cwdPath}</bdi></Show>
+          <ArchiveFolders keep={keep()} change={setKeep} />
+        </Show>
         <impact.Panel />
       </div>
       <div class="dlg-foot">
         <span class="spacer" />
-        <button type="button" class="btn" onClick={submit} disabled={impact.blocked()}>{tr("Move to archive")}</button>
-        <button type="button" class="btn primary" data-initial autofocus onClick={props.close}>{tr("Cancel")}</button>
+        <button type="button" class="btn" classList={{ primary: folders() }} onClick={submit} disabled={impact.blocked()}>
+          {folders() ? archiveLabel(keep()) : alsoChildren() ? tr("Archive %n sessions", 1 + children.ending.length) : tr("Move to archive")}
+        </button>
+        <button type="button" class="btn" classList={{ primary: !folders() }} data-initial autofocus onClick={props.close}>{tr("Cancel")}</button>
       </div>
     </>
   );
@@ -620,26 +668,32 @@ function FreshDialog(props: { row: ActionRow; close: () => void }) {
 }
 
 /**
- * A selection's Forget or Terminate (Qt's confirmSelectionAction): the text,
+ * A selection's end action (Qt's confirmSelectionAction): the text,
  * the targets behind a disclosure as Qt's detailed text, Cancel focused and
  * the default. Closing it any other way (Escape, another dialog) answers no.
  */
-function BatchDialog(props: { copy: BatchConfirmation; answer: (confirmed: boolean) => void; close: () => void }) {
+function BatchDialog(props: { copy: BatchConfirmation; answer: (confirmed: BatchAnswer) => void; close: () => void }) {
+  const [keep, setKeep] = createSignal(false);
+  const archive = props.copy.archive;
   onCleanup(() => props.answer(false));
   return (
     <>
-      <div class="dlg-head"><Icon name="triangle-alert" size={18} class="accent" /><h2 id="action-dlg-title">{props.copy.title}</h2></div>
+      <div class="dlg-head"><Icon name={archive ? "archive" : "triangle-alert"} size={18} class="accent" /><h2 id="action-dlg-title">{props.copy.title}</h2></div>
       <div class="dlg-body">
         <div class="confirm-body" id="action-dlg-body" style={{ "white-space": "pre-line" }}>{props.copy.text}</div>
         <details class="dlg-detail">
           <summary>{tr("Show details")}</summary>
           <div style={{ "white-space": "pre-line", "max-height": "160px", overflow: "auto" }}>{props.copy.details.join("\n")}</div>
         </details>
+        <Show when={archive?.folders}><ArchiveFolders keep={keep()} change={setKeep} /></Show>
       </div>
       <div class="dlg-foot">
         <span class="spacer" />
-        <button type="button" class="btn solid-danger" onClick={() => { props.answer(true); props.close(); }}>{props.copy.confirm}</button>
-        <button type="button" class="btn primary" data-initial autofocus onClick={props.close}>{tr("Cancel")}</button>
+        <button type="button" class="btn" classList={{ "solid-danger": !archive, primary: !!archive }}
+          onClick={() => { props.answer(archive?.folders && keep() ? "keep" : true); props.close(); }}>
+          {archive?.folders ? archiveLabel(keep()) : props.copy.confirm}
+        </button>
+        <button type="button" class="btn" classList={{ primary: !archive }} data-initial autofocus onClick={props.close}>{tr("Cancel")}</button>
       </div>
     </>
   );

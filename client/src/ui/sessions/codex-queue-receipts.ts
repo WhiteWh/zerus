@@ -62,7 +62,10 @@ export function mergeCodexQueueReceipts(events: readonly ActivityEvent[], summar
   const hidden = new Set<number>();
   for (const [request, receipt] of receipts) {
     if (pending?.has(request) || conflicted.has(request)) continue;
-    const display = { activity_display_key: `local-${request}`, detail: receipt.detail, attachments: receipt.attachments };
+    const reply = receipt.question_replies?.length === 1 ? receipt.question_replies[0] : undefined;
+    const display = { activity_display_key: `local-${request}`, attachments: receipt.attachments,
+      detail: reply ? `${reply.question}\n\n${reply.answer}` : receipt.detail,
+      ...(reply ? { question_replies: [reply] } : {}) };
     const client = receipt.codex_client_id;
     const exactOwner = uuid(client) && clients.get(client) === 1 && nativeIds.get(receipt.native_queued_message_id) === 1;
     const stillQueued = receipt.native_queue_state === "queued" && exactOwner;
@@ -93,7 +96,7 @@ export function mergeCodexQueueReceipts(events: readonly ActivityEvent[], summar
       const at = body?.at;
       const timed = receipt.native_queue_state === "consumed" && bodyId && typeof at === "number"
         && at > 0 && at <= 8.64e12 && claims.size === (echo === undefined ? 0 : 1);
-      const promptText = { ...display, message_text: receipt.detail, message_text_truncated: false };
+      const promptText = { ...display, message_text: display.detail, message_text_truncated: false };
       if (echo !== undefined) {
         if (stillQueued) {
           // Current native queue membership takes precedence over one exactly bound echo.

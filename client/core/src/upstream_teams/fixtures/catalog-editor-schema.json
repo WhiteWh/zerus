@@ -89,7 +89,8 @@
         "claude",
         "codex",
         "kimi",
-        "dsh"
+        "dsh",
+        "cursor"
       ],
       "type": "choice"
     },
@@ -174,7 +175,8 @@
             "claude",
             "codex",
             "kimi",
-            "dsh"
+            "dsh",
+            "cursor"
           ],
           "type": "choice"
         },

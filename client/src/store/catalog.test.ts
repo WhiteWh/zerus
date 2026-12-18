@@ -161,7 +161,7 @@ describe("applyBatch", () => {
     expect(agentKind("sh")).toBe("sh"); expect(agentKind("SH")).toBe("sh");
     const shell = toSession("", "run:shell", view("sh/example/probe", { agent: "sh", model: "", effort: null }));
     expect(shell.agent).toBe("sh"); expect(shell.cmd).toBe("sh"); expect(shell.model).toBe("");
-    for (const provider of ["claude", "codex", "kimi", "opencode", "deepseek"] as const) expect(agentKind(provider)).toBe(provider);
+    for (const provider of ["claude", "codex", "kimi", "cursor", "opencode", "deepseek"] as const) expect(agentKind(provider)).toBe(provider);
     expect(agentKind("dsh")).toBe("deepseek");
   });
   it("updates a linked worktree chip and clears it when later metadata is absent", () => {
@@ -561,6 +561,47 @@ describe("toSession", () => {
 });
 
 describe("setDraftKeys", () => {
+  it("does not read unrelated sessions or catalog order to apply a draft delta", () => {
+    createRoot(dispose => {
+      const { applyBatch, setDraftKeys } = createCatalog();
+      applyBatch(batchOf({ upserts: [row("a", "claude/p/a"), row("b", "claude/p/b")] }));
+      let reads = 0;
+      createComputed(() => {
+        reads++;
+        setDraftKeys(["\nclaude/p/a"]);
+      });
+      const initial = reads;
+      applyBatch(batchOf({ upserts: [row("b", "claude/p/renamed"), row("c", "claude/p/new")] }));
+      expect(reads).toBe(initial);
+      dispose();
+    });
+  });
+
+  it("finds every run on the right computer without changing exact conversation bindings", () => {
+    createRoot(dispose => {
+      const { catalog, applyBatch, setDraftKeys, sessionRowId } = createCatalog();
+      const id = "3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f";
+      const run = (key: string, conversation: string, machine = "mac") =>
+        row(key, "claude/p/" + key, { session_id: id, conversation_id: conversation }, machine);
+      applyBatch(batchOf({ upserts: [run("a", "one"), run("b", "two"), run("c", "one", "lab")] }));
+      const marked = () => catalog.order.filter(key => catalog.rows[key].draft);
+      const bindings = sessionRowId();
+      setDraftKeys([`mac\nid:${id}\none\nchild`]);
+      expect(marked()).toEqual(["mac\na", "mac\nb"]);
+      expect(sessionRowId()).toBe(bindings);
+      expect(bindings.get(`mac\n${id}\ntwo`)).toBe("mac\nb");
+      applyBatch(batchOf({ upserts: [run("a", "two")] }));
+      expect(sessionRowId().get(`mac\n${id}\ntwo`)).toBe("mac\na");
+      setDraftKeys(["mac\nclaude/p/b"]);
+      expect(marked()).toEqual(["mac\nb"]);
+      applyBatch(batchOf({ removes: [{ computer: "mac", key: "a" }] }));
+      expect(sessionRowId().get(`mac\n${id}\ntwo`)).toBe("mac\nb");
+      setDraftKeys([`lab\nid:${id}`]);
+      expect(marked()).toEqual(["lab\nc"]);
+      dispose();
+    });
+  });
+
   it("marks the rows with a nonempty draft, also rows that arrive later or change", () => {
     createRoot((dispose) => {
       const { catalog, applyBatch, setDraftKeys } = createCatalog();

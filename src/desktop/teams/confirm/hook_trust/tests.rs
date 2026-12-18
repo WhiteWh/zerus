@@ -82,6 +82,40 @@ impl Account {
 }
 
 #[test]
+fn selected_folder_startup_excludes_every_project_hook_even_when_committed() {
+    let a = account();
+    let hooks = a.hooks();
+    let (grant, other) = a.classify_with(&hooks, &a.file(), &mut |_| Ok(false)).unwrap();
+    assert_eq!((grant.len(), other.len()), (4, 4));
+    for (key, hash) in grant {
+        assert!(hooks.iter().any(|h| h["source"] == "user" && h["key"] == key && h["currentHash"] == hash));
+    }
+}
+
+#[test]
+fn all_child_hooks_include_pending_project_and_user_commands_at_their_exact_hash() {
+    let a = account();
+    let mut hooks = a.hooks();
+    hooks[0]["command"] = json!("another-user-command");
+    hooks[0]["trustStatus"] = json!("modified");
+    let (grant, other) = child_inventory(&hooks).unwrap();
+    assert!(other.is_empty());
+    assert_eq!(grant.len(), 8);
+    for (hook, (key, hash)) in hooks.iter().zip(grant) {
+        assert_eq!(hook["key"], key);
+        assert_eq!(hook["currentHash"], hash);
+    }
+    hooks[0]["trustStatus"] = json!("trusted");
+    hooks[1]["pluginId"] = json!("plugin");
+    hooks[2]["isManaged"] = json!(true);
+    hooks[3]["source"] = json!("unknown");
+    let (grant, other) = child_inventory(&hooks).unwrap();
+    assert_eq!((grant.len(), other.len()), (4, 3));
+    hooks[4]["currentHash"] = Value::Null;
+    assert!(child_inventory(&hooks).is_err());
+}
+
+#[test]
 fn zerus_entries_and_committed_project_hooks_are_trusted_with_codexs_keys_and_hashes() {
     let a = account();
     let hooks = a.hooks();

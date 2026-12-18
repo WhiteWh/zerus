@@ -15,6 +15,9 @@ mod recovery;
 mod refresh;
 pub(super) mod stop;
 mod boot;
+pub(in crate::desktop) fn boot_id() -> anyhow::Result<String> {
+    Ok(boot::current()?.boot)
+}
 mod review;
 #[cfg(debug_assertions)]
 mod held_pause;

@@ -99,6 +99,7 @@ pub(super) fn resume_argv(agent: &str, argv: &[String], sid: &str) -> Result<Vec
         ],
         // Hermes Agent 0.23.2's options that a resume keeps.
         "hermes" => &["-m", "--model", "--provider", "-t", "--toolsets"],
+        "cursor" => &["-m", "--model"],
         _ => return Err(format!("unsupported agent: {agent}")),
     };
     let multi_flags: &[&str] = match agent {
@@ -145,6 +146,7 @@ pub(super) fn resume_argv(agent: &str, argv: &[String], sid: &str) -> Result<Vec
         ],
         "qwen" => &["-y", "--yolo", "--sandbox", "-s", "--debug", "-d", "--chat-recording"],
         "hermes" => &["--yolo", "--cli", "--tui", "--native"],
+        "cursor" => &["--zerus-terminal"],
         _ => &[],
     };
     argv.first().ok_or("saved agent executable is missing")?;
@@ -153,7 +155,7 @@ pub(super) fn resume_argv(agent: &str, argv: &[String], sid: &str) -> Result<Vec
     result.extend([
         match agent {
             "codex" => "resume",
-            "claude" | "qwen" | "hermes" | "agy" => "--resume",
+            "claude" | "qwen" | "hermes" | "cursor" | "agy" => "--resume",
             _ => "--session",
         }
         .into(),

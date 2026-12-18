@@ -21,6 +21,9 @@ pub const STOP_REFUSED_BEFORE_EFFECT: &str = "stop-refused-before-effect";
 pub fn reply_exit(reply: &Value) -> u8 {
     u8::from(reply["ok"] == false)
 }
+#[cfg(any(windows, test))]
+mod snapshot;
+
 const CONTROL: &str = "workspace-control.json";
 const STOP: &str = "workspace-stop.json";
 fn fail() -> ConnectorError {
@@ -52,10 +55,19 @@ fn replace_raw(store: &Store, name: &str, value: &Value) -> std::io::Result<()> 
     store.replace(name, &expected, &bytes)?;
     Ok(())
 }
+fn lifecycle_writer(state_dir: &Path) -> std::io::Result<Store> {
+    #[cfg(windows)]
+    {
+        snapshot::writer(state_dir)
+    }
+    #[cfg(not(windows))]
+    Store::lock(state_dir, false)
+}
+
 /// Call only after the connector owns the exact receipt directory journal lock.
 pub fn publish(state_dir: &Path) -> Result<String> {
     crate::startup::enter(crate::startup::Stage::GenerationLock);
-    let store = Store::lock(state_dir, false).map_err(|error| {
+    let store = lifecycle_writer(state_dir).map_err(|error| {
         crate::startup::io(crate::startup::Stage::GenerationLock, &error);
         fail()
     })?;
@@ -78,11 +90,38 @@ pub fn publish(state_dir: &Path) -> Result<String> {
     })?;
     Ok(generation)
 }
+/// Read an earlier generation without probing the connector journal. This
+/// snapshot alone never establishes that the connector is running.
+pub fn published_control(state_dir: &Path) -> Result<Option<Value>> {
+    #[cfg(windows)]
+    let _guard = {
+        fsguard::check_private_directory(state_dir).map_err(|_| fail())?;
+        // Before the first writer both names can be absent. Never open an
+        // existing generation to check for readiness while a writer holds it.
+        let missing = |name| {
+            state_dir
+                .join(name)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        if missing(Store::LOCK_NAME) && missing(CONTROL) {
+            return Ok(None);
+        }
+        snapshot::reader(state_dir)?
+    };
+    record(state_dir, CONTROL)
+}
+
+fn stop_marker(state_dir: &Path) -> Result<Option<Value>> {
+    #[cfg(windows)]
+    let _guard = snapshot::reader(state_dir)?;
+    record(state_dir, STOP)
+}
 /// Reads only the marker for this process generation. An old stop record cannot
 /// stop a replacement connector, even when it reuses the same receipt directory.
 pub async fn monitor(stopping: &runtime::Event, state_dir: &Path, expected_generation: &str) {
     while !stopping.is_set() {
-        if let Ok(Some(stop)) = record(state_dir, STOP) {
+        if let Ok(Some(stop)) = stop_marker(state_dir) {
             if generation(&stop).ok() == Some(expected_generation) {
                 stopping.set();
                 break;
@@ -92,6 +131,10 @@ pub async fn monitor(stopping: &runtime::Event, state_dir: &Path, expected_gener
     }
 }
 pub fn status(state_dir: &Path) -> Result<Value> {
+    status_snapshot(state_dir, None)
+}
+
+fn status_snapshot(state_dir: &Path, _writer: Option<&Store>) -> Result<Value> {
     if !state_dir.exists() {
         return Ok(json!({"state":"stopped","running":false,"generation":null}));
     }
@@ -103,6 +146,13 @@ pub fn status(state_dir: &Path) -> Result<Value> {
         }
         fsguard::LockState::Unknown => Err(fail()),
         fsguard::LockState::Held => {
+            // Stop already holds the exclusive guard during its final check.
+            #[cfg(windows)]
+            let _guard = if _writer.is_none() {
+                Some(snapshot::reader(state_dir)?)
+            } else {
+                None
+            };
             let control = record(state_dir, CONTROL)?.ok_or_else(fail)?;
             let current = generation(&control)?;
             let stopping = record(state_dir, STOP)?
@@ -180,7 +230,7 @@ pub async fn manage_start(config_path: &Path, input: &Value) -> Result<Value> {
         return Ok(current);
     }
     let previous = if profile.state_dir.exists() {
-        record(&profile.state_dir, CONTROL)?
+        published_control(&profile.state_dir)?
     } else {
         None
     };
@@ -267,7 +317,7 @@ pub async fn manage_stop(config_path: &Path, input: &Value) -> Result<Value> {
         return Err(fail());
     }
     {
-        let store = Store::lock(&profile.state_dir, false).map_err(|_| fail())?;
+        let store = lifecycle_writer(&profile.state_dir).map_err(|_| fail())?;
         let control = record(&profile.state_dir, CONTROL)?.ok_or_else(fail)?;
         if generation(&control)? != expected
             || control["pid"].as_u64() == Some(std::process::id() as u64)
@@ -313,7 +363,8 @@ pub async fn manage_stop(config_path: &Path, input: &Value) -> Result<Value> {
         // replaced generation, lock owner or configuration after that await.
         if record(&profile.state_dir, CONTROL)?.as_ref() != Some(&control)
             || workspace_cli::read_config(config_path)?.1 != revision
-            || status(&profile.state_dir)?["generation"].as_str() != Some(expected)
+            || status_snapshot(&profile.state_dir, Some(&store))?["generation"].as_str()
+                != Some(expected)
         {
             return Err(fail());
         }

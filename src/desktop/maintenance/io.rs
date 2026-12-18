@@ -71,7 +71,7 @@ fn linux_facts(installation: &mut Installation) {
         .unwrap_or("")
         .into();
 }
-fn source_installation(executable: &Path) -> Installation {
+fn source_installation(executable: &Path, config: &UpdateConfiguration) -> Installation {
     let mut result = Installation::default();
     let mut directory = executable.parent().unwrap_or(executable);
     let windows_bundle = cfg!(windows) && directory.join("build-info.json").is_file();
@@ -86,26 +86,15 @@ fn source_installation(executable: &Path) -> Installation {
         directory = parent;
     }
     if cfg!(windows) && result.kind.is_empty() {
-        let record = executable
-            .parent()
-            .unwrap_or(executable)
-            .join("installation.json");
-        result.kind = if updates::installer_record_path(&record) {
-            "installer"
-        } else {
-            "portable"
-        }
-        .into();
-        if result.kind == "portable" {
-            result.package = updates::winget_package(&executable.to_string_lossy());
-        }
+        return updates::windows_installation(executable, &config.gui.app_version, &config.gui.source_commit);
     }
     if result.kind.is_empty() {
         result.kind = "unknown".into();
     }
     result
 }
-fn installation(executable: &Path, cancel: &AtomicBool, lease: Arc<Lease>) -> Installation {
+fn installation(config: &UpdateConfiguration, cancel: &AtomicBool, lease: Arc<Lease>) -> Installation {
+    let executable = Path::new(&config.gui.executable);
     let Ok(canonical) = executable.canonicalize() else {
         let mut unknown = Installation {
             kind: "unknown".into(),
@@ -158,7 +147,7 @@ fn installation(executable: &Path, cancel: &AtomicBool, lease: Arc<Lease>) -> In
         }
     }
     if result.kind.is_empty() {
-        let mut source = source_installation(&canonical);
+        let mut source = source_installation(&canonical, config);
         source.arch = result.arch;
         source.helper = result.helper;
         return source;
@@ -217,7 +206,7 @@ pub(super) fn update(
     if cancel.load(Ordering::Acquire) {
         return view;
     }
-    view.installation = installation(Path::new(&config.gui.executable), cancel, lease.clone());
+    view.installation = installation(config, cancel, lease.clone());
     if cancel.load(Ordering::Acquire) {
         return view;
     }
@@ -279,7 +268,7 @@ fn availability(
     if installation.kind != "package" {
         return (
             if updates::windows_build(installation) {
-                updates::portable_update_available(&config.gui.app_version, feed)
+                updates::windows_update_available(installation, &config.gui.app_version, feed)
             } else {
                 config.channel == Channel::Stable
                     && updates::plain_stable_is_newer(&config.gui.app_version, &feed.version)

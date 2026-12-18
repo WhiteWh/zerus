@@ -363,7 +363,7 @@ impl<N: Native + 'static> Connector<N> {
             && !request
                 .get("operation")
                 .and_then(Value::as_str)
-                .is_some_and(|op| crate::capabilities::WINDOWS_OPERATIONS.contains(&op))
+                .is_some_and(|op| self.flags.get().windows_accepts(op))
         {
             return receipt(
                 "failed",
@@ -545,7 +545,11 @@ impl<N: Native + 'static> Connector<N> {
 
     /// `archive_preflight`: an archive no page, read or snapshot admits is
     /// checked natively before anything runs for it.
-    async fn archive_preflight(&self, session: &str, payload: &Value) -> Result<(), Failure> {
+    pub(crate) async fn archive_preflight(
+        &self,
+        session: &str,
+        payload: &Value,
+    ) -> Result<(), Failure> {
         let archive = payload["archive_id"].as_str().unwrap_or_default();
         let windows = self.flags.get().windows_gateway;
         if !windows && self.context().admits(session, archive) {
@@ -572,7 +576,7 @@ impl<N: Native + 'static> Connector<N> {
 
     /// Snapshot admission never substitutes for an authoritative provider and
     /// identity check just before dispatch. Duplicate receipts bypass this gate.
-    async fn windows_target(&self, validated: &Validated) -> Result<(), Failure> {
+    pub(crate) async fn windows_target(&self, validated: &Validated) -> Result<(), Failure> {
         let detail = self
             .call(Call::new([
                 "inspect",
@@ -713,7 +717,7 @@ impl<N: Native + 'static> Connector<N> {
 
     /// The capability checks of `_execute_claimed`, in Python's order.
     fn gate(&self, operation: &str, payload: Option<&Value>, flags: Flags) -> Result<(), Failure> {
-        if flags.windows_gateway && !crate::capabilities::WINDOWS_OPERATIONS.contains(&operation) {
+        if flags.windows_gateway && !flags.windows_accepts(operation) {
             return Err(Failure::text(
                 "operation is unavailable on a Windows local gateway",
             ));
@@ -868,7 +872,7 @@ impl<N: Native + 'static> Connector<N> {
             }
             crate::git_status::OPERATION => {
                 let payload = payload.expect("validated");
-                let result = self.call(crate::git_status::call(payload)).await?;
+                let result = self.folder_call(crate::git_status::call(payload)).await?;
                 crate::git_status::project(
                     &result,
                     request_id,
@@ -1123,7 +1127,9 @@ impl<N: Native + 'static> Connector<N> {
                 let path = payload
                     .and_then(|payload| payload["path"].as_str())
                     .unwrap_or_default();
-                let result = self.call(Call::new(["dirs", path]).timeout(5.0)).await?;
+                let result = self
+                    .folder_call(Call::new(["dirs", path]).timeout(5.0))
+                    .await?;
                 let valid = result.as_object().is_some_and(|result| {
                     result.get("path").is_some_and(Value::is_string)
                         && result.get("directories").is_some_and(Value::is_array)
@@ -1160,7 +1166,7 @@ impl<N: Native + 'static> Connector<N> {
                     .and_then(|payload| payload["path"].as_str())
                     .unwrap_or_default();
                 let raw = self
-                    .call(
+                    .folder_call(
                         Call::new(["worktrees", "--path", path, "--refresh", "--json"])
                             .timeout(5.0),
                     )
@@ -1487,6 +1493,14 @@ impl<N: Native + 'static> Connector<N> {
         let raw = self.call(Call::new(["account", "ls"]).timeout(5.0)).await?;
         let mut result = crate::accounts::launch_catalog(&raw).map_err(py)?;
         let flags = self.flags.get();
+        if flags.windows_gateway {
+            if let Some(agents) = result["agents"].as_array_mut() {
+                agents.retain(crate::capabilities::windows_provider);
+            }
+            if let Some(accounts) = result["accounts"].as_array_mut() {
+                accounts.retain(|row| crate::capabilities::windows_provider(&row["provider"]));
+            }
+        }
         result["project_launch_supported"] = json!(false);
         result["worktree_supported"] = json!(flags.worktree);
         result["directory_create_supported"] = json!(flags.directory_create);

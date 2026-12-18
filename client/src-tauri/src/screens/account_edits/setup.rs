@@ -39,7 +39,7 @@ fn capabilities(catalog: &Value, provider: &str) -> Option<AgentSetup> {
 }
 
 fn native_only(provider: &str) -> bool {
-    matches!(provider, "agy" | "hermes" | "opencode")
+    matches!(provider, "agy" | "hermes" | "opencode" | "cursor")
 }
 
 fn installable(provider: &str, setup: Option<AgentSetup>) -> bool {
@@ -223,7 +223,7 @@ impl Screens {
             let mut agent_setup = BTreeMap::new();
             let mut providers = Vec::new();
             for p in [
-                "codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes",
+                "codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes", "cursor",
             ] {
                 if !accounts::launchable(entry, p) {
                     continue;
@@ -231,7 +231,7 @@ impl Screens {
                 if let Some(info) = capabilities(catalog, p) {
                     agent_setup.insert(p.to_owned(), info);
                 } else if !catalog["agent_setup"].is_null()
-                    || (matches!(p, "qwen" | "agy" | "hermes")
+                    || (matches!(p, "qwen" | "agy" | "hermes" | "cursor")
                         && !["profiles", "removed_profiles"].iter().any(|field| {
                             catalog[*field].as_array().is_some_and(|rows| {
                                 rows.iter().any(|r| {
@@ -322,7 +322,7 @@ impl Screens {
             match kind {
                 SetupKind::Login
                     if !m.installed
-                        || !["codex", "claude", "kimi", "qwen", "agy", "hermes"]
+                        || !["codex", "claude", "kimi", "qwen", "agy", "hermes", "cursor"]
                             .contains(&m.provider.as_str()) =>
                 {
                     return Err("Sign-in is unavailable for this account.".into())
@@ -543,7 +543,11 @@ impl Screens {
                     notices.push(format!("DeepSeek API key saved on {}.", host.machine));
                 }
                 SetupKind::Add if native_only(provider) => {
-                    let id = format!("native-{provider}");
+                    let id = if provider == "cursor" && catalog["defaults"]["cursor"] == "native-grok" {
+                        "native-grok".to_owned()
+                    } else {
+                        format!("native-{provider}")
+                    };
                     if !catalog["profiles"].as_array().is_some_and(|rows| {
                         rows.iter().any(|r| {
                             r["id"] == id
@@ -856,14 +860,14 @@ mod tests {
                 serde_json::json!({"installed":installed,"enabled":enabled,"installable":true});
         };
         for p in [
-            "codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes", "other",
+            "codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes", "cursor", "other",
         ] {
             change(p, p != "hermes", !matches!(p, "agy" | "hermes" | "qwen"));
         }
         let opened = screens.setup_open(&pump, SetupKind::Add, "", "").unwrap();
         assert_eq!(
             opened.hosts[0].providers,
-            ["codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes"]
+            ["codex", "claude", "kimi", "dsh", "opencode", "qwen", "agy", "hermes", "cursor"]
         );
         assert!(!opened.hosts[0].agent_setup["agy"].enabled);
         let mut req = request(opened.handle);

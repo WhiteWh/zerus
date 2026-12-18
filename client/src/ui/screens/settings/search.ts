@@ -14,7 +14,7 @@ export function settingsIndex(sections: readonly Section[], translate: (label: s
   const words = (value: string) => normalize(value + " " + translate(value));
   const index = sections.map(section => ({
     section, group: words(section.group), label: words(section.label),
-    topics: section.topics.map(topic => ({
+    topics: section.topics.filter(topic => !topic.visible || topic.visible()).map(topic => ({
       topic, label: words(topic.label), aliases: topic.aliases ? words(topic.aliases) : "",
       names: [normalize(topic.label), normalize(translate(topic.label))],
     })),

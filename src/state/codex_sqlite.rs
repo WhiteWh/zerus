@@ -148,8 +148,11 @@ mod snapshot {
     }
 
     fn read_source(path: &Path, until: Instant) -> SnapshotResult<Source> {
-        let file = open_source(path)?;
-        let start = version(&file)?;
+        read_open_source(&open_source(path)?, until)
+    }
+
+    fn read_open_source(file: &fs::File, until: Instant) -> SnapshotResult<Source> {
+        let start = version(file)?;
         if start.bytes > MAX_SOURCE {
             return Err(failed("Codex catalog exceeds its byte bound"));
         }
@@ -175,7 +178,11 @@ mod snapshot {
                 Err(error) => return Err(failed(error)),
             }
         }
-        let end = version(&file)?;
+        #[cfg(test)]
+        if let Some(mut hook) = AFTER_SOURCE_BYTES.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+        let end = version(file)?;
         if start != end {
             return Err(SnapshotError::Changed);
         }
@@ -376,6 +383,7 @@ mod snapshot {
     thread_local! {
         pub(in crate::state) static AFTER_DIRECTORY: DirectoryHook = const { DirectoryHook::new(None) };
         pub(in crate::state) static AFTER_READ: ReadHook = const { ReadHook::new(None) };
+        pub(in crate::state) static AFTER_SOURCE_BYTES: ReadHook = const { ReadHook::new(None) };
         pub(in crate::state) static BEFORE_WAL_READ: ReadHook = const { ReadHook::new(None) };
         pub(in crate::state) static TEST_DEADLINE_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
         // Successfully checksummed frames and an optional deterministic
@@ -513,13 +521,14 @@ mod snapshot {
     fn attempt(
         catalog: Catalog,
         home: &Path,
+        file: &fs::File,
         ids: &[String],
         until: Instant,
     ) -> SnapshotResult<BTreeMap<String, String>> {
         if hot_journal(catalog, home, until)?.is_some() {
             return Err(failed("Codex rollback journal is present"));
         }
-        let main = read_source(&catalog.file(home, ""), until)?;
+        let main = read_open_source(file, until)?;
         let size = page_size(&main)?;
         let wal = read_wal(&catalog.file(home, "-wal"), until)?;
         // The copy holds only the WAL's committed content (`validate_wal`).
@@ -601,23 +610,22 @@ mod snapshot {
         let mut original = None;
         for _ in 0..ATTEMPTS {
             live(until).map_err(|error| error.to_string())?;
-            let main =
-                read_source(&catalog.file(home, ""), until).map_err(|error| match error {
-                    SnapshotError::Changed => "Codex catalog changed during its read".to_owned(),
-                    SnapshotError::Missing => "Codex catalog is missing".to_owned(),
-                    SnapshotError::Failed(error) => error,
-                })?;
+            // Pin the object whose bytes we query. Reading the whole file here
+            // and reopening it in attempt would miss replacements in between
+            // and let a checkpoint during that first read bypass the retry.
+            let file = open_source(&catalog.file(home, "")).map_err(|error| error.to_string())?;
+            let identity = version(&file).map_err(|error| error.to_string())?.identity;
             // Across attempts only another file at the path is a replacement:
             // a live writer's commits and checkpoints change the same file in
             // place (its modification time too), and that attempt is retried.
             // Within an attempt the full identity, modification time included,
             // still detects every change (`read_source`, `unchanged`, the WAL)
             // (zerus-wa90v).
-            let file = (main.version.identity.device, main.version.identity.inode);
-            if original.get_or_insert(file) != &file {
+            let object = (identity.device, identity.inode);
+            if original.get_or_insert(object) != &object {
                 return Err("Codex catalog was replaced during its read".into());
             }
-            match attempt(catalog, home, ids, until) {
+            match attempt(catalog, home, &file, ids, until) {
                 Ok(paths) => return Ok(paths),
                 Err(SnapshotError::Changed) => (),
                 Err(SnapshotError::Missing) => {
@@ -634,8 +642,8 @@ mod snapshot {
 pub(super) use snapshot::{has_queued_input, queued_clients, rollout_paths};
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(in crate::state) use snapshot::{
-    AFTER_DIRECTORY, AFTER_READ, BEFORE_WAL_READ, MAX_SOURCE, RAW_OPENS, TEST_DEADLINE_NOW,
-    WAL_PROGRESS,
+    AFTER_DIRECTORY, AFTER_READ, AFTER_SOURCE_BYTES, BEFORE_WAL_READ, MAX_SOURCE, RAW_OPENS,
+    TEST_DEADLINE_NOW, WAL_PROGRESS,
 };
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

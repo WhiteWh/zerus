@@ -21,6 +21,8 @@ UNIT = "hgs-desktop.service"
 ABI = "desktop-lifecycle-v1"
 LIMIT = 65536
 GRAPHICAL = "graphical-session.target"
+ACTIVATION_SECONDS = 20
+READINESS_SECONDS = 10
 
 
 _spec = importlib.util.spec_from_file_location("desktop_revoke_hold", Path(__file__).with_name("desktop-revoke-hold.py"))
@@ -283,11 +285,11 @@ class Installer:
                     == self.activation_binding, "Original activation Grant changed; check its original result.")
         return value
 
-    def manager(self, *args):
+    def manager(self, *args, timeout=10):
         self.fence()
         if args and args[0] in ("daemon-reload", "enable", "unset-environment", "import-environment", "start", "restart"):
             self.enter_activation_effect()
-        value = self.run(["systemctl", "--user", *args], self.env)
+        value = self.run(["systemctl", "--user", *args], self.env, timeout=timeout)
         self.fence()
         return value
 
@@ -648,11 +650,18 @@ class Installer:
             # Import only these explicit session keys; never GUI-specific loader
             # paths or arbitrary HGS_* variables into the shared user manager.
             self.manager("import-environment", *sorted(context))
+            activation_deadline = None
             if not active or needs_restart:
                 record["pending_restart"] = True
                 self.save(record)
-                self.manager("restart" if active else "start", UNIT)
-            deadline = time.monotonic() + 10
+                # The unit's stop timeout alone is 10 s. A queued job outlives
+                # systemctl, so wait for the original job within the combined
+                # activation and IPC budget. Never retry an uncertain start.
+                activation_deadline = time.monotonic() + ACTIVATION_SECONDS
+                self.manager("restart" if active else "start", UNIT, timeout=ACTIVATION_SECONDS)
+            deadline = time.monotonic() + READINESS_SECONDS
+            if activation_deadline is not None:
+                deadline = min(deadline, activation_deadline)
             while True:
                 remaining = deadline - time.monotonic()
                 require(remaining > 0, "desktop IPC is not ready; inspect hgs-desktop.service")

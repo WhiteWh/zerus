@@ -3,8 +3,12 @@ import { sessionTitle } from "../../store/rename";
 import { TextInput } from "../lib/TextField";
 import { ListingIssues } from "./ListingIssues";
 import { steadyTitle } from "../lib/steady-title";
-import { advisorBinding, inspectSession, sessionListPreview, setKeepWarm, windowVisibility } from "../../bridge";
+import { demandWriter, windowLimit } from "./catalog-demand";
+import { advisorBinding, catalogDemand, inspectSession, sessionListPreview, setKeepWarm, windowVisibility } from "../../bridge";
 import { openSession } from "../../store/desk";
+import { terminal } from "../../store/terminal";
+import { saveTerminal, terminalHidden } from "../../store/discovered";
+import { parentEntries } from "./session-extra-entries";
 import { sessionTerminalEntry } from "../../store/sessionTerminal";
 import { groupOf } from "../../store/organization";
 import { taskDragOver, taskDrop } from "../../store/taskAssignment";
@@ -35,8 +39,9 @@ import { running } from "../../store/batch";
 import { grouping, headerOf, moveProject, setProjectCollapsed, setProjectToShow, sortProject } from "../../store/organization";
 import { TOOL_WIDTH, clearArchiveMenuEntry, machineMenu, moveRefusal, runSelection, selectedRows, selectionContextMenu, selectionCount } from "./selection-live";
 import { visibleSelected } from "./selection-ui";
-import { anyUnmuted, barTools, splitTools, toolEntry } from "./selection-ui";
-import { actionEntries, copyEntries, freshActionEntry, muteEntry, switchEntry } from "./ActionDialogs";
+import { anyUnmuted, barTools, selectionBarTools, toolMenuEntries } from "./selection-ui";
+import { archiveFolder } from "./selection";
+import { actionEntries, sessionEndEntries, copyEntries, freshActionEntry, muteEntry, switchEntry } from "./ActionDialogs";
 import { markAllEntry, markAllTip, markEntry, markProjectEntry, runMarkAll } from "./mark-entries";
 import { keepWarmOf } from "./keep-warm";
 import { confirmKeepWarm, currentKeepWarm, keepWarmTarget } from "./keep-warm-state";
@@ -81,6 +86,7 @@ import { POINTER_DRAG, pointerDrag } from "../lib/pointerDrag";
 import { listReveal, setListReveal, listRevealPulse, setListRevealPulse, listRevealNotice, setListRevealNotice } from "../../store/listReveal";
 
 import { followGitRows } from "../../store/gitInterests";
+import { rememberViewport } from "../../store/restoreViewport";
 import { pageHidden } from "../../store/visibility";
 import { page } from "../../store/ui";
 import "../styles/content-search.css";
@@ -253,6 +259,20 @@ function keepWarmEntry(s: Session): MenuEntry {
 export function sessionMenu(s: Session, inspected?: import("../../types").Details, preparedClear?: ClearRead): MenuEntry[] {
   const details = inspected ?? (s.key === selectedKey() && !subagentOpen() ? detailsFor(s, !computerOffline(s.computer), followedFor(s.key)) : undefined);
   const act = actionEntries(s, undefined, { context: true });
+  if (s.discovered) {
+    const id = s.discovered.id;
+    const current = () => catalog.rows[s.key]?.discovered?.id === id;
+    return [
+      { label: tr("Open terminal"), icon: "square-terminal", disabled: computerOffline(s.computer) || !s.terminalSupported,
+        action: () => { if (current()) selectSession(s.key); } },
+      moveEntry(s), ...parentEntries(s),
+      { label: tr("Hide from list"), icon: "minus", action: () => {
+        if (!current() || !saveTerminal(s, { hidden: true })) return;
+        if (selectedKey() === s.key) { setSelectedKey(undefined); setSubagentOpen(undefined); }
+      } },
+      { separator: true }, act.end,
+    ];
+  }
   const cp = copyEntries(s, details);
   const mute = muteEntry(s), mark = markEntry(s), fresh = freshActionEntry(s);
   const archived = s.state === "archived";
@@ -281,9 +301,7 @@ export function sessionMenu(s: Session, inspected?: import("../../types").Detail
     moveEntry(s),
     ...(archived ? [] : [switchEntry(s)]),
     { separator: true },
-    ...(act.archive ? [act.archive] : []),
-    ...(act.stopSaved ? [act.stopSaved] : []),
-    act.end,
+    ...sessionEndEntries(act),
   ];
 }
 
@@ -360,8 +378,11 @@ function headerMenu(project: string): MenuEntry[] {
 }
 
 function batchMenu(): MenuEntry[] {
+  const hidden = Object.values(catalog.rows).filter(terminalHidden);
   return [
     ...machineMenu(),
+    ...(hidden.length ? [{ label: tr("Show hidden terminals (%1)", hidden.length), icon: "square-terminal",
+      action: () => { for (const row of hidden) if (terminalHidden(row)) saveTerminal(row, { hidden: false }); } }] : []),
     { label: tr("Expand all collapsed"), icon: "expand-row", action: expandCompactRows },
     markAllEntry(),
     clearArchiveMenuEntry(),
@@ -406,6 +427,11 @@ function selectSession(key: string, e?: MouseEvent) {
   setAnchor(key);
   setSelectedKey(key);
   setSubagentOpen(undefined);
+  const row = catalog.rows[key];
+  if (row?.discovered && row.terminalSupported && !computerOffline(row.computer)) {
+    terminal.opened();
+    setDetailTab("terminal");
+  }
   if (peek()) setPeek(false);
 }
 
@@ -491,7 +517,9 @@ function SelectionBar(props: { list: RowSource }) {
   };
   const rows = createMemo(() => visibleSelected(props.list.rows(), multi, props.list.indexOf));
   const tools = createMemo(() => barTools(selectionCount(rows()), rows().length, running(), anyUnmuted(rows()), moveRefusal()));
-  const split = createMemo(() => splitTools(tools(), Math.max(1, Math.floor(width() / TOOL_WIDTH))));
+  const split = createMemo(() => selectionBarTools(tools(), Math.max(1, Math.floor(width() / TOOL_WIDTH))));
+  const archiveLabel = () => rows().some(s => (s.state === "paused" || s.state === "stopped") && archiveFolder(s))
+    ? tr("Archive and clean up") : tr("Move to archive");
   // Each tool keeps its button while the catalog refreshes (zerus-92hkz): the
   // list is keyed by action and the button reads its current tool, so a
   // refresh that changes nothing the bar shows replaces no button and
@@ -506,14 +534,20 @@ function SelectionBar(props: { list: RowSource }) {
           <For each={shownActions()}>
             {(action) => {
               const t = () => toolOf().get(action)!;
-              return <button class="icon-btn" classList={{ danger: t().danger }} title={t().hint} aria-label={t().hint} disabled={!t().enabled} data-text={t().text} onClick={() => runSelection(rows(), action)}><Icon name={t().icon} size={18} /></button>;
+              return <button class="icon-btn" title={t().hint} aria-label={t().hint} disabled={!t().enabled} data-text={t().text} onClick={() => runSelection(rows(), action)}><Icon name={t().icon} size={18} /></button>;
             }}
           </For>
           <Show when={split().more.length}>
             <button class="icon-btn" title={tr("More actions for selected sessions")} aria-label={tr("More actions for selected sessions")} aria-haspopup="menu"
-              onClick={(e) => openMenu(e, split().more.map((t) => toolEntry(t, (a) => runSelection(rows(), a))))}><Icon name="more" size={18} /></button>
+              onClick={(e) => openMenu(e, toolMenuEntries(split().more, (a) => runSelection(rows(), a)))}><Icon name="more" size={18} /></button>
           </Show>
         </div>
+        <Show when={split().archive}>{(archive) =>
+          <button type="button" class="btn primary sel-archive" title={archive().hint} disabled={!archive().enabled}
+            data-text={archive().text} onClick={() => runSelection(rows(), "archive")}>
+            <Icon name="archive" size={16} /><span>{archiveLabel()}</span><b>{archive().count}</b>
+          </button>
+        }</Show>
       </div>
     </Show>
   );
@@ -574,6 +608,13 @@ function useRows(strip: boolean) {
     return index === undefined ? 94 : layout().height(index);
   };
   const startOf = (id: string) => layout().start(indexOf(id) ?? 0);
+  if (!strip) rememberViewport(gitKeys, viewport.offset, startOf, heightOf, (id, offset) => {
+    const index = indexOf(id);
+    if (index === undefined || !viewport.element()?.clientHeight) return false;
+    const next = Math.max(0, layout().start(index) + offset);
+    viewport.scrollToOffset(next);
+    return Math.abs(viewport.offset() - next) < 1;
+  });
   const totalSize = () => layout().total;
   // One frame per project, around its header row alone (owner, 2026-11-09).
   const frames = createMemo(() => {
@@ -627,6 +668,8 @@ function slideOpenLater(el: () => HTMLElement | undefined, width: () => number) 
   requestAnimationFrame(() => { if (request === slideRequest) slide(el(), width(), true); });
 }
 
+const publishDemand = demandWriter(value => catalogDemand(value));
+
 export function SessionList() {
   compactNewChildren(hasParents);
   const refreshAccounts = () => { void openFilterAccounts().catch(() => {}); };
@@ -652,6 +695,21 @@ export function SessionList() {
     ...(!stripMode() || peek() ? list.gitKeys() : stripGitRows()),
   ])].slice(0, 48), followGitRows));
   onCleanup(() => followGitRows([]));
+  const demandLimit = createMemo(() => {
+    const last = list.keys().at(-1);
+    return windowLimit(last ? list.indexOf(last) ?? 0 : 0);
+  });
+  createEffect(() => {
+    if (page() !== "sessions" || pageHidden() || gitWindowHidden() || stateFilter() === "archived") {
+      publishDemand(null);
+      return;
+    }
+    publishDemand({
+      window: { filter: stateFilter(), query: search().trim(), accounts: [...accountFilterSet()], folder: folderFilter() },
+      machines: machineFilter(), projects: projectFilter(), limit: demandLimit(),
+    });
+  });
+  onCleanup(() => publishDemand(null));
   // Reveal the selected row once it exists. A creation card can be replaced
   // by its live session before the frame, invalidating the earlier scroll.
   createEffect(on([revealing, selectedKey, () => revealing() ? list.indexOf(revealing()!) : undefined], ([id, selected, index]) => {
@@ -1033,7 +1091,7 @@ function cardDescription(row: Row | undefined): string | undefined {
   if (row?.type !== "card") return undefined;
   const parts: string[] = [];
   if (row.session.advisorBindingId) parts.push(tr("Has an advisor"));
-  if (row.fromParent) parts.push(parentBadgeText(row.fromParent, row.session.parent?.state === "live"));
+  if (row.fromParent) parts.push(parentBadgeText(row.fromParent, !row.session.discovered && row.session.parent?.state === "live"));
   else if (row.depth && row.parentKey) parts.push(tr("Child of %1, level %2", catalog.rows[row.parentKey]?.title ?? "", row.depth + 1));
   if (row.team) {
     parts.push(row.team.collapsed ? tr("%1 child sessions, collapsed", row.team.total) : tr("%1 child sessions, expanded", row.team.total));

@@ -424,6 +424,10 @@ pub struct MemberCard {
     pub state: String,
     pub lead: bool,
     pub session: Option<SessionRef>,
+    /// Recorded checkout for archive review, even when its session is no
+    /// longer loaded. This is a label, never removal authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     /// The model its role names, when it names one.
     pub model: Option<String>,
     /// The person stopped it: the store refuses a second Stop (absent on an
@@ -612,6 +616,8 @@ pub struct BoardGroup {
 /// The team's bar: what the tab shows above the board.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct TeamBar {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_cleanup_pending: Option<bool>,
     pub id: String,
     pub project: String,
     pub name: String,

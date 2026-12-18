@@ -20,13 +20,13 @@ pub(crate) fn current() -> io::Result<PathBuf> {
 }
 
 /// Names the one ignored probe child its parent started.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 const PROBE: &str = "HGS_SELF_EXEC_PROBE";
 
 /// The first statement of every ignored probe child, before any I/O. A child
 /// reached without its parent's exact marker fails here instead of probing;
 /// probe children never contain a spawning path of their own.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn probe_child(name: &str) {
     assert_eq!(
         std::env::var(PROBE).ok().as_deref(),
@@ -55,7 +55,7 @@ pub(crate) fn private_probe(child: &str) {
 
 /// The same isolation with a larger bound, for children that run real Git
 /// (its helpers count toward the descendant budget).
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn private_probe_with(child: &str, seconds: u32, processes: u32) {
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
     let temp = tempfile::tempdir().unwrap();
@@ -66,11 +66,26 @@ pub(crate) fn private_probe_with(child: &str, seconds: u32, processes: u32) {
     }
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        // These two probes need the real Git selected for the test run. The
+        // system shim may resolve to an older Git than the one on PATH.
+        // Expose only Git, keeping the rest of the child's PATH private.
+        let git = crate::platform::which("git").expect("Git is required for owned worktree probes");
+        assert!(git.is_absolute(), "the selected Git must have an absolute path");
+        std::os::unix::fs::symlink(git, bin.join("git")).unwrap();
+    }
     let called = root.join("manager-called");
     // Recording-only shims: none of them runs what it is handed.
     for manager in ["systemctl", "launchctl", "tmux"] {
         let path = bin.join(manager);
+        #[cfg(target_os = "linux")]
         write_manager(&path);
+        #[cfg(target_os = "macos")]
+        {
+            fs::write(&path, "#!/bin/sh\ntouch \"$HOME/manager-called\"\nexit 1\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
     let units = root.join(".config/systemd/user");
     fs::create_dir_all(&units).unwrap();
@@ -81,7 +96,10 @@ pub(crate) fn private_probe_with(child: &str, seconds: u32, processes: u32) {
     ] {
         fs::write(units.join(unit), "synthetic fixture\n").unwrap();
     }
-    let output = Command::new("python3")
+    #[cfg(target_os = "linux")]
+    let mut command = Command::new("python3");
+    #[cfg(target_os = "linux")]
+    command
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/bounded_process.py"
@@ -93,7 +111,20 @@ pub(crate) fn private_probe_with(child: &str, seconds: u32, processes: u32) {
             &processes.to_string(),
             "--",
         ])
-        .arg(std::env::current_exe().unwrap())
+        .arg(std::env::current_exe().unwrap());
+    // Darwin has no Linux subreaper. These two fixed Git probes use the
+    // native process-group deadline and bounded output for the original.
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        assert!(matches!(
+            child,
+            "state::worktree_requests::tests::owned_real_git_probe"
+                | "desktop::creation_worktree::tests::actor::real_git_no_upstream_probe"
+        ));
+        let _ = processes;
+        Command::new(std::env::current_exe().unwrap())
+    };
+    command
         .args([child, "--exact", "--ignored", "--test-threads=1"])
         .env_clear()
         .env("LANG", "C.UTF-8")
@@ -108,9 +139,24 @@ pub(crate) fn private_probe_with(child: &str, seconds: u32, processes: u32) {
         .env(
             "PATH",
             std::env::join_paths([bin, "/usr/bin".into(), "/bin".into()]).unwrap(),
+        );
+    #[cfg(target_os = "linux")]
+    let output = command.output().unwrap();
+    #[cfg(target_os = "macos")]
+    let output = {
+        let (status, stdout, stderr) = crate::platform::run_bounded(
+            &mut command,
+            [65536, 65536],
+            std::time::Instant::now() + std::time::Duration::from_secs(seconds.into()),
+            &|| false,
         )
-        .output()
-        .unwrap();
+        .unwrap_or_else(|_| panic!("native Git probe failed to settle"));
+        std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }
+    };
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),

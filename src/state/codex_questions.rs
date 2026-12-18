@@ -692,10 +692,7 @@ fn complete(screen: &str) -> bool {
 /// every answer (`question_terminal::fit_unviewed`); the exact match in
 /// `available` still decides. Only a question listing calls it. A title taller
 /// than the pane pushes the key hints off screen, so that panel stays in Terminal.
-pub(super) fn fit(record: &Value, card: &Value) {
-    if card["answer_delivery"]["status"] == "submitted" {
-        return;
-    }
+fn fit(record: &Value, card: &Value) {
     let Ok(current) = Native::new(record, card).identity() else {
         return;
     };
@@ -703,20 +700,80 @@ pub(super) fn fit(record: &Value, card: &Value) {
         question_terminal::fit_unviewed(&current, screen, Native::capture, clipped, complete);
     }
 }
+pub(super) const SUBMITTED: &str = "An answer was already submitted. Wait for Codex to record it.";
+
 pub(super) fn available(record: &Value, card: &Value) -> Result<()> {
+    if card["answer_delivery"]["status"] == "submitted" {
+        return Err(SUBMITTED.into());
+    }
+    if codex_tasks::multiple(record) {
+        return queue_available(record);
+    }
     let mut terminal = Native::new(record, card);
     available_with(record, card, || terminal.screen(), || current(record))
 }
-/// `available` against the pending Codex questions an inspection already
-/// read from a complete index, without indexing again.
-pub(super) fn available_among(record: &Value, card: &Value, pending: &[Value]) -> Result<()> {
+/// Inspect once per conversation. Probing the executable and reserving the
+/// native queue entry belong to the explicit answer, never to polling.
+pub(super) fn queue_available(record: &Value) -> Result<()> {
+    use zerus_client_core::questions::{CODEX_QUEUE_SETTINGS, CODEX_QUEUE_UNAVAILABLE};
+    terminating::check_mutation(record)?;
+    if !codex_tasks::multiple(record)
+        || codex_tasks::unresolved(record)
+        || pause_active(record)
+        || !string(record, "error").is_empty()
+        || !string(record, "expected_id").is_empty()
+        || !input::codex_queue_target(record)
+    {
+        return Err(CODEX_QUEUE_UNAVAILABLE.into());
+    }
+    if effort::pending_applies(record) {
+        return Err(CODEX_QUEUE_SETTINGS.into());
+    }
+    Ok(())
+}
+
+/// Recheck the exact unanswered item before dismissal or queueing. A turn can
+/// finish while the CLI checks the running Codex version and capability.
+fn pending_in_shared_process(original: &Value, card: &Value) -> Result<Value> {
+    let record = Native::new(original, card).live_record()?;
+    if !codex_tasks::multiple(&record)
+        || record["agent_home"] != original["agent_home"]
+        || record["transcript"] != original["transcript"]
+        || !current(&record)?.iter().any(|item| {
+            item["question_id"] == card["question_id"]
+                && item["native_question_id"] == card["native_question_id"]
+                && item["question_hash"] == card["question_hash"]
+                && item["answer_delivery"]["status"] != "submitted"
+        })
+    {
+        return Err("The question changed or closed. Refresh before answering.".into());
+    }
+    Ok(record)
+}
+
+/// Use the inspection's complete index and shared queue check. Only a
+/// single-conversation process may inspect or resize a question panel.
+pub(super) fn transport_among(
+    record: &Value,
+    card: &Value,
+    pending: &[Value],
+    queue: Option<&Result<()>>,
+) -> Result<&'static str> {
+    if card["answer_delivery"]["status"] == "submitted" {
+        return Err(SUBMITTED.into());
+    }
+    if let Some(ready) = queue {
+        return ready.clone().map(|()| "codex_queue");
+    }
+    fit(record, card);
     let terminal = Native::new(record, card);
     available_with(
         record,
         card,
         || terminal.screen_among(pending),
         || Ok(pending.to_vec()),
-    )
+    )?;
+    Ok("codex_tui")
 }
 fn available_with(
     record: &Value,
@@ -724,9 +781,6 @@ fn available_with(
     screen: impl FnOnce() -> Result<String>,
     pending: impl FnOnce() -> Result<Vec<Value>>,
 ) -> Result<()> {
-    if card["answer_delivery"]["status"] == "submitted" {
-        return Err("An answer was already submitted. Wait for Codex to record it.".into());
-    }
     let screen = screen()?;
     if visible_panel(&screen, card)? {
         if !unique(card, &pending()?) {
@@ -1062,9 +1116,15 @@ pub(super) fn answer(
     request_id: &str,
 ) -> Result<&'static str> {
     let mut terminal = Native::new(record, card);
-    let screen = terminal.screen()?;
+    let shared = codex_tasks::multiple(record);
+    // Even a matching panel can belong to another thread. Never send keys
+    // (including Skip) into a shared TUI.
+    let panel_visible = !shared && visible_panel(&terminal.screen()?, card)?;
     if answers[0]["skip"] == true {
-        let visible = visible_panel(&screen, card)? && unambiguous(record, card)?;
+        if shared {
+            pending_in_shared_process(record, card)?;
+        }
+        let visible = panel_visible && unambiguous(record, card)?;
         skip(
             &mut terminal,
             Native::touched,
@@ -1074,9 +1134,11 @@ pub(super) fn answer(
         )?;
         return Ok("answered");
     }
-    available(record, card)?;
+    if !shared {
+        available(record, card)?;
+    }
     let text = answer_text(card, &answers[0])?;
-    if visible_panel(&screen, card)? {
+    if panel_visible {
         // Native paste selects Other and submits its own exact question envelope.
         let result: Result<()> = (|| {
             terminal.paste(&text)?;
@@ -1093,10 +1155,16 @@ pub(super) fn answer(
             return Err(after_input(terminal.touched(), error));
         }
     } else {
-        // Its own submission refuses pending settings, whose keys would
-        // reach the terminal before this answer: only its paste may.
         let payload = json!({"request_id":request_id,"text":envelope(card,&text),"expected_run_id":record["run_id"],"expected_conversation_id":record["conversation_id"]});
-        input::submit_answer(string(record, "name"), payload.to_string().as_bytes())?;
+        let name = string(record, "name");
+        let payload = payload.to_string();
+        if shared {
+            input::queue_answer(name, payload.as_bytes(), &|| {
+                queue_available(&pending_in_shared_process(record, card)?)
+            })?;
+        } else {
+            input::submit_answer(name, payload.as_bytes())?;
+        }
     }
     save_submission(record, card, answers, request_id)
         .map_err(|e| format!("delivery uncertain: {e}"))?;
@@ -1113,7 +1181,9 @@ pub(super) fn answer(
                 Err("delivery uncertain: question received a different answer".into())
             };
         }
-        if Instant::now() >= deadline {
+        // An exact native queue acknowledgement already proves submission.
+        // The transcript can acknowledge the answer after this turn ends.
+        if shared || Instant::now() >= deadline {
             return Ok("submitted");
         }
         std::thread::sleep(Duration::from_millis(80));

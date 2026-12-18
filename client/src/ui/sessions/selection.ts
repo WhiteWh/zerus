@@ -108,20 +108,49 @@ export function selectionApplies(s: ActionRow, a: SelectionAction, c: ApplyConte
   }
 }
 
-/** The Forget or Terminate confirmation (runSelectionAction 258-289). */
+/** Keep is only available for Archive. Cancel always resolves to false. */
+export type BatchAnswer = boolean | "keep";
+
+/** Native providers manage their own archives. Only the terminal archive
+ * runs checkout cleanup. An older listing may lack the Git classification. */
+export function canKeepOnArchive(row: ActionRow): boolean {
+  return !["dsh", "opencode", "agy"].includes(row.backend ?? "")
+    && !["dsh", "opencode"].includes(row.cmd) && !!row.conversationId;
+}
+
+export function archiveFolder(row: ActionRow): boolean {
+  return canKeepOnArchive(row) && (row.gitWorktree !== false || row.gitMetadataState === "unavailable");
+}
+
 export interface BatchConfirmation {
   title: string;
   text: string;
   /** "{machine} / {name}" per target (Qt's detailed text). */
   details: string[];
   confirm: string;
+  archive?: { folders: boolean };
+}
+
+export function archiveConfirmation(targets: readonly ActionRow[], selected: number): BatchConfirmation {
+  const folders = targets.some(archiveFolder);
+  const details = targets.slice(0, 50).map(row => {
+    const root = archiveFolder(row) && (row.gitRoot || row.cwdPath);
+    return [`${row.machine} / ${row.name}`, root].filter(Boolean).join("\n");
+  });
+  if (targets.length > details.length) details.push(tr("+%1 more", targets.length - details.length));
+  return {
+    title: tr("Archive selected sessions?"),
+    text: tr("Zerus will archive %1 of %2 selected sessions. Conversations and branches are kept.", targets.length, selected),
+    details,
+    confirm: tr("Move to archive"),
+    archive: { folders },
+  };
 }
 
 /**
  * The confirmation for `targets`, the applicable rows of `selected` selected
  * ones. `clearArchive` words Clear archive; `paged` when only loaded archive
- * entries are in scope. Qt's "Remove working folders after stopping" belongs
- * to zerus-5wmh.10.
+ * entries are in scope.
  */
 export function confirmationCopy(a: "forget" | "terminate", targets: readonly ActionRow[], selected: number, clearArchive?: { paged: boolean }): BatchConfirmation {
   const n = targets.length;
@@ -165,7 +194,7 @@ export function selectionCall(s: ActionRow, a: WriteAction): SelectionCall {
       if (forgetsBinding(s)) return { operation: `forget ${s.name}`, call: { kind: "forget_binding" } };
       return archived ? { operation: `forget archive ${s.name}`, archive: "forget" } : { operation: `kill ${s.name}`, call: { kind: "forget" } };
     case "terminate": {
-      const keepArchive = s.tracked && s.backend !== "agy" && ["codex", "claude", "kimi", "qwen", "hermes", "agy"].includes(s.cmd);
+      const keepArchive = s.tracked && s.backend !== "agy" && ["codex", "claude", "kimi", "qwen", "hermes", "cursor", "agy"].includes(s.cmd);
       return keepArchive ? { operation: `terminate ${s.name}`, call: { kind: "terminate" } } : { operation: `kill ${s.name}`, call: { kind: "kill" } };
     }
   }

@@ -78,9 +78,9 @@ impl Budget {
         Duration::from_secs(match self {
             Self::Preflight => 2,
             Self::Rollback => 6,
-            Self::Hold => 3,
+            Self::Hold | Self::Update => 3,
             Self::Stop => 4,
-            Self::Update | Self::Start | Self::Release => 2,
+            Self::Start | Self::Release => 2,
             Self::Readiness => 8,
         })
     }
@@ -364,13 +364,15 @@ mod tests {
             Budget::Readiness.duration()
         );
         assert_eq!(Budget::Readiness.duration(), Duration::from_secs(8));
+        assert_eq!(Budget::Update.duration(), Duration::from_secs(3));
+        assert_eq!(Budget::Start.duration(), Duration::from_secs(2));
         assert_eq!(Budget::exchange_timeout(), Duration::from_secs(30));
         assert_eq!(
             Budget::ALL
                 .into_iter()
                 .map(Budget::duration)
                 .sum::<Duration>(),
-            Duration::from_secs(29)
+            Budget::exchange_timeout()
         );
     }
     #[test]

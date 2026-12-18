@@ -262,29 +262,69 @@ class Watch:
             raise RuntimeError(f"watch error: {frame}")
         return frame
 
-    def first_catalog(self):
+    def first_catalog(self, preview=False, *, fingerprint=False, workspaces=None):
         deadline = time.monotonic() + self.timeout
+        digest = hashlib.sha256() if fingerprint else None
         pages = 0
         rows = 0
         keys = set()
         cursors = set()
+        sample = {}
+        preview_seconds = None
+        if preview:
+            self.process.stdin.write(json.dumps({"op": "subscribe", "topic": "catalog.preview"}) + "\n")
+            self.process.stdin.flush()
         while True:
             frame = self.next(deadline)
             if frame is None:
                 continue
+            if frame.get("topic") == "catalog.preview":
+                if not preview or sample or pages or not frame["last"] or frame["page"] or frame["cursor"]:
+                    raise RuntimeError("Unexpected startup sample")
+                preview_seconds = time.monotonic() - self.started
+                sample = {i["key"]: i["row"]["name"] for i in frame["items"]}
+                if not 0 < len(sample) <= 48 or len(sample) != len(frame["items"]):
+                    raise RuntimeError("Invalid preview identities")
+                continue
             if frame.get("t") != "snapshot" or frame.get("topic") != "catalog":
                 continue
+            if not pages:
+                first_page_seconds = time.monotonic() - self.started
             pages += 1
             cursors.add(frame["cursor"])
             items = frame.get("items") or []
             rows += len(items)
             keys.update(item["key"] for item in items)
+            if workspaces is not None:
+                workspaces.observe(items)
+            if digest is not None and items:
+                # Check the ordered static fixture across builds and restarts.
+                # Frame boundaries and observation clocks can differ.
+                fields = ("name", "state", "activity", "phase", "cwd", "cwd_canonical")
+                git = ("git_root", "git_branch", "git_metadata_state")
+                # The Git fixture checks its own folders through the last
+                # enrichment delta. Other rows must match in the snapshot.
+                batch = []
+                for item in items:
+                    row = item["row"]
+                    observed = workspaces is not None and row.get("cwd") in workspaces.paths
+                    checked = fields if observed else fields + git
+                    batch.append([item["key"], *(row.get(k) for k in checked)])
+                digest.update(json.dumps(batch, separators=(",", ":"), sort_keys=True)[1:-1].encode())
+                digest.update(b",")
+            if sample and any(i["key"] in sample and sample[i["key"]] != i["row"]["name"] for i in items):
+                raise RuntimeError("Preview name mismatch on static fixture")
             if frame.get("last"):
+                if not sample.keys() <= keys:
+                    raise RuntimeError("Preview key missing from static fixture")
                 return {
+                    **({"preview_seconds": preview_seconds, "preview_rows": len(sample)} if preview else {}),
                     "seconds": time.monotonic() - self.started,
+                    "first_page_seconds": first_page_seconds,
                     "pages": pages,
                     "rows": rows,
                     "unique_keys": len(keys),
+                    **({"row_digest": digest.hexdigest()} if digest is not None else {}),
                     "cursors": sorted(cursors),
                     "output_bytes": self.output_bytes,
                     "listing_failures": self.listing_failures,

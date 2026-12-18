@@ -5,6 +5,7 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod cursor;
 mod kimi_credentials;
 
 const MAX_OUTPUT: u64 = 1024 * 1024;
@@ -1282,6 +1283,14 @@ fn inspect_with(config: &Config, args: &[String], context: Option<Value>) -> Res
                 home = captured;
             }
         }
+    }
+    if profile.provider == "cursor" {
+        let mut data = cursor::inspect(&id);
+        if let Some(c) = context {
+            data["run_id"] = c["run_id"].clone();
+            data["session"] = json!(session);
+        }
+        return Ok(data);
     }
     let kimi = (profile.provider == "kimi").then(|| KimiProbe::load(&home));
     let requested = arg(args, "--plan-key");

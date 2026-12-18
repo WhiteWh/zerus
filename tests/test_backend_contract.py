@@ -30,6 +30,8 @@ import time
 import unittest
 import uuid
 
+import helper_custody
+
 try:
     import fcntl
     import pty
@@ -433,6 +435,7 @@ class Contract(unittest.TestCase):
         # and agent stand-ins that the backend puts here win over any real tmux or claude.
         self.bin = self.root / ".local" / "bin"
         self.project = self.root / "project"
+        self.state = self.root / "state"
         # The fake agent uses ordinary renames for readiness and control.
         # Their destination directory must not be an ancestor of HGS_STATE_DIR,
         # which Windows canonical record publication holds without write sharing.
@@ -444,7 +447,7 @@ class Contract(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("HGS_", "TMUX", "FAKE_AGENT_", "CLAUDE_", "CODEX_", "KIMI_"))}
         self.env.update(HOME=str(self.root), HGS_CONFIG_DIR=str(self.root / "config"),
-                        HGS_STATE_DIR=str(self.root / "state"), HGS_SELF="test", HGS_PEERS="", HGS_TAB="0",
+                        HGS_STATE_DIR=str(self.state), HGS_SELF="test", HGS_PEERS="", HGS_TAB="0",
                         TERM="xterm-256color", PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         FAKE_AGENT_RECORD=str(self.record), FAKE_AGENT_READY=str(self.agent_io / "ready.json"),
                         FAKE_AGENT_CONTROL=str(self.agent_io / "control"),
@@ -455,6 +458,8 @@ class Contract(unittest.TestCase):
         self.launched = False
         self.backend = backend(self)
         self.addCleanup(self.backend.stop)
+        # A local listing can leave a worker outside the terminal backend.
+        self.run_listing = helper_custody.fixture_runner(self, HGS)
 
     def script(self, name, text):
         path = self.bin / name
@@ -470,7 +475,7 @@ class Contract(unittest.TestCase):
     def processes(self):
         """Every agent and supervisor this test has started, as (PID, start time), for teardown."""
         found = {(event["pid"], event.get("process_start")) for event in self.events(kind="start")}
-        for path in (self.root / "state").rglob("*.json"):
+        for path in self.state.rglob("*.json"):
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -486,9 +491,10 @@ class Contract(unittest.TestCase):
 
     def hgs(self, *args, rc=0, input=None):
         # Never the caller's terminal: a regressed `a --existing` would attach to it.
-        result = subprocess.run([str(HGS), *args], env=self.env, cwd=self.root, input=input, capture_output=True,
-                                stdin=subprocess.DEVNULL if input is None else None, text=True, encoding="utf-8",
-                                errors="replace", timeout=self.backend.COMMAND, creationflags=HIDDEN)
+        run = self.run_listing if args[:1] == ("ls",) else subprocess.run
+        result = run([str(HGS), *args], env=self.env, cwd=self.root, input=input, capture_output=True,
+                     stdin=subprocess.DEVNULL if input is None else None, text=True, encoding="utf-8",
+                     errors="replace", timeout=self.backend.COMMAND, creationflags=HIDDEN)
         if rc is not None:
             self.assertEqual(result.returncode, rc, f"hgs {shlex.join(args)}\n{result.stdout}{result.stderr}"
                              + (self.backend.describe() if self.launched and result.returncode != rc else ""))

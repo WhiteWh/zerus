@@ -7,11 +7,11 @@ import { composer } from "./composer";
 import { questions } from "./questions";
 import { tasks } from "./tasks";
 import { notices } from "./actions";
-import { detailTab, setDetailTab, setSelectedKey, setStateFilter } from "./ui";
+import { detailTab, listedByFilter, setDetailTab, setSelectedKey, setStateFilter } from "./ui";
 import { catalog } from "./catalog";
 import { grouping, groupOf, groups } from "./organization";
-import { rowOut } from "./testing";
-import { emptyBatch, type GroupingOut, type ArchivePage } from "../types";
+import { composerView as view, rowOut } from "./testing";
+import { emptyBatch, type ComposerView, type GroupingOut, type ArchivePage } from "../types";
 
 // The wiring reads the page's query (`?select=`, store/ui.ts); the tests run without a page.
 vi.hoisted(() => { vi.stubGlobal("location", new URL("http://localhost/")); });
@@ -85,16 +85,74 @@ describe("receive", () => {
 });
 
 describe("composer events and the question card", () => {
-  const view = (key: string, question: unknown = null) => ({
-    handle: 1, key, loaded: true, rev: 0, text_epoch: 1, text: "", position: 0, anchor: 0, question, input_visible: question === null,
-    attachments: [], removed: null, attaching: false, sending: false, waiting: null, uncertain: false, status: "", status_error: false,
-    can_send: false, send_label: { source: "Send" }, available: true, unavailable_reason: "", block_reason: null, attachments_available: true,
-    attachments_reason: "", session_status: "", session_status_error: false, session_blocks_input: false, inspect_error: false,
-    cache: { visible: false, tone: "quiet", label: "", short_label: "" }, cache_warning: "", cache_details: "",
-    context: { visible: false, text: "", tooltip: "", warning: false, tone: "quiet", percent: null, accessible_name: "" }, local: [],
-    cancel_send: false, compacting: false,
-    clear: { enabled: false, dismiss: false, title: "", text: "", confirm: "", run: "", conversation: "", cache_enabled: false, running: false, reason: "", cache_reason: "" },
-  }) as never;
+  it("bridges only an actual send to the next active status of the selected run", async () => {
+    const idle = rowOut("", 993, { state: "running", run_id: "993", conversation_id: "old" });
+    const key = "\n" + idle.key, draft = "\n" + idle.row.name;
+    const initial = view(draft);
+    const open = vi.spyOn(bridge, "composerOpen").mockResolvedValue(initial);
+    const mark = () => receive({ ...emptyBatch(), draft_keys: [draft] });
+    const clear = (composer: ComposerView) => receive({ ...emptyBatch(), draft_keys: [], composer });
+    const active = () => listedByFilter(catalog.rows[key], "active");
+    try {
+      receive({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }], upserts: [idle] });
+      setSelectedKey(key);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      mark();
+      expect(active()).toBe(true);
+      clear(initial);
+      expect(active(), "manual erase").toBe(false);
+      mark();
+      clear({ ...initial, sending: true });
+      expect(catalog.rows[key].draft).toBe(false);
+      expect(listedByFilter(catalog.rows[key], "attention")).toBe(false);
+      expect(active()).toBe(true);
+      const confirmed = { ...initial, text_epoch: 2, confirmed_send_epoch: 2 };
+      receive({ ...emptyBatch(), composer: confirmed });
+      expect(active()).toBe(true);
+      receive({ ...emptyBatch(), upserts: [{ ...idle, row: { ...idle.row, status: "working" } }] });
+      expect(active()).toBe(true);
+      receive({ ...emptyBatch(), upserts: [idle] });
+      expect(active(), "work has finished").toBe(false);
+      mark();
+      clear(confirmed);
+      expect(active(), "manual erase after a previous confirmation").toBe(false);
+      mark();
+      clear({ ...confirmed, text_epoch: 3, confirmed_send_epoch: 3 });
+      expect(active(), "single-frame confirmation").toBe(true);
+      mark();
+      const queued: ComposerView = { ...initial, text_epoch: 4, waiting_in_zerus: [{ request_id: "one", preview: "hello", state: "waiting" }] };
+      // The command reply arrives first. The same view in the batch must
+      // neither lose the transition nor reuse it on the next manual edit.
+      composer.apply(queued);
+      clear(queued);
+      expect(active(), "queued before the draft frame").toBe(true);
+      mark();
+      clear(queued);
+      expect(active(), "manual erase while an older message is queued").toBe(false);
+      vi.useFakeTimers();
+      mark();
+      clear({ ...queued, sending: true });
+      vi.advanceTimersByTime(6000);
+      expect(active(), "delivery still pending").toBe(true);
+      receive({ ...emptyBatch(), composer: queued });
+      vi.advanceTimersByTime(5000);
+      expect(active(), "no working status arrived").toBe(false);
+      mark();
+      clear({ ...queued, sending: true });
+      receive({ ...emptyBatch(), upserts: [{ ...idle, row: { ...idle.row, conversation_id: "new" } }] });
+      expect(active(), "a different conversation reused the key").toBe(false);
+      mark();
+      clear({ ...queued, sending: true });
+      expect(active()).toBe(true);
+      setSelectedKey(undefined);
+      expect(active()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      setSelectedKey(undefined);
+      receive({ ...emptyBatch(), removes: [{ computer: "", key: idle.key }], draft_keys: [] });
+      open.mockRestore();
+    }
+  });
 
   it("a notice is Qt's showNotice: an error stays unless it is transient", () => {
     receive({ ...emptyBatch(), composer_events: [
@@ -121,8 +179,8 @@ describe("composer events and the question card", () => {
   });
 
   it("the card follows the composer's view", () => {
-    const card = { card: "question\nk", revision: 1, epoch: 1, asked: "", asked_tip: "", terminal_label: "Open Terminal", view: {} };
-    composer.apply(view("studio\nclaude/sample-project/review", card));
+    const card = { card: "question\nk", revision: 1, epoch: 1, asked: "", asked_tip: "", terminal_label: { source: "Open Terminal" }, native_ui: true, view: {} };
+    composer.apply(view("studio\nclaude/sample-project/review", card as ComposerView["question"]));
     expect(questions.view()?.card).toBe("question\nk");
     composer.apply(view("studio\nclaude/sample-project/review"));
     expect(questions.view()).toBeUndefined();

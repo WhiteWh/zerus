@@ -38,7 +38,7 @@ impl Endpoint {
     pub fn valid(&self) -> bool {
         uuid::Uuid::parse_str(&self.machine)
             .is_ok_and(|id| !id.is_nil() && id.to_string() == self.machine)
-            && ["claude", "codex", "kimi", "qwen", "agy", "dsh", "opencode"].contains(&self.provider.as_str())
+            && ["claude", "codex", "kimi", "qwen", "cursor", "agy", "dsh", "opencode"].contains(&self.provider.as_str())
             && self.namespace.len() == 72
             && self.namespace.starts_with("account:")
             && self.namespace[8..]
@@ -52,7 +52,7 @@ impl Endpoint {
         let conversation = text(record, "conversation_id");
         let run = text(record, "run_id");
         if !uuid::Uuid::parse_str(machine).is_ok_and(|id| !id.is_nil() && id.to_string() == machine)
-            || !["claude", "codex", "kimi", "qwen", "agy", "dsh", "opencode"].contains(&provider)
+            || !["claude", "codex", "kimi", "qwen", "cursor", "agy", "dsh", "opencode"].contains(&provider)
             || !valid(run, 128)
             || (!conversation.is_empty() && !valid(conversation, 512))
             || record["creation_pending"] == true

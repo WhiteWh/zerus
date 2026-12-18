@@ -1,7 +1,5 @@
-//! D14: the host supervises the recovery worker (`hgs.exe recovery worker` of the
-//! stable CLI), because Windows has no user service manager. Supervision starts
-//! when a client asks (`recovery::ensure_worker` sends `recovery_worker`, as the
-//! Unix CLI starts its worker); the worker is then restarted after it exits,
+//! The Windows host supervises recovery and voice workers of the staged CLI.
+//! Each starts independently on the first client request. A worker restarts after exit,
 //! with a delay that doubles from 1 s to 5 min and starts again at 1 s after a
 //! run that lasted `STABLE`, and it is stopped with the host. Its process is in
 //! the host's own job, so it never outlives the host either.
@@ -22,7 +20,7 @@ pub(crate) const STABLE: Duration = Duration::from_secs(60);
 /// How often a running worker is checked against a stop request.
 const POLL: Duration = Duration::from_millis(200);
 
-/// The stable CLI whose recovery worker the host runs (D2, D14): the file
+/// The stable CLI whose workers the host runs (D2, D14): the file
 /// that `hgs session-host install` staged in this user's profile. Unlike
 /// `platform::stable_executable`, the environment that started the host has
 /// no say.

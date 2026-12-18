@@ -267,6 +267,18 @@ ARCHIVE_RESTORE_EXPECTATION_UPDATE = """        window = expected.pop("provider_
 
 # Exact archive reader update 365d46f0a: bounded background readiness.
 # Reverse only this entire method before the unchanged historical class pin.
+ARCHIVE_INTERRUPT_UPDATE = r'''        # A terminal SIGINT may wake the hook thread. Python runs its handler
+        # on the main thread, which must not wait forever for a line of input
+        # in this interrupt-only case. Keep the actual tty and SIGINT handler.
+        loop = "for line in sys.stdin:"
+        self.assertEqual(AGENT.count(loop), 1)
+        self.script("codex", AGENT.replace(loop, (
+            "import select\n"
+            "while not select.select([sys.stdin], [], [], 0.02)[0]:\n"
+            "    pass\n" + loop
+        )))
+'''
+
 ARCHIVE_ROWS_UPDATE = """def rows(self, name=None):
         # Lifecycle controls assert ready archive projections. Cold/incomplete
         # coverage is exercised separately in test_archive_pages; the native
@@ -323,6 +335,13 @@ def mac_protected_source(name, text):
         return text.replace(update, "", 1)
     if name != "Archive":
         return text
+    archive = ast.parse(text).body[0]
+    interrupt = next((node for node in archive.body if isinstance(node, ast.FunctionDef)
+                      and node.name == "test_terminal_ctrl_c_reaches_agent_once_and_keeps_supervisor_alive"), None)
+    if (interrupt is None or text.count(ARCHIVE_INTERRUPT_UPDATE) != 1
+            or ast.get_source_segment(text, interrupt).count(ARCHIVE_INTERRUPT_UPDATE) != 1):
+        raise AssertionError("reviewed interrupt observer is missing, changed, duplicated or moved")
+    text = text.replace(ARCHIVE_INTERRUPT_UPDATE, "", 1)
     archive = ast.parse(text).body[0]
     rows = next((node for node in archive.body if isinstance(node, ast.FunctionDef)
                  and node.name == "rows"), None)
@@ -384,6 +403,18 @@ class MacPauseObserverSource(unittest.TestCase):
         body = ast.get_source_segment(text, other)
         moved = text.replace(update, "", 1).replace(body, body + "\n" + update, 1)
         with self.assertRaises(AssertionError):
+            mac_protected_source("Archive", moved)
+
+    def test_reviewed_interrupt_observer_is_exact_and_confined_to_ctrl_c(self):
+        archive = next(node for node in TREE.body if isinstance(node, ast.ClassDef) and node.name == "Archive")
+        text = ast.get_source_segment(SOURCE, archive)
+        update = ARCHIVE_INTERRUPT_UPDATE
+        for replacement in ("", update.replace("0.02", "1.0"), update + update):
+            with self.subTest(replacement=replacement):
+                with self.assertRaises(AssertionError):
+                    mac_protected_source("Archive", text.replace(update, replacement, 1))
+        moved = text.replace(update, "", 1).replace(ARCHIVE_ROWS_UPDATE, ARCHIVE_ROWS_UPDATE + "\n" + update, 1)
+        with self.assertRaisesRegex(AssertionError, "interrupt observer"):
             mac_protected_source("Archive", moved)
 
     def test_reviewed_archive_reader_update_is_exact_and_owned_by_rows(self):

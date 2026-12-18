@@ -434,7 +434,7 @@ class VoiceWorker(unittest.TestCase):
         self.assertFalse(self.held("worker.lock"))
 
 
-@unittest.skipIf(sys.platform == "win32", "voice messages are not supported on Windows")
+@unittest.skipIf(sys.platform == "win32", "Unix worker fixture. Windows uses test_windows_speech")
 @unittest.skipUnless(HGS.exists(), "Build hgs for isolated voice worker contracts")
 class VoiceWorkerOwnership(unittest.TestCase):
     """launchd and systemd start the service's worker again 10 s after it exits,

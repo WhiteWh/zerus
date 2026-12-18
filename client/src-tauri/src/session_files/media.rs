@@ -1,12 +1,12 @@
 //! Pictures, animations and videos an agent names: the reference resolves against the
 //! session's folder (`session_file_reference`, the dialog's rules); a file on
 //! this computer is read in place, a peer's through the download cache. A
-//! remote preview uses the device setting as its SFTP size ceiling. What the webview may then read is one granted file per
-//! token (`zerus-file://localhost/media/{token}`), never a path it names.
+//! remote preview uses the device setting as its SFTP size ceiling. Each
+//! token grants one file via zerus-file or a Linux video stream.
 use super::*;
 use std::collections::VecDeque;
 
-/// Files larger than this are not read for a preview; they still open.
+/// Whole-file previews are capped. Linux video frames use the streaming route.
 pub const PREVIEW_LIMIT: u64 = 64 * 1024 * 1024;
 /// Tokens kept at once; the oldest goes first.
 const GRANTS: usize = 256;
@@ -39,22 +39,26 @@ pub fn kind(path: &str) -> Kind {
 #[derive(Default)]
 pub struct Grants {
     order: VecDeque<String>,
-    paths: HashMap<String, (PathBuf, bool)>,
+    paths: HashMap<String, Grant>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Grant {
+    path: PathBuf,
+    remote: bool,
+    #[cfg(target_os = "linux")]
+    video: Option<video::Identity>,
 }
 
 impl Grants {
-    pub fn grant(&mut self, path: PathBuf, remote: bool) -> String {
-        if let Some((token, _)) = self
-            .paths
-            .iter()
-            .find(|(_, granted)| granted.0 == path && granted.1 == remote)
-        {
+    fn grant(&mut self, file: Grant) -> String {
+        if let Some((token, _)) = self.paths.iter().find(|(_, granted)| **granted == file) {
             self.order.retain(|key| key != token);
             self.order.push_back(token.clone());
             return token.clone();
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
-        self.paths.insert(token.clone(), (path, remote));
+        self.paths.insert(token.clone(), file);
         self.order.push_back(token.clone());
         while self.order.len() > GRANTS {
             if let Some(old) = self.order.pop_front() {
@@ -65,7 +69,7 @@ impl Grants {
     }
     pub fn path(&self, token: &str) -> Option<PathBuf> {
         (token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| self.paths.get(token).map(|p| p.0.clone()))
+            .then(|| self.paths.get(token).map(|p| p.path.clone()))
             .flatten()
     }
 }
@@ -114,14 +118,21 @@ pub fn local_answer(
     if kind == Kind::None {
         return error(request, "not_media", String::new(), kind, name);
     }
-    let size = match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => metadata.len(),
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
         _ => return error(request, "missing", String::new(), kind, name),
     };
-    if !open && size > PREVIEW_LIMIT {
+    let size = metadata.len();
+    let streaming = cfg!(target_os = "linux") && kind == Kind::Video;
+    if !open && !streaming && size > PREVIEW_LIMIT {
         return error(request, "too_large", String::new(), kind, name);
     }
-    let token = lock(grants).grant(path.to_path_buf(), remote);
+    let token = lock(grants).grant(Grant {
+        path: path.to_path_buf(),
+        remote,
+        #[cfg(target_os = "linux")]
+        video: streaming.then(|| video::Identity::from(&metadata)),
+    });
     MediaAnswer {
         request,
         state: "ready".into(),
@@ -253,9 +264,16 @@ impl SessionFiles {
         lock(&self.media).path(token)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn granted_video(&self, token: &str) -> Option<(PathBuf, video::Identity)> {
+        let grants = lock(&self.media);
+        let grant = grants.paths.get(token)?;
+        Some((grant.path.clone(), grant.video?))
+    }
+
     /// "Open in default app": a granted file only.
     pub(super) fn media_external(self: &Arc<Self>, token: &str) -> Result<(), String> {
-        let (path, remote) = lock(&self.media)
+        let Grant { path, remote, .. } = lock(&self.media)
             .paths
             .get(token)
             .cloned()
@@ -314,10 +332,16 @@ mod tests {
     #[test]
     fn grants_are_bounded_tokens_for_granted_files_only() {
         let mut grants = Grants::default();
-        let first = grants.grant(PathBuf::from("/work/a.png"), false);
+        let picture = |path: &str| Grant {
+            path: PathBuf::from(path),
+            remote: false,
+            #[cfg(target_os = "linux")]
+            video: None,
+        };
+        let first = grants.grant(picture("/work/a.png"));
         assert_eq!(first.len(), 32);
         assert_eq!(
-            grants.grant(PathBuf::from("/work/a.png"), false),
+            grants.grant(picture("/work/a.png")),
             first,
             "one token per file"
         );
@@ -325,10 +349,34 @@ mod tests {
         assert_eq!(grants.path("../../etc/passwd"), None);
         assert_eq!(grants.path(&"0".repeat(32)), None);
         for n in 0..GRANTS {
-            grants.grant(PathBuf::from(format!("/work/{n}.png")), false);
+            grants.grant(picture(&format!("/work/{n}.png")));
         }
         assert_eq!(grants.path(&first), None, "the oldest token goes first");
         assert!(grants.paths.len() <= GRANTS);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn large_local_and_cached_videos_allow_streaming_but_images_keep_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let grants = Mutex::new(Grants::default());
+        let video = dir.path().join("clip.mp4");
+        let image = dir.path().join("picture.png");
+        std::fs::File::create(&video)
+            .unwrap()
+            .set_len(PREVIEW_LIMIT + 1)
+            .unwrap();
+        for cached in [false, true] {
+            let answer = local_answer(1, &video, false, cached, &grants);
+            assert_eq!(answer.state, "ready");
+            assert_eq!(answer.kind, Kind::Video);
+            assert_eq!(answer.size, PREVIEW_LIMIT + 1);
+        }
+        std::fs::rename(video, &image).unwrap();
+        assert_eq!(
+            local_answer(2, &image, false, false, &grants).code,
+            "too_large"
+        );
     }
 
     #[test]

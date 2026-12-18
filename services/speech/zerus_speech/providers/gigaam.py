@@ -1,7 +1,7 @@
 """GigaAM adapter. Import and model allocation occur only on accepted jobs."""
 import importlib.util
 from pathlib import Path
-import tempfile
+import uuid
 import wave
 
 from ..audio import SAMPLE_RATE, join_text, segments
@@ -58,13 +58,19 @@ class GigaAM:
         for start, end in boundaries:
             if cancelled():
                 raise Cancelled()
-            with tempfile.NamedTemporaryFile(suffix=".wav", dir=self.state_dir) as output:
-                with wave.open(output.name, "wb") as wav:
+            # Windows decoders must reopen a closed path. Keep each clip
+            # private and recognizable by the restart cleanup.
+            clip = self.state_dir / f"{uuid.uuid4()}.wav"
+            output = clip.open("xb")
+            try:
+                with output, wave.open(output, "wb") as wav:
                     wav.setnchannels(1)
                     wav.setsampwidth(2)
                     wav.setframerate(SAMPLE_RATE)
                     wav.writeframes(pcm[start * 2:end * 2])
-                result = self._model.transcribe(output.name)
+                result = self._model.transcribe(str(clip))
+            finally:
+                clip.unlink(missing_ok=True)
             # Reviewed upstream returns TranscriptionResult; older installations
             # used strings. Both carry the same plain transcript semantics.
             segment_text = result if isinstance(result, str) else result.text

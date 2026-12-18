@@ -27,6 +27,27 @@ discovery = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(discovery)
 
 
+def qwen_archive_response(url):
+    # npm may publish latest and its SHA-512 before the selected tarball
+    # reaches the registry. Never resolve a different version on a retry.
+    end = time.monotonic() + 600
+    waits = iter((15, 30, 60, 90, 120, 120, 120))
+    while True:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Qwen Code archive did not become available")
+        try:
+            return urllib.request.urlopen(url, timeout=min(90, remaining))
+        except urllib.error.HTTPError as error:
+            with error:
+                delay = next(waits, None)
+                if (error.code != 404 or error.url != url or delay is None
+                        or delay >= end - time.monotonic()):
+                    raise
+        print(f"Qwen Code archive {url} returned 404, retrying in {delay}s", file=sys.stderr, flush=True)
+        time.sleep(delay)
+
+
 def archive_response(url):
     # A codeload throttle before the first byte can be retried on the same
     # commit only when GitHub gives a reset inside the download budget.
@@ -47,9 +68,9 @@ def archive_response(url):
     return urllib.request.urlopen(url, timeout=remaining)
 
 
-def download(url, path, limit=256 << 20):
+def download(url, path, limit=256 << 20, *, open_archive=archive_response):
     digest = hashlib.sha256()
-    with archive_response(url) as response, path.open("xb") as target:
+    with open_archive(url) as response, path.open("xb") as target:
         while chunk := response.read(1 << 20):
             if target.tell() + len(chunk) > limit:
                 raise ValueError(f"Oversized package from {url}")
@@ -80,7 +101,7 @@ def qwen(root, env):
     if url != dist["tarball"]:
         raise ValueError("Unexpected Qwen Code registry")
     archive = root / "qwen.tgz"
-    digest = download(url, archive)
+    digest = download(url, archive, open_archive=qwen_archive_response)
     with archive.open("rb") as stream:
         integrity = "sha512-" + base64.b64encode(hashlib.file_digest(stream, "sha512").digest()).decode()
     if integrity != dist["integrity"]:

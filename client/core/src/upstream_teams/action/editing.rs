@@ -41,7 +41,7 @@ pub(super) fn check(action: &TeamAction) -> Result<(), String> {
             if let Some(p) = zerus_team_plan::id_problem(id, "The member or role ID") {
                 return Err(p.message);
             }
-            if !["claude", "codex", "kimi", "dsh"].contains(&agent.as_str()) {
+            if !["claude", "codex", "kimi", "dsh", "cursor"].contains(&agent.as_str()) {
                 return Err("Choose a supported team agent.".into());
             }
             if agent == "dsh" && !model.is_empty() {

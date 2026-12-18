@@ -21,9 +21,6 @@
 //! custody: it has no effect for a drain to wait for. Its reply is kept
 //! within a bound, and anything but a clean exit with a reply is no
 //! observation.
-// macOS admission refuses every original until a qualified child seam attests
-// the code its child runs, so only tests start this runner there.
-#![cfg_attr(target_os = "macos", allow(dead_code))]
 use crate::desktop::original_child::{self, Codes, Input, Output, Retain, Spec, Stdin};
 use std::path::Path;
 use std::process::Command;

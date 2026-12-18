@@ -21,7 +21,9 @@
   <a href="https://github.com/openai/codex"><kbd><img src="https://www.google.com/s2/favicons?domain=openai.com&amp;sz=64" alt="" width="16" valign="middle" /> Codex</kbd></a> &nbsp;
   <a href="https://www.kimi.com/code/"><kbd><img src="https://www.google.com/s2/favicons?domain=kimi.com&amp;sz=64" alt="" width="16" valign="middle" /> Kimi Code</kbd></a> &nbsp;
   <a href="https://deepseek-harness.github.io/deepseek-harness/"><kbd><img src="https://www.google.com/s2/favicons?domain=deepseek.com&amp;sz=64" alt="" width="16" valign="middle" /> DeepSeek Harness</kbd></a> &nbsp;
-  <a href="https://opencode.ai/"><kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&amp;sz=64" alt="" width="16" valign="middle" /> OpenCode</kbd></a>
+  <a href="https://opencode.ai/"><kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&amp;sz=64" alt="" width="16" valign="middle" /> OpenCode</kbd></a> &nbsp;
+  <a href="docs/cursor-cli.md"><kbd>Cursor CLI</kbd></a> &nbsp;
+  <a href="docs/cursor-cli.md"><kbd>Grok Build</kbd></a>
 </p>
 
 > **WhiteWh/zerus fork: Windows first.** [Releases](https://github.com/WhiteWh/zerus/releases/latest)
@@ -124,6 +126,10 @@ Use each provider's agent in its own environment, with its native tools and
 workflows. Zerus preserves existing hooks while adding session tracking and
 connects native events to the shared workspace. Supported integrations also expose
 their original Terminal or Native UI for provider-specific features.
+
+[Cursor CLI and Grok Build](docs/cursor-cli.md) use the agent's own sign-in.
+Choose either account in **New session**, follow tool calls and answer
+questions or one-time permission requests in **Activity**.
 
 **Agent-to-agent communication is built in.** For example, let Codex implement a
 change and Claude review it. Agents with shell access can use `hgs ls` to find

@@ -239,6 +239,34 @@ fn lost_publication_reply_does_not_restore_held_or_issue_a_stop() {
     assert_eq!(model.stops.get(), 0);
 }
 #[test]
+fn passive_update_offer_must_still_fit_one_deadline_after_file_sync() {
+    for (elapsed_ms, expected) in [(2100, Phase::UpdateOffered), (3000, Phase::Stopped)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut record = Record::empty(&plan()).unwrap();
+        record.begin(Mode::Passive, None).unwrap();
+        record.advance(Phase::Prepared, Phase::Held).unwrap();
+        record.advance(Phase::Held, Phase::Stopped).unwrap();
+        save(root.path(), &record, &mut || Ok(())).unwrap();
+
+        let start = Instant::now();
+        let until = Budget::Update.deadline(start);
+        let mut now = start;
+        record
+            .advance(Phase::Stopped, Phase::UpdateOffered)
+            .unwrap();
+        let result = save(root.path(), &record, &mut || {
+            ensure!(now < until, "deadline expired");
+            // Advance the clock between preparation and the pre-persist check.
+            now = start + Duration::from_millis(elapsed_ms);
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), expected == Phase::UpdateOffered);
+        let saved = read(root.path()).pending.unwrap();
+        assert_eq!(saved.phase, expected);
+        assert_eq!(saved.request_id, record.pending.unwrap().request_id);
+    }
+}
+#[test]
 fn an_expired_original_stop_deadline_refuses_before_changing_held() {
     let root = tempfile::tempdir().unwrap();
     let mut record = held();

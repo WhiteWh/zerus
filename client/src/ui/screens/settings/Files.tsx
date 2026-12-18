@@ -65,7 +65,6 @@ export function FilesSection() {
 
   const usageText = () => {
     const v = view();
-    if (checking()) return undefined;
     if (failure()) return failure();
     if (!v) return undefined;
     return v.error ?? tr("Downloaded copies: %1 in %2 files", formatDataSize(v.bytes), v.files);
@@ -97,7 +96,7 @@ export function FilesSection() {
         <p class="set-group-hint">{tr("Never clear is the default. With a limit, Zerus removes its least recently used downloaded copies first. Files you add or edit are kept. Downloads in progress and copies used in the last minute are protected, so usage can briefly exceed the limit. This setting applies to this computer.")}</p>
         <div class="set-actions">
           <button type="button" class="btn primary" disabled={!changed() || checking()} onClick={onApply}>{tr("Apply")}</button>
-          <Show when={checking()} fallback={<Show when={usageText()}>{(text) => <Status kind={failure() || view()?.error ? "error" : "muted"}>{text()}</Status>}</Show>}>
+          <Show when={checking() && !view()} fallback={<Show when={usageText()}>{(text) => <Status kind={failure() || view()?.error ? "error" : "muted"}>{text()}</Status>}</Show>}>
             <Status kind="busy">{tr("Checking downloaded files…")}</Status>
           </Show>
         </div>

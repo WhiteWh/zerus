@@ -31,6 +31,7 @@ type Message = {
   machine: string;
   expected?: string;
   bins: number[];
+  more?: boolean;
   discard?: boolean;
   accounts?: Candidate[];
   sessions?: Candidate[];
@@ -42,9 +43,9 @@ self.onmessage = async ({ data }: MessageEvent<Message>) => {
   try {
     if (data.page !== undefined) {
       const start = fleet.facts.length;
-      const result = fleet.accept(data.page, data.bins, data.host, data.expected);
+      const result = fleet.accept(data.page, data.bins, data.host, data.expected, data.more);
       const meta = result.meta;
-      if (meta && !meta.next && meta.machine_id) {
+      if (meta && !meta.next && !data.more && meta.machine_id) {
         fleet.machines.set(meta.machine_id, data.machine);
         routes.set(data.host, { id: meta.machine_id, salt: meta.salt ?? "" });
         for (let i = start; i < fleet.facts.length; i++) {

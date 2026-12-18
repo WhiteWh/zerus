@@ -34,6 +34,44 @@ class ConversationCacheTest {
     }
     @After fun cleanup() { temporary.deleteRecursively() }
 
+    @Test fun startupDecryptsOnlyOneRecentEntryAndKeepsItsExactIdentity() {
+        cache.write(target, raw())
+        clock += 1000
+        val next = target.copy(run = "other-run")
+        cache.write(next, raw(next))
+        var decryptions = 0
+        val cold = EncryptedConversationFiles(root, { decryptions++; key }, { clock })
+        assertNull(cold.recent(emptySet()))
+        assertEquals(0, decryptions)
+        assertEquals(next, cold.recent(setOf(target.connectionId))?.target)
+        assertEquals(1, decryptions)
+        assertNull(cold.getMemory(target))
+        assertNotNull(cold.getMemory(next))
+        assertEquals(raw().toString(), cold.read(target))
+    }
+
+    @Test fun startupCannotRestoreExpiredClearedOrDisconnectedData() {
+        cache.write(target, raw())
+        val cold = engine()
+        val connected = setOf(target.connectionId)
+        assertNull(cold.recent(setOf("other-workspace")))
+        assertNull(cold.getMemory(target))
+        cold.invalidate(target.connectionId)
+        assertNull(cold.recent(connected))
+        val clearing = engine()
+        clearing.invalidate(null)
+        assertNull(clearing.recent(connected))
+        clock += 2000
+        assertNull(engine(ttl = 1000).recent(connected))
+    }
+
+    @Test fun startupRejectsAFileWhoseEncryptedIdentityDoesNotMatchItsName() {
+        cache.write(target, raw())
+        val file = root.listFiles()!!.single()
+        assertTrue(file.renameTo(File(root, "b".repeat(64) + ".bin")))
+        assertNull(engine().recent(setOf(target.connectionId)))
+    }
+
     @Test fun encryptedAtomicHistoryRestoresAfterRestartAndMemoryIsImmutable() {
         val history = raw(); cache.write(target, history)
         history.put("name", "changed")

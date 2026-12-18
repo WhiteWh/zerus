@@ -59,7 +59,35 @@ type ServiceLaunchLookup = Arc<
 >;
 type JournalWriter = Arc<dyn Fn(&Path, &[u8]) -> bool + Send + Sync>;
 type LaunchSession = Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
-type Recover = Arc<dyn Fn(&str) -> Result<Value, String> + Send + Sync>;
+type Recover = Arc<dyn Fn(&RecoveryTarget) -> Result<Value, String> + Send + Sync>;
+
+/// Selected entirely from the native journal. Confirmation cannot follow an
+/// alias change, another computer, or a later refusal on the same card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecoveryTarget {
+    computer: ComputerId,
+    expected_machine: String,
+    refusal_id: String,
+}
+
+impl RecoveryTarget {
+    fn of(op: &Value, local_mac: bool) -> Option<Self> {
+        let host = text(op, "host");
+        let expected = text(op, "expected_machine");
+        if !creation::receipt_recovery_eligible(op)
+            || !creation::canonical_uuid(expected)
+            || !(host.is_empty() && local_mac || zerus_client_core::fleet::valid_alias(host))
+        {
+            return None;
+        }
+        Some(Self {
+            computer: ComputerId::from(host),
+            expected_machine: expected.into(),
+            refusal_id: text(op, "worktree_refusal_id").into(),
+        })
+    }
+}
+
 type ReadBinding = Arc<dyn Fn(&ComputerId) -> Result<BindingListing, String> + Send + Sync>;
 type WatchBinding = Arc<dyn Fn(&ComputerId, &[String]) -> Option<BindingListing> + Send + Sync>;
 type Resolve = Arc<dyn Fn(&mut Value, &Value) -> Result<(), String> + Send + Sync>;
@@ -235,9 +263,7 @@ impl CreationCard {
                 == operation["worktree_id"].as_str()
                 && !text(operation, "worktree_id").is_empty(),
             worktree_refusal_id: operation["worktree_refusal_id"].as_str().map(str::to_owned),
-            worktree_recovery: local_mac
-                && text(operation, "host").is_empty()
-                && creation::receipt_recovery_eligible(operation),
+            worktree_recovery: RecoveryTarget::of(operation, local_mac).is_some(),
             worktree_store_ready: flag(operation, "worktree_store_ready"),
             worktree_recovery_error: operation["worktree_recovery_error"]
                 .as_str()
@@ -288,7 +314,7 @@ struct Cache {
 enum Input {
     Submit(Value, Option<String>, SyncSender<Admission>),
     Action(String, CreationAction, SyncSender<Result<(), String>>),
-    Recover(String, SyncSender<Result<(), String>>),
+    Recover(String, RecoveryTarget, SyncSender<Result<(), String>>),
     Catalog,
     Flush(SyncSender<()>),
     #[cfg(all(test, unix))]
@@ -570,23 +596,22 @@ impl CreationHost {
         answer.recv().map_err(|_| STOPPED.to_owned())?
     }
 
-    fn recovery_operation(&self, id: &str) -> Result<Value, String> {
-        let operation = lock(&self.0.cache).operations.get(id).cloned();
-        operation
-            .filter(|operation| {
-                self.0.recovery_mac
-                    && text(operation, "host").is_empty()
-                    && creation::receipt_recovery_eligible(operation)
-            })
+    fn recovery_operation(&self, id: &str) -> Result<RecoveryTarget, String> {
+        lock(&self.0.cache)
+            .operations
+            .get(id)
+            .and_then(|op| RecoveryTarget::of(op, self.0.recovery_mac))
             .ok_or_else(|| RECOVERY_UNAVAILABLE.into())
     }
 
-    fn recover(&self, id: String) -> Result<(), String> {
-        self.recovery_operation(&id)?;
+    fn recover(&self, id: String, target: RecoveryTarget) -> Result<(), String> {
+        if self.recovery_operation(&id)? != target {
+            return Err(RECOVERY_UNAVAILABLE.into());
+        }
         let (send, answer) = mpsc::sync_channel(1);
         self.0
             .input
-            .send(Input::Recover(id, send))
+            .send(Input::Recover(id, target, send))
             .map_err(|_| STOPPED.to_owned())?;
         answer.recv().map_err(|_| STOPPED.to_owned())?
     }
@@ -917,35 +942,32 @@ impl Worker {
                 }
                 let _ = answer.send(Ok(()));
             }
-            Input::Recover(id, answer) => {
+            Input::Recover(id, target, answer) => {
                 if !self.loaded {
                     let _ = answer.send(Err(CAPTURE_PAUSED.into()));
                     return;
                 }
-                let operation = self.queue.operation(&id).filter(|operation| {
-                    self.services.allowed
-                        && self.services.recovery_mac
-                        && text(operation, "host").is_empty()
-                        && creation::receipt_recovery_eligible(operation)
-                        && !self.recovering.contains(&id)
-                });
-                let Some(operation) = operation else {
+                let current = self
+                    .queue
+                    .operation(&id)
+                    .and_then(|op| RecoveryTarget::of(op, self.services.recovery_mac));
+                if !self.services.allowed
+                    || current.as_ref() != Some(&target)
+                    || !self.recovering.insert(id.clone())
+                {
                     let _ = answer.send(Err(RECOVERY_UNAVAILABLE.into()));
                     return;
-                };
-                let refusal_id = text(operation, "worktree_refusal_id").to_owned();
-                let expected_machine = text(operation, "expected_machine").to_owned();
-                self.recovering.insert(id.clone());
+                }
                 let services = Arc::clone(&self.services);
                 let done = self.done.clone();
                 (self.services.spawn)(Box::new(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        (services.recover)(&expected_machine)
+                        (services.recover)(&target)
                     }))
                     .unwrap_or_else(|_| Err(interrupted("The worktree recovery worker panicked.")));
                     let _ = done.send(Done::Recovered(creation::StoreRecovery {
                         id,
-                        refusal_id,
+                        refusal_id: target.refusal_id,
                         result,
                     }));
                 }));
@@ -1763,10 +1785,9 @@ fn detached(hgs: &Path, invocation: &zerus_client_core::Invocation) -> Result<()
 pub fn start(app: &AppHandle, dir: &Path, replay: bool, allowed: bool) -> CreationHost {
     let clone_app = app.clone();
     let worktree_app = app.clone();
-    // The service's owned checkout binds Git through /proc/self/fd, so only
-    // Linux routes worktrees to it; macOS keeps the direct path.
+    // Dispatch and cancellation must use the same service and receipt.
     let service_worktree =
-        (cfg!(target_os = "linux") && crate::desktop_service::mode()).then(|| {
+        crate::desktop_service::mode().then(|| {
             Arc::new(
                 move |id: &str,
                       operation: &Value,
@@ -1787,7 +1808,7 @@ pub fn start(app: &AppHandle, dir: &Path, replay: bool, allowed: bool) -> Creati
             ) as ServiceClone
         });
     let cancel_app = app.clone();
-    let service_worktree_cancel = (cfg!(target_os = "linux") && crate::desktop_service::mode())
+    let service_worktree_cancel = crate::desktop_service::mode()
         .then(|| {
             Arc::new(
                 move |id: &str, operation: &Value, _: bool, _: bool, shutdown: &AtomicBool| {
@@ -1802,9 +1823,8 @@ pub fn start(app: &AppHandle, dir: &Path, replay: bool, allowed: bool) -> Creati
                 },
             ) as ServiceClone
         });
-    // Launches go to the service on Linux and macOS in desktop-service mode.
     let launch_app = app.clone();
-    let service_launch = (cfg!(unix) && crate::desktop_service::mode()).then(|| {
+    let service_launch = crate::desktop_service::mode().then(|| {
         Arc::new(
             move |id: &str, operation: &Value, fresh: bool, shutdown: &AtomicBool| {
                 crate::desktop_service::creation_launch::call(
@@ -1820,7 +1840,7 @@ pub fn start(app: &AppHandle, dir: &Path, replay: bool, allowed: bool) -> Creati
         ) as ServiceLaunch
     });
     let lookup_app = app.clone();
-    let service_launch_lookup = (cfg!(unix) && crate::desktop_service::mode()).then(|| {
+    let service_launch_lookup = crate::desktop_service::mode().then(|| {
         Arc::new(move |id: &str, operation: &Value, shutdown: &AtomicBool| {
             crate::desktop_service::creation_launch::lookup(
                 lookup_app
@@ -1883,8 +1903,9 @@ pub fn start(app: &AppHandle, dir: &Path, replay: bool, allowed: bool) -> Creati
                 zerus_client_core::fsx::write_private_atomic(file, bytes, true).is_ok()
             }),
             call: Arc::new(move |call| creation::run_call(&call_hgs, call)),
-            recover: Arc::new(move |expected_machine| {
-                let invocation = worktrees::recover_invocation(expected_machine);
+            recover: Arc::new(move |target| {
+                let invocation =
+                    worktrees::recover_invocation(&target.computer, &target.expected_machine);
                 worktrees::run_guarded(&recover_hgs, &invocation, |hgs, invocation| {
                     zerus_client_core::run_limited(hgs, invocation, &[], 4096).unwrap_or(
                         zerus_client_core::Exit::Code {
@@ -2027,14 +2048,16 @@ pub fn creation_plan(state: State<'_, CreationHost>, id: String) -> Option<Value
 fn recovery_confirmation(
     host: &CreationHost,
     id: &str,
-    confirm: impl FnOnce() -> Result<bool, String>,
-) -> Result<bool, String> {
-    host.recovery_operation(id)?;
-    if !confirm()? {
-        return Ok(false);
+    confirm: impl FnOnce(&RecoveryTarget) -> Result<bool, String>,
+) -> Result<Option<RecoveryTarget>, String> {
+    let target = host.recovery_operation(id)?;
+    if !confirm(&target)? {
+        return Ok(None);
     }
-    host.recovery_operation(id)?;
-    Ok(true)
+    if host.recovery_operation(id)? != target {
+        return Err(RECOVERY_UNAVAILABLE.into());
+    }
+    Ok(Some(target))
 }
 
 #[tauri::command]
@@ -2044,13 +2067,17 @@ pub async fn creation_recover_receipts(
     id: String,
 ) -> Result<(), String> {
     let host = state.inner().clone();
-    let confirmed = recovery_confirmation(&host, &id, || {
+    let confirmed = recovery_confirmation(&host, &id, |target| {
         let window = crate::main_window(&app).ok_or("The main window is unavailable.")?;
         let text = |message: zerus_client_core::text::Text| crate::native_text::render(&message);
         let title = text(zerus_client_core::text!("Open a separate store"));
+        let message = match target.computer.alias() {
+            Some(alias) => text(zerus_client_core::text!("Open a separate worktree receipt store on %1 for new requests? The original records will be kept. Earlier results stay unconfirmed. This will not start a session.", alias)),
+            None => text(zerus_client_core::text!("Zerus will run the displayed command on this Mac. The clone is kept. Worktree creation did not start, and earlier results stay unconfirmed. The original receipt store is not changed. Check any earlier destination and branch before creating again.")),
+        };
         Ok(app
             .dialog()
-            .message(text(zerus_client_core::text!("Zerus will run the displayed command on this Mac. The clone is kept. Worktree creation did not start, and earlier results stay unconfirmed. The original receipt store is not changed. Check any earlier destination and branch before creating again.")))
+            .message(message)
             .title(title.clone())
             .parent(&window)
             .kind(MessageDialogKind::Warning)
@@ -2060,10 +2087,10 @@ pub async fn creation_recover_receipts(
             ))
             .blocking_show())
     })?;
-    if !confirmed {
+    let Some(target) = confirmed else {
         return Ok(());
-    }
-    tauri::async_runtime::spawn_blocking(move || host.recover(id))
+    };
+    tauri::async_runtime::spawn_blocking(move || host.recover(id, target))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -2409,6 +2436,10 @@ mod tests {
     }
 
     fn refused_host(fake: &Fake, recover: Recover) -> (CreationHost, String) {
+        refused_on(fake, recover, "")
+    }
+
+    fn refused_on(fake: &Fake, recover: Recover, peer: &str) -> (CreationHost, String) {
         let mut config: Value =
             serde_json::from_str(&std::fs::read_to_string(fake.dir.join("config.json")).unwrap())
                 .unwrap();
@@ -2421,11 +2452,54 @@ mod tests {
         std::fs::write(fake.dir.join("config.json"), config.to_string()).unwrap();
         let mut services = fake.services();
         services.recover = recover;
-        services.recovery_mac = true;
+        services.recovery_mac = peer.is_empty();
         let host = CreationHost::new(fake.dir.join("creations.json"), services);
-        let id = admitted(&host, worktree_plan());
+        let mut plan = worktree_plan();
+        plan["host"] = json!(peer);
+        let id = admitted(&host, plan);
         state(&host, &id, "failed");
         (host, id)
+    }
+
+    #[test]
+    fn peer_receipt_recovery_binds_the_confirmed_mac_and_exact_refusal() {
+        let fake = Fake::new();
+        let (tx, rx) = mpsc::channel();
+        let (host, id) = refused_on(
+            &fake,
+            Arc::new(move |target| {
+                tx.send(target.clone()).unwrap();
+                Ok(json!({"schema":1,"status":"fresh_ready","past_outcome":"unknown"}))
+            }),
+            "studio",
+        );
+        let before = operation(&host, &id);
+        assert!(CreationCard::of(&id, &before, true, false).worktree_recovery);
+        for key in ["host", "expected_machine", "worktree_refusal_id"] {
+            let stale = recovery_confirmation(&host, &id, |target| {
+                assert_eq!(target.computer.alias(), Some("studio"));
+                assert_eq!(target.expected_machine, MACHINE);
+                let changed = if key == "host" {
+                    "other"
+                } else {
+                    "77777777-7777-4777-8777-777777777777"
+                };
+                lock(&host.0.cache).operations.get_mut(&id).unwrap()[key] = json!(changed);
+                Ok(true)
+            });
+            assert!(stale.is_err());
+            lock(&host.0.cache).operations.get_mut(&id).unwrap()[key] = before[key].clone();
+        }
+        assert!(rx.try_recv().is_err());
+        let target = recovery_confirmation(&host, &id, |_| Ok(true))
+            .unwrap()
+            .unwrap();
+        host.recover(id.clone(), target.clone()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), target);
+        state(&host, &id, "store_ready");
+        assert!(host.recover(id.clone(), target).is_err());
+        assert!(rx.try_recv().is_err());
+        fake.stop(host);
     }
 
     #[test]
@@ -2441,31 +2515,43 @@ mod tests {
                 Ok(json!({"schema":1,"status":"fresh_ready","past_outcome":"unknown"}))
             }),
         );
+        // The cache can show the refusal while its journal write is pending.
+        // Fence the ordered writer on both sides of each no-change check.
+        let snapshot = || {
+            assert!(host.flush_journal_for_test());
+            std::fs::read(fake.dir.join("creations.json")).unwrap()
+        };
         let before = operation(&host, &id);
-        let journal = std::fs::read(fake.dir.join("creations.json")).unwrap();
+        let journal = snapshot();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&journal).unwrap()["operations"][&id],
+            before
+        );
         let confirmed = Arc::clone(&confirmations);
-        assert!(!recovery_confirmation(&host, &id, move || {
+        assert!(recovery_confirmation(&host, &id, move |_| {
             confirmed.fetch_add(1, Ordering::SeqCst);
             Ok(false)
         })
-        .unwrap());
+        .unwrap()
+        .is_none());
         assert_eq!(confirmations.load(Ordering::SeqCst), 1);
         assert_eq!(operation(&host, &id), before);
-        assert_eq!(
-            std::fs::read(fake.dir.join("creations.json")).unwrap(),
-            journal
-        );
+        assert_eq!(snapshot(), journal);
 
-        for (key, value) in [("host", "studio"), ("error", "Another refusal")] {
+        for (key, value) in [
+            ("host", "-invalid"),
+            ("expected_machine", ""),
+            ("error", "Another refusal"),
+        ] {
             lock(&host.0.cache).operations.get_mut(&id).unwrap()[key] = json!(value);
-            assert!(recovery_confirmation(&host, &id, || {
+            assert!(recovery_confirmation(&host, &id, |_| {
                 confirmations.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
             })
             .is_err());
             lock(&host.0.cache).operations.get_mut(&id).unwrap()[key] = before[key].clone();
         }
-        assert!(recovery_confirmation(&host, "missing", || {
+        assert!(recovery_confirmation(&host, "missing", |_| {
             confirmations.fetch_add(1, Ordering::SeqCst);
             Ok(true)
         })
@@ -2473,6 +2559,7 @@ mod tests {
         assert_eq!(confirmations.load(Ordering::SeqCst), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(operation(&host, &id), before);
+        assert_eq!(snapshot(), journal);
         fake.stop(host);
     }
 
@@ -2500,8 +2587,9 @@ mod tests {
             let root = fake.dir.clone();
             let fence = root.join("worktree-requests.fresh-only");
             let recovery_fence = fence.clone();
-            let recovery = move |expected: &str| {
-                assert_eq!(expected, MACHINE);
+            let recovery = move |target: &RecoveryTarget| {
+                assert!(target.computer.is_local());
+                assert_eq!(target.expected_machine, MACHINE);
                 if !succeed {
                     return Err("Synthetic SSH refusal".into());
                 }
@@ -2510,8 +2598,10 @@ mod tests {
                 Ok(json!({"schema":1,"status":"fresh_ready","past_outcome":"unknown"}))
             };
             let (host, id) = refused_host(&fake, Arc::new(recovery));
-            assert!(recovery_confirmation(&host, &id, || Ok(true)).unwrap());
-            host.recover(id.clone()).unwrap();
+            let target = recovery_confirmation(&host, &id, |_| Ok(true))
+                .unwrap()
+                .unwrap();
+            host.recover(id.clone(), target).unwrap();
             if succeed {
                 state(&host, &id, "store_ready");
             } else {
@@ -2588,7 +2678,8 @@ mod tests {
         // Finish the unrelated admission before failing the recovery write.
         assert!(host.flush_journal_for_test());
         fake.probe.fail_writes.store(1, Ordering::SeqCst);
-        host.recover(id.clone()).unwrap();
+        host.recover(id.clone(), host.recovery_operation(&id).unwrap())
+            .unwrap();
         state(&host, &id, "storage_error");
         let failed = operation(&host, &id);
         assert!(flag(&failed, "worktree_store_ready"));

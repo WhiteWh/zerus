@@ -6,7 +6,7 @@ use super::{consent::Consent, ledger, staging};
 
 mod reference;
 mod review;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) use review::LISTING_SPAWN_FAILS;
 
 /// The one removal slot: a custody-input removal or restart recovery, or one
@@ -17,6 +17,7 @@ pub(super) enum Slot {
     Review(Box<review::Review>),
 }
 use crate::desktop::creation_clone::lease::{Lease, Machine};
+use crate::desktop::original_child::Pin;
 use crate::{
     config::Config,
     desktop::{
@@ -29,7 +30,6 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use rusqlite::TransactionBehavior;
 use serde_json::{json, Value};
-#[cfg(target_os = "linux")]
 use std::time::Instant;
 use std::{
     collections::BTreeMap,
@@ -37,8 +37,6 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-#[cfg(target_os = "linux")]
-use zerus_client_core::image::linux::Pin;
 use zerus_client_core::{
     desktop::task_message::{self as wire, Phase, Scope},
     run::custody::InheritedLock,
@@ -48,8 +46,8 @@ use zerus_desktop_ledger::operations::{
     Ticket,
 };
 
-/// The refusal of every macOS original until a qualified child seam exists.
-pub(super) const MAC_UNAVAILABLE: &str = "task_message_native_image_unavailable";
+/// The service could not select its own native image.
+pub(super) const IMAGE_UNAVAILABLE: &str = "task_message_native_image_unavailable";
 
 /// The checked steps of a task message: the original child only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,14 +118,9 @@ pub(in crate::desktop) struct Runtime {
     stopping: bool,
     failed: bool,
     charges: Option<u64>,
-    /// macOS refuses every original (see [`MAC_UNAVAILABLE`]).
-    mac_fence: bool,
-    /// This service's own running image, pinned once when it started from the
-    /// kernel's `/proc/self/exe`. Each child executes that pinned image, never
-    /// a reopened pathname, and it is never refreshed from the installed path
-    /// or same-version metadata; without it (a test image, or an image already
-    /// gone) no child starts.
-    #[cfg(target_os = "linux")]
+    /// Require a pinned service image on macOS and Windows.
+    image_unavailable: bool,
+    /// Native identity of the running service, checked again for each child.
     image: Option<Arc<Pin>>,
     /// The held staging and custody-input directories; without them the
     /// reference form is refused.
@@ -149,6 +142,7 @@ impl Runtime {
     pub fn new(config: &Config, epoch: &str, owner: Arc<platform::FileLock>) -> Result<Self> {
         let location = Location::new(config)?;
         let location_root = location.root.clone();
+        let image = crate::desktop::original_child::service_image();
         Ok(Self {
             #[cfg(test)]
             executor: None,
@@ -166,12 +160,8 @@ impl Runtime {
             stopping: false,
             failed: false,
             charges: None,
-            mac_fence: cfg!(target_os = "macos"),
-            #[cfg(target_os = "linux")]
-            image: crate::self_exec::ensure()
-                .and_then(|()| Pin::open(std::path::Path::new("/proc/self/exe")))
-                .ok()
-                .map(Arc::new),
+            image_unavailable: cfg!(any(target_os = "macos", windows)) && image.is_none(),
+            image,
             roots: staging::Roots::open(&location_root).ok().map(Arc::new),
             admitting: None,
             removal: None,
@@ -247,16 +237,14 @@ impl Runtime {
         exclusion: Option<Arc<HandoffLock>>,
     ) -> Value {
         let id = authority.id().to_owned();
-        // No qualified seam yet attests the code a macOS child runs before it
-        // receives private input: refuse before any preparation, row or child.
-        if self.mac_fence {
+        if self.image_unavailable {
             return json!(wire::Admission {
                 abi: wire::ABI.into(),
                 request_id: id,
                 scope: self.scope.clone(),
                 accepted: false,
                 durable: false,
-                code: MAC_UNAVAILABLE.into(),
+                code: IMAGE_UNAVAILABLE.into(),
                 receipt: None
             });
         }
@@ -460,7 +448,6 @@ impl Runtime {
                     let original = ticket.fingerprint()?;
                     #[cfg(test)]
                     let executor = self.executor.clone();
-                    #[cfg(target_os = "linux")]
                     let image = self.image.clone();
                     let spawned =
                         thread::Builder::new()
@@ -493,7 +480,6 @@ impl Runtime {
                                         &selected,
                                         &lock,
                                         &guard,
-                                        #[cfg(target_os = "linux")]
                                         image,
                                         #[cfg(test)]
                                         executor,
@@ -722,11 +708,11 @@ impl Runtime {
         self.machine = Some(Machine::fixture(machine));
         self.executor = Some(executor);
     }
-    /// Sets the macOS fence, so the actor's shared logic is tested everywhere
+    /// Sets the native image fence, so the actor's shared logic is tested everywhere
     /// and the fence itself on every platform.
     #[cfg(test)]
-    pub(super) fn fixture_mac_fence(&mut self, on: bool) {
-        self.mac_fence = on;
+    pub(super) fn fixture_image_fence(&mut self, on: bool) {
+        self.image_unavailable = on;
     }
     /// Pins `path` as this runtime's own image, so the original path runs a
     /// real child without an executor.
@@ -749,7 +735,7 @@ fn message(
     consent: &Consent,
     lock: &Arc<InheritedLock>,
     resources: &Arc<dyn Send + Sync>,
-    #[cfg(target_os = "linux")] image: Option<Arc<Pin>>,
+    image: Option<Arc<Pin>>,
     #[cfg(test)] executor: Option<Executor>,
 ) -> Ended {
     let original = &consent.original;
@@ -784,13 +770,11 @@ fn message(
         };
         return executor(&original.plan, &args, &bytes, lock, resources);
     }
-    #[cfg(target_os = "linux")]
     if let Some(image) = image {
         let deadline = Instant::now() + timeout;
         return pinned_stdin(&image, &args, input, lock, resources, deadline);
     }
-    // No pinned image (a unit-test image, or one already gone), and macOS,
-    // whose admission refuses first: nothing starts.
+    // A missing image cannot start a child.
     let _ = (args, input, lock, resources, timeout);
     Ended::NotStarted
 }
@@ -817,7 +801,6 @@ pub(super) fn pinned(
     )
 }
 /// [`pinned`] with either kind of stdin.
-#[cfg(target_os = "linux")]
 fn pinned_stdin(
     image: &Pin,
     args: &[String],

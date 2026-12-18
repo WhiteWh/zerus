@@ -23,6 +23,7 @@ import conpty_pair
 from lore_dependency import lore_version
 from release_common import require
 from windows_portable import TOP, inspect
+from windows_installer import release_version
 
 # WhiteWh fork, task #65: the fork's releases and the feed its desktop reads.
 FORK_REPOSITORY = "WhiteWh/zerus"
@@ -183,6 +184,8 @@ def main():
         require(bool(build) == bool(feed), "A fork build has both a build number and a feed, or neither (experimental).")
         manifest["fork"] = {"repository": FORK_REPOSITORY, "build": int(build) if build else None, "feed": feed}
     require(not args.executor or args.fork, "Only a fork zip ships the artifact executor.")
+    if stamp := os.environ.get("WINDOWS_INSTALLER_VERSION"):
+        manifest["release_version"] = release_version(manifest, stamp)
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="zerus-windows-") as temporary:

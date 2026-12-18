@@ -11,9 +11,6 @@
 //! with its lease and serve-owner loan) outlives every original pipe: an
 //! output pipe still open on return keeps a guard copy in its own reader until
 //! its real end. The runner is shared ([`crate::desktop::original_child`]).
-// macOS admission refuses every original until a qualified child seam attests
-// the code its child runs, so only tests start this runner there.
-#![cfg_attr(target_os = "macos", allow(dead_code))]
 use crate::desktop::original_child::{self, Codes, Input, Output, Retain, Spec, Stdin};
 use std::path::Path;
 use std::process::Command;

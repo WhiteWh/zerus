@@ -399,6 +399,24 @@ class LifecycleCase(HostCase):
 
 
 class Launch(LifecycleCase):
+    @unittest.skipUnless(os.environ.get("ZERUS_TEST_WINDOWS_LOOPBACK") == "1",
+                         "requires a private Windows loopback share")
+    def test_loopback_unc_worktree_and_launch(self):
+        folder = self.project.resolve()
+        unc = Path(r"\\localhost") / (folder.drive[0] + "$") / folder.relative_to(folder.anchor)
+        for args in (["init", "-b", "main"], ["-c", "user.name=Fixture", "-c",
+                     "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "root"]):
+            subprocess.run(["git", *args], env=self.env, cwd=folder, creationflags=HIDDEN,
+                           check=True, timeout=15, capture_output=True)
+        catalog = json.loads(self.hgs("__state", "worktrees", "--path", str(unc), "--refresh", "--json").stdout)
+        self.assertEqual(catalog["state"], "ok")
+        self.assertTrue(os.path.samefile(catalog["common_dir"], folder / ".git"))
+        self.hgs("fake_agent", str(unc), "--new", "-n", "loopback", "-d", "--launch-id", str(uuid.uuid4()),
+                 "--", "--record", str(self.record), "--ready", str(self.ready), "--control", str(self.control))
+        metadata = self.wait_for("the agent at the UNC checkout", lambda: read_json(self.ready))
+        self.assertTrue(os.path.samefile(metadata["cwd"], folder))
+
+
     def test_a_launch_starts_the_host_and_runs_the_program_under_the_stable_cli(self):
         # A listing never starts a host (D3).
         self.assertEqual(self.sessions(), {})

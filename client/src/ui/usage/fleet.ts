@@ -22,6 +22,7 @@ export class Fleet {
     bins: number[],
     host: string,
     expected?: string,
+    more = false,
   ): {
     state: Outcome;
     meta?: Omit<Page, "rows">;
@@ -47,12 +48,13 @@ export class Fleet {
         !valid(page.entries) ||
         typeof page.enabled !== "boolean" ||
         (page.entries && !uuid.test(page.salt ?? "")) ||
-        [page.trimmed, page.first, page.last, page.since].some((n) => n != null && !valid(n))
+        [page.trimmed, page.first, page.last, page.since, page.evicted].some((n) => n != null && !valid(n))
       )
         throw Error();
       if (
         this.first &&
-        (id !== this.first.machine_id || page.epoch !== this.first.epoch || page.salt !== this.first.salt)
+        (id !== this.first.machine_id || page.epoch !== this.first.epoch ||
+          page.salt !== this.first.salt || page.evicted !== this.first.evicted)
       )
         throw Error();
       if (this.facts.length + this.stage.length + rows.length > cap) {
@@ -85,7 +87,7 @@ export class Fleet {
       }
       this.first ??= { ...page, machine_id: id };
       const meta = { ...this.first, next: page.next };
-      if (!page.next) {
+      if (!page.next && !more) {
         this.machines.set(id, host);
         for (const f of this.stage) this.facts.push(f);
         this.discard();

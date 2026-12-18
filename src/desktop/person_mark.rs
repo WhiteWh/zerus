@@ -95,7 +95,7 @@ pub(super) fn register(
 ) -> Value {
     let result = (|| -> Result<bool> {
         ensure!(
-            cfg!(any(target_os = "linux", target_os = "macos"))
+            cfg!(any(target_os = "linux", target_os = "macos", windows))
                 && super::ownership::service_granted(store, &location.configuration)?,
             "native composer service ownership changed"
         );

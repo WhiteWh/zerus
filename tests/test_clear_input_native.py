@@ -51,14 +51,14 @@ class ClearInput:
 
 @unittest.skipUnless(busy.claude.native.CLAUDE, 'Set HGS_CLAUDE_TEST_BIN for the private Clear input contract')
 class NativeClearInputClaude(ClearInput, busy.NativeBusyClaude):
-    test_busy_tool_queue_preserves_drafts_and_accepts_exactly_once = None
-    test_busy_tool_queue_80x24 = None
-    test_pasted_images_settle_before_the_one_enter_when_idle = None
-    test_busy_pasted_images_are_queued_with_native_proof_and_delivered_once = None
+    # Only inherit fixture helpers. The original methods already run with
+    # the identical Claude setup in NativeBusyClaude. Codex overrides HOME.
+    for _name in unittest.defaultTestLoader.getTestCaseNames(busy.NativeBusyClaude):
+        locals()[_name] = None
 
     def test_clear_input_discards_a_residue_and_claude_keeps_running(self):
         shown = self.residue_then_clear()
-        self.assertTrue(shown.startswith('[Image #1] [Image #2][Pasted text #'), shown)
+        self.assertTrue(shown.startswith('[Image #1] [Image #2] [Pasted text #'), shown)
         receipt = self.send(self.payload(text='After the cleared residue.'))
         self.assertEqual((receipt['status'], receipt['native']), ('submitted', 'transcript'))
         self.wait_for(lambda: self.accepted('After the cleared residue.'))

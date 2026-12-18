@@ -66,6 +66,12 @@ Counts with `+` are lower bounds. **More teams** reads one bounded cursor page;
 **First page** returns to the beginning. Browsing retains one current page and
 does not grow the bounded session lookup cache.
 
+The centered team list defaults to 1440 px. Drag either edge to resize it,
+or double-click an edge to restore the default. **Settings > Appearance >
+Scale and width** also offers **Full-width team list** while the preview is on.
+The list remembers its width independently of Overview and Analytics.
+Board and Graph keep the full workspace.
+
 Select a row to open its bound lead session's **Team** tab. The binding uses
 the computer's machine identity and launch or run identity. If the lead has no
 session yet, the list says so. A bound session missing from the session list
@@ -271,6 +277,21 @@ why and whether Zerus tries again. When Zerus does not know whether a member
 started, it checks before it starts anything again. **Save as template** keeps
 the template under a name of yours in your own catalog, with the permissions
 as you set them.
+
+### Remove personal catalog entries
+
+Open **Teams → Catalog → Clean up…** to select personal roles, pipelines
+and templates together. **Delete** on a single entry opens the same preview
+with that entry selected. The preview includes everything that would lose a
+reference, even when a role and a pipeline reference one another. Each
+dependent names the entry it uses. Clearing the original selection releases
+those dependents. Items the selection uses can stay if nothing else requires
+their removal.
+
+Removing a personal override restores its built-in version. Entries using
+that ID keep working. **Remove from draft** updates the current draft. Check
+it and use **Save catalog** to publish the change for future teams. Existing
+teams keep their pinned configuration. **Cancel** leaves the draft unchanged.
 
 ## When a change does not go through
 
@@ -844,6 +865,26 @@ to waiting for you with an Integration card.
   it, is not taken into the team: a **Late session** card names it.
 - **Archive** follows a stop and closes the team's open cards. It cannot be
   undone. The list of teams hides archived teams until **Show archived**.
+- To remove an archive permanently, choose **Show archived**, open its
+  **…** menu and choose **Delete permanently…**. **Clean up archive…**
+  beside **Show archived** also works when archives are hidden. Select up to
+  ten teams on the current page. For longer lists, search by team, project
+  or ID. Click the selection count to show just the selected teams. If a
+  search hides any selection, **Show selected** brings it back before deletion.
+- Use the arrow on a row to inspect one team's tasks, sessions and recorded
+  worktrees. **Back** or Escape returns to the same row and keeps the
+  selection. Viewing details never selects a team. **Review worktree…**
+  opens the separate worktree review with its own checks and confirmation.
+- The system dialog identifies every selected team by name and full ID.
+  The desktop service rechecks the owner, archived state, name, revision,
+  pending effects, decisions and task cleanup before committing the entire
+  selection together. If a team changed or still has work to settle, review
+  the list again. An unknown outcome offers **Check** and **Dismiss**.
+- Deletion removes the team's page, roster, plan, pinned configuration and
+  feed. It keeps ordinary Tasks and their reports and files, sessions,
+  worktrees, branches, commits and the reusable catalog. The retired ID stays
+  reserved for paging, audit evidence and original request receipts. This
+  action does not erase the private audit trail.
 
 Zerus never stops a team's agents by itself. The sessions stay, and you end
 them as any other session. Quitting a member's agent by hand is not a stop of

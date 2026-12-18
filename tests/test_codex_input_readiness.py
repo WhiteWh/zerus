@@ -1,4 +1,4 @@
-"""Portable scheduling controls for the unchanged real-Codex hook-review case."""
+"""Portable controls for live Codex input and hook-review fixtures."""
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -159,6 +159,27 @@ class HookReviewReadiness(unittest.TestCase):
         self.assertEqual(case.waits[-1], 'The original resumed conversation must complete its turn')
         self.assertEqual(sum(row['texts'] == ['Synthetic after resume hook review.']
                              for row in case.server.requests), 2)
+
+
+class LiveRollout(unittest.TestCase):
+    def test_only_a_complete_line_publishes_an_event(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'rollout.jsonl'
+            event = {'message': 'Hello 🌍'}
+            row = json.dumps(event, ensure_ascii=False).encode() + b'\n'
+            for end in range(len(row)):
+                with self.subTest(end=end):
+                    path.write_bytes(row + row[:end])
+                    self.assertEqual(native.completed_rollout_events(path), [event])
+            path.write_bytes(row + row)
+            self.assertEqual(native.completed_rollout_events(path), [event, event])
+
+    def test_malformed_complete_line_still_fails_during_the_next_write(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'rollout.jsonl'
+            path.write_bytes(b'{}\n{"message":"broken\n{"message":"pending')
+            with self.assertRaises(json.JSONDecodeError):
+                native.completed_rollout_events(path)
 
 
 if __name__ == '__main__':

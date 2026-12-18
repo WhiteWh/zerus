@@ -70,10 +70,17 @@ impl Refusal {
         };
         value.valid().then_some(value)
     }
+    /// The public CLI can refuse before typing into any of these local
+    /// composers. Desktop delivery proofs have a narrower provider set.
     pub fn valid(&self) -> bool {
         self.schema == 1
             && uuid(&self.request_id)
-            && local_session(&self.session)
+            && local_name(&self.session)
+            && (terminal_agent(&self.session)
+                || matches!(
+                    self.session.split('/').next(),
+                    Some("hermes" | "qwen" | "agy")
+                ))
             && identity(&self.run_id)
             && !self.run_id.is_empty()
             && identity(&self.conversation_id)
@@ -82,8 +89,11 @@ impl Refusal {
             && self.reason.len() <= STDERR_BYTES
             && !self.reason.chars().any(char::is_control)
     }
+    pub fn valid_for_desktop(&self) -> bool {
+        terminal_agent(&self.session) && self.valid()
+    }
     pub fn matches(&self, plan: &Plan) -> bool {
-        self.valid()
+        self.valid_for_desktop()
             && self.request_id == plan.request_id
             && self.session == plan.session
             && self.run_id == plan.run_id
@@ -91,7 +101,7 @@ impl Refusal {
             && self.input_sha256 == plan.input_sha256
     }
     pub(super) fn agrees(&self, binding: &Binding) -> bool {
-        self.valid()
+        self.valid_for_desktop()
             && self.request_id == binding.request_id
             && self.session == binding.session
             && self.run_id == binding.run_id
@@ -99,7 +109,7 @@ impl Refusal {
             && self.input_sha256 == binding.input_sha256
     }
     /// The public send writes this only while it still owns the input lock and
-    /// its live NotOffered witness. A duplicate UUID is thereafter spent.
+    /// its live NotOffered witness. The UUID stays bound to the exact input.
     pub fn cli_record(&self) -> Option<serde_json::Value> {
         self.valid().then(|| {
             serde_json::json!({
@@ -165,6 +175,50 @@ mod tests {
         .unwrap();
         let record = refusal.cli_record().unwrap();
         (v, refusal, record)
+    }
+    #[test]
+    fn public_terminal_refusals_do_not_extend_desktop_send_authority() {
+        for name in ["hermes/p/native", "qwen/p/native", "agy/p/native"] {
+            for conversation in ["", "conversation"] {
+                let (mut v, r, _) = original();
+                let refusal = Refusal::new(
+                    &r.request_id,
+                    name,
+                    &r.run_id,
+                    conversation,
+                    &r.input_sha256,
+                    &r.reason,
+                )
+                .expect(name);
+                let record = refusal.cli_record().unwrap();
+                assert_eq!(record["first_message"], conversation.is_empty());
+                let bytes = serde_json::to_vec(&record).unwrap();
+                assert_eq!(Refusal::from_cli_record(&bytes).unwrap(), refusal);
+                assert!(!refusal.valid_for_desktop());
+                v.plan.session = name.into();
+                v.plan.conversation_id = conversation.into();
+                v.binding.session = name.into();
+                v.binding.conversation_id = conversation.into();
+                v.intent.session = name.into();
+                assert!(!v.plan.valid());
+                assert!(!v.binding.valid());
+                assert!(v.intent.verify().is_err());
+                assert!(!refusal.matches(&v.plan));
+                assert!(!refusal.agrees(&v.binding));
+                assert!(Refusal::from_receipt(&v.plan, &bytes).is_err());
+            }
+        }
+        let (_, mut r, _) = original();
+        for name in [
+            "hermes/p@peer",
+            "hermes//tag",
+            "qwen",
+            "opencode/p",
+            "other/p",
+        ] {
+            r.session = name.into();
+            assert!(r.cli_record().is_none(), "{name}");
+        }
     }
     #[test]
     fn retained_refusal_requires_every_original_binding_and_a_bounded_reason() {

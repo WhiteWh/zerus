@@ -3,7 +3,7 @@ import type { NativeReadiness, ParentLinkOut, Reply } from "../../types";
 // catalog store's row: the Rust view row plus the presentation fields derived
 // from it once per upsert (store/catalog.ts `toSession`).
 
-export type AgentKind = "claude" | "codex" | "kimi" | "qwen" | "hermes" | "deepseek" | "opencode" | "ollama" | "agy" | "sh";
+export type AgentKind = "unknown" | "claude" | "codex" | "kimi" | "qwen" | "hermes" | "cursor" | "deepseek" | "opencode" | "ollama" | "agy" | "sh";
 
 
 /** Whether a session row or its inspected details belong to a legacy retired Antigravity ACP record. */
@@ -139,7 +139,9 @@ export interface Session {
   compactKeys?: [string, string];
   // What the guarded actions read, copied flat from the core's row: a nested
   // row in the store would double the cost of reconciling a large catalog.
-  /** The agent as the core reports it (`deepseek` for `dsh`); `agent` draws unknown agents as Claude. */
+  /** A discovered terminal may change its foreground program without changing identity. */
+  discovered?: import("../../types").TerminalObservation & { machine: string };
+  /** Command for action selection. A terminal's observed program is display-only. */
   cmd: string;
   /** Native backend identifier (`"agy"` for legacy retired ACP records; undefined for PTY sessions). */
   backend?: string;
@@ -252,6 +254,8 @@ export interface LocalItem {
   /** "Sending…", "Not sent", "Delivery not confirmed" or "Sent". */
   stamp: string;
   stampHint?: string;
+  sent?: boolean;
+  transport?: "codex-queue" | "terminal";
   /** A failed row's error line. */
   error: string;
   uncertain: boolean;
@@ -337,6 +341,7 @@ export interface ActivityItem {
   /** Receipt line under a user message ("Sent", "Queued at this time"). */
   receipt?: string;
   receiptHint?: string;
+  terminalReceipt?: boolean;
   /** A transport-only receipt with text also present in nearby native history. */
   compactTerminalReceipt?: boolean;
   /** Independent native input beside a matching submission. */

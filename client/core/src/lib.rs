@@ -21,6 +21,8 @@ pub mod cache_keepalive;
 pub mod catalog_cache;
 pub mod child_environment;
 pub mod claude_app;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod child_trust;
 pub mod clear_input;
 #[cfg(windows)]
 mod conpty;

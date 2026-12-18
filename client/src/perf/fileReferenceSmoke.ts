@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { catalog } from "../store/catalog";
 import { setDetailTab, setPage, setSelectedKey } from "../store/ui";
 import { notices } from "../store/notices";
-import { actOnSessionFile, closeSessionFile, downloadSessionFile, openSessionFile, sessionFile } from "../ui/sessions/sessionFiles";
+import { closeSessionFile, downloadSessionFile, openSessionFile, sessionFile } from "../ui/sessions/sessionFiles";
 import type { Session } from "../ui/sessions/types";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(test: () => boolean, reason: string) {
@@ -16,8 +16,8 @@ export async function fileReferenceSmoke(allowed: boolean) {
   const log = (line: string) => invoke("perf_log", { line: "file-reference-smoke: " + line });
   const session = { computer: "example-peer", catalogKey: "run:synthetic-file", cwdPath: "/srv/example" } as Session;
   const button = (text: string) => [...document.querySelectorAll<HTMLButtonElement>(".session-file button")].find((b) => b.textContent?.trim() === text);
-  async function show(path: string) {
-    openSessionFile(session, path);
+  async function show(path: string, source = session) {
+    openSessionFile(source, path);
     await until(() => !!document.querySelector("dialog.session-file[open]") && !!sessionFile() && !sessionFile()!.checking, "file dialog/cache check did not settle");
   }
   try {
@@ -27,6 +27,11 @@ export async function fileReferenceSmoke(allowed: boolean) {
     setPage("sessions"); setSelectedKey(replayKey); setDetailTab("activity");
     await until(() => !!document.querySelector(".act-scroll"), "Activity did not render");
     const focus = document.querySelector<HTMLButtonElement>(".rail button")!; focus.focus();
+    await show("~/preview%20%231.zip", { ...session, computer: "" });
+    require(!!button("Open file") && !!button("Open folder"), "local file actions are missing");
+    button("Open folder")!.click();
+    await until(() => !sessionFile(), "Open folder did not close the modal");
+    await log("LOCAL_REVEAL");
     await show("/srv/example/save.md");
     require(!!button("Download…") && !!button("Download and open"), "approved download buttons are missing");
     require(!button("Open local copy") && !button("Show file"), "local actions appeared before a successful copy");

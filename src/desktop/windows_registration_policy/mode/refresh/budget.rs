@@ -1,4 +1,4 @@
-//! Refresh has an independent Stop allocation inside the unchanged outer
+//! Refresh has independent Stop and Start allocations inside the unchanged outer
 //! bound. Deadlines are local timing limits, never native authority.
 use super::*;
 use std::time::{Duration, Instant};
@@ -14,9 +14,10 @@ pub(in crate::desktop) const PHASES: [Budget; 6] = [
 pub(in crate::desktop) fn duration(phase: Budget) -> Result<Duration> {
     Ok(match phase {
         Budget::Stop => Duration::from_secs(4),
-        Budget::Preflight | Budget::Hold | Budget::Start | Budget::Readiness | Budget::Release => {
-            phase.duration()
-        }
+        // Only the pre-RunEx StartOffered publication may use the six
+        // otherwise unallocated seconds. Keep the three-second reserve.
+        Budget::Start => phase.duration() + Duration::from_secs(6),
+        Budget::Preflight | Budget::Hold | Budget::Readiness | Budget::Release => phase.duration(),
         Budget::Rollback | Budget::Update => {
             bail!("Refresh cannot spend a Rollback or Update phase.")
         }
@@ -53,6 +54,17 @@ impl Deadlines {
         );
         Ok(())
     }
+    /// After publishing StartOffered, cap all remaining work through the
+    /// GUID save. This can only shorten the current phase and overall bounds.
+    pub(in crate::desktop) fn limit_runex(&mut self, now: Instant) -> Result<Instant> {
+        self.check(now)?;
+        ensure!(
+            matches!(PHASES.get(self.next - 1), Some(Budget::Start)),
+            "Original refresh RunEx requires the Start phase."
+        );
+        self.until = self.until.min(Budget::Start.deadline(now));
+        Ok(self.until)
+    }
     pub(in crate::desktop) fn enter(&mut self, phase: Budget, now: Instant) -> Result<Instant> {
         self.check(now)?;
         ensure!(
@@ -78,7 +90,9 @@ mod tests {
             .into_iter()
             .map(|p| duration(p).unwrap())
             .sum::<Duration>();
-        assert_eq!(total, Duration::from_secs(21));
+        assert_eq!(Budget::Start.duration(), Duration::from_secs(2));
+        assert_eq!(duration(Budget::Start).unwrap(), Duration::from_secs(8));
+        assert_eq!(total, Duration::from_secs(27));
         assert_eq!(Budget::exchange_timeout(), Duration::from_secs(30));
         assert!(total + Duration::from_secs(3) <= Budget::exchange_timeout());
         assert!(duration(Budget::Update).is_err() && duration(Budget::Rollback).is_err());
@@ -98,6 +112,27 @@ mod tests {
         assert!(clock.check(stop).is_err());
         assert!(clock.enter(Budget::Start, stop).is_err());
         assert_eq!(clock.until(), stop, "expiry renewed the original deadline");
+    }
+    #[test]
+    fn runex_limit_never_extends_a_phase_or_the_original_overall_deadline() {
+        let now = Instant::now();
+        for seconds in [1, 8, 30] {
+            let overall = now + Duration::from_secs(seconds);
+            let mut clock = Deadlines::new(now, overall).unwrap();
+            clock.enter(Budget::Hold, now).unwrap();
+            clock.enter(Budget::Stop, now).unwrap();
+            assert!(clock.limit_runex(now).is_err());
+            clock.enter(Budget::Start, now).unwrap();
+            let limit = Budget::Start.deadline(now).min(overall);
+            assert_eq!(clock.limit_runex(now).unwrap(), limit);
+            assert_eq!(
+                clock.limit_runex(now + Duration::from_millis(500)).unwrap(),
+                limit
+            );
+            assert!(clock.limit_runex(limit).is_err());
+            assert!(clock.enter(Budget::Readiness, limit).is_err());
+            assert_eq!(clock.until(), limit);
+        }
     }
     #[test]
     fn every_phase_is_clipped_to_the_same_declared_overall_deadline() {

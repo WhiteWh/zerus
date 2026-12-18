@@ -1,4 +1,4 @@
-"""Own the lazy Linux listing publisher of one InputTransport fixture."""
+"""Own the lazy listing publisher of one Linux or macOS InputTransport fixture."""
 
 from contextlib import suppress
 import json

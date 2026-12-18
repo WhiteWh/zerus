@@ -19,7 +19,8 @@ import { ActivityView, columnStyle } from "./Activity";
 import { KeepWarmChip } from "./KeepWarmChip";
 import { ShowInListButton } from "./ShowInList";
 import { AgentBadge, MachineBadge, StatusBadge, captionText, headerState, openCodeAvailabilityCaption, statusOf, folderOf } from "./SessionCard";
-import { detailTab, page, selected, setDetailTab, setMenu, subagentOpen, type MenuEntry } from "../../store/ui";
+import { useFeedReturn } from "../screens/overview-return";
+import { detailTab, page, setPage, selected, setDetailTab, setMenu, subagentOpen, type MenuEntry } from "../../store/ui";
 import { fallbackTab } from "./fallbackTab";
 import { activity, subagentActivity } from "../../store/session";
 import { activityReadOnly, type ActivitySource } from "../../store/activitySource";
@@ -28,7 +29,7 @@ import { catalog, computerOffline } from "../../store/catalog";
 import { copyIdentity, detailsFor, followedFor } from "../../store/actions";
 import { isRetiredAgy } from "./types";
 import { headerClearSlot, sessionIdentity } from "./actions-ui";
-import { actionEntries, copyEntries, freshActionEntry, switchEntry } from "./ActionDialogs";
+import { actionEntries, sessionEndEntries, copyEntries, freshActionEntry, switchEntry } from "./ActionDialogs";
 import { snapshotOf } from "./actions-ui";
 import { markEntry } from "./mark-entries";
 import { followViewedReplies } from "./viewed-reply";
@@ -96,6 +97,7 @@ function EmptyDetail() {
 }
 
 function Header() {
+  const feed = useFeedReturn();
   const s = () => selected()!;
   const tone = () => (statusOf(s()) === "attention" ? "attention" : statusOf(s()));
   // Details come from the followed session's Activity state value; the store
@@ -119,6 +121,11 @@ function Header() {
   const folders = () => folderEntries(s(), folderRequest(s(), details(), child()), folderStatus()?.scope === folderScope() ? folderStatus()?.status : undefined);
 
   const copyId = () => { void copyIdentity(snapshotOf(s()), details(), child()); };
+  const copyIdEntry = (): MenuEntry => {
+    const row = snapshotOf(s()), inspected = details(), agent = child();
+    return { label: identity().caption, icon: "copy", disabled: !identity().value,
+      action: () => { void copyIdentity(row, inspected, agent); } };
+  };
   const act = createMemo(() => actionEntries(s(), details()));
   const copies = createMemo(() => copyEntries(s(), details()));
   const mark = createMemo(() => markEntry(s()));
@@ -132,7 +139,7 @@ function Header() {
   const actions = (): MenuEntry[] => [
     folders().folder,
     folders().shell,
-    { label: identity().caption, icon: "copy", disabled: !identity().value, action: copyId },
+    copyIdEntry(),
     { separator: true },
     act().rename,
     act().fork,
@@ -148,13 +155,15 @@ function Header() {
     ...(mark() ? [mark()!] : []),
     { separator: true },
     ...(slot() === "fresh" && fresh() ? [fresh()!] : slot() === "clear" ? [clearEntry()] : []),
-    ...(act().archive ? [act().archive!] : []),
-    ...(act().stopSaved ? [act().stopSaved!] : []),
-    act().end,
+    ...sessionEndEntries(act()),
   ];
   return (
     <header class="detail-head">
       <div class="dh-row1">
+        <Show when={!subagentOpen() && feed.position?.id === s().key}>
+          <button type="button" class="icon-btn" title={tr("Back to dashboard list")} aria-label={tr("Back to dashboard list")}
+            onClick={() => { feed.back = true; setPage("dashboard"); }}><Icon name="chevron-left" size={16} /></button>
+        </Show>
         <h1 class="ell" title={s().name}>{s().project} / {sessionTitle(s())}<Show when={subagentOpen()}> / {s().subagents?.find((k) => k.id === subagentOpen())?.name}</Show></h1>
         <LazyBoundary><LeadTitleBadge /></LazyBoundary>
         <ShowInListButton />
@@ -228,14 +237,14 @@ createRoot(() => {
     const followed = followedFor(s.key);
     const details = detailsFor(s, !computerOffline(s.computer), followed);
     if (isRetiredAgy(s, followed.value ?? details)) return undefined;
-    return JSON.stringify([s.key, s.name, s.runId, s.terminalConversationId ?? s.conversationId, s.cmd, s.state, s.terminalSupported, s.terminalReported, s.terminalAttachSupported,
+    return JSON.stringify([s.key, s.name, s.discovered?.id, s.runId, s.terminalConversationId ?? s.conversationId, s.cmd, s.state, s.terminalSupported, s.terminalReported, s.terminalAttachSupported,
       s.terminalAttachReported, !computerOffline(s.computer), followed.value ?? details ?? null]);
   });
   // A new row or known OpenCode binding withdraws old input before status I/O.
   createEffect(on(() => {
     const s = selected();
     return JSON.stringify(s?.cmd === "opencode"
-      ? [s.key, s.runId, s.terminalConversationId ?? s.conversationId] : [s?.key]);
+      ? [s.key, s.runId, s.terminalConversationId ?? s.conversationId] : [s?.key, s?.discovered?.id]);
   }, () => { terminal.leaveSession(); }, { defer: true }));
   let terminalStatusRequest = 0;
   createEffect(on(inputs, (input) => {
@@ -268,8 +277,8 @@ export const tabs = () => {
   const retired = isRetiredAgy(s, s ? followedFor(s.key).value : undefined);
   const all = [
     { id: "activity" as const, label: tr("Activity"), show: true },
-    { id: "terminal" as const, label: tr("Terminal"), show: !retired && !!terminalTexts()?.supported && !subagentOpen() },
-    { id: "native" as const, label: tr("Native UI"), show: s?.agent === "deepseek" && !subagentOpen() },
+    { id: "terminal" as const, label: tr("Terminal"), show: !retired && (s?.discovered ? s.terminalSupported : !!terminalTexts()?.supported) && !subagentOpen() },
+    { id: "native" as const, label: tr("Native UI"), show: !s?.discovered && s?.agent === "deepseek" && !subagentOpen() },
     processesTab(flag("processes/enabled"), count),
     { id: "taskview" as const, label: tr("Task View"), show: detailTab() === "taskview" && !!selectedTask() },
     // Task 9: the selected session's team (its lead's or a member's session).

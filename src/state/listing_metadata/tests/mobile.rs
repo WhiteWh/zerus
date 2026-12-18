@@ -198,6 +198,9 @@ fn old_live_projectors_rebuild_in_bounded_steps_instead_of_becoming_public_proof
 #[cfg(unix)]
 fn full_canonical_file_admission_and_original_byte_bound_are_independent() {
     let root = fixture();
+    // macOS commonly exposes the temporary directory through the /var
+    // symlink. Selected records require a root with no redirected components.
+    let canonical_root = crate::platform::canonical(root.path()).unwrap();
     let source = path(root.path());
     let mut value = record();
     value.as_object_mut().unwrap().remove("shell_jobs");
@@ -210,7 +213,7 @@ fn full_canonical_file_admission_and_original_byte_bound_are_independent() {
     let mut files = 0;
     for _ in 0..256 {
         listing::selected_record(
-            root.path(),
+            &canonical_root,
             key,
             seed,
             &mut bytes,
@@ -222,7 +225,7 @@ fn full_canonical_file_admission_and_original_byte_bound_are_independent() {
     }
     assert_eq!(files, 256);
     let error = listing::selected_record(
-        root.path(),
+        &canonical_root,
         key,
         seed,
         &mut bytes,
@@ -239,7 +242,7 @@ fn full_canonical_file_admission_and_original_byte_bound_are_independent() {
     bytes = (16 << 20) - length;
     files = 0;
     listing::selected_record(
-        root.path(),
+        &canonical_root,
         key,
         seed,
         &mut bytes,
@@ -250,7 +253,7 @@ fn full_canonical_file_admission_and_original_byte_bound_are_independent() {
     .unwrap();
     assert_eq!(bytes, 16 << 20);
     let error = listing::selected_record(
-        root.path(),
+        &canonical_root,
         key,
         seed,
         &mut bytes,

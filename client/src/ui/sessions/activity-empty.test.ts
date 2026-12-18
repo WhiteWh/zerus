@@ -22,6 +22,6 @@ describe("empty Activity guidance", () => {
       expect(emptyActivity(summary, true)).toEqual(appear);
     }
     expect(emptyActivity(undefined, false)).toEqual({
-      title: "Activity will appear here", text: "This session has no recorded activity. Open its terminal to see the agent." });
+      title: "Activity will appear here", text: "This session has no recorded activity. Open the terminal to see what’s running." });
   });
 });

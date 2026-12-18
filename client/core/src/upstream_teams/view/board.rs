@@ -45,6 +45,15 @@ fn member_cards(status: &Value) -> Vec<MemberCard> {
             state: or_default(member, "state", "not_created"),
             lead: member.get("id").and_then(Value::as_str) == Some(lead.as_str()),
             session: session(member),
+            worktree: member["worktree"]
+                .as_str()
+                .filter(|path| {
+                    status["team"]["status"] == "archived"
+                        && !path.is_empty()
+                        && path.len() <= 8192
+                        && !path.chars().any(char::is_control)
+                })
+                .map(str::to_owned),
             model: optional_name(member, "model"),
             person_stopped: flag(member, "person_stopped"),
             effort: optional_name(member, "effort"),
@@ -261,9 +270,10 @@ pub fn team(status: &Value, queue: &Value) -> TeamView {
         planning: super::planning::project(status),
         plan: None,
         bar: TeamBar {
+            archive_cleanup_pending: flag(status, "archive_cleanup_pending").then_some(true),
             id: name(team, "id"),
             project: name(team, "project"),
-            name: name(team, "name"),
+            name: text(team, "name", 256),
             status: name(team, "status"),
             goal: text(team, "goal", TEXT_CHARS),
             lead: name(team, "lead"),

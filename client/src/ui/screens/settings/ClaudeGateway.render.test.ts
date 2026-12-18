@@ -75,6 +75,21 @@ it("opts in explicitly and saves the exact base revision", async () => {
   expect(services.folder).not.toHaveBeenCalled();
 });
 
+it("keeps the previous confirmation in place but inert while rechecking the route", async () => {
+  const pending: ClaudeGatewayView = { ...ready, status: "unconfigured", reason: "route_unverified",
+    confirmation_reference: "a".repeat(64) };
+  const host = mount(pending);
+  await loaded(host, "Unconfigured");
+  const confirm = button(host, "Confirm route");
+  button(host, "Refresh").click();
+  expect(confirm.isConnected).toBe(true);
+  expect(confirm.disabled).toBe(true);
+  confirm.click();
+  expect(services.profile).toHaveBeenCalledTimes(2);
+  await vi.waitFor(() => expect(confirm.disabled).toBe(false));
+  expect(button(host, "Confirm route")).toBe(confirm);
+});
+
 it("requires an explicit confirmation of the saved route and permits revocation", async () => {
   const reference = "a".repeat(64);
   const newRevision = "6f576b2d-e532-4f00-8f05-a1f1a913a7ab";

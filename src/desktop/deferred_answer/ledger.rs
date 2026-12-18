@@ -3,11 +3,11 @@
 //! admitted native plans; the runtime holds and rechecks its real current
 //! guard before admission and reservation. Rows, imported records and status
 //! grant no execution rights.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::receipt;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use zerus_client_core::desktop::deferred_answer::Read;
 use zerus_client_core::desktop::deferred_answer::{
     self as wire, Intent, Phase, Plan, Receipt, Verified,
@@ -720,7 +720,7 @@ fn record(tx: &Transaction<'_>, row: &Row, code: &str) -> Result<()> {
 /// Settles the receipt at the original's physical drain, from the CLI receipt
 /// read after it. Takes the transaction, the exact acquired lock and the
 /// objects the read used, so none is released before commit.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) fn drained(
     tx: Transaction<'_>,
     row: Row,

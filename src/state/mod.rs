@@ -59,6 +59,8 @@ mod external_agents;
 mod fork;
 mod goals;
 mod hermes;
+pub(crate) mod cursor;
+pub(crate) use cursor::account_models as cursor_account_models;
 /// WhiteWh fork: the Hermes session an hgs conversation of Hermes came from.
 pub(crate) fn hermes_native_id(conversation: &str) -> Option<String> {
     hermes::native_id(conversation)
@@ -72,7 +74,7 @@ mod hook_caller;
 pub(crate) mod hook_health;
 mod input;
 mod input_hold;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native_launch;
 pub(crate) use input::dialog_clause;
 // Its only callers are the Teams actor's tests, which run on Linux and macOS.
@@ -84,10 +86,10 @@ pub(crate) use input::task_refusal;
 pub(crate) use input::{Lookup as ReceiptLookup, Submission};
 // The session resume actor's readiness rule (zerus-5wmh.66.4.9), on its
 // platforms only.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use input::{first_message_ready, resumed_readiness, Readiness as ResumedReadiness};
-// Only the session resume leaf, Linux and macOS, reads it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
+pub(crate) use input::first_message_ready;
+pub(crate) use input::{resumed_readiness, Readiness as ResumedReadiness};
+// Only the session resume leaf reads this.
 pub(crate) use input::ResumedSupervisor;
 mod input_queue;
 mod journal;
@@ -216,12 +218,9 @@ pub(crate) fn capture_test_spawn_pin(record: &mut Value, pid: u32) {
     process_index_writer::capture_spawn(record, &identity);
 }
 mod labels;
-/// How every reader decides what the label index proves (zerus-ucck P3a);
-/// the native readers that need it outside this module run on Unix.
-#[cfg(unix)]
+/// How every reader decides what the label index proves (zerus-ucck P3a).
 pub(crate) use labels::prove as prove_label_index;
 /// How every reader of the ID layout checks a record's own identity.
-#[cfg(unix)]
 pub(crate) use storage::is_id_layout_record;
 mod provider_messages;
 mod provider_binding;
@@ -246,6 +245,8 @@ mod notifications;
 /// The per-child switch of the owner-approved question route (zerus-sa9qn.32).
 pub(crate) mod question_routing;
 pub(crate) mod question_route_outcomes;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod child_trust;
 pub(crate) mod parent_link;
 pub(crate) mod person_turn;
 mod recipes;
@@ -290,7 +291,6 @@ mod untracked_shell;
 mod session_action;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use session_action::fixture_receipt as lifecycle_fixture_receipt;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use session_action::observe_held as observe_held_lifecycle_receipt;
 pub(crate) use session_action::{
     observe_original as observe_lifecycle_receipt, status_machine as lifecycle_receipt_machine,
@@ -367,7 +367,7 @@ pub(crate) fn fixture_create_worktree(args: &[String]) -> Result<Value> {
 }
 mod worktree_requests;
 // The creation worktree actor's only entry into the owned effect.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use {
     worktree_requests::{create_owned as create_worktree_owned, original_receipt as worktree_request_receipt, ReceiptRoot as WorktreeReceiptRoot},
     worktrees::{Control as WorktreeControl, Step as WorktreeStep},
@@ -476,7 +476,7 @@ pub(crate) fn state_root() -> PathBuf {
 }
 
 pub(super) type Result<T> = std::result::Result<T, String>;
-pub(super) const AGENTS: &[&str] = &["claude", "codex", "kimi", "qwen", "hermes", "agy"];
+pub(super) const AGENTS: &[&str] = &["claude", "codex", "kimi", "qwen", "hermes", "cursor", "agy"];
 
 /// The entry points other modules call fail first where this computer runs no
 /// local sessions (a Windows control console), as they always have there.
@@ -580,7 +580,7 @@ pub(super) fn home_var(agent: &str) -> Result<&'static str> {
 
 pub(super) fn optional_home_var(agent: &str) -> Result<Option<&'static str>> {
     match agent {
-        "agy" => Ok(None),
+        "agy" | "cursor" => Ok(None),
         _ => home_var(agent).map(Some),
     }
 }
@@ -723,7 +723,34 @@ pub(super) fn home() -> PathBuf {
     crate::platform::home_dir().unwrap_or_else(|| "/".into())
 }
 
-fn directories(path: &str, hidden: bool, creation: bool) -> Result<Value> {
+#[cfg(windows)]
+fn mobile_directory(path: &str, create: Option<&str>) -> Result<Value> {
+    let path = if path == "~" && create.is_none() {
+        home()
+    } else {
+        PathBuf::from(path)
+    };
+    let text = path.to_str().ok_or("Unsupported folder name")?;
+    if !matches!(text.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+        || text.len() > 4096
+        || text[3..].split(['/', '\\']).any(|name| !text[3..].is_empty() && repositories::validate_name(name).is_err())
+    {
+        return Err("Choose a local Windows folder".into());
+    }
+    let parent = if create.is_some() {
+        path.parent().ok_or("Choose a new folder name")?
+    } else {
+        path.as_path()
+    };
+    let _pin = repositories::directory::Directory::open(parent)?;
+    if let Some(id) = create {
+        create_directory(text, id)
+    } else {
+        directories(text, false, false, true)
+    }
+}
+
+fn directories(path: &str, hidden: bool, creation: bool, _mobile: bool) -> Result<Value> {
     if path.chars().any(|c| c < ' ') {
         return Err("directory paths cannot contain control characters".into());
     }
@@ -747,6 +774,15 @@ fn directories(path: &str, hidden: bool, creation: bool) -> Result<Value> {
         };
         if (!hidden && name.starts_with('.')) || name.chars().any(|c| c < ' ') {
             continue;
+        }
+        #[cfg(windows)]
+        if _mobile {
+            use std::os::windows::fs::MetadataExt;
+            if repositories::validate_name(&name).is_err()
+                || !entry.metadata().is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
+            {
+                continue;
+            }
         }
         if entry.path().is_dir() {
             entries.push(json!({"name": name, "path": entry.path(),
@@ -847,14 +883,8 @@ pub fn merge_listing_archives(
         include_archives,
         None,
         &ListingReplies::default(),
-        CanonicalListing::Reconcile,
     )
     .map_err(|error| error.to_string())
-}
-
-pub(crate) enum CanonicalListing {
-    Display,
-    Reconcile,
 }
 
 pub(crate) fn merge_canonical_listing(
@@ -863,12 +893,11 @@ pub(crate) fn merge_canonical_listing(
     include_archives: bool,
     until: std::time::Instant,
     replies: &ListingReplies,
-    mode: CanonicalListing,
 ) -> anyhow::Result<Value> {
     let issues = if root().exists() {
         Some(listing_metadata::DisplayIssueCapture::new(&root(), until)?)
     } else { None };
-    merge_listing_archives_inner(box_value, ids, include_archives, issues, replies, mode)
+    merge_listing_archives_inner(box_value, ids, include_archives, issues, replies)
 }
 
 fn merge_listing_archives_inner(
@@ -877,7 +906,6 @@ fn merge_listing_archives_inner(
     include_archives: bool,
     mut issues: Option<listing_metadata::DisplayIssueCapture>,
     replies: &ListingReplies,
-    mode: CanonicalListing,
 ) -> anyhow::Result<Value> {
     use anyhow::Context as _;
     local_sessions().map_err(anyhow::Error::msg)?;
@@ -892,12 +920,7 @@ fn merge_listing_archives_inner(
         let (snapshot, names) = live_sessions().map_err(anyhow::Error::msg)?;
         let saved = if let Some(issues) = issues.as_mut() {
             let records = storage::records_display(issues)?;
-            // Ordinary display reads on a non-indexed host must leave
-            // unrelated completed sessions to the lifecycle owner.
-            match mode {
-                CanonicalListing::Display => Ok(records),
-                CanonicalListing::Reconcile => archive::reconcile_active_records_locked(&snapshot, records),
-            }
+            archive::reconcile_active_records_locked(&snapshot, records)
         } else {
             // Archived rows come from the bounded archive preview below.
             archive::read_active(&snapshot)
@@ -1198,7 +1221,12 @@ fn catalog_process_unverified(record: &Value) -> bool {
                 .and_then(crate::platform::process_start_time)
                 .is_some_and(|current| !current.is_empty() && current != saved_start)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use crate::platform::ProcessState::{Running, Stopped};
+        matches!(original_process_states(record), Some((Running | Stopped, Some(Running | Stopped))))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = record;
         false
@@ -1269,7 +1297,11 @@ pub(crate) fn listed_rows(listing: &backend::Listing) -> Vec<Value> {
         let mut parts = name.splitn(3, '/'); let cmd = parts.next().unwrap_or("");
         let project = parts.next().filter(|s| !s.is_empty()); let tag = parts.next().filter(|s| !s.is_empty());
         let ttys: Vec<&str> = listing.clients.iter().filter_map(|client| if client.session == name { Some(client.terminal.as_str()) } else { None }).collect();
-        json!({"name":name,"cmd":cmd,"project":project,"tag":tag,"attached":row.attached,"clients":ttys,"created":row.created,"launch_id":row.launch_id})
+        let mut value = json!({"name":name,"cmd":cmd,"project":project,"tag":tag,"attached":row.attached,"clients":ttys,"created":row.created,"launch_id":row.launch_id});
+        if let Some(discovery) = &row.discovery {
+            value["discovered_terminal"] = discovery.clone();
+        }
+        value
     }).collect()
 }
 
@@ -1923,7 +1955,7 @@ pub(crate) fn observe_send(name: &str) -> Result<i32> {
     input::observe_dispatch(name)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn send_verified(
     entry: &crate::cli::VerifiedCodexInput, name: &str, observe: bool,
 ) -> Result<i32> {
@@ -1937,7 +1969,6 @@ pub(crate) fn send_desktop_verified(permit: &crate::desktop::verified_send::Perm
     input::send_desktop_verified(permit)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn codex_clear_pending(record: &Value) -> bool {
     clear_context::send::pending(record)
 }
@@ -2581,6 +2612,17 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
     if command == "git-status" { return git_status::dispatch(args); }
     if command == "git-diff" { return git_status::dispatch_diff(args); }
     if command == "dirs" {
+        #[cfg(windows)]
+        if args.first().map(String::as_str) == Some("--mobile") {
+            let value = match args {
+                [_, path] => mobile_directory(path, None)?,
+                [_, create, path, option, id] if create == "--create" && option == "--request-id" =>
+                    mobile_directory(path, Some(id))?,
+                _ => return Err("Invalid mobile folder request".into()),
+            };
+            println!("{value}");
+            return Ok(0);
+        }
         if args.first().map(String::as_str) == Some("--create") {
             let request_id;
             let (path, id) = match args {
@@ -2606,7 +2648,8 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
             directories(
                 paths.first().map(String::as_str).unwrap_or("~"),
                 hidden,
-                creation
+                creation,
+                false
             )?
         );
         return Ok(0);

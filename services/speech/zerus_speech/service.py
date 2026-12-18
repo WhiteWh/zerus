@@ -1,4 +1,3 @@
-import json
 import os
 from pathlib import Path
 import socket
@@ -6,7 +5,8 @@ import socketserver
 import stat
 import threading
 
-from .jobs import AdmissionError, Jobs, canonical_uuid, private_directory
+from .jobs import Jobs, private_directory
+from .response import response
 
 MAX_REQUEST_BYTES = 5_130_000
 
@@ -14,32 +14,14 @@ MAX_REQUEST_BYTES = 5_130_000
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(10)
-        request = None
+        raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
+        if len(raw) > MAX_REQUEST_BYTES or not raw.endswith(b"\n"):
+            raw = None
+        result = response(self.server.jobs, raw)
         try:
-            raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
-            if len(raw) > MAX_REQUEST_BYTES or not raw.endswith(b"\n"):
-                raise ValueError("Speech request is too large or incomplete")
-            request = json.loads(raw)
-            result = self.server.jobs.handle(request)
-        except AdmissionError as error:
-            result = {"schema": 1, "state": "failed", "error_code": error.code, "error": str(error)}
-        except (ValueError, TypeError, KeyError, RecursionError) as error:
-            result = {"schema": 1, "state": "failed", "error_code": "invalid_request", "error": str(error)[:256]}
-        except (OSError, sqlite_error):
-            result = {"schema": 1, "state": "failed", "error_code": "service_failure", "error": "Speech service request failed"}
-        if "job_id" not in result and isinstance(request, dict):
-            try:
-                result["job_id"] = canonical_uuid(request.get("request_id", request.get("job_id")))
-            except (ValueError, TypeError):
-                pass
-        try:
-            self.wfile.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
+            self.wfile.write(result + b"\n")
         except OSError:
             pass
-
-
-# Database error text can contain local paths; never return it to remote clients.
-from sqlite3 import Error as sqlite_error
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

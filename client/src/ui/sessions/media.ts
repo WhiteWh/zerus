@@ -112,8 +112,12 @@ export interface MediaAnswer {
   name: string;
 }
 
-/** The note a tile shows instead of the picture; "" when it shows the file. */
-export function mediaNote(answer: Pick<MediaAnswer, "state"> & Partial<Pick<MediaAnswer, "code" | "detail">> | undefined, machine: string): string {
+export function mediaFailure(kind?: MediaKind) {
+  return kind === "video" ? tr("Video preview unavailable.") : tr("This picture cannot be shown.");
+}
+
+/** The note for a tile without a preview. */
+export function mediaNote(answer: Pick<MediaAnswer, "state"> & Partial<Pick<MediaAnswer, "code" | "detail" | "kind">> | undefined, machine: string): string {
   if (!answer || answer.state === "loading") return tr("Loading…");
   if (answer.state === "click") return tr("From %1", machine);
   if (answer.state === "ready") return "";
@@ -123,8 +127,8 @@ export function mediaNote(answer: Pick<MediaAnswer, "state"> & Partial<Pick<Medi
     case "too_large": return tr("Too large for a preview");
     case "offline": return tr("%1 is offline", machine);
     case "invalid": return tr("The file reference is invalid.");
-    case "not_media": return tr("This picture cannot be shown.");
-    default: return answer.detail || tr("This picture cannot be shown.");
+    case "not_media": return mediaFailure(answer.kind);
+    default: return answer.detail || mediaFailure(answer.kind);
   }
 }
 

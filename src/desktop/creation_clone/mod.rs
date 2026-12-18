@@ -1,20 +1,18 @@
 //! The actor owns clone admission, fixed plans and actual original custody.
 //! Creation records remain separate from task-start reconciliation bindings.
 // Its Machine/Lease guard is shared with the worktree leaf; Consent is not.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(in crate::desktop) mod lease;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::desktop) use lease::{Lease, Machine};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod runtime;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) use runtime::Runtime;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod recovery;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) use recovery::Recovery;
-#[cfg_attr(windows, allow(dead_code))]
-// Windows keeps bounded receipts; this first executor is POSIX-only.
 mod ledger;
 
 // Merge-order allocation after the actual notification-controls migration.

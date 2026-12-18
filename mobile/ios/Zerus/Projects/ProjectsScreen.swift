@@ -20,6 +20,7 @@ struct ProjectsScreen: View {
             }
             .toolbar { MainToolbar(settings: $settings) }
             .navigationTitle("Projects")
+            .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: ProjectKey.self) { key in
                 if let project = model.projects.first(where: { $0.key == key }) {
                     ProjectDetails(project: project, onViewSessions: { onViewSessions(project) })
@@ -38,7 +39,12 @@ struct ProjectsScreen: View {
         }
         return List {
             Section {
-                Text("Your work across connected machines").foregroundStyle(Theme.muted).listRowBackground(Color.clear)
+                HStack {
+                    Text("Projects (\(visible.count))").font(.footnote.weight(.medium)).foregroundStyle(Theme.muted)
+                    Spacer()
+                    WorkspaceSync()
+                }
+                .listRowBackground(Color.clear)
                 if model.demo {
                     Text("Preview data. Pair a workspace to view your projects.").font(.footnote).foregroundStyle(Theme.amber).listRowBackground(Color.clear)
                 }
@@ -67,12 +73,12 @@ private struct ProjectCard: View {
     let project: ProjectSummary
 
     var body: some View {
-        let count = model.sessions.filter { $0.projectKey == project.key && !SessionFilters.archived($0) }.count
+        let count = model.listPresentation.projectCounts[project.key, default: 0]
         let accent = Color(projectHex: project.color) ?? Theme.mint
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 GlyphView(glyph: .projects, color: accent).frame(width: 22, height: 22)
-                Text(project.name).font(.system(size: 19, weight: .semibold))
+                Text(project.name).font(.headline)
             }
             HStack(spacing: 8) {
                 Tag(text: "\(count) \(count == 1 ? "session" : "sessions")", color: accent)
@@ -152,7 +158,7 @@ struct ProjectDetails: View {
     let onViewSessions: () -> Void
 
     var body: some View {
-        let count = model.sessions.filter { $0.projectKey == project.key && !SessionFilters.archived($0) }.count
+        let count = model.listPresentation.projectCounts[project.key, default: 0]
         List {
             Section {
                 Text(model.connections.first { $0.id == project.key.connectionId }?.displayName ?? (model.demo ? "Preview workspace" : ""))

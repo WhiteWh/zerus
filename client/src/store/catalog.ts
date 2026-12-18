@@ -1,7 +1,8 @@
 import { batch, createMemo, createSignal, untrack } from "solid-js";
 import { createCatalogParents } from "./catalogParents";
 import { createTaskTargets } from "./taskTargets";
-import { applyMachines } from "./machines";
+import { checkTerminalReplacement, saveTerminal, terminalParent } from "./discovered";
+import { applyMachines, machineCards } from "./machines";
 import { gitFor, gitPath } from "./gitStatus";
 import { createStore, produce, reconcile, unwrap } from "solid-js/store";
 import type { Batch, ComputerId, RowOut, ViewRow } from "../types";
@@ -58,13 +59,14 @@ export interface CatalogState {
 }
 
 const KINDS = new Set<Status>(["attention", "working", "background", "scheduled", "ready", "error", "offline", "paused", "waiting", "starting", "ended"]);
-const AGENTS = new Set<AgentKind>(["claude", "codex", "kimi", "qwen", "hermes", "deepseek", "opencode", "ollama", "agy", "sh"]);
+const AGENTS = new Set<AgentKind>(["claude", "codex", "kimi", "qwen", "hermes", "cursor", "deepseek", "opencode", "ollama", "agy", "sh"]);
 
 /** The presentation kind of a view row; Qt gives `sh` its own Shell badge. */
 export function agentKind(agent: string | undefined): AgentKind {
   const a = (agent ?? "").toLowerCase();
   if (a === "dsh") return "deepseek";
-  return AGENTS.has(a as AgentKind) ? (a as AgentKind) : "claude";
+  if (["bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "shell"].includes(a)) return "sh";
+  return AGENTS.has(a as AgentKind) ? (a as AgentKind) : "unknown";
 }
 
 /**
@@ -122,7 +124,12 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
   const known = KINDS.has((v.status ?? "").toLowerCase() as Status) || !v.status;
   const reason = typeof v.attention === "string" ? v.attention : phase === "approval" ? "approval" : phase === "input" ? "question" : "";
   // The core words the caption as Qt does; a status that is not a kind is a caption too.
-  const caption = text(v.caption) || (known ? captionOf(status, v) : text(v.status));
+  const candidate = v.discovered_terminal;
+  const discovered = candidate && !v.tracked && !v.session_id && !v.run_id && !v.conversation_id && !v.launch_id
+    && (!v.state || v.state === "running") && /^\d{1,10}:\d{1,20}:\d{1,20}$/.test(candidate.id)
+    && candidate.id.split(":")[2] === String(v.created) ? { ...candidate, machine: machineCards[computer]?.machine_id || JSON.stringify([computer, v.machine]) } : undefined;
+  const caption = discovered ? "tmux" : text(v.caption) || (known ? captionOf(status, v) : text(v.status));
+  const summary = discovered ? "" : text(v.summary);
   const attention: Session["attention"] = status === "attention" ? (reason === "approval" ? "approval" : reason === "question" ? "question" : "reply") : undefined;
   const quiet = quietTeamReply(computer, key, v);
   const readiness = v.native_readiness;
@@ -136,11 +143,12 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     catalogKey: key,
     computer,
     name: text(v.name),
-    title: text(v.title) || text(v.name),
+    title: discovered ? text(v.name) : text(v.title) || text(v.name),
     machine: text(v.machine) || computer || "this computer",
     rawMachine: text(v.machine),
     project: text(v.project) || "Inbox",
-    agent: agentKind(v.agent),
+    discovered,
+    agent: agentKind(discovered?.program ?? v.agent),
     model: text(v.model),
     effort: optional(v.effort),
     cwd: text(v.folder),
@@ -153,7 +161,7 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     status,
     caption,
     phase: phase || undefined,
-    summary: text(v.summary),
+    summary,
     unread: !!v.unread && !quiet,
     draft: false,
     muted: !!v.muted,
@@ -186,13 +194,13 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
       && Number.isSafeInteger(v.favorite_revision) && v.favorite_revision >= 0
       ? { on: v.favorite, revision: v.favorite_revision } : undefined,
     nativeReadiness,
-    parent: v.parent ?? undefined,
-    quiet: !!v.quiet,
+    parent: discovered ? terminalParent(discovered, discovered.machine) : v.parent ?? undefined,
+    quiet: !discovered && !!v.quiet,
     conversationId: optional(v.conversation_id),
     terminalConversationId: typeof v.conversation_id === "string" ? v.conversation_id : undefined,
     compactKeys: v.compact_keys,
-    cmd: text(v.agent),
-    accountProvider: text(v.account_provider) || (v.agent === "deepseek" ? "dsh" : text(v.agent)),
+    cmd: discovered ? "tmux" : text(v.agent),
+    accountProvider: discovered ? "" : text(v.account_provider) || (v.agent === "deepseek" ? "dsh" : text(v.agent)),
     accountId: text(v.account_id),
     accountHome: text(v.account_home),
     accountReported: v.account_binding_reported ?? (typeof v.account_id === "string" || typeof v.account_home === "string"),
@@ -222,13 +230,13 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     terminalReported: !!v.terminal_reported,
     terminalAttachSupported: !!v.terminal_attach_supported,
     terminalAttachReported: !!v.terminal_attach_reported,
-    bulkLifecycle: v.bulk_lifecycle_supported ?? (v.backend !== "agy" && text(v.agent) !== "opencode"),
+    bulkLifecycle: !discovered && (v.bulk_lifecycle_supported ?? (v.backend !== "agy" && text(v.agent) !== "opencode")),
     // The host's values the marks overlay reads.
     created: typeof v.created === "number" ? Math.trunc(v.created) : 0,
     fingerprint: text(v.attention_fingerprint),
     needsAction: !!v.needs_action,
     ackStatus: v.acknowledged_status ? statusOf({ name: "", status: v.acknowledged_status }) : status,
-    ackCaption: text(v.acknowledged_caption) || caption,
+    ackCaption: discovered ? caption : text(v.acknowledged_caption) || caption,
     unreadCandidate: typeof v.unread_candidate === "boolean" ? v.unread_candidate : undefined,
     baseAttentionNeeded: typeof v.needs_attention === "boolean" ? v.needs_attention : undefined,
     baseChildAttention: !!v.child_attention,
@@ -238,7 +246,7 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     baseAttention: attention,
     baseUnread: !!v.unread && !quiet,
     quietReply: quiet,
-    baseSummary: text(v.summary),
+    baseSummary: summary,
     baseMuted: !!v.muted,
     readReplyId: optional(v.read_reply_id),
     localReadReply: !!v.local_read_reply,
@@ -412,8 +420,9 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
 
   // The durable-identity index (sessionRowId below), maintained
   // incrementally: `owners` maps each indexed row id to the identity key it
-  // contributes and `members` maps each identity key to its rows in catalog
-  // arrival order, the first being the winner. A batch's upserted and removed
+  // contributes and `members` groups rows by computer and durable session ID
+  // in arrival order. Drafts span conversations, while bindings below still
+  // require the exact conversation. A batch's upserted and removed
   // rows update these in place, so the index never rebuilds across the whole
   // catalog, and `identityRev` bumps only when an indexed row actually
   // changed: an unrelated revision — a computer status, a marks or draft
@@ -430,15 +439,17 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
   /** A row's durable identity key; undefined when it has no session ID. */
   const identityKeyOf = (row: Pick<Session, "computer" | "sessionId" | "conversationId">) =>
     row.sessionId ? `${row.computer}\n${row.sessionId}\n${row.conversationId || ""}` : undefined;
+  const memberKey = (identity: string) => identity.split("\n", 2).join("\n");
 
   /** Drop one row's membership; the next arrival of its key stays first. */
   const dropMember = (id: string, key: string) => {
     owners.delete(id);
-    const list = members.get(key);
+    const bucket = memberKey(key);
+    const list = members.get(bucket);
     if (!list) return;
     const at = list.indexOf(id);
     if (at >= 0) list.splice(at, 1);
-    if (!list.length) members.delete(key);
+    if (!list.length) members.delete(bucket);
   };
 
   /**
@@ -452,10 +463,15 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
     const key = identityKeyOf(row);
     const previous = owners.get(id);
     if (key === previous) return false;
+    if (previous !== undefined && key !== undefined && memberKey(previous) === memberKey(key)) {
+      owners.set(id, key);
+      return true;
+    }
     if (previous !== undefined) dropMember(id, previous);
     if (key === undefined) return true;
-    const list = members.get(key);
-    if (!list) members.set(key, [id]);
+    const bucket = memberKey(key);
+    const list = members.get(bucket);
+    if (!list) members.set(bucket, [id]);
     else {
       const at = catalog.order.indexOf(id);
       if (at < 0) list.push(id);
@@ -501,6 +517,7 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
     const previous = unwrap(catalog.rows[id]);
     updateUnread(unreadKey(previous), unreadKey(next));
     taskTargets.update(previous, next);
+    checkTerminalReplacement(previous, next);
     parents.update(previous, next);
     if (previous && densityListeners.size) {
       const a = previous.compactKeys, b = next.compactKeys;
@@ -668,7 +685,7 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
         for (const listener of replacedListeners) listener(from, to);
       }
       for (const next of upserted) inheritReplaced(next);
-      git.apply(b.git ?? []);
+      git.apply(b.git ?? [], !!(b.computers.length || b.replaces.length || gone.size), upserted);
       if (b.computers.length || b.replaces.length || b.removes.length || b.upserts.length) changed();
     });
   }
@@ -685,12 +702,31 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
    * take their mark from the same set.
    */
   function setDraftKeys(keys: readonly string[]) {
+    const previous = drafts;
     drafts = new Set(keys);
     childDraftParents = new Set(keys.filter((key) => key.split("\n").length === 4).map((key) => key.split("\n").slice(0, 2).join("\n")));
+    // The hub publishes a bounded set. Resolve only changed owners using
+    // the same name and durable-ID indexes that follow renames and restarts.
+    const affected = new Set<string>();
+    const collect = (key: string) => {
+      const parts = key.split("\n");
+      if (parts.length !== 2 && parts.length !== 4) return;
+      const [computer, name] = parts;
+      const identity = JSON.stringify([computer, name]);
+      for (const id of currentNames.get(identity) ?? []) affected.add(id);
+      for (const id of archivedNames.get(identity) ?? []) affected.add(id);
+      if (name.startsWith("id:")) {
+        for (const id of members.get(rowId(computer, name.slice(3))) ?? []) affected.add(id);
+      }
+    };
+    for (const key of previous) if (!drafts.has(key)) collect(key);
+    for (const key of drafts) if (!previous.has(key)) collect(key);
     batch(() => {
-      for (const id of catalog.order) {
+      for (const id of affected) {
         const row = catalog.rows[id];
-        if (row && row.draft !== drafted(row)) { setCatalog("rows", id, "draft", drafted(row)); changed(); }
+        if (!row) continue;
+        const draft = drafted(row);
+        if (row.draft !== draft) { setCatalog("rows", id, "draft", draft); changed(); }
       }
     });
   }
@@ -745,16 +781,28 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
     identityRev();
     if (snapshot) return snapshot;
     const index = new Map<string, string>();
-    for (const [key, list] of members) index.set(key, list[0]);
+    for (const list of members.values()) for (const id of list) {
+      const key = owners.get(id)!;
+      if (!index.has(key)) index.set(key, id);
+    }
     snapshot = index;
     return index;
   };
 
-  return { catalog, orderChange, lookupParent: parents.lookup, sectionDensity, taskTargets, activityTarget, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests: git.interests };
+  function setTerminalParent(child: Session, parent: Session | null) {
+    const row = catalog.rows[child.key];
+    if (!row?.discovered || row.discovered.id !== child.discovered?.id || row.discovered.machine !== child.discovered.machine) return false;
+    if (parent && (!parent.sessionId || parent.computer !== child.computer)) return false;
+    if (!saveTerminal(row, { parent: parent ? { id: parent.sessionId!, name: parent.name } : null })) return false;
+    setCatalog("rows", row.key, "parent", terminalParent(row.discovered, row.discovered.machine));
+    return true;
+  }
+
+  return { catalog, setTerminalParent, orderChange, lookupParent: parents.lookup, sectionDensity, taskTargets, activityTarget, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests: git.interests, restoreGit: git.restore };
 }
 
 /** The app's catalog. Tests build their own with `createCatalog`. */
-export const { catalog, orderChange, lookupParent, sectionDensity, taskTargets, activityTarget, revision, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests } = createCatalog(appMarks, applyMachines);
+export const { catalog, setTerminalParent, orderChange, lookupParent, sectionDensity, taskTargets, activityTarget, revision, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests, restoreGit } = createCatalog(appMarks, applyMachines);
 
 // Membership changes replace order. Existing rows reconcile in place, so
 // consumers still get reactive rows without a signal per array slot and id.

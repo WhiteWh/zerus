@@ -14,6 +14,10 @@ import { tr } from "../../i18n";
 export type LaunchFolder = Pick<Folder | FolderOut, "key" | "machine" | "path" | "machine_id">;
 
 
+export const liveWindowsFolder = (folder: LaunchFolder, local?: MachineMeta): boolean =>
+  local?.platform === "windows" && local.ok === true && local.local_sessions !== false &&
+  !!local.machine_id && folder.machine_id === local.machine_id && !!local.host && local.host === folder.machine;
+
 export interface LaunchEnvironment {
   /** This computer's host name, "" before it reports one. */
   localHost: string;

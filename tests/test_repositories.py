@@ -83,6 +83,18 @@ class Repositories(unittest.TestCase):
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
         return json.loads(result.stdout) if rc == 0 else result
 
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("ZERUS_TEST_WINDOWS_LOOPBACK") == "1",
+                         "requires a private Windows loopback share")
+    def test_unc_clone_and_original_receipt(self):
+        parent = Path(r"\\localhost") / (self.root.drive[0] + "$") / self.root.relative_to(self.root.anchor)
+        token = str(uuid.uuid4())
+        self.assertEqual(self.operation("check", parent=parent)["status"], "ready")
+        receipt = self.operation("clone", parent=parent, token=token)
+        self.assertEqual(receipt["status"], "cloned")
+        self.assertEqual(self.hgs("repository", "status", "--request-id", token, "--json"), receipt)
+        self.assertEqual(self.operation("clone", parent=parent, token=token), receipt)
+        self.assertEqual((self.root / "checkout" / "content").read_text(), "preserved\n")
+
     def test_mobile_guarded_acquisition_uses_actual_git_and_original_receipt(self):
         machine = self.hgs("swarm", "export", "--json")["node_id"]
         token = str(uuid.uuid4())

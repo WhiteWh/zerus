@@ -11,6 +11,26 @@ pub(super) struct Binding {
 }
 
 impl Hub {
+    // Restaging an online catalog does not interrupt an independent Git
+    // stream. Only the exact subscription that was already running can
+    // continue. A different row at the same path cannot inherit its route.
+    fn keep_git_route(&self, key: &Key, binding: &Binding, pump: &crate::pump::Pump) -> bool {
+        self.routes.get(key).is_some_and(|entry| {
+            entry.sent
+                && !entry.halted
+                && !entry.pending
+                && entry
+                    .route
+                    .version()
+                    .is_some_and(|v| v.generation == binding.source.2)
+        }) && self
+            .git_bindings
+            .get(key)
+            .is_some_and(|old| old.contains(binding))
+            && pump.live(&key.computer)
+            && self.git_binding_current(key, binding, pump)
+    }
+
     fn git_binding_current(&self, key: &Key, b: &Binding, pump: &crate::pump::Pump) -> bool {
         let Some(source) = self.sources.get(&key.computer).filter(|s| s.online) else {
             return false;
@@ -21,9 +41,9 @@ impl Hub {
                 .lease
                 .as_ref()
                 .is_some_and(|lease| lease.epoch == b.source.0)
-            && pump.git_scope(&key.computer, &b.row).is_some_and(|row| {
-                row.source.as_ref() == Some(&b.source) && row.path == key.key
-            })
+            && pump
+                .git_scope(&key.computer, &b.row)
+                .is_some_and(|row| row.source.as_ref() == Some(&b.source) && row.path == key.key)
     }
 
     pub(super) fn git_current(&self, key: &Key, pump: &crate::pump::Pump) -> bool {
@@ -60,6 +80,12 @@ impl Service {
 }
 
 pub(super) fn reconcile(shared: &Arc<Shared>) {
+    enum Coverage {
+        Current,
+        Staging,
+        Interrupted,
+    }
+
     let wanted = {
         let hub = shared
             .details
@@ -79,17 +105,21 @@ pub(super) fn reconcile(shared: &Arc<Shared>) {
             .iter()
             .filter_map(|row| {
                 let source = dirty.sources.get(&row.computer).filter(|s| s.online)?;
-                Some((
-                    row.computer.clone(),
-                    (
-                        (
-                            snapshot.epoch.clone()?,
-                            source.incarnation,
-                            source.generation,
-                        ),
-                        dirty.progress.contains_key(&row.computer),
-                    ),
-                ))
+                let scope = (
+                    snapshot.epoch.clone()?,
+                    source.incarnation,
+                    source.generation,
+                );
+                let coverage = if dirty.progress.contains_key(&row.computer) {
+                    Coverage::Current
+                } else if dirty.failures.contains_key(&row.computer)
+                    || dirty.halted.contains(&row.computer)
+                {
+                    Coverage::Interrupted
+                } else {
+                    Coverage::Staging
+                };
+                Some((row.computer.clone(), (scope, coverage)))
             })
             .collect::<BTreeMap<_, _>>()
     };
@@ -104,7 +134,7 @@ pub(super) fn reconcile(shared: &Arc<Shared>) {
     let mut per_computer = BTreeMap::<String, usize>::new();
     for interest in &wanted {
         // A cached or staging baseline cannot open a Git route.
-        let Some((scope, true)) = scopes.get(&interest.computer) else {
+        let Some((scope, coverage)) = scopes.get(&interest.computer) else {
             continue;
         };
         let Some(source) = hub
@@ -132,6 +162,16 @@ pub(super) fn reconcile(shared: &Arc<Shared>) {
             topic: topic::GIT.into(),
             key: path,
         };
+        let binding = Binding {
+            row: interest.key.clone(),
+            serial: source.serial,
+            source: scope.clone(),
+        };
+        match coverage {
+            Coverage::Current => (),
+            Coverage::Staging if hub.keep_git_route(&key, &binding, &shared.pump) => (),
+            _ => continue,
+        }
         if !desired.contains_key(&key) {
             let count = per_computer.entry(key.computer.clone()).or_default();
             if *count >= cap {
@@ -139,11 +179,7 @@ pub(super) fn reconcile(shared: &Arc<Shared>) {
             }
             *count += 1;
         }
-        desired.entry(key).or_default().push(Binding {
-            row: interest.key.clone(),
-            serial: source.serial,
-            source: scope.clone(),
-        });
+        desired.entry(key).or_default().push(binding);
     }
     let removals = hub
         .git_bindings
@@ -161,17 +197,19 @@ pub(super) fn reconcile(shared: &Arc<Shared>) {
             scopes.get(&key.computer),
             hub.git_bindings.get(&key),
         ) {
-            (true, Some((scope, false)), Some(bindings)) => bindings
-                .iter()
-                .filter(|binding| {
-                    &binding.source == scope
-                        && wanted.iter().any(|row| {
-                            row.computer == key.computer && row.key == binding.row
-                        })
-                        && hub.git_binding_current(&key, binding, &shared.pump)
-                })
-                .cloned()
-                .collect(),
+            (true, Some((scope, Coverage::Staging | Coverage::Interrupted)), Some(bindings)) => {
+                bindings
+                    .iter()
+                    .filter(|binding| {
+                        &binding.source == scope
+                            && wanted
+                                .iter()
+                                .any(|row| row.computer == key.computer && row.key == binding.row)
+                            && hub.git_binding_current(&key, binding, &shared.pump)
+                    })
+                    .cloned()
+                    .collect()
+            }
             _ => Vec::new(),
         };
         let had_route = hub.routes.contains_key(&key);
@@ -295,10 +333,46 @@ mod tests {
         assert!(!hub.git_current(&key, &pump));
         push(original.clone());
         assert!(hub.git_current(&key, &pump));
+        pump.push(Change::Computer {
+            computer: ComputerId("peer".into()),
+            status: ComputerStatus::Live,
+        });
+        hub.follow(
+            "peer",
+            Subscription {
+                topic: topic::GIT.into(),
+                path: Some(key.key.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let binding = hub.git_bindings[&key][0].clone();
+        assert!(!hub.keep_git_route(&key, &binding, &pump));
+        let entry = hub.routes.get_mut(&key).unwrap();
+        entry.sent = true;
+        entry.pending = false;
+        let ready = json!({
+            "id": entry.route.id, "computer":"peer", "generation":7, "revision":1,
+            "detail_seq":0, "state":"ready", "code":"ready", "complete":false,
+        });
+        entry.route.apply("detail_status", &ready).unwrap();
+        assert!(hub.keep_git_route(&key, &binding, &pump));
+        pump.push(Change::Upsert {
+            computer: ComputerId("peer".into()),
+            key: "run:b".into(),
+            row: original.clone(),
+        });
+        let other = Binding {
+            row: "run:b".into(),
+            ..binding.clone()
+        };
+        assert!(hub.git_binding_current(&key, &other, &pump));
+        assert!(!hub.keep_git_route(&key, &other, &pump));
         let mut changed = original.clone();
         changed.cwd = "/another-checkout".into();
         push(changed);
         assert!(!hub.git_current(&key, &pump));
+        assert!(!hub.keep_git_route(&key, &binding, &pump));
         let mut stale = original.clone();
         stale.catalog_source.as_mut().unwrap().2 = 6;
         push(stale);

@@ -12,6 +12,14 @@ use serde_json::Value;
 const WINDOWS: usize = 16;
 const BALANCES: usize = 8;
 
+/// An unavailable Cursor reply still reports the native login. There is no
+/// credential revision binding a previous Grok meter to this inspection.
+pub(super) fn replace_on_failure(previous: Option<&Value>, current: &Value) -> bool {
+    (current["provider"] == "cursor" && current["auth_status"].is_string())
+        || previous
+            .is_some_and(|old| changed_claude_account(old, current) || replaces_plan(old, current))
+}
+
 /// A failed quota read may still positively identify a changed native account.
 /// Last-good display fallback must not carry the previous account's windows.
 /// Under the same plan marker the plan name is no identity field: it names the

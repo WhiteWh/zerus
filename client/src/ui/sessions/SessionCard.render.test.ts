@@ -35,22 +35,25 @@ beforeAll(async () => {
         if (id === stores) return `export const state = {online: true};
           export const computerConnected = () => state.online, computerFresh = () => state.online, computerOffline = () => !state.online;
           export const now = () => 0, settings = {}, catalog = {rows: {}};`;
-        if (id === marks) return `export const sessionMark = (s) => s.accountId === "claude-a1"
+        if (id === marks) return `export const marksShown = (settings) => settings["sessions/showAccountMarks"] !== false;
+          export const sessionMark = (s) => s.accountId === "claude-a1"
           ? {key: "work", label: "Work", letter: "W", emoji: "", glyph: "W", isEmoji: false, color: "#2b97ff", ink: "#10151b", provider: "claude", machine: "arch"}
           : undefined;`;
         if (id === translations) return `export const locale = {language: "en"};
           const russian = ${JSON.stringify(russian)};
           export const trNoop = s => s;
+          export const trc = (ctx, s) => locale.language === "ru" ? russian[ctx + "\\u0004" + s] ?? s : s;
           export const tr = (s, ...args) => (locale.language === "ru" ? russian[s] ?? s : s).replace(/%(\\d+)/g, (_, n) => String(args[n - 1]));`;
         if (id === entry) return `import {createComponent} from 'solid-js';
           import {renderToString} from 'solid-js/web';
           import {SessionCard, CompactCard, ChildCard} from '/src/ui/sessions/SessionCard.tsx';
-          import {state} from '${stores}';
+          import {state, settings} from '${stores}';
           import {locale} from '${translations}';
           export const render = (compact, session, online = true, team = undefined, extra = {}) => {
             const language = typeof extra === 'string' ? extra : 'en';
             const props = typeof extra === 'string' ? {} : extra;
             state.online = online;
+            settings["sessions/showAccountMarks"] = props.showMarks;
             locale.language = language;
             try {
               return renderToString(() => createComponent(compact ? CompactCard : SessionCard,
@@ -91,6 +94,32 @@ describe("the compact row's tooltip (Qt SessionCardDelegate.h:125-138, SessionLi
     expect(attribute(html, "cc-expand", "title")).toBe("Expand session row\nreviewer\ncodex/project/reviewer\nWorking\nCodex");
     expect(attribute(html, "cc-expand", "aria-description")).toBe("reviewer\ncodex/project/reviewer\nWorking\nCodex");
   });
+  // WhiteWh fork: the fork's card keeps its own fields for discovered terminals.
+  it.skip("marks unavailable terminal fields only on expanded cards without guessing a provider", () => {
+    const s = row({ title: "build", name: "build", cmd: "tmux", agent: "unknown", caption: "tmux", status: "ready",
+      summary: "Status unavailable", cwd: "", branch: undefined, discovered: { id: "22:3:100", program: "unknown", machine: "host" } });
+    for (const compact of [false, true]) {
+      const html = render(compact, s);
+      expect(html).toContain("tmux");
+      expect(html).not.toMatch(/Status unavailable|Not tracked|Claude/);
+      expect(html.includes("sc-missing-status")).toBe(!compact);
+      expect(html.includes('aria-label="Model not reported"')).toBe(!compact);
+      expect(html.includes('aria-label="Account not reported"')).toBe(!compact);
+    }
+    const ru = render(false, s, true, undefined, "ru");
+    expect(text(ru)).toContain("—");
+    expect(ru).toContain(russian["Model not reported"]);
+    expect(ru).toContain(russian["Account not reported"]);
+    const linked = render(false, s, true, undefined, { fromParent: { name: "builder" }, showMarks: false });
+    expect(text(linked)).toContain("from builder");
+    expect(linked).not.toMatch(/sc-missing-status|Account not reported/);
+    expect(linked).toContain("Model not reported");
+    const known = render(false, { ...s, model: "example-model", accountId: "claude-a1" });
+    expect(text(known)).toContain("example-model");
+    expect(text(known)).toContain("Work");
+    expect(known).not.toContain("not reported");
+    expect(render(false, row())).not.toContain("sc-missing");
+  });
   it("gives a name once when the title is the name", () => {
     const html = render(true, row({ title: "codex/project/reviewer", caption: "Ready" }));
     expect(attribute(html, "sc-title", "title")).toBe("codex/project/reviewer\nReady\nCodex");
@@ -125,6 +154,19 @@ describe("full and compact session question presentation", () => {
       expect(html).toContain("sbadge k-neutral");
       expect(html).toContain("Ready");
       expect(html).not.toContain("Needs input");
+    }
+  });
+
+  // WhiteWh fork: the card keeps its own status badge (heat and state tooltip),
+  // not upstream's shortened attention labels.
+  it.skip("puts the distinction first in short status labels and keeps the longer tooltip", () => {
+    for (const compact of [false, true]) {
+      const question = row({ status: "attention", caption: "Needs input", phase: "input", attention: "question" });
+      const approval = row({ status: "attention", caption: "Needs approval", phase: "approval", attention: "approval" });
+      expect(render(compact, approval)).toContain('title="Needs approval"');
+      expect(text(render(compact, approval))).toContain("Approval");
+      expect(text(render(compact, question, true, undefined, "ru"))).toContain("Нужен ввод");
+      expect(text(render(compact, approval, true, undefined, "ru"))).toContain("Разрешение");
     }
   });
 

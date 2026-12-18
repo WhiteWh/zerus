@@ -47,7 +47,9 @@ impl FolderChoice {
         }
         let mut body: Value = serde_json::from_slice(inv.stdin.as_deref().ok_or(STATE_CHANGED)?)
             .map_err(|_| STATE_CHANGED)?;
-        if body["action"] != "terminate"
+        let accepted =
+            body["action"] == "terminate" || (body["action"] == "archive" && self == Self::Keep);
+        if !accepted
             || body["request_id"].as_str() != inv.request_id.as_deref()
             || body["expected_conversation_id"]
                 .as_str()
@@ -163,7 +165,7 @@ impl Captured {
                     .get("runtime_state")
                     .is_none_or(|v| v.as_str() == Some("live"))
                 && serde_json::from_value::<crate::untracked_shell::Identity>(
-                    value["untracked_terminal"].clone(),
+                    value[identity.field()].clone(),
                 )
                 .is_ok_and(|current| &current == identity);
         }

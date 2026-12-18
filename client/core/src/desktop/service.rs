@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 mod catalog;
 pub use catalog::{
-    CatalogIdentity, CatalogItem, CatalogPage, ChangeItem, ChangePage, Revision, CHANGES_ABI,
-    CHANGES_HELP, RELAY_ABI, RELAY_HELP,
+    CatalogIdentity, CatalogItem, CatalogPage, CatalogWindow, ChangeItem, ChangePage, Revision,
+    WindowFilter, WindowFolder, CHANGES_ABI, CHANGES_HELP, RELAY_ABI, RELAY_HELP,
 };
 pub mod details;
 
@@ -60,8 +60,42 @@ impl ExecutableUpgrade {
     }
 }
 
+/// Informational only, never used to select or execute a helper.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CliInstallation {
+    version: String,
+    source: String,
+    disk: String,
+}
+
+impl CliInstallation {
+    fn parse(value: &Value) -> Option<Self> {
+        let version = value["version"].as_str()?;
+        let source = value["source"].as_str()?;
+        let disk = value["disk"].as_str()?;
+        if !matches!(disk, "current" | "replaced" | "unavailable")
+            || version.is_empty()
+            || version.len() > 48
+            || !version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+            || !(source.is_empty()
+                || source.len() == 40 && source.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return None;
+        }
+        Some(Self {
+            version: version.into(),
+            source: source.into(),
+            disk: disk.into(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_installation: Option<CliInstallation>,
     /// Bounded presentation from this configuration/epoch's checked status.
     #[serde(default)]
     pub executable_upgrade: Option<ExecutableUpgrade>,
@@ -238,6 +272,7 @@ impl HeldInputs {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
+            cli_installation: None,
             executable_upgrade: None,
             notification_preferences: None,
             notification_ownership: None,
@@ -383,6 +418,7 @@ impl State {
         let counts = checked_counts(&value["attention_counts"], epoch).unwrap_or_default();
         self.sources = checked_sources(&value["background_runtime"], epoch);
         self.snapshot = Snapshot {
+            cli_installation: CliInstallation::parse(&value["cli_installation"]),
             executable_upgrade: ExecutableUpgrade::parse(&value["executable_upgrade"]),
             notification_ownership: None,
             notification_preferences: None,

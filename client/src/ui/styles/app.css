@@ -1,6 +1,6 @@
 /* Application shell: side rail, pages, title bar. */
 @layer components {
-  .app { --z-agent-sh: var(--z-agent-codex); --z-agent-ollama: var(--z-agent-codex); display: grid; grid-template-columns: var(--rail-w) 1fr; grid-template-rows: 1fr; height: 100vh; background: var(--z-color-page); }
+  .app { --z-agent-unknown: var(--z-color-muted); --z-agent-sh: var(--z-agent-codex); --z-agent-ollama: var(--z-agent-codex); display: grid; grid-template-columns: var(--rail-w) 1fr; grid-template-rows: 1fr; height: 100vh; background: var(--z-color-page); }
   .app.rail-labeled { --rail-w: 84px; }
   /* Task 243: the Compact skins' one title bar (Qt WindowTitleBar with the rail's controls). */
   .app.chrome-unified { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }

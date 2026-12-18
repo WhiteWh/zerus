@@ -19,6 +19,18 @@ const local: LocalMessage = { ...scope, id: request, message_id: native, source:
 const waiting: OutboxItem = { ...scope, handle: 1, request_id: request, preview: text, attachments: [file], state: "reserved" };
 
 describe("Codex queue acceptance in Activity", () => {
+  it("shows a queued answer without its native envelope and keeps the answer on consumption", () => {
+    const reply = { question: "Which option?", answer: "Two" };
+    const queued = { ...receipt, attachments: [], detail: "<native envelope>", question_replies: [reply],
+      codex_client_id: client, native_queue_state: "queued" };
+    const body = "Which option?\n\nTwo";
+    expect(buildTranscript([], summary([queued]))).toMatchObject([{ id, kind: "receipt", body }]);
+    const echo = { ...scope, type: "UserPromptSubmit", source: "codex_transcript", codex_client_id: client, at: 6 };
+    expect(buildTranscript([echo], summary([{ ...queued, native_queue_state: "consumed" }]))).toMatchObject([
+      { id, kind: "user", body, label: "You (answer)", replies: [reply] },
+    ]);
+  });
+
   it("keeps one keyed message from pending through the native acknowledgement, snapshot and restart", () => {
     const p = createTranscriptProjection();
     expect(p.build([], scope, [], [], [waiting])).toMatchObject([{ id, outbox: waiting }]);

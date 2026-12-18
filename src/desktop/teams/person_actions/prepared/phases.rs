@@ -114,6 +114,7 @@ fn selection(action: &TeamAction) -> Option<Selection<'_>> {
         | Resume { .. }
         | Stop { .. }
         | Archive { .. }
+        | DeleteArchived { .. }
         | AdvanceBase { .. }
         | PauseMember { .. }
         | ResumeMember { .. }

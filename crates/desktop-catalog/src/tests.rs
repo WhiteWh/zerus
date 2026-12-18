@@ -412,6 +412,22 @@ fn large_catalog_uses_indexed_pages_and_bounded_obsolete_collection() {
         ),
     );
     assert_eq!(status(&db, "peer").unwrap().visible_rows, COUNT as i64);
+    let started = std::time::Instant::now();
+    let last = item(COUNT - 1).key;
+    let priority = viewport_page(
+        &db,
+        "peer",
+        None,
+        std::slice::from_ref(&last),
+        &mut Default::default(),
+    )
+    .unwrap();
+    assert_eq!(priority.rows[0].key, last);
+    assert_eq!(priority.rows.len(), PAGE_ROWS);
+    eprintln!(
+        "100k SQLite last key in first page: {:?}",
+        started.elapsed()
+    );
     let mut next = None;
     let mut total = 0;
     loop {
@@ -432,6 +448,7 @@ fn large_catalog_uses_indexed_pages_and_bounded_obsolete_collection() {
     }
     assert_eq!(total, COUNT);
     for sql in [
+        "SELECT id,key,json,bytes FROM desktop_catalog_rows WHERE generation=1 AND key='run:run-99999' AND id>0 AND id<=100000",
         "SELECT id,key,json,bytes FROM desktop_catalog_rows WHERE generation=1 AND id>100 AND id<=90000 ORDER BY id LIMIT 129",
         "SELECT coalesce(max(id),0) FROM desktop_catalog_rows WHERE generation=1",
         "SELECT id FROM desktop_catalog_generations WHERE obsolete=1 ORDER BY id LIMIT 1",
@@ -622,4 +639,80 @@ fn batch_retirement_is_exact_atomic_and_bounded() {
         vec![item(2).row],
         "last-known display must survive"
     );
+}
+
+#[test]
+fn viewport_moves_existing_ids_once_without_extending_or_skipping_a_page() {
+    let (mut db, source) = setup();
+    put(
+        &mut db,
+        &source,
+        &snapshot(2, 0, true, 1, (0..400).map(item).collect()),
+    );
+    let mut hints = Default::default();
+    let first = viewport_page(
+        &db,
+        "peer",
+        None,
+        &[item(399).key, item(399).key, item(0).key],
+        &mut hints,
+    )
+    .unwrap();
+    assert_eq!(first.rows.len(), PAGE_ROWS);
+    assert_eq!(first.rows[0].key, item(399).key);
+    assert_eq!(first.rows[1].key, item(0).key);
+    let mut keys: Vec<_> = first.rows.into_iter().map(|r| r.key).collect();
+    put(&mut db, &source, &delta(3, 2, vec![item(999)], &[200]));
+    let mut next = first.next;
+    while let Some(c) = next {
+        let p = viewport_page(
+            &db,
+            "peer",
+            Some(&c),
+            &[item(999).key, item(398).key],
+            &mut hints,
+        )
+        .unwrap();
+        if keys.len() == PAGE_ROWS {
+            assert_eq!(p.rows[0].key, item(398).key);
+        }
+        keys.extend(p.rows.into_iter().map(|r| r.key));
+        next = p.next;
+    }
+    keys.sort();
+    let mut expected: Vec<_> = (0..400)
+        .filter(|n| *n != 200)
+        .map(|n| item(n).key)
+        .collect();
+    expected.sort();
+    assert_eq!(keys, expected);
+    assert!(viewport_page(
+        &db,
+        "peer",
+        None,
+        &vec![item(0).key; VIEWPORT_KEYS + 1],
+        &mut Default::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn viewport_byte_limit_keeps_the_first_sequential_row_for_next_page() {
+    let (mut db, source) = setup();
+    for n in 0..2 {
+        let mut row = item(n);
+        row.row["synthetic"] = "x".repeat(600 << 10).into();
+        put(
+            &mut db,
+            &source,
+            &snapshot(2 + n as u64, n as u32, n == 1, 1, vec![row]),
+        );
+    }
+    let mut hints = Default::default();
+    let first = viewport_page(&db, "peer", None, &[item(1).key], &mut hints).unwrap();
+    assert_eq!(first.rows[0].key, item(1).key);
+    let last = viewport_page(&db, "peer", first.next.as_ref(), &[], &mut hints).unwrap();
+    assert_eq!(last.rows.len(), 1);
+    assert_eq!(last.rows[0].key, item(0).key);
+    assert!(last.next.is_none());
 }

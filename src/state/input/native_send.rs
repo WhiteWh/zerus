@@ -786,6 +786,34 @@ mod tests {
             assert_eq!(original.matches(now).count(), 1, "{now}");
             original = original.replacen(now, before, 1);
         }
+        // Cursor has its own request-bound ACP route. Project away only this
+        // exact provider branch; the reviewed terminal route remains identical.
+        let cursor_route = r#"    // A shared label is resolved by the request's exact identities in the
+    // input gate. Probing metadata earlier records a final ambiguity even
+    // when the gate can select one holder or return a stale-send receipt.
+    // Cursor still rechecks the target under its own lock before enqueueing.
+    if record["agent"] == "cursor" {
+        drop(guard.take());
+        let mut admission = || {
+            check_namespace_request(name, &request, &mut process)?;
+            let record = checked_record_gate(name, &request, &mut process, mode)
+                .map_err(|gate| gate.reason())?;
+            match origin {
+                Origin::Recovery(id) => recovery::check_submission(&record, id)?,
+                Origin::KeepWarm(id) => keep_warm::check_submission(&record, id)?,
+                _ => {}
+            }
+            if let Some(admit) = admit { admit()?; }
+            Ok(())
+        };
+        return cursor::send(name, input, &mut admission).map_err(unknown);
+    }
+"#;
+        assert_eq!(original.matches(cursor_route).count(), 1);
+        assert!(original.split_once(cursor_route).unwrap().0.ends_with(
+            "    let record = checked_record_gate(name, &request, &mut process, mode).map_err(|gate| gated(typed, gate))?;\n"
+        ));
+        original = original.replacen(cursor_route, "", 1);
         // Project only the exact additional Clear checks and scoped receipt
         // fields away before checking the pre-existing input body's seal.
         for addition in [
@@ -927,6 +955,27 @@ mod tests {
         // original body. The pending-settings refusal stays before any key,
         // and the ordered decision stays immediately before queue preparation.
         for (current, previous) in [
+            // Only a question reply with its own admission check can join
+            // ordinary sends here. Recheck it after the capability probes.
+            (
+                "        if matches!(origin, Origin::Answer) {\n            receipt[\"codex_answer\"] = json!(true);\n        }\n",
+                "",
+            ),
+            (
+                r#"        let answer = admit.filter(|_| matches!(origin, Origin::Answer) && mode == SendMode::CodexQueue);
+        if !matches!(origin, Origin::Person) && answer.is_none() {"#,
+                "        if !matches!(origin, Origin::Person) {",
+            ),
+            (
+                r#"        let prepared = codex_queue::Queue::prepare(&record, &text, mode == SendMode::CodexQueue)
+            .map_err(|e| if mode == SendMode::CodexQueue && answer.is_none() { gated(typed, Gate::NotIdle) } else { refused(typed, e) })?;
+        if let Some(check) = answer {
+            check().map_err(|e| refused(typed, e))?;
+        }
+        Some(prepared)"#,
+                r#"        Some(codex_queue::Queue::prepare(&record, &text, mode == SendMode::CodexQueue)
+            .map_err(|e| if mode == SendMode::CodexQueue { gated(typed, Gate::NotIdle) } else { refused(typed, e) })?)"#,
+            ),
             (
                 r#"    if matches!(origin, Origin::TechnicalReview) && effort::pending_applies(&record) {
         return Err(refused(typed, "Review notice withheld while settings are pending.".into()));
@@ -1013,11 +1062,11 @@ mod tests {
         let namespace_recheck = "        recheck_namespace_target(name, &request, &process)?;\n";
         assert_eq!(original.matches(namespace_recheck).count(), 2);
         original = original.replace(namespace_recheck, "");
-        // Project away only the ordinary Linux launch proof and its extra
-        // checks. The pre-existing composer, receipt and Enter seal remains.
+        // The ordinary launch proof now covers Linux and macOS (#3158).
+        // Keep the entire composer, receipt and Enter seal unchanged.
         for (new, prior) in [
             ("    mut process: ProcessCheck,\n", ""),
-            (r#"    #[cfg(target_os = "linux")]
+            (r#"    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if matches!(process, ProcessCheck::Verify)
         && (request.only_when_idle || !request.expected_compaction_id.is_empty())
     {

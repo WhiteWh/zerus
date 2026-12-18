@@ -50,14 +50,19 @@ const PROCESS_CONSENT_SECONDS: u64 = 300;
 const LEFTOVER_ROWS: usize = 32;
 const LEFTOVER_BYTES: usize = 1024 * 1024;
 
-const MACOS_LEFTOVER_REASON: &str = "Deleting leftover files is disabled on macOS until AppleDouble cleanup can be guarded. Open this folder in Finder to review and clean it up manually, or keep the folder.";
+#[cfg(target_os = "macos")]
+mod macos;
+
+const MACOS_LEFTOVER_REASON: &str = "The Mac could not verify AppleDouble protection for this removal. Open this folder in Finder to review and clean it up manually, or keep the folder.";
 
 fn macos_leftover_deletion_blocked() -> bool {
+    #[cfg(target_os = "macos")]
+    let blocked = !macos::available();
+    #[cfg(not(target_os = "macos"))]
+    let blocked = false;
     #[cfg(test)]
-    if FORCE_MACOS_LEFTOVER_GUARD.with(std::cell::Cell::get) {
-        return true;
-    }
-    cfg!(target_os = "macos")
+    let blocked = blocked || FORCE_MACOS_LEFTOVER_GUARD.with(std::cell::Cell::get);
+    blocked
 }
 
 fn leftover_deletion_guard() -> std::io::Result<()> {
@@ -1483,6 +1488,12 @@ fn scan_leftover(root: &Path, deadline: Instant) -> LeftoverScan {
     scan_leftover_limit(root, deadline, WALK_ENTRIES)
 }
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{delete_tree, scan_leftover_limit};
+
+#[cfg(unix)]
 fn scan_leftover_limit(root: &Path, deadline: Instant, limit: usize) -> LeftoverScan {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -1497,11 +1508,6 @@ fn scan_leftover_limit(root: &Path, deadline: Instant, limit: usize) -> Leftover
         #[cfg(all(test, unix))]
         queued: 0,
     };
-    #[cfg(not(unix))]
-    scan.blockers.push(reason(
-        "unsupported_platform",
-        "Deleting leftover files is currently available on Linux only. Keep the folder or delete it manually.",
-    ));
     let mut manifest = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     let (mut visited, mut queued) = (0, 1);
@@ -2095,6 +2101,8 @@ fn delete_leftover(args: &[String], attempted: &mut bool) -> Result<Value> {
     }
     let expected = RootIdentity::from_json(&row["root_identity"])
         .ok_or("The leftover folder cannot be identified. Review it again.")?;
+    #[cfg(target_os = "macos")]
+    macos::qualify().map_err(|_| MACOS_LEFTOVER_REASON.to_owned())?;
     // The confirmation is single-use even if deletion changes no files and
     // recording its stopped outcome fails. Keep this in the existing record
     // so older readers also see a changed fingerprint. Failure to reserve it
@@ -2216,9 +2224,13 @@ fn delete_tree(root: &Path, expected: &RootIdentity, deadline: Instant) -> std::
             .expect("the root frame stays until the end");
         let Some(entry) = frame.names.pop() else {
             let done = stack.pop().expect("a frame was just inspected");
-            drop(done.fd);
             match (done.name, stack.last()) {
                 (Some(entry), Some(above)) => {
+                    if deletion::identify(&deletion::open(above.fd.as_raw_fd(), &entry)?)?
+                        != deletion::identify(&done.fd)?
+                    {
+                        return Err(Error::other("a nested folder changed before its removal"));
+                    }
                     deletion::unlink(above.fd.as_raw_fd(), &entry, libc::AT_REMOVEDIR)?
                 }
                 _ => break,
@@ -2427,9 +2439,11 @@ mod deletion {
 
     pub(super) fn unlink(at: RawFd, name: &CStr, flags: libc::c_int) -> Result<()> {
         // XNU may remove ordinary ._* files while retrying a directory
-        // removal. Both nested and root callers must fail before that syscall.
+        // removal. Never fall back to raw rmdir on macOS.
         if flags & libc::AT_REMOVEDIR != 0 {
             super::leftover_deletion_guard()?;
+            #[cfg(target_os = "macos")]
+            return super::macos::remove(at, name);
         }
         if unsafe { libc::unlinkat(at, name.as_ptr(), flags) } != 0 {
             return Err(Error::last_os_error());
@@ -2464,13 +2478,6 @@ mod deletion {
         unsafe { libc::closedir(folder) };
         Ok(names)
     }
-}
-
-#[cfg(not(unix))]
-fn delete_tree(_path: &Path, _expected: &RootIdentity, _deadline: Instant) -> std::io::Result<()> {
-    Err(std::io::Error::other(
-        "deleting leftover files is not supported here",
-    ))
 }
 
 /// "Keep folder, forget record": the leftover folder and its files stay as
@@ -3514,7 +3521,7 @@ mod tests {
                     + fs::symlink_metadata(root.join("link")).unwrap().len()
             )
         );
-        assert_eq!(row["deletable"], !cfg!(target_os = "macos"));
+        assert_eq!(row["deletable"], !macos_leftover_deletion_blocked());
         assert_eq!(fs::read_to_string(outside).unwrap(), "keep this data");
         assert_eq!(
             leftover(
@@ -3658,8 +3665,7 @@ mod tests {
     #[test]
     #[ignore = "requires an explicitly authorized native macOS filesystem window"]
     fn macos_late_swap_preserves_appledouble_payload_at_root_and_nested_names() {
-        // This proves containment, not a safe raw rmdir primitive. The raw
-        // observations below must remain separate from this preservation gate.
+        macos::qualify().unwrap();
         use std::os::fd::AsRawFd;
         for nested in [false, true] {
             let base = tempfile::tempdir().unwrap();
@@ -3685,19 +3691,20 @@ mod tests {
             fs::rename(&root, &moved).unwrap();
             fs::create_dir(&root).unwrap();
             fs::write(root.join("._payload"), b"unreviewed user bytes").unwrap();
-            assert_eq!(
-                deletion::unlink(parent_fd.as_raw_fd(), c"reviewed", libc::AT_REMOVEDIR)
-                    .unwrap_err()
-                    .kind(),
-                std::io::ErrorKind::Unsupported,
-                "a green contained probe is not evidence for re-enablement"
-            );
+            deletion::unlink(parent_fd.as_raw_fd(), c"reviewed", libc::AT_REMOVEDIR)
+                .unwrap_err();
             assert_eq!(
                 fs::read(root.join("._payload")).unwrap(),
                 b"unreviewed user bytes"
             );
             assert_eq!(deletion::identify(&pinned).unwrap(), expected);
             assert!(moved.is_dir());
+            fs::write(moved.join("._inserted"), b"late").unwrap();
+            deletion::unlink(parent_fd.as_raw_fd(), c"original", libc::AT_REMOVEDIR).unwrap_err();
+            assert_eq!(fs::read(moved.join("._inserted")).unwrap(), b"late");
+            fs::remove_file(moved.join("._inserted")).unwrap();
+            deletion::unlink(parent_fd.as_raw_fd(), c"original", libc::AT_REMOVEDIR).unwrap();
+            assert!(!moved.exists());
         }
     }
 
@@ -3777,7 +3784,7 @@ mod tests {
         eprintln!("APPLEDOUBLE_KERNEL_OBSERVATIONS={}", json!(observations));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_empty_replacement_before_the_final_unlink_is_refused() {
         let base = tempfile::tempdir().unwrap();
@@ -3932,7 +3939,7 @@ mod tests {
 
     /// The reviewed root is bound by device and inode. Swapping its parent for
     /// a link, or renaming another folder into place, stops the deletion.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_swapped_leftover_root_is_refused_and_the_decoy_survives() {
         let base = tempfile::tempdir().unwrap();
@@ -3976,7 +3983,7 @@ mod tests {
     /// zerus-ty94 #4: an ancestor the owner may only search (execute without
     /// read) does not stop the deletion, and a link in the ancestor chain is
     /// still never followed.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_search_only_ancestor_does_not_stop_the_deletion() {
         use std::os::unix::fs::PermissionsExt;
@@ -4002,7 +4009,7 @@ mod tests {
 
     /// Mutation R5: the deletion is confirmed only when the name is absent
     /// through the parent, never because the unlink returned.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_name_that_reappears_after_the_root_is_unlinked_is_not_confirmed() {
         let base = tempfile::tempdir().unwrap();

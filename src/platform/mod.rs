@@ -36,6 +36,8 @@ pub(crate) fn git_command() -> Command {
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+#[cfg(windows)]
+pub(crate) mod windows_rename;
 
 /// Task #28: whether this process runs in a sandbox below Medium integrity
 /// (a DeepSeek member's confined shell on Windows). It reads Zerus state, but
@@ -280,16 +282,32 @@ pub fn persist(
 
 // Keep the real file operations in retry tests; only scheduling is controlled.
 fn persist_with_wait(
-    mut temporary: tempfile::NamedTempFile,
+    temporary: tempfile::NamedTempFile,
     path: impl AsRef<Path>,
+    now: impl Fn() -> std::time::Instant,
+    wait: impl FnMut(std::time::Duration),
+) -> Result<File, tempfile::PersistError> {
+    persist_scheduled(temporary, |file| file.persist(path.as_ref()), now, wait)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn persist_with(
+    temporary: tempfile::NamedTempFile,
+    publish: impl FnMut(tempfile::NamedTempFile) -> Result<File, tempfile::PersistError>,
+) -> Result<File, tempfile::PersistError> {
+    persist_scheduled(temporary, publish, std::time::Instant::now, std::thread::sleep)
+}
+
+fn persist_scheduled(
+    mut temporary: tempfile::NamedTempFile,
+    mut publish: impl FnMut(tempfile::NamedTempFile) -> Result<File, tempfile::PersistError>,
     now: impl Fn() -> std::time::Instant,
     mut wait: impl FnMut(std::time::Duration),
 ) -> Result<File, tempfile::PersistError> {
-    let path = path.as_ref();
     let mut delay = std::time::Duration::from_millis(10);
     let deadline = now() + std::time::Duration::from_secs(1);
     loop {
-        match temporary.persist(path) {
+        match publish(temporary) {
             Ok(file) => return Ok(file),
             Err(error)
                 if transient_replace_error(&error.error)

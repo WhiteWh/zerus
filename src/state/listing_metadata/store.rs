@@ -108,8 +108,40 @@ pub(super) struct Store {
     object: (u64, u64),
     #[cfg(windows)]
     _file: File,
-    _gate: Option<File>,
+    // Drop after the connection, including its final SQLite cleanup.
+    _gate: Option<storage::Guard>,
 }
+
+// An unrelated fork may retain a descriptor until exec. Only the publisher
+// owns this gate, so release it explicitly when its scope ends.
+fn writer_gate(file: File) -> std::io::Result<storage::Guard> {
+    file.try_lock_exclusive()?;
+    Ok(storage::Guard::held(file))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn publisher_releases_its_gate_even_if_a_descriptor_survives_until_exec() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let original = file.reopen().unwrap();
+    let inherited = original.try_clone().unwrap();
+    let owner = writer_gate(original).unwrap();
+    let contender = file.reopen().unwrap();
+    assert!(contender
+        .try_lock_exclusive()
+        .is_err_and(|e| crate::platform::lock_contended(&e)));
+    drop(owner);
+    let next = writer_gate(contender).unwrap();
+    drop(inherited);
+    assert!(file
+        .reopen()
+        .unwrap()
+        .try_lock_exclusive()
+        .is_err_and(|e| crate::platform::lock_contended(&e)));
+    drop(next);
+    file.reopen().unwrap().try_lock_exclusive().unwrap();
+}
+
 /// Only this exact failure precedes every native-feed read in a repair step.
 #[derive(Debug)]
 pub(super) struct PublisherBusy;
@@ -157,18 +189,18 @@ impl Store {
             "Display index is disabled"
         );
         let gate = checked(dir.open_private_lock("writer.lock"))?;
-        match gate.try_lock_exclusive() {
-            Ok(()) => (),
+        let gate = match writer_gate(gate) {
+            Ok(gate) => gate,
             Err(error) if crate::platform::lock_contended(&error) => {
                 return Err(PublisherBusy.into());
             }
             Err(error) => return Err(error.into()),
-        }
+        };
         // Canonical publications from every supported binary still reserve
         // the shared index under this same gate.
         let dir = match index {
             Index::Shared => dir,
-            Index::Certified => checked(dir.ensure_child(Index::CERTIFIED))?,
+            Index::Certified => checked(dir.ensure_listing_metadata_child(Index::CERTIFIED))?,
         };
         if !checkpoint {
             wal_budget(&dir)?;
@@ -215,7 +247,14 @@ impl Store {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        db.busy_timeout(Duration::ZERO)?;
+        // Concurrent Darwin WAL recovery can race the first schema read.
+        // Only the background certified store waits. Shared publishers
+        // still fail immediately and never hold up a canonical write.
+        db.busy_timeout(if cfg!(target_os = "macos") && index == Index::Certified && !checkpoint {
+            Duration::from_millis(25)
+        } else {
+            Duration::ZERO
+        })?;
         if new {
             db.execute_batch("PRAGMA synchronous=FULL; PRAGMA max_page_count=131072;")?;
             db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; PRAGMA user_version=3;
@@ -637,7 +676,7 @@ impl Store {
             "Display index is disabled"
         );
         let gate = checked(dir.open_private_lock("writer.lock"))?;
-        gate.try_lock_exclusive()?;
+        let _gate = writer_gate(gate)?;
         let dir = index.directory(dir)?;
         if checked(dir.read_private_optional("index.sqlite3"))?.is_some() {
             if let Ok(db) = Connection::open_with_flags(

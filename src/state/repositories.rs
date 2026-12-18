@@ -25,7 +25,6 @@ pub(crate) enum Step {
     Verify,
 }
 impl Step {
-    #[cfg(unix)]
     pub(crate) fn ordinal(self) -> usize {
         match self {
             Self::Reserve => 0,
@@ -40,9 +39,7 @@ impl Step {
 /// This is not constructed from CLI arguments or imported recovery records.
 pub(crate) struct Control<'a> {
     pub before: &'a dyn Fn(Step) -> Result<()>,
-    #[cfg(unix)]
     pub cancelled: &'a std::sync::atomic::AtomicBool,
-    #[cfg(unix)]
     pub custody: &'a std::sync::Arc<zerus_client_core::run::custody::InheritedLock>,
 }
 #[cfg(test)]
@@ -54,7 +51,7 @@ thread_local! {
 }
 /// Test-only: `run` with this thread's owned Git commands run directly, for
 /// actor tests of the real owned executor inside a private probe.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn with_direct_owned_git<T>(run: impl FnOnce() -> T) -> T {
     OWNED_GIT_DIRECT.with(|direct| direct.set(true));
     let result = run();
@@ -168,7 +165,7 @@ fn valid_url(url: &str) -> bool {
     })
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(super) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 240
         || name != name.trim()
@@ -252,20 +249,26 @@ fn git(
     let result = worker::run(directory, &[], Bind::default(), args, seconds, control);
     #[cfg(windows)]
     let result = {
-        let _ = control; // The first admitted service clone leaf is POSIX-only.
-        run_git(Some(directory), &[], Bind::default(), args, seconds, &|| false)
+        let cancelled = || control.is_some_and(|guard| {
+            guard.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        });
+        run_git(
+            Some(directory), &[], Bind::default(), args, seconds, &cancelled,
+            control.map(|guard| guard.custody.as_ref()),
+        )
     };
     directory.verify()?;
     result
 }
 
-fn run_git(
+pub(super) fn run_git(
     directory: Option<&directory::Directory>,
     share: &[&directory::Directory],
     bind: Bind,
     args: &[&str],
     seconds: u64,
     cancelled: &dyn Fn() -> bool,
+    #[cfg(windows)] custody: Option<&zerus_client_core::run::custody::InheritedLock>,
 ) -> Result<Vec<u8>> {
     #[cfg(unix)]
     let program = {
@@ -320,13 +323,27 @@ fn run_git(
         }
     }
     crate::platform::git_noninteractive(&mut cmd);
-    let (status, out, err) = crate::platform::run_bounded(
+    #[cfg(windows)]
+    let result = crate::platform::run_bounded_admitted(
         &mut cmd,
         [65536, 65536],
         Instant::now() + Duration::from_secs(seconds),
         cancelled,
-    )
-    .map_err(|e| match e {
+        |child| {
+            if cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            custody.map_or(Ok(()), |lock| lock.duplicate_into(child))
+        },
+    );
+    #[cfg(unix)]
+    let result = crate::platform::run_bounded(
+        &mut cmd,
+        [65536, 65536],
+        Instant::now() + Duration::from_secs(seconds),
+        cancelled,
+    );
+    let (status, out, err) = result.map_err(|e| match e {
         crate::platform::RunError::Spawn(e) => format!("Cannot start Git: {e}"),
         crate::platform::RunError::Io(e) => format!("Cannot read Git result: {e}"),
         crate::platform::RunError::TooLarge => {
@@ -437,7 +454,6 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-#[cfg(unix)]
 pub(crate) fn clone_owned(
     state: &Path,
     id: &str,
@@ -602,28 +618,30 @@ fn execute(args: &[String], state: &Path, control: Option<&Control<'_>>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::fs;
 
-    #[cfg(unix)]
     fn owned_fixture() -> (
         PathBuf,
         std::sync::Arc<zerus_client_core::run::custody::InheritedLock>,
     ) {
+        #[cfg(windows)]
+        zerus_windows_private::own_new_files().unwrap();
         let folder = std::env::temp_dir().join(format!("hgs-owned-clone-{}", uuid::Uuid::new_v4()));
         private_dir(&folder).unwrap();
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
+        let mut options = fs::OpenOptions::new();
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+        let file = options.read(true).write(true).create_new(true)
             .open(folder.join("custody.lock"))
             .unwrap();
+        #[cfg(windows)]
+        let custody = zerus_client_core::run::custody::InheritedLock::from_exclusive(file);
+        #[cfg(unix)]
         let custody = zerus_client_core::run::custody::InheritedLock::try_lock(file).unwrap();
         (folder, custody)
     }
 
     #[test]
-    #[cfg(unix)]
     fn actor_refusal_precedes_clone_receipt_or_directory_creation() {
         let (folder, custody) = owned_fixture();
         let state = folder.join("selected-state");
@@ -655,7 +673,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn clone_step_refusal_records_only_the_original_selected_receipt() {
         let (folder, custody) = owned_fixture();
         let state = folder.join("selected-state");

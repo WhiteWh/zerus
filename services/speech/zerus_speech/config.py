@@ -15,7 +15,7 @@ def default_config() -> Path:
 def load(path: Path) -> dict:
     if path.exists() and path.stat().st_size > 65536:
         raise ValueError("Speech configuration is too large")
-    config = json.loads(path.read_text()) if path.exists() else {"schema": 1, "profiles": []}
+    config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"schema": 1, "profiles": []}
     if not isinstance(config, dict) or config.get("schema") != 1:
         raise ValueError("Speech configuration requires schema 1")
     state = config.get("state_dir", str(Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "hgs/speech"))

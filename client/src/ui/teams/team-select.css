@@ -1,0 +1,10 @@
+@layer components {
+  .team-select { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; min-width: 0; }
+  .team-select > label { color: var(--z-color-label); font-size: var(--fs-sm); }
+  .team-select > .dropdown-trigger { min-width: 0; width: 100%; }
+  .team-reason > .team-select { flex: 1 1 150px; }
+  .team-reason[data-placement-form] { align-items: end; }
+  .team-reason[data-placement-form] > .team-action-why { flex-basis: 100%; }
+  .team-reason[data-placement-form] > label { width: 100%; min-width: 0; }
+  .phase-dependency .dropdown-trigger { width: min(120px, 42%); flex-shrink: 0; }
+}

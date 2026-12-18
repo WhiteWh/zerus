@@ -97,7 +97,7 @@ class MacDevTests(unittest.TestCase):
     def test_dev_template_uses_exact_mirror_build_and_never_executes_install_hooks(self):
         text = mac.render_cask('0.39.1-dev.1', 'a'*64, 'dev', 'dev-desktop-101')
         self.assertIn('https://zerus.dev/downloads/dev-desktop-101/zerus-#{version}-macos-arm64.zip', text)
-        self.assertIn('conflicts_with cask: ["zerus", "zerus@nightly"]', text)
+        self.assertIn('conflicts_with cask: [\n    "zerus",\n    "zerus@nightly",\n  ]', text)
         for forbidden in ['postflight', 'preflight', 'system_command', 'uninstall quit:', 'uninstall launchctl:']: self.assertNotIn(forbidden, text)
         for tag in ['dev-desktop-0', '../dev', 'dev-desktop-101?replace']:
             with self.assertRaises(ValueError): mac.render_cask('0.39.1-dev.1', 'a'*64, 'dev', tag)

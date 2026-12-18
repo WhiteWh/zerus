@@ -9,9 +9,10 @@ impl Composers {
         let ctx = self.context(&hub)?;
         let (_, input_visible) = self.question_part(&hub);
         let composer = hub.composers.get(&ctx.key).filter(|c| c.handle == handle)?;
-        let local_windows = cfg!(windows) && ctx.session.computer.is_empty();
-        let reason = if local_windows {
-            "Voice messages cannot be sent to sessions on this Windows computer yet.".into()
+        let unsupported = cfg!(windows) && ctx.session.computer.is_empty()
+            && !matches!(ctx.row.agent.as_str(), "codex" | "claude" | "kimi");
+        let reason = if unsupported {
+            "Voice messages are available for local Codex, Claude and Kimi sessions.".into()
         } else {
             ctx.reason().unwrap_or_default()
         };
@@ -34,8 +35,7 @@ impl Composers {
             run,
             conversation,
             session_id: ctx.session.session_id.unwrap_or_default(),
-            available: !local_windows
-                && ctx.online
+            available: ctx.online
                 && !archived
                 && reason.is_empty()
                 && input_visible

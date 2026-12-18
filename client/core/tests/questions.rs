@@ -791,6 +791,50 @@ fn card_labels_and_status_priority() {
 }
 
 #[test]
+fn shared_codex_shows_the_queue_destination_and_explains_older_hosts() {
+    let mut raw = ask("o", true, 1.0);
+    raw["source"] = json!("codex_async");
+    raw["answer_transport"] = json!("codex_queue");
+    let shown = question(raw.clone());
+    let mut draft = AnswerDraft::default();
+    assert!(!card(&shown, &draft, &ctx()).submit.enabled);
+    draft.apply(
+        &shown,
+        Edit::Option {
+            item: "q_0".into(),
+            option: "pg".into(),
+            checked: true,
+        },
+    );
+    let ready = card(&shown, &draft, &ctx());
+    assert!(ready.submit.enabled && ready.skip.enabled);
+    assert_eq!(ready.submit.label.english(), "Queue answer");
+    assert!(ready
+        .status
+        .english()
+        .contains("queued for this conversation"));
+    raw["answer_transport"] = json!("codex_tui");
+    let direct = card(&question(raw.clone()), &draft, &ctx());
+    assert_eq!(direct.submit.label.english(), "Submit answer");
+    raw["can_answer"] = json!(false);
+    raw["answer_transport"] = json!("");
+    raw["answer_unavailable_reason"] = json!(
+        "Codex has separate native tasks; this Terminal action cannot verify the selected conversation"
+    );
+    let old = card(&question(raw.clone()), &draft, &ctx());
+    assert!(!old.submit.enabled);
+    assert!(old.status.english().contains("Shift+←"));
+    raw["answer_unavailable_reason"] = json!(q::CODEX_QUEUE_UNAVAILABLE);
+    let blocked = card(&question(raw), &draft, &ctx());
+    assert!(!blocked.submit.enabled && blocked.skip.enabled);
+    assert_eq!(blocked.status.english(), q::CODEX_QUEUE_UNAVAILABLE);
+    draft.set_submitted();
+    let waiting = card(&shown, &draft, &ctx());
+    assert!(!waiting.submit.enabled && !waiting.skip.enabled);
+    assert_eq!(waiting.submit.label.english(), "Submitted");
+}
+
+#[test]
 fn approvals_without_choices_use_approve_and_deny() {
     let form = question(
         json!({"question_id": "ap", "question_hash": "h", "run_id": "run-1",
@@ -1134,17 +1178,23 @@ fn codex_update_follow_ups() {
     let update =
         question(json!({"question_id": format!("codex-update:{hash}"), "question_hash": hash}));
     let receipt = json!({"question_hash": "a".repeat(64), "run_id": "run-1", "open_terminal": true, "codex_update": "installing"});
+    let supervised = question(json!({"question_id": format!("codex-update:{hash}"),
+        "question_hash": hash, "tool_call_id":"codex_update_supervised"}));
+    assert_eq!(
+        answered_follow_up(&supervised, &receipt, Some("run-1"), "codex/p (studio)"),
+        Default::default()
+    );
     let follow = answered_follow_up(&update, &receipt, Some("run-1"), "codex/p (studio)");
     assert!(follow.open_terminal);
     assert_eq!(
         follow.notice.as_deref(),
-        Some("Codex in codex/p (studio) is installing its update in Terminal. Resume the session after Codex exits.")
+        Some("Codex in codex/p (studio) is installing its update. Check Activity for the result.")
     );
     let mut exited = receipt.clone();
     exited["codex_update"] = json!("exited");
     assert_eq!(
         answered_follow_up(&update, &exited, None, "codex/p (studio)").notice.as_deref(),
-        Some("Codex in codex/p (studio) exited after its update. Check the result in Terminal, then resume the session.")
+        Some("Codex in codex/p (studio) finished running the installer. Check Activity for the result.")
     );
     assert!(
         !answered_follow_up(&update, &receipt, None, "x").open_terminal,

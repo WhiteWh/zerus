@@ -463,3 +463,20 @@ fn a_hook_trust_records_detail_is_the_committed_fixture() {
         "the hook-trust detail drifted; regenerate with HGS_F67QP_WRITE_FIXTURE"
     );
 }
+
+#[test]
+fn child_hook_detail_previews_a_bounded_list_of_account_and_project_keys() {
+    let hooks = (0..40)
+        .map(|id| {
+            json!({"key": format!("/project/.codex/hooks.json:stop:{id}:0"),
+        "hash": "sha256:example", "command": "omit-this-command"})
+        })
+        .collect::<Vec<_>>();
+    let reply = json!({"status":"approved","categories":["child_hook_trust"],
+        "question":{"source":"child_hook_trust","hooks":hooks}});
+    let shown = detail(reply.as_object().unwrap());
+    assert!(shown.contains("Codex recorded trust for the startup hooks"));
+    assert!(shown.contains("/project/.codex/hooks.json:stop:31:0"));
+    assert!(!shown.contains("stop:32:0"));
+    assert!(!shown.contains("omit-this-command"));
+}

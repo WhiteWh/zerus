@@ -201,7 +201,7 @@ fn all_native_action_kinds_render_from_the_real_plan_encoder() {
         ),
         (json!({"kind":"pause"}), "Pause team"),
         (json!({"kind":"resume"}), "Resume team"),
-        (json!({"kind":"stop"}), "Stop team"),
+        (json!({"kind":"stop"}), "Stop permanently"),
         (json!({"kind":"archive"}), "Archive team"),
         (
             json!({"kind":"advance_base","commit":"a".repeat(40)}),
@@ -549,11 +549,11 @@ fn the_window_confirmation_is_the_native_prompts_sentence() {
 fn an_unnamed_teams_confirmation_names_it_in_the_window_language() {
     let window = TeamAction::Stop {}.confirmation("  ").unwrap();
     assert_eq!(*window.message, text!(
-        "Stop %1? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while.",
+        "All open tasks for %1 will be cancelled. No new tasks will be assigned.\n\nMember sessions keep running and finish their current turns.\n\nA stopped team cannot be started again. Use Pause for a temporary stop.",
         text!("this team")
     ));
     assert!(
-        window.text.starts_with("Stop this team? "),
+        window.text.starts_with("All open tasks for this team "),
         "{}",
         window.text
     );

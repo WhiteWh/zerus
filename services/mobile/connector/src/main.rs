@@ -6,6 +6,14 @@ use zerus_mobile_connector::runtime::log;
 use zerus_mobile_connector::{check, cli, config, start, startup, STARTUP_FAILURE};
 
 fn main() -> ExitCode {
+    // A management or background process may inherit the Administrators
+    // default owner even when its launcher stripped SSH variables. Use this
+    // user's ownership before creating any locks, config or SQLite sidecars.
+    #[cfg(windows)]
+    if zerus_windows_private::own_new_files().is_err() {
+        log("ERROR", "Cannot establish private Windows file ownership");
+        return ExitCode::FAILURE;
+    }
     #[cfg(feature = "test-hooks")]
     startup::install_fixture_panic_hook();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--workspace")) {

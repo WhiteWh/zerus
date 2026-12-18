@@ -112,6 +112,11 @@
 
   .ov-limits { grid-area: limits; min-width: 0; container: limits / inline-size; }
   .ov-limits .ov-heading { gap: 6px; }
+  .ov-limits-short { display: none; }
+  @container limits (max-width: 430px) {
+    .ov-limits-full { display: none; }
+    .ov-limits-short { display: inline; }
+  }
   .ov-heading .tu-coverage { padding: 0 6px; font-size: var(--fs-sm); }
   .ov-preview, .ov-directory { --column: 52px; --pad: 16px; --gutter: 18px; overflow: clip; }
   .ov-sort {

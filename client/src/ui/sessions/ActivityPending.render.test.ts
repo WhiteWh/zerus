@@ -26,10 +26,17 @@ const button = (host: HTMLElement, label: string) => [...host.querySelectorAll("
 it("a shell session says Activity is not recorded and opens Terminal, instead of reading", () => {
   setDetailTab("activity");
   const host = mount({ agent: "sh", tracked: false });
-  expect(host.textContent).toContain("Activity is not recorded for shell sessions.");
+  expect(host.querySelector(".empty h3")?.textContent).toBe("Activity isn’t recorded");
+  expect(host.querySelector(".empty p")?.textContent).toBe("Use the terminal to view output and enter commands.");
   expect(host.textContent).not.toContain("Reading activity…");
   button(host, "Open Terminal")!.click();
   expect(detailTab()).toBe("terminal");
+});
+
+it.each(["sh", "unknown", "codex"] as const)("keeps the terminal prompt for a discovered %s program", (agent) => {
+  const host = mount({ agent, tracked: false, discovered: { machine: "peer", id: "42:1:100", program: agent } });
+  expect(button(host, "Open Terminal")).toBeDefined();
+  expect(host.textContent).not.toContain("Reading activity…");
 });
 
 it("an agent session reads, and a read that did not answer in time offers Retry", () => {

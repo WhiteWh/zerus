@@ -124,18 +124,9 @@ def signal_scope(name, uid, expected, signal):
         raise ValueError("Private fixture processes could not be signalled")
 
 
-def run(module, binary):
-    # Admission is before allocation, sudo or any directory-service mutation.
-    admit(os.environ, platform.system())
-    source = command("git", "rev-parse", "HEAD").stdout.strip()
-    if source != os.environ.get("SOURCE_COMMIT"):
-        raise ValueError("Fixture checkout differs from the admitted CI source")
-    metadata = binary.lstat()
-    if not stat.S_ISREG(metadata.st_mode) or not 0 < metadata.st_size < 512 * 1024**2:
-        raise ValueError("The selected normal CLI is not a bounded regular file")
-    binary_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
+def fixture_environment(module):
     fixture_tools = {}
-    if module == "test_worktree_maintenance":
+    if module in ("test_worktrees", "test_worktree_maintenance"):
         # Resolve the hosted runner's selected tools before entering the fresh
         # UID. /usr/bin/cc is a dispatcher, not the selected clang executable.
         developer = Path(os.environ.get("DEVELOPER_DIR") or
@@ -147,6 +138,20 @@ def run(module, binary):
             raise ValueError("The selected native fixture compiler or macOS SDK is unavailable")
         fixture_tools = {"HGS_TEST_WORKTREE_CC": str(compiler), "SDKROOT": str(sdk),
                          "DEVELOPER_DIR": str(developer)}
+    return fixture_tools
+
+
+def run(module, binary):
+    # Admission is before allocation, sudo or any directory-service mutation.
+    admit(os.environ, platform.system())
+    source = command("git", "rev-parse", "HEAD").stdout.strip()
+    if source != os.environ.get("SOURCE_COMMIT"):
+        raise ValueError("Fixture checkout differs from the admitted CI source")
+    metadata = binary.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or not 0 < metadata.st_size < 512 * 1024**2:
+        raise ValueError("The selected normal CLI is not a bounded regular file")
+    binary_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
+    fixture_tools = fixture_environment(module)
     inventory = dscl("-list", "/Users", "UniqueID").stdout
     used = {int(row.split()[-1]) for row in inventory.splitlines() if row.split() and row.split()[-1].isdigit()}
     uid = next((candidate for candidate in range(60000, 60128)

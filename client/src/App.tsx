@@ -8,6 +8,7 @@ import { taskStartReview } from "./store/taskStart";
 import { taskSettings } from "./store/taskSettings";
 import { taskCancellation } from "./store/taskCancel";
 import { teamHelpOpen } from "./store/teamHelp";
+import { ViewMemory } from "./ui/view-memory";
 import { Match, Show, Suspense, Switch, createEffect, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { Rail } from "./ui/components/Rail";
 import { TitleBar } from "./ui/components/TitleBar";
@@ -59,6 +60,8 @@ const MachinesScreen = lazy(() => import("./ui/screens/Machines").then((m) => ({
 const AccountsScreen = lazy(() => import("./ui/screens/Accounts").then((m) => ({ default: m.AccountsScreen })));
 const AnalyticsScreen = lazy(() => import("./ui/usage/TokenUsage"));
 const ProjectsScreen = lazy(() => import("./ui/screens/Projects").then((m) => ({ default: m.ProjectsScreen })));
+// The rail checks server availability at startup. Load the screen and its
+// Settings section dependencies only when someone opens the page.
 // Settings and its sections load the first time Settings opens; their
 // state lives in their modules, so it stays once loaded.
 const SettingsScreen = lazy(() => import("./ui/screens/Settings").then((m) => ({ default: m.SettingsScreen })));
@@ -155,29 +158,31 @@ export function App(props: { mode: () => BridgeMode | "starting" }) {
     <div class="app" classList={{ "rail-labeled": skin().layout.rail === "labeled" && !unified(), "chrome-unified": unified() }}>
       <Show when={unified()} fallback={<Rail />}><TitleBar mode={props.mode} logTitle={staleSince() ? tr("These rows are the last session list Zerus saw; the live list replaces them as each computer answers.") : undefined} /></Show>
       <main class="page">
-        <Switch>
-          <Match when={page() === "sessions"}>
-            <div class="sessions-page" classList={{ "layout-right": skin().layout["sessions-pane"] === "right" }}>
-              <LazyBoundary loading={
-                <section class="sessions-pane" aria-busy="true" aria-label={tr("Sessions")}
-                  style={{ "--pane-w": `${stripMode() ? STRIP_WIDTH : sessionsWidth()}px` }} />
-              }><SessionList /></LazyBoundary>
-              <Show when={selectedCreation() !== undefined} fallback={<SessionDetail />}><CreationPanel /></Show>
-            </div>
-          </Match>
-          <Match when={page() === "dashboard"}><Suspense><OverviewScreen /></Suspense></Match>
-          <Match when={page() === "machines"}><MachinesScreen /></Match>
-          <Match when={page() === "accounts"}><Suspense><AccountsScreen /></Suspense></Match>
-          <Match when={page() === "analytics"}><Suspense><AnalyticsScreen profile={analyticsProfile()} /></Suspense></Match>
-          <Match when={page() === "projects"}><Suspense><ProjectsScreen /></Suspense></Match>
-          <Match when={page() === "settings"}><Suspense><SettingsScreen /></Suspense></Match>
-          <Match when={page() === "waiting"}><LazyBoundary><WaitingPage /></LazyBoundary></Match>
-          <Match when={page() === "newteam"}><LazyBoundary><NewTeamPage /></LazyBoundary></Match>
-          <Match when={page() === "catalog"}><LazyBoundary><CatalogPage /></LazyBoundary></Match>
-          <Match when={page() === "designer"}><LazyBoundary><TeamDesigner onClose={() => setPage("sessions")} /></LazyBoundary></Match>
-          <Match when={page() === "modelservers"}><ModelServersScreen /></Match>
-          <Match when={page() === "brokers"}><BuildBrokersScreen /></Match>
-        </Switch>
+        <ViewMemory.Provider value={new Map()}>
+          <Switch>
+            <Match when={page() === "sessions"}>
+              <div class="sessions-page" classList={{ "layout-right": skin().layout["sessions-pane"] === "right" }}>
+                <LazyBoundary loading={
+                  <section class="sessions-pane" aria-busy="true" aria-label={tr("Sessions")}
+                    style={{ "--pane-w": `${stripMode() ? STRIP_WIDTH : sessionsWidth()}px` }} />
+                }><SessionList /></LazyBoundary>
+                <Show when={selectedCreation() !== undefined} fallback={<SessionDetail />}><CreationPanel /></Show>
+              </div>
+            </Match>
+            <Match when={page() === "dashboard"}><Suspense><OverviewScreen /></Suspense></Match>
+            <Match when={page() === "machines"}><MachinesScreen /></Match>
+            <Match when={page() === "accounts"}><Suspense><AccountsScreen /></Suspense></Match>
+            <Match when={page() === "analytics"}><Suspense><AnalyticsScreen profile={analyticsProfile()} /></Suspense></Match>
+            <Match when={page() === "projects"}><Suspense><ProjectsScreen /></Suspense></Match>
+            <Match when={page() === "settings"}><Suspense><SettingsScreen /></Suspense></Match>
+            <Match when={page() === "waiting"}><LazyBoundary><WaitingPage /></LazyBoundary></Match>
+            <Match when={page() === "newteam"}><LazyBoundary><NewTeamPage /></LazyBoundary></Match>
+            <Match when={page() === "catalog"}><LazyBoundary><CatalogPage /></LazyBoundary></Match>
+            <Match when={page() === "designer"}><LazyBoundary><TeamDesigner onClose={() => setPage("sessions")} /></LazyBoundary></Match>
+            <Match when={page() === "modelservers"}><ModelServersScreen /></Match>
+            <Match when={page() === "brokers"}><BuildBrokersScreen /></Match>
+          </Switch>
+        </ViewMemory.Provider>
       </main>
       <MenuLayer />
       <Toasts />

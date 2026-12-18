@@ -27,7 +27,7 @@ function fixture(over: Partial<Port> = {}) {
     list: async () => { calls.push("list"); return [server("a"), server("b"), server("c")]; },
     status: (name) => { calls.push(`status ${name}`); return new Promise((resolve) => pending.push(() => resolve(status([{ name: "m", state: "running" }])))); },
     up: async (s, m) => { calls.push(`up ${s} ${m}`); return { started: true, id: "r1", limit_ms: 60_000, outcome: null }; },
-    upResult: async (s, m, id, expired) => { calls.push(`up-result ${id} ${expired}`); return { running: false, outcome: { text: { source: "Up %1 on %2 finished: exit 0. Nothing starts it again on its own.", args: [{ kind: "verbatim", value: m }, { kind: "verbatim", value: s }] }, error: false } }; },
+    upResult: async (s, m, id, expired) => { calls.push(`up-result ${id} ${expired}`); return { running: false, outcome: { text: { source: "The start command for %1 on %2 finished with exit code 0. It will not run again automatically.", args: [{ kind: "verbatim", value: m }, { kind: "verbatim", value: s }] }, error: false } }; },
     sessions: async () => ({}),
     down: async (s, m) => { calls.push(`down ${s} ${m}`); return m === "bad" ? { source: "exit %1", args: [{ kind: "verbatim", value: "3" }] } : null; },
     logs: async () => ({ lines: [], truncated: false }),
@@ -43,6 +43,18 @@ function fixture(over: Partial<Port> = {}) {
 }
 
 describe("model servers", () => {
+  it("shares the rail read with Settings and keeps unchanged server identities", async () => {
+    const { store, calls } = fixture();
+    const rail = store.refreshList();
+    expect(store.refreshList()).toBe(rail);
+    await rail;
+    expect(calls).toEqual(["list"]);
+    const first = store.server("a");
+    await store.refreshList();
+    expect(first).toBeDefined();
+    expect(store.server("a")).toBe(first);
+  });
+
   it("reads at most two servers at a time, only while the tab shows, and every minute", async () => {
     const { store, calls, pending, timers } = fixture();
     await store.refreshList();
@@ -78,23 +90,23 @@ describe("model servers", () => {
     store.up("a", "m");
     await tick();
     expect(calls.filter((c) => c === "up a m")).toHaveLength(1);
-    expect(store.notice()?.text).toBe("Up m on a is running once; its result shows here when it ends.");
+    expect(store.notice()?.text).toBe("Starting m on a. The result will appear here when the command finishes.");
     expect(timers.after).toHaveLength(1);
     void UP_POLL;
     timers.after.shift()!(); await tick();
     expect(calls).toContain("up-result r1 false");
     expect(store.upRunning("a", "m")).toBe(false);
-    expect(store.notice()).toEqual({ text: "Up m on a finished: exit 0. Nothing starts it again on its own.", error: false });
+    expect(store.notice()).toEqual({ text: "The start command for m on a finished with exit code 0. It will not run again automatically.", error: false });
   });
 
   it("a refused Up says so at once", async () => {
     const { store } = fixture({
       status: async () => status(),
-      up: async () => ({ started: false, id: "", limit_ms: 0, outcome: { text: { source: "Up %1 on %2 failed: %3", args: [{ kind: "verbatim", value: "m" }, { kind: "verbatim", value: "a" }, { kind: "verbatim", value: "busy" }] }, error: true } }),
+      up: async () => ({ started: false, id: "", limit_ms: 0, outcome: { text: { source: "Could not start %1 on %2. %3", args: [{ kind: "verbatim", value: "m" }, { kind: "verbatim", value: "a" }, { kind: "verbatim", value: "busy" }] }, error: true } }),
     });
     await store.refreshList();
     store.up("a", "m"); await tick();
-    expect(store.notice()).toEqual({ text: "Up m on a failed: busy", error: true });
+    expect(store.notice()).toEqual({ text: "Could not start m on a. busy", error: true });
     expect(store.upRunning("a", "m")).toBe(false);
   });
 
@@ -103,9 +115,9 @@ describe("model servers", () => {
     await store.refreshList();
     await store.down("a", ["m", "bad"]);
     expect(calls.filter((c) => c.startsWith("down"))).toEqual(["down a m", "down a bad"]);
-    expect(store.notice()).toEqual({ text: "Down on a failed: bad: exit 3", error: true });
+    expect(store.notice()).toEqual({ text: "Stop failed on a. bad: exit 3", error: true });
     await store.down("a", ["m"]);
-    expect(store.notice()).toEqual({ text: "Down ran once on a.", error: false });
+    expect(store.notice()).toEqual({ text: "The stop command ran once on a.", error: false });
   });
 
   it("a new session starts through hgs and says so", async () => {

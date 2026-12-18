@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 use zerus_desktop_catalog::{self as catalog, changes};
+pub(super) mod windows;
+mod loading;
 
 pub const ABI: &str = "desktop-catalog-v1";
 pub const CHANGES_ABI: &str = "desktop-catalog-changes-v1";
@@ -36,15 +38,19 @@ impl std::error::Error for WalkCapacity {}
 
 #[derive(Clone)]
 enum Position {
+    Loading(loading::Prefix),
     Baseline {
         cursor: catalog::Cursor,
         start: changes::Watermark,
+        promoted: std::collections::BTreeSet<i64>,
+        seek: Option<Box<windows::Seek>>,
     },
     Changes(changes::Cursor),
 }
 impl Position {
     fn computer(&self) -> &str {
         match self {
+            Self::Loading(prefix) => &prefix.cursor.computer,
             Self::Baseline { cursor, .. } => &cursor.computer,
             Self::Changes(cursor) => &cursor.scope.source.computer,
         }
@@ -65,6 +71,8 @@ pub struct Reader {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default)]
+    progressive: bool,
     request_id: String,
     op: String,
     computer: String,
@@ -74,6 +82,9 @@ struct Request {
     generation: Option<u64>,
     projection: Option<String>,
     since_revision: Option<String>,
+    #[serde(default)]
+    preferred: Vec<String>,
+    window: Option<zerus_client_core::desktop::service::CatalogWindow>,
 }
 impl Reader {
     pub fn status(&self) -> Value {
@@ -111,6 +122,16 @@ impl Reader {
         if !uuid::Uuid::parse_str(&request.request_id)
             .is_ok_and(|u| u.to_string() == request.request_id)
             || request.computer.len() > 255
+            || (request.progressive && (request.op != "catalog_page" || request.cursor.is_some()))
+            || request.preferred.len() > catalog::VIEWPORT_KEYS
+            || request.window.as_ref().is_some_and(|w| {
+                !w.valid() || request.op != "catalog_page" || !request.preferred.is_empty()
+            })
+            || (!request.preferred.is_empty() && request.op != "catalog_page")
+            || request
+                .preferred
+                .iter()
+                .any(|key| key.is_empty() || key.len() > 1024 || key.chars().any(char::is_control))
             || (!request.computer.is_empty()
                 && (request.computer.starts_with(['-', '@'])
                     || request
@@ -171,7 +192,7 @@ impl Reader {
         feed: &feed::Broker,
         epoch: &str,
         request: &Request,
-        old: Option<Walk>,
+        mut old: Option<Walk>,
         now: Instant,
     ) -> Result<Value> {
         ensure!(
@@ -186,15 +207,36 @@ impl Reader {
         current.online &=
             current.scope.source.service_epoch == epoch && feed.available(&request.computer);
         current.complete &= current.online && feed.coverage(&request.computer);
-        let (cursor, start) = match old.as_ref().map(|w| &w.position) {
-            Some(Position::Baseline { cursor, start }) => {
+        let prefix = match old.as_ref().map(|w| &w.position) {
+            Some(Position::Loading(prefix)) => Some(prefix),
+            _ => None,
+        };
+        if prefix.is_some() || (request.progressive && current.online
+            && !current.complete && current.scope.projection.is_none())
+        {
+            if let Some((value, next)) = loading::read(store, request, &current, prefix)? {
+                return self.finish(epoch, value, next.map(Position::Loading), old.as_ref(), now);
+            }
+        }
+        let (cursor, start, mut promoted, mut seek) = match old.as_mut().map(|w| &mut w.position) {
+            Some(Position::Baseline {
+                cursor,
+                start,
+                promoted,
+                seek,
+            }) => {
                 ensure!(
                     start.scope == current.scope
                         && start.online == current.online
                         && (!start.complete || current.complete),
                     "baseline source reset"
                 );
-                (Some(cursor), start.clone())
+                (
+                    Some(&*cursor),
+                    start.clone(),
+                    std::mem::take(promoted),
+                    seek.take(),
+                )
             }
             Some(_) => anyhow::bail!("wrong catalog cursor kind"),
             None => {
@@ -202,13 +244,50 @@ impl Reader {
                 if !start.complete {
                     start.revision = None;
                 }
-                (None, start)
+                (None, start, Default::default(), None)
             }
         };
-        let page = catalog::page(&store.db, &request.computer, cursor)?;
+        let selection = if let Some(window) = request
+            .window
+            .as_ref()
+            .filter(|_| current.complete && promoted.len() < catalog::WINDOW_IDS)
+        {
+            let selection = windows::select(
+                &store.db,
+                &request.computer,
+                cursor,
+                &promoted,
+                window,
+                seek.take().map(|s| *s),
+            )?;
+            seek = selection.next.map(Box::new);
+            Some(selection.keys)
+        } else {
+            None
+        };
+        let page = catalog::display_page(
+            &store.db,
+            &request.computer,
+            cursor,
+            selection.as_deref().unwrap_or(&request.preferred),
+            &mut promoted,
+            selection.is_some(),
+        )?;
+        let available = current.complete && promoted.len() < catalog::WINDOW_IDS;
+        // A byte-limited page can stop before the last candidate. Restart
+        // the search and let the fence and skip set exclude delivered rows.
+        let truncated = selection
+            .as_ref()
+            .is_some_and(|keys| page.rows.len() < keys.len());
+        if truncated {
+            seek = None;
+        }
+        let more = available && (seek.is_some() || truncated);
         let position = page.next.map(|cursor| Position::Baseline {
             cursor,
             start: start.clone(),
+            promoted,
+            seek,
         });
         let rows = page
             .rows
@@ -220,13 +299,32 @@ impl Reader {
             })
             .collect::<Result<Vec<_>>>()?;
         let stale = start.revision != current.revision;
-        let value = json!({"request_id":request.request_id,"accepted":true,"durable":false,"abi":ABI,
+        let mut value = json!({"request_id":request.request_id,"accepted":true,"durable":false,"abi":ABI,
             "changes_abi":CHANGES_ABI,"epoch":epoch,"computer":request.computer,
             "incarnation":current.scope.source.incarnation,"generation":current.scope.source.generation,
             "projection":current.scope.projection,"start_revision":start.revision.map(|r|r.to_string()),
             "revision":current.revision.map(|r|r.to_string()),"stale":stale,"online":current.online,
             "last_known":!current.complete,"display_only":true,"authority":false,
             "complete":page.complete && current.complete && !stale,"items":rows});
+        if available && position.is_some() {
+            value["window_limit"] = json!(catalog::VIEWPORT_KEYS);
+        }
+        if selection.is_some() {
+            value["window_more"] = json!(more);
+        }
+        // An older UI ignores the additive field. No provisional identity
+        // ever enters items, pagination, membership or a change cursor.
+        if cursor.is_none()
+            && position.is_none()
+            && current.online
+            && !current.complete
+            && current.scope.projection.is_none()
+            && rows.is_empty()
+        {
+            if let Some(sample) = feed.startup(&request.computer, &request.preferred) {
+                value["preview"] = Value::Array(sample);
+            }
+        }
         self.finish(epoch, value, position, old.as_ref(), now)
     }
     fn changes(

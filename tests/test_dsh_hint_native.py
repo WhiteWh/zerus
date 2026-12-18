@@ -33,11 +33,12 @@ What a host runs, from a static reading of @deepseek-ai/dsh 0.2.0-rc.2:
   through hgs, so no hgs command can start the shared `dsh` on a dead host.
 - The system prompt: the agent loop commits the rendered prompt as a
   system/message event at the first node of the session and keeps it there.
-  A changed prompt replaces that node on a route without systemPromptUpdate
+  In that version a changed prompt replaces that node on a route without systemPromptUpdate
   and follows the history on an in-history route, as DeepSeek's own route
   declares. The model fixture reports every system message and the effective
   one, so new, resumed and opted-out sessions are judged by what the model
-  reads.
+  reads. The 0.3.0-rc.3 and rc.4 hosts append changes by named section on both
+  routes, including an explicit withdrawal notice when a section is cleared.
 
 DeepSeekHint runs only with HGS_NATIVE_HINT_FIXTURES=1, after review, with the
 reviewed digests of the shared package tree (HGS_DSH_HINT_TREE_SHA256) and of
@@ -202,6 +203,16 @@ results.leading = count([system('a HINT'), user('hi')], hint, false);
 results.history = count([system('a HINT'), user('hi'), system('a'), user('again')], hint, true);
 results.emptyTail = count([system('a HINT'), user('hi'), system('')], hint, true);
 results.leadingOnlyIgnoresLater = count([system('a'), user('hi'), system('a HINT')], hint, false);
+const named = (value, name = 'hgs:agent-hint', notices = []) => ({
+  role: 'system', content: [...notices, value].map(text => ({ type: 'text', text })),
+  source: { kind: 'system-prompt', sections: [{ name, state: 'active', contentIndex: notices.length,
+    noticeIndex: notices.map((_, i) => i) }] }
+});
+const first = named(hint), changed = named('other', 'unrelated');
+const withdrawn = named('', 'hgs:agent-hint', ['The earlier instructions from hgs:agent-hint no longer apply.']);
+results.unrelated = count([first, changed], hint, true);
+results.withdrawn = count([first, withdrawn, changed], hint, false);
+try { count([first, named('')], hint, true); } catch { results.refusedSilentWithdrawal = true; }
 results.quoted = count([system('a'), user('HINT HINT')], hint, false);
 results.none = count([user('hi')], hint, true);
 const { apply } = await import(pathToFileURL(model));
@@ -303,6 +314,10 @@ class SealingHelpers(unittest.TestCase):
         self.assertEqual(results['history'], {'system': [1, 0], 'other': 0, 'leading': True, 'effective': 0})
         self.assertEqual(results['emptyTail']['effective'], 1)
         self.assertEqual(results['leadingOnlyIgnoresLater']['effective'], 0)
+        self.assertEqual(results['unrelated']['effective'], 1)
+        self.assertEqual(results['withdrawn']['effective'], 0)
+        self.assertEqual(results['withdrawn']['updates'], [1, 0])
+        self.assertTrue(results['refusedSilentWithdrawal'])
         self.assertEqual((results['quoted']['other'], results['quoted']['effective']), (2, 0))
         self.assertEqual(results['none'], {'system': [], 'other': 0, 'leading': False, 'effective': 0})
         self.assertEqual(results['ids'], ['hgs-hint'])
@@ -489,8 +504,19 @@ class DeepSeekHint(unittest.TestCase):
             self.rpc('resume', {'sessionId': session})
             census = self.turn(step, session, host)
             self.assertEqual((census['effective'], census['other']), (expected, 0), step)
-            totals = {'resumed': 1, 'opted-out': 1 if in_history else 0, 'enabled-again': 2 if in_history else 1}
-            self.assertEqual(sum(census['system']), totals[step], step)
+            if 'updates' in census or os.environ.get('HGS_DSH_TEST_VERSION', VERSION) in ('0.3.0-rc.3', '0.3.0-rc.4'):
+                changes = {'resumed': [1], 'opted-out': [1, 0], 'enabled-again': [1, 0, 1]}
+                self.assertEqual(census['updates'], changes[step], step)
+                total = sum(changes[step])
+            else:
+                total = {'resumed': 1, 'opted-out': int(in_history), 'enabled-again': 2 if in_history else 1}[step]
+            self.assertEqual(sum(census['system']), total, step)
+            if not hint:
+                fresh = 'session-' + str(uuid.uuid4())
+                self.rpc('create', {'sessionId': fresh, 'cwd': str(self.workspace), 'title': 'no hint'})
+                clean = self.turn('fresh-off', fresh, host)
+                self.assertEqual((clean['effective'], clean['other'], sum(clean['system'])), (0, 0, 0))
+                self.assertNotIn('updates', clean)
             self.stop(host)
 
     def test_an_in_history_route_reads_the_hint_once_per_effective_prompt(self):

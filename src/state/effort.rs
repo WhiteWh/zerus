@@ -1203,6 +1203,13 @@ fn effort_reason(record: &Value, known: bool, running: bool) -> &'static str {
 pub(super) fn native_model(record: &Value) -> String { settings(record,true).model }
 
 pub(super) fn summary(record: &Value, live_pane: bool) -> Value {
+    if record["agent"] == "cursor" {
+        let models: Vec<Value> = record["cursor_model_state"]["availableModels"].as_array().into_iter().flatten().take(128)
+            .filter_map(|m| Some(json!({"id":m["modelId"].as_str()?,"label":m["name"].as_str()?,"effort_options":[]}))).collect();
+        return json!({"model":string(record,"model"),"effort":"","model_options":models,"effort_options":[],
+            "settings_change_supported":false,"settings_change_reason":"Select a model on launch with --model, or use the native terminal.",
+            "effort_change_supported":false,"effort_change_reason":"Native effort controls are not exposed by this adapter.","settings_scope":"session"});
+    }
     let value = settings(record, live_pane);
     let models = catalog(record);
     let agy_settings_model = if string(record, "agent") == "agy" {
@@ -1818,7 +1825,7 @@ fn kimi_change(name: &str, request: &Request, current: &Settings) -> Result<()> 
 }
 
 // Only interact with provider-owned settings dialogs that advertise their
-// session-only action. Enter on the final selection would change shared defaults.
+// session-only action. The apply key depends on the panel and native version.
 fn command_ready(record: &Value, command: &str) -> Result<bool> {
     let cursor = cursor(record)?;
     let Some((x, y)) = cursor.pair() else {
@@ -1875,17 +1882,26 @@ fn open_model_tracked(name: &str, request: &Request, opened: Option<&std::cell::
     send_key(&record, "Enter")
 }
 
-fn selected_codex(screen: &str, title: &str) -> Option<(picker_list::List, bool)> {
+fn selected_codex(screen: &str, title: &str) -> Option<(picker_list::List, Option<&'static str>)> {
     let lines: Vec<_> = screen.lines().collect();
-    let title = lines.iter().rposition(|line| line.trim() == title)?;
-    let below = &lines[title + 1..];
+    let index = lines.iter().rposition(|line| line.trim() == title)?;
+    let below = &lines[index + 1..];
     let legend = picker_legend(below)?.to_ascii_lowercase();
     let keys = |key: &str| legend.split_whitespace().any(|word| word == key);
     if !keys("esc") || !keys("enter") {
         return None;
     }
     let list = picker_list::List::read(below.iter().copied(), picker_list::Layout::Numbered)?;
-    Some((list, legend.contains("s session")))
+    // Codex 0.178.0 gives Enter a different meaning on the two reasoning
+    // panels. Accept that exact footer only. On earlier versions Enter can
+    // persist a shared default, and only the advertised s is session-local.
+    let reasoning = title.starts_with("Select Reasoning Level for ") || title == "Advanced Reasoning";
+    let session_key = match legend.as_str() {
+        "enter session · esc back" if reasoning => Some("Enter"),
+        "enter default · s session · esc back" | "enter select · s session · esc back" => Some("s"),
+        _ => None,
+    };
+    Some((list, session_key))
 }
 
 fn footer_row_is(row: &str, label: &str) -> bool {
@@ -1897,7 +1913,12 @@ fn footer_row_is(row: &str, label: &str) -> bool {
     })
 }
 
-fn codex_select_row(name: &str, request: &Request, title: &str, label: &str) -> Result<bool> {
+fn codex_select_row(
+    name: &str,
+    request: &Request,
+    title: &str,
+    label: &str,
+) -> Result<Option<&'static str>> {
     let mut visited = Vec::new();
     let mut seen = picker_list::Seen::default();
     for _ in 0..256 {
@@ -1906,11 +1927,11 @@ fn codex_select_row(name: &str, request: &Request, title: &str, label: &str) -> 
         if !screen.lines().any(|l| l.trim() == title) {
             return Err("model settings dialog changed; inspect Terminal".into());
         }
-        let (list, session_only) = selected_codex(&screen, title)
+        let (list, session_key) = selected_codex(&screen, title)
             .ok_or("model selection is not visible; enlarge Terminal")?;
         seen.observe(&list);
         if list.selected_matches(label)? {
-            return Ok(session_only);
+            return Ok(session_key);
         }
         let selected = &list.selected().position;
         if visited.contains(selected) {
@@ -1978,7 +1999,7 @@ fn codex_model(name: &str, request: &Request, model: &ModelOption) -> Result<()>
     })?;
     if screen.lines().any(|l| l.trim() == "Select Model") {
         if model.id.starts_with("codex-auto-") {
-            if !codex_select_row(name, request, "Select Model", &model.label)? {
+            if codex_select_row(name, request, "Select Model", &model.label)? != Some("s") {
                 return Err(
                     "model picker does not offer a session-only action; use Terminal".into(),
                 );
@@ -2005,8 +2026,8 @@ fn codex_model(name: &str, request: &Request, model: &ModelOption) -> Result<()>
                 .then_some(()))
         })?;
     }
-    let session_only = codex_select_row(name, request, "Select Model and Effort", &model.label)?;
-    if model.efforts.len() <= 1 && session_only {
+    let session_key = codex_select_row(name, request, "Select Model and Effort", &model.label)?;
+    if model.efforts.len() <= 1 && session_key == Some("s") {
         send_key(&checked(name, request, false)?, "s")?;
     } else {
         // This Enter opens the reasoning subdialog, it does not apply defaults.
@@ -2022,7 +2043,7 @@ fn codex_model(name: &str, request: &Request, model: &ModelOption) -> Result<()>
                 .any(|l| l.trim() == title)
                 .then_some(()))
         })?;
-        let session_only = if ["max", "ultra"].contains(&request.effort.as_str()) {
+        let (panel, label) = if ["max", "ultra"].contains(&request.effort.as_str()) {
             codex_select_row(name, request, &title, "More reasoning…")?;
             send_key(&checked(name, request, false)?, "Enter")?;
             wait_until(|| {
@@ -2032,25 +2053,20 @@ fn codex_model(name: &str, request: &Request, model: &ModelOption) -> Result<()>
                     .any(|l| l.trim() == "Advanced Reasoning")
                     .then_some(()))
             })?;
-            codex_select_row(
-                name,
-                request,
-                "Advanced Reasoning",
-                if request.effort == "ultra" {
-                    "Ultra"
-                } else {
-                    "Max"
-                },
-            )?
+            let level = if request.effort == "ultra" { "Ultra" } else { "Max" };
+            ("Advanced Reasoning", level)
         } else {
-            codex_select_row(name, request, &title, effort_label(&request.effort))?
+            (title.as_str(), effort_label(&request.effort))
         };
-        if !session_only {
-            return Err(
-                "reasoning picker does not offer a session-only action; use Terminal".into(),
-            );
+        let key = codex_select_row(name, request, panel, label)?
+            .ok_or("reasoning picker does not offer a session-only action; use Terminal")?;
+        let record = checked(name, request, false)?;
+        let (list, current_key) = selected_codex(&capture(&record)?, panel)
+            .ok_or("reasoning picker changed; inspect Terminal")?;
+        if current_key != Some(key) || !list.selected_matches(label)? {
+            return Err("reasoning picker changed; inspect Terminal".into());
         }
-        send_key(&checked(name, request, false)?, "s")?;
+        send_key(&record, key)?;
     }
     wait_until_for(Duration::from_secs(5), || {
         let r = checked(name, request, false)?;
@@ -4313,6 +4329,32 @@ mod tests {
     }
 
     #[test]
+    fn codex_0_178_enter_applies_only_the_explicit_session_reasoning_action() {
+        for title in ["Select Reasoning Level for GPT-6-Sol", "Advanced Reasoning"] {
+            let action = |hint: &str| {
+                let frame = format!("{title}\n\n› 1. High\n  2. Extra high\n\n  {hint}\n");
+                selected_codex(&frame, title).and_then(|(_, key)| key)
+            };
+            assert_eq!(action("enter session · esc back"), Some("Enter"));
+            assert_eq!(action("Enter session ·\n  Esc back"), Some("Enter"));
+            assert_eq!(action("enter default · s session · esc back"), Some("s"));
+            for hint in [
+                "enter select · esc back",
+                "enter default · esc back",
+                "enter session",
+                "enter session default · esc back",
+                "enter session · esc back · s default",
+                "enter default · saves session · esc back",
+                "enter session · esc back\nNew dialog",
+            ] {
+                assert_eq!(action(hint), None, "{hint}");
+            }
+        }
+        let menu = CODEX_MODEL_LIST.replace("enter select · s session", "enter session");
+        assert_eq!(selected_codex(&menu, "Select Model and Effort").unwrap().1, None);
+    }
+
+    #[test]
     fn native_picker_layout_changes_preserve_selection_and_matching() {
         let claude = CLAUDE_PADDED
             .replace("  ❯ 1.", "    1.")
@@ -4351,9 +4393,9 @@ mod tests {
                                 "  {glyph}{padding}1.{padding}gpt-6-SOL{badge}{gap}Workhorse  "
                             ),
                         );
-                        let (list, session_only) =
+                        let (list, session_key) =
                             selected_codex(&codex_variant, "Select Model and Effort").unwrap();
-                        assert!(session_only);
+                        assert_eq!(session_key, Some("s"));
                         assert_eq!(list.selected().position, original_codex.selected().position);
                         assert_eq!(list.selected_matches("GPT-6-Sol"), Ok(true));
                         assert_eq!(list.selected_matches("GPT-6-Sol Mini"), Ok(false));

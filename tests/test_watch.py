@@ -191,7 +191,7 @@ class WatchStream(unittest.TestCase):
         rows = {item['key']: item['row'] for item in snapshot['items']}
         self.assertEqual(set(rows), {self.key()})
         expected = next(row for row in listing['sessions'] if row['name'] == self.name)
-        self.assertEqual(steady(rows[self.key()]), steady(expected))
+        self.assert_listing_row(stream, rows[self.key()], expected)
         self.assertNotIn('sessions', meta['value'])
         self.assertEqual(set(meta['value']), (set(listing) - {'sessions'}) | {'ended_launches'})
         self.assertEqual(meta['value']['ended_launches'], listing.get('ended_launches', []))
@@ -349,7 +349,7 @@ class WatchStream(unittest.TestCase):
         stream, _, snapshot, _ = self.start()
         row = next(item['row'] for item in snapshot['items'] if item['key'] == self.key())
         self.assertNotIn('model_options', row)
-        self.assertEqual(steady(row), steady(self.listed_row()))
+        self.assert_listing_row(stream, row, self.listed_row())
         models.append(dict(slug='fixture-c', display_name='Fixture C',
                            supported_reasoning_levels=[dict(effort='high')]))
         cache.write_text(json.dumps(dict(models=models)))
@@ -361,7 +361,7 @@ class WatchStream(unittest.TestCase):
             for item in frame['upsert']), timeout=8)
         row = next(item['row'] for item in delta['upsert'] if item['key'] == self.key())
         self.assertNotIn('model_options', row)
-        self.assertEqual(steady(row), steady(self.listed_row()))
+        self.assert_listing_row(stream, row, self.listed_row())
         current = details()
         self.assertEqual(current['model_options'], choices(models))
         for key in ('model', 'effort', 'effort_options', 'settings_change_supported',
@@ -372,6 +372,21 @@ class WatchStream(unittest.TestCase):
 
     def listed_row(self):
         return next(row for row in self.listing()['sessions'] if row['name'] == self.name)
+
+    def assert_listing_row(self, stream, row, expected):
+        # A cold Watch may publish before Git. Check the entire first row,
+        # then require the very next catalog update to complete that same key.
+        if row['git_metadata_state'] == 'unavailable' and expected['git_metadata_state'] != 'unavailable':
+            pending = dict(expected, git_metadata_state='unavailable', git_root='', git_branch='',
+                           git_worktree=False, git_worktree_name='', git_detached=False, git_common_dir='')
+            self.assertEqual(steady(row), steady(pending))
+            cursor = next(f['cursor'] for f in reversed(stream.seen) if f.get('topic') == 'catalog')
+            delta = stream.next(lambda f: f.get('topic') == 'catalog')
+            self.assertEqual((delta['t'], delta['cursor'], delta['remove']), ('delta', cursor + 1, []))
+            item, = delta['upsert']
+            self.assertEqual(item['key'], self.key())
+            row = item['row']
+        self.assertEqual(steady(row), steady(expected))
 
     def upserted(self, predicate, timeout):
         """The row of the first delta that upserts this session as `predicate` wants."""
@@ -386,7 +401,7 @@ class WatchStream(unittest.TestCase):
         self.record.update(prompt='Derived request', last_event_at=time.time())
         self.write_record()
         row = self.upserted(lambda row: row.get('prompt') == 'Derived request', timeout=4)
-        self.assertEqual(steady(row), steady(self.listed_row()))
+        self.assert_listing_row(self.stream, row, self.listed_row())
         # The read-only listing leaves a missing journal alone. Its first
         # commit must update the catalog, even if the watch opens the journal
         # after that commit and observes no further version change.
@@ -398,7 +413,7 @@ class WatchStream(unittest.TestCase):
                     lambda row: str(row.get('reply_id', '')).startswith(f'{reply}:'),
                     timeout=4,
                 )
-                self.assertEqual(steady(row), steady(self.listed_row()))
+                self.assert_listing_row(self.stream, row, self.listed_row())
         self.assertEqual(self.stream.close(), 0)
 
     def test_a_session_killed_in_tmux_is_noticed_without_any_file_change(self):
@@ -406,7 +421,7 @@ class WatchStream(unittest.TestCase):
         self.tmux('kill-session', '-t', '=' + self.name)
         # The probe sees the terminal change within 5 s and lists it whole.
         row = self.upserted(lambda row: row.get('state') == 'stopped', timeout=8)
-        self.assertEqual(steady(row), steady(self.listed_row()))
+        self.assert_listing_row(self.stream, row, self.listed_row())
         self.assertEqual(self.stream.close(), 0)
 
     def test_a_forgotten_session_is_removed_with_its_reason_and_ends_its_subscription(self):
@@ -898,6 +913,24 @@ class WatchStream(unittest.TestCase):
                 return states
             stream.next(lambda f: f['t'] == 'state' and f['topic'] == 'git',
                         timeout=max(0.1, deadline - time.monotonic()))
+
+    def test_git_watch_renews_a_verified_remote_before_the_display_deadline(self):
+        repo = self.repository()
+        remote = self.root / 'upstream.git'
+        self.git('init', '-q', '--bare', str(remote))
+        self.git('-C', str(repo), 'remote', 'add', 'origin', str(remote))
+        self.git('-C', str(repo), 'push', '-qu', 'origin', 'main')
+        self.assertEqual(self.git_status(repo)['remote_state'], 'verified')
+        stream, *_ = self.start()
+        cache, = (self.state / 'git-status-cache').glob('*.json')
+        old = json.loads(cache.read_text())
+        old['at'] = int(time.time()) - 56
+        cache.write_text(json.dumps(old))
+        self.assertEqual(self.git_status(repo)['remote_checked_at'], old['at'])
+        stream.send(op='subscribe', topic='git', path=str(repo))
+        observed = stream.next(self.git_state(repo), timeout=10)['value']
+        self.assertEqual(observed['remote_state'], 'verified')
+        self.assertGreater(observed['remote_checked_at'], old['at'])
 
     def test_git_follows_commits_checkouts_and_session_edits_until_unsubscribed(self):
         repo = self.repository()

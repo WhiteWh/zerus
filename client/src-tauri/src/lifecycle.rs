@@ -314,6 +314,8 @@ fn exit_after_watchdog(app: &AppHandle) {
     if let Some(state) = app.try_state::<crate::instance::InstanceState>() {
         state.release();
     }
+    #[cfg(all(windows, feature = "live"))]
+    crate::platform::windows::restart::after_release(app);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let _ = app;
 }

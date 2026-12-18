@@ -55,18 +55,40 @@ it("offers the fixed command and native recovery only on the eligible refused ca
   expect(calls.recover).toHaveBeenCalledExactlyOnceWith("original");
 });
 
-it.each(["mac", "linux", "unknown-platform"])("gives the local next step for a receipt-store refusal on peer %s", async computer => {
+it("offers native confirmation on the recorded Mac without a local command or automatic restart", async () => {
+  const card = { ...failed(), host: "mac", machine: "Fixture peer", error: WORKTREE_STORE_REFUSED,
+    launch_dispatched: false, worktree_refusal_id: "d3384dcc-df91-440a-816e-e649aa7ba4ea", worktree_recovery: true,
+    destination: "/fixture/repo-work", branch: "fixture-work" };
+  state.write(card);
+  const host = mount(); await flush();
+  expect(host.textContent).toContain("Open a separate store on mac");
+  expect(host.textContent).toContain("/fixture/repo-work");
+  expect(host.textContent).toContain("fixture-work");
+  expect(host.textContent).not.toContain(WORKTREE_STORE_COMMAND);
+  expect(calls.recover).not.toHaveBeenCalled();
+  const button = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent === label);
+  expect(button("Copy")).toBeUndefined();
+  expect(button("Continue setup")).toBeUndefined();
+  button("Open a separate store")!.click();
+  expect(calls.recover).toHaveBeenCalledExactlyOnceWith("original");
+  state.write({ ...card, worktree_recovery_error: "Machine changed" }); await flush();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("Machine changed");
+  state.write({ ...card, state: "store_ready", worktree_store_ready: true, worktree_recovery: false }); await flush();
+  expect(button("Open a separate store")).toBeUndefined();
+  expect(button("Recreate…")).toBeDefined();
+  expect(calls.action).not.toHaveBeenCalled();
+  expect(calls.edit).not.toHaveBeenCalled();
+});
+
+it.each(["mac", "linux", "unknown-platform"])("retains guidance without a verified Mac target on peer %s", async computer => {
   state.write({ ...failed(), host: computer, machine: "Fixture peer", error: WORKTREE_STORE_REFUSED, launch_dispatched: false,
-    worktree_refusal_id: "d3384dcc-df91-440a-816e-e649aa7ba4ea", worktree_recovery: false });
+    worktree_refusal_id: "d3384dcc-df91-440a-816e-e649aa7ba4ea", worktree_recovery: computer !== "mac" });
   state.details = `${WORKTREE_STORE_REFUSED}\n\nWorktree destination: /fixture/repo-work\nBranch: fixture-work`;
   const host = mount(); await flush();
   expect(host.querySelector("textarea")?.value).toContain("Worktree destination: /fixture/repo-work\nBranch: fixture-work");
   expect(host.textContent).toContain(`Worktree records are on ${computer}.`);
   expect(host.textContent).toContain("Check the original store, earlier destination and branch on that computer");
   expect(host.textContent).toContain("Earlier results stay unconfirmed.");
-  const macInstruction = "run the recovery command in a local terminal on that Mac";
-  if (computer === "mac") expect(host.textContent).toContain(macInstruction);
-  else expect(host.textContent).not.toContain(macInstruction);
   const buttons = [...host.querySelectorAll<HTMLButtonElement>("button")];
   expect(buttons.some(button => ["Copy", "Open a separate store", "Continue setup"].includes(button.textContent ?? ""))).toBe(false);
   expect(host.textContent).not.toContain(WORKTREE_STORE_COMMAND);

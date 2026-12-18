@@ -47,6 +47,23 @@ describe("the Windows project folders", () => {
     expect(localFolderExists).toHaveBeenCalledTimes(2);
     expect(launch.folderLaunch({ ...folder, machine: "peer", machine_id: "other", path: "//server/share" }).problem).toBe("");
   });
+  it("admits a matching live Windows machine for editing, browsing and launch", async () => {
+    const current = { ...local, ok: true };
+    const exact = { ...folder, machine: current.host! };
+    machineCards[""] = current;
+    await createRoot(async (dispose) => {
+      const edits = createProjectFolders(() => [project], vi.fn());
+      expect(edits.enabled("alpha", exact)).toBe(true);
+      await edits.open("alpha", undefined, {} as HTMLElement);
+      expect(edits.prompt()?.places[0].style).toBe("windows");
+      const launch = createFolderLaunch({ cards: () => ({ "": current }), online: () => true,
+        bridge: { localFolderExists: vi.fn(async () => true), newSessionContext: vi.fn() } });
+      expect(launch.folderLaunch(exact).problem).toBe("");
+      expect(await launch.folderExists(exact)).toBe(true);
+      // WhiteWh fork (N6): every folder of this computer stays editable, whatever its machine ID.
+      dispose();
+    });
+  });
   it("derives each folder Place style from its own computer metadata", async () => {
     const previous = { ...machineCards };
     machineCards[""] = { ...local, host: "local-linux", platform: "linux", machine_id: "local-node" };

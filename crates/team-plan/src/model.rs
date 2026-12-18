@@ -8,6 +8,19 @@ use crate::is_default;
 
 /// A lowercase UUID.
 pub type TeamId = String;
+
+/// One row of the bounded, native archive deletion confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchivedTeam {
+    pub id: TeamId,
+    pub name: String,
+    pub revision: u64,
+}
+
+/// Each full identity occupies a line in the system dialog.
+pub const DELETE_BATCH: usize = 10;
+
 /// `"lead"`, `"m1"`, `"m2"`: unique within a team.
 pub type MemberId = String;
 /// A counter per team, starting at 1.

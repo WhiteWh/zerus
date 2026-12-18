@@ -72,6 +72,7 @@ struct MachinesScreen: View {
             .refreshable { model.refresh(explicit: true) }
             .toolbar { MainToolbar(settings: $settings) }
             .navigationTitle("Machines")
+            .navigationBarTitleDisplayMode(.inline)
             .zerusScreen()
             .overlay(alignment: .top) {
                 if model.catalogProgress || model.busy { ProgressView().progressViewStyle(.linear).tint(Theme.mint) }
@@ -254,7 +255,7 @@ private struct NotificationSettingsSection: View {
         Section {
             Toggle(isOn: Binding(get: { preferences.master }, set: { notifications.setMaster($0) })) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Session alerts")
+                    Text("Session alerts").font(.footnote.weight(.semibold))
                     Text("Choose which session updates can alert you.").font(.caption).foregroundStyle(Theme.muted)
                 }
             }
@@ -264,6 +265,7 @@ private struct NotificationSettingsSection: View {
                 Toggle(caption, isOn: Binding(get: { preferences.allows(kind) || (!preferences.master && enabled(preferences, kind)) },
                                               set: { notifications.set(kind, $0) }))
                     .padding(.leading, 12)
+                    .font(.footnote)
                     .disabled(!preferences.master || !notifications.ready)
             }
             switch notifications.authorization {
@@ -281,6 +283,7 @@ private struct NotificationSettingsSection: View {
         } footer: {
             Text("Alerts show the session title and this phone's name for the computer. A push only wakes Zerus; it never carries conversation text, and Zerus reads the current state before showing a card.")
         }
+        .font(.footnote)
         .task { await notifications.refreshAuthorization() }
     }
 
@@ -307,23 +310,29 @@ private struct MobileDeliverySection: View {
                 let reason = conversation.mobileDeliveryReason(connection.id)
                 let now = Clock.milliseconds()
                 let selected = MobileDelivery.shown(reported: gateway?.mobileDelivery ?? "", action: action, now: now)
+                let timing = selected.isEmpty ? "Timing unavailable" : MobileDelivery.label(selected)
                 VStack(alignment: .leading, spacing: 6) {
                     if model.connections.count > 1 { Text(connection.displayName).font(.subheadline.weight(.semibold)) }
-                    ForEach(MobileDelivery.values, id: \.self) { value in
-                        Button { conversation.setMobileDelivery(connection.id, value) } label: {
-                            HStack {
-                                Image(systemName: value == selected ? "largecircle.fill.circle" : "circle")
-                                    .foregroundStyle(value == selected ? Theme.mint : Theme.muted)
-                                Text(MobileDelivery.label(value)).foregroundStyle(.primary)
-                                Spacer()
+                    Menu {
+                        ForEach(MobileDelivery.values, id: \.self) { value in
+                            Button { conversation.setMobileDelivery(connection.id, value) } label: {
+                                if value == selected { Label(MobileDelivery.label(value), systemImage: "checkmark") }
+                                else { Text(MobileDelivery.label(value)) }
                             }
-                            .frame(minHeight: 36)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .disabled(!reason.isEmpty)
-                        .accessibilityAddTraits(value == selected ? [.isSelected] : [])
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "clock")
+                            Text(timing).font(.footnote.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down").font(.caption)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
+                    .disabled(!reason.isEmpty)
+                    .accessibilityLabel("Phone notification timing")
+                    .accessibilityValue(timing)
                     Text(MobileDelivery.status(gateway: gateway?.name ?? "", reported: gateway?.mobileDelivery ?? "", action: action, reason: reason, now: now))
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
@@ -337,7 +346,7 @@ private struct MobileDeliverySection: View {
                 }
             }
         } header: {
-            Text("When I'm not at a computer, send notifications to my phone")
+            Text("Phone delivery").font(.footnote.weight(.medium))
         }
     }
 }

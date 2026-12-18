@@ -42,7 +42,7 @@ export interface Section {
   topics: readonly Topic[];
 }
 
-interface Topic { label: string; anchor?: string; aliases?: string }
+interface Topic { label: string; anchor?: string; aliases?: string; visible?: () => boolean }
 const topic = (label: string, anchor?: string, aliases?: string): Topic => ({ label, anchor, aliases });
 
 const ui = trNoop("Interface");
@@ -64,6 +64,7 @@ export const SECTIONS: readonly Section[] = [
     topic(trNoop("Activity width"), "layout", trNoop("Full-width Activity")),
     topic(trNoop("Overview width"), "layout", trNoop("Full-width Overview")),
     topic(trNoop("Analytics width"), "layout", trNoop("Full-width Analytics")),
+    { ...topic(trNoop("Team list width"), "layout", trNoop("Full-width team list")) },
     topic(trNoop("Detailed output"), "activity", trNoop("Activity display")),
     topic(trNoop("Usage limit indicator"), "activity", trNoop("Quota reset countdown")),
     topic(trNoop("Reduce motion"), "motion", trNoop("Animations")),
@@ -121,7 +122,9 @@ export const SECTIONS: readonly Section[] = [
   ] },
   { group: automation, id: "approvals", label: trNoop("Automatic approvals"), icon: "shield-check", component: ApprovalsSection, topics: [
     topic(trNoop("Automatically approve tool requests (dangerous)"), undefined, trNoop("Permissions")),
-    topic(trNoop("Categories"), "approval-categories"), topic(trNoop("Approval journal"), "approval-journal"),
+    topic(trNoop("Categories"), "approval-categories"),
+    ...(platform === "windows" ? [] : [topic(trNoop("Child sessions"), "child-sessions", trNoop("Startup trust"))]),
+    topic(trNoop("Approval journal"), "approval-journal"),
   ] },
   { group: automation, id: "recovery", label: trNoop("Automatic recovery"), icon: "rotate-ccw", component: RecoverySection, refresh: refreshRecovery, topics: [
     topic(trNoop("Recover automatically after temporary failures"), undefined, trNoop("Retry delays")),
@@ -143,7 +146,12 @@ export const SECTIONS: readonly Section[] = [
   ] },
   { group: system, id: "service", label: trNoop("Background service"), icon: "power", component: ServiceSection, topics: [
     topic(trNoop("Migration report…"), "migration"),
-    ...(platform === "windows" ? [topic(trNoop("Start Zerus at login"), undefined, trNoop("Startup"))] : []),
+    ...(platform === "windows" ? [
+      topic(trNoop("Windows integration"), "windows-integration", trNoop("Windows notifications")),
+      topic(trNoop("Repair folder ownership…"), "windows-integration"),
+      topic(trNoop("Connect at startup…"), "windows-integration"),
+      topic(trNoop("Start Zerus at login"), undefined, trNoop("Startup")),
+    ] : []),
   ] },
   { group: system, id: "updates", label: trNoop("Updates"), icon: "download", component: UpdatesSection, refresh: refreshUpdates, topics: [
     topic(trNoop("Latest release")), topic(trNoop("Check for updates automatically"), "update-checks"),
@@ -168,7 +176,9 @@ export function resolveSection(requested: string | null): SectionId {
 const params = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
 export const [section, setSection] = createSignal<SectionId>(resolveSection(params.get("section")), { equals: false });
 
+export let settingsDestination = 0;
 export function openSettings(id: SectionId = section()) {
+  settingsDestination++;
   setSection(id);
   setPage("settings");
 }

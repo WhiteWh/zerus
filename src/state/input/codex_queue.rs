@@ -50,11 +50,8 @@ fn original_image(_: u32, _: crate::platform::FileIdentity) -> bool {
     true
 }
 
-/// Read the exact native thread's queue before selecting whether a fresh
-/// Desktop Send may steer. The input writer serializes this choice with
-/// previous Desktop admissions, including a head whose ACK has settled.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn has_earlier(record: &Value) -> Result<bool> {
+/// Read-only proof shared by question inspection and ordered Desktop Send.
+pub(super) fn verified_history(record: &Value) -> Result<HistoryRoot> {
     let account = HistoryRoot::open(record)?;
     let transcript = account.resolve_transcript(Path::new(string(record,"transcript")))?;
     let pid = record["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).ok_or("Codex process identity unavailable")?;
@@ -69,6 +66,15 @@ pub(super) fn has_earlier(record: &Value) -> Result<bool> {
     let mut file = crate::platform::no_follow(OpenOptions::new().read(true)).open(&transcript)
         .map_err(|_| "The Codex thread transcript is unavailable")?;
     provider_messages::first_line(&mut file, "codex", string(record, "conversation_id"))?;
+    Ok(account)
+}
+
+/// Read the exact native thread's queue before selecting whether a fresh
+/// Desktop Send may steer. The input writer serializes this choice with
+/// previous Desktop admissions, including a head whose ACK has settled.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn has_earlier(record: &Value) -> Result<bool> {
+    let account = verified_history(record)?;
     let earlier = codex_sqlite::has_queued_input(account.path(), string(record,"conversation_id"),
         Instant::now() + Duration::from_millis(350))?;
     account.verify()?;

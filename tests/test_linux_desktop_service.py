@@ -709,6 +709,57 @@ class LinuxDesktopService(ReviewControls, unittest.TestCase):
         self.assertIn("restart", actions)
         self.assertLess(actions.index("import-environment"), actions.index("restart"))
 
+    def test_slow_systemd_job_uses_only_the_remaining_time_for_readiness(self):
+        now = 0.0
+        probes = []
+
+        def delayed(args, env, timeout=10):
+            nonlocal now
+            result = self.manager.run(args, env, timeout)
+            if args[:2] == ["systemctl", "--user"] and args[2] in ("start", "restart"):
+                # The manager accepts the job even when its client times out.
+                now += 10.5
+                if timeout < 10.5:
+                    raise installer.Refusal("systemctl timed out after admission")
+            elif args[1:] == ["desktop", "status", "--json"]:
+                probes.append(timeout)
+            else:
+                self.assertLessEqual(timeout, 10)
+            return result
+
+        with patch.object(installer.time, "monotonic", lambda: now):
+            for action in ("start", "restart"):
+                if action == "restart":
+                    self.hgs.write_bytes(b"upgraded backend\n")
+                instance = self.instance()
+                instance.run = delayed
+                instance.install(refresh=action == "restart")
+                self.assertEqual(self.manager.actions().count(action), 1)
+                self.assertEqual(probes[-1], 9.5)
+                self.assertFalse(instance.ownership()["pending_restart"])
+        self.manager.calls.clear()
+        self.instance().install(refresh=True)
+        self.assertNotIn("restart", self.manager.actions())
+
+    def test_exhausted_systemd_job_budget_keeps_activation_pending_without_replay(self):
+        instance = self.instance()
+        now = 0.0
+
+        def delayed(args, env, timeout=10):
+            nonlocal now
+            result = self.manager.run(args, env, timeout)
+            if args[:3] == ["systemctl", "--user", "start"]:
+                now += 20
+            return result
+
+        instance.run = delayed
+        with patch.object(installer.time, "monotonic", lambda: now):
+            with self.assertRaisesRegex(installer.Refusal, "IPC is not ready"):
+                instance.install()
+        self.assertTrue(instance.ownership()["pending_restart"])
+        self.assertEqual(self.manager.actions().count("start"), 1)
+        self.assertNotIn("restart", self.manager.actions())
+
     def test_refresh_does_not_create_register_enable_or_start_an_absent_service(self):
         self.instance().install(refresh=True)
         self.assertFalse(self.destination.parent.exists())

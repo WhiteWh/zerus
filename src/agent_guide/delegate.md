@@ -14,7 +14,8 @@ Claude calls Codex by default. Codex and Kimi call Claude. Other callers pass
 --agent claude, codex or kimi. Use --to NAME to reuse an existing local worker
 in this folder. --timeout SECONDS (default 600, max 3600) bounds startup only.
 
-Both commands report trust, hook or update prompts for the person, declare a
+New workers use the target computer's Child sessions setting (Manual by
+default). Both commands report remaining prompts for the person, declare a
 wait, send the assignment with its reply ticket and print JSON including
 worker, wait_id and next.
 

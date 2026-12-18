@@ -200,7 +200,7 @@ fn now() -> u64 {
         .map_or(0, |t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX))
 }
 fn eligible(record: &Value) -> bool {
-    ["claude", "codex", "kimi"].contains(&record["agent"].as_str().unwrap_or(""))
+    ["claude", "codex", "kimi", "cursor"].contains(&record["agent"].as_str().unwrap_or(""))
         && ["", "tmux", "windows"].contains(&record["backend"].as_str().unwrap_or(""))
         && record["state"] != "archived"
         && record["rename_shadow"] != true

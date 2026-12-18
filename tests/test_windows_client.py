@@ -281,7 +281,9 @@ else if (process.argv[2] === 'login') {
                 reply = self.json(*prefix, 'speech', '--json', input='{"action":"providers"}')
                 self.assertEqual({key: reply[key] for key in ('schema', 'profiles', 'available')},
                                  dict(schema=1, profiles=[], available=False))
-                self.assertIn('remote computer', reply['reason'])
+                # This private home has no local speech bridge. Neither
+                # spelling of the local target should fall back to a peer.
+                self.assertIn('local Windows speech service', reply['reason'])
         self.assertEqual(self.calls(), [])
 
     def test_remote_speech_preserves_json_stdin_and_noninteractive_streams(self):

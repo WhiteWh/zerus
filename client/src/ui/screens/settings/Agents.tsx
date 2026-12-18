@@ -128,7 +128,7 @@ function AgentSwitch(props: { provider: AgentPreviewProvider }) {
           {tr("Read again")}
         </button>
       </Show>
-      <Show when={state() === "unknown"}>
+      <Show when={!busy() && state() === "unknown"}>
         <p class="set-group-hint" role="status" data-preview-unknown>
           {tr("The preview state is unknown.")}{" "}
           <button type="button" class="btn small" disabled={busy()} onClick={() => void agent.recheck()}>

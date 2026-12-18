@@ -218,9 +218,27 @@ fn record() -> Value {
 }
 
 #[test]
+fn display_seed_preserves_the_original_envelope_and_digest_bytes() {
+    let key = Key(format!("{}.json", storage::label_key("codex/example/one")));
+    let mut value = record();
+    value["prompt"] = json!("Unicode 🕰\n\t \"quoted\" \\");
+    value["last_event_at"] = json!(135.064);
+    let encoded = Seed::encode(&key, &value).unwrap();
+    let decoded = Seed::decode(&key, &encoded).unwrap();
+    let public = &decoded["record"];
+    assert_eq!(public["prompt"], value["prompt"]);
+    let digest = storage::label_key(&serde_json::to_string(public).unwrap());
+    let original = json!({"version":4,"record":public,"digest":digest});
+    assert_eq!(encoded, serde_json::to_string(&original).unwrap());
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn certified_census_borrows_only_settled_current_writer_seeds() {
-    for case in ["current", "replaced", "checksum", "old", "damaged", "pending", "issue", "tombstone"] {
+    for case in [
+        "current", "replaced", "checksum", "old", "damaged", "pending", "issue", "tombstone",
+        "empty_hint", "pending_after_hint",
+    ] {
         let root = fixture();
         let source = path(root.path());
         let mut value = record();
@@ -232,7 +250,7 @@ fn certified_census_borrows_only_settled_current_writer_seeds() {
         {
             let mut store = Store::open(root.path()).unwrap();
             match case {
-                "current" => {}
+                "current" | "empty_hint" => {}
                 "replaced" => {
                     value["phase"] = json!("working");
                     storage::atomic(&source, &value.to_string()).unwrap();
@@ -247,7 +265,7 @@ fn certified_census_borrows_only_settled_current_writer_seeds() {
                     let key = Key::at(root.path(), &source).unwrap();
                     store.db.execute("UPDATE sources SET seed=?1", [damage::encode(&key).unwrap()]).unwrap();
                 }
-                "pending" => {
+                "pending" | "pending_after_hint" => {
                     let key = Key::at(root.path(), &source).unwrap();
                     store.reserve(&key, None).unwrap();
                 }
@@ -262,17 +280,19 @@ fn certified_census_borrows_only_settled_current_writer_seeds() {
         }
         let mut work = None;
         let mut bytes = 0;
+        let pending = matches!(case, "pending" | "pending_after_hint");
+        let skip = matches!(case, "empty_hint" | "pending_after_hint");
         for _ in 0..64 {
-            let step = repair::background_for(root.path(), store::Index::Certified, &mut work).unwrap();
+            let step = repair::background_with_hint(root.path(), store::Index::Certified, &mut work, skip).unwrap();
             bytes += step.bytes;
             if step.done {
-                assert_eq!(step.complete, case != "pending", "{case}");
+                assert_eq!(step.complete, !pending, "{case}");
                 break;
             }
         }
         assert_eq!(bytes == 0, case == "current", "{case}");
         let reader = Store::read_index(root.path(), store::Index::Certified).unwrap();
-        if case == "pending" {
+        if pending {
             assert!(reader.active_cut().unwrap().is_none());
             continue;
         }
@@ -815,6 +835,29 @@ fn repair_to_end(root: &Path) -> repair::Stats {
     panic!("bounded background pass did not finish");
 }
 
+// FSEvents can deliver fixture writes and the creation of the renames
+// directory after a cold scan starts. A legitimate restart then counts
+// rows from a discarded generation. Fence setup before measuring one scan.
+#[cfg(target_os = "macos")]
+fn settle_cold_fixture(root: &Path) {
+    let root = crate::platform::canonical(root).unwrap();
+    let directory = checked(Directory::open(&root)).unwrap();
+    checked(directory.ensure_listing_metadata_child("renames")).unwrap();
+    let subscribe = || changes::Changes::new(&root).unwrap().unwrap();
+    let mut feed = subscribe();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let batch = feed.drain(256).unwrap();
+        if batch.restart {
+            feed = subscribe();
+        } else if batch.caught_up {
+            return;
+        }
+        assert!(Instant::now() < until, "fixture delivery barrier timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn cold_decoding_resumes_in_key_order_across_seed_limits_and_damaged_records() {
@@ -825,6 +868,9 @@ fn cold_decoding_resumes_in_key_order_across_seed_limits_and_damaged_records() {
         let file = format!("{}.json", storage::label_key(&name));
         let mut input = record();
         input["name"] = json!(name);
+        // Alternate raw lengths across buffer reuse. Only bytes from this
+        // source may influence its projection or damaged-file diagnostic.
+        input["shell_jobs"]["private"]["output"] = json!("x".repeat(120_000 + n * 10_000));
         input["recovery_user_text"] = json!("s".repeat(110_000));
         let mut raw = input.to_string();
         let broken = n % 7 == 1;
@@ -834,6 +880,8 @@ fn cold_decoding_resumes_in_key_order_across_seed_limits_and_damaged_records() {
         storage::atomic(&root.path().join(&file), &raw).unwrap();
         expected.insert(file, (name, broken));
     }
+    #[cfg(target_os = "macos")]
+    settle_cold_fixture(root.path());
     let mut background = None;
     let mut committed = 0;
     let mut complete = false;

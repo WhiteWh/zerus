@@ -562,6 +562,19 @@ impl Lock {
         } else {
             self.store.directory.write_new_file(&name, &data)?
         };
+        // The Windows publication writer denies all other DELETE handles.
+        // Keep the original file pinned across our next receipt replacement
+        // through a read handle to that exact object, acquired before the
+        // writer closes. Never adopt a replacement by name alone.
+        #[cfg(windows)]
+        let file = {
+            let pinned = self.store.directory.read_private(&name)?;
+            if version(&file)? != version(&pinned)? {
+                return Err("Worktree receipt changed after publication".into());
+            }
+            drop(file);
+            pinned
+        };
         *self
             .receipt
             .lock()

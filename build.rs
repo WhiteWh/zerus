@@ -1,4 +1,35 @@
+// Informational only. A CLI version often spans multiple Dev builds.
+// Do not attribute a source archive to an enclosing checkout.
+fn source_commit() -> Option<String> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let root = std::env::current_dir().ok()?.canonicalize().ok()?;
+    if !root.join(".git").exists()
+        || std::path::Path::new(&git(&["rev-parse", "--show-toplevel"])?).canonicalize().ok()? != root
+    {
+        return None;
+    }
+    let watch = |name: &str| {
+        if let Some(path) = git(&["rev-parse", "--git-path", name]) {
+            if std::path::Path::new(&path).is_file() {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
+    };
+    watch("HEAD");
+    watch("packed-refs");
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        watch(&branch);
+        watch(&format!("logs/{branch}"));
+    }
+    let commit = git(&["rev-parse", "HEAD"])?;
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then_some(commit)
+}
+
 fn main() {
+    println!("cargo:rustc-env=ZERUS_CLI_REVISION={}", source_commit().unwrap_or_default());
     // Only the Windows tab fixture example defines the observation sink.
     // Register the spelling without enabling it for the CLI or tests.
     println!("cargo:rustc-check-cfg=cfg(zerus_tab_fixture)");

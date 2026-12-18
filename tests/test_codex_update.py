@@ -13,6 +13,8 @@ import unittest
 import uuid
 
 import test_clear_context_native
+import test_pause
+import test_terminal
 import test_input as fixtures
 from test_questions import Questions
 
@@ -21,6 +23,7 @@ import os,pathlib,select,signal,sys,termios,time,tty
 root=pathlib.Path(os.environ['INPUT_FIXTURE']);fd=sys.stdin.fileno();original=termios.tcgetattr(fd);tty.setraw(fd)
 os.write(1,b'\x1b[?2004h');selected=0;buf=b''
 command="sh -c 'curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh'"
+with (root/'launches').open('a') as f: print(os.getpid(),file=f)
 labels=['Update now (runs `'+command+'`)','Skip','Skip until next version']
 def render(*args):
  global selected
@@ -66,6 +69,8 @@ try:
      # Like Codex: leave the TUI, run the installer for the given seconds, then exit.
      if (root/'installer').exists():
       termios.tcsetattr(fd,termios.TCSANOW,original);drain(float((root/'installer').read_text()))
+      if (root/'success').exists():print('🎉 Update ran successfully! Please restart Codex.',flush=True)
+      if (root/'failed').exists():sys.exit(1)
       sys.exit(0)
     else:
      # Codex keeps announcing the newer version in its main view after a skip.
@@ -287,6 +292,221 @@ class CodexUpdate(unittest.TestCase):
         self.assertEqual(self.received(), before)
 
 
+@unittest.skipUnless(sys.platform in ('linux', 'darwin') and test_pause.TMUX, 'needs private tmux')
+class SupervisedUpdate(test_pause.Harness):
+    """Actual hgs launch and supervisor, fake native UI and installer."""
+    identity = test_terminal.Terminal.identity
+    terminal = test_terminal.Terminal.terminal
+    snapshot = test_terminal.Terminal.snapshot
+    input_payload = test_terminal.Terminal.input_payload
+    inspect = Questions.inspect
+    answer = Questions.answer
+    payload = CodexUpdate.payload
+
+    def setUp(self):
+        super().setUp()
+        self.name = 'codex/p/update'
+        self.env['INPUT_FIXTURE'] = str(self.root)
+        (self.bin / 'hgs').symlink_to(test_pause.HGS)
+        self.script('codex', '''#!/usr/bin/env python3
+import sys
+if sys.argv[1:] == ['--help']:
+    print('--no-daemon')
+    sys.exit(0)
+if sys.argv[1:] == ['--version']:
+    print('codex-cli 0.160.0')
+    sys.exit(0)
+''' + FAKE)
+        (self.root / 'installer').write_text('20')
+
+    def launch(self, *args):
+        self.launch_id = str(uuid.uuid4())
+        self.hgs('codex', 'p', '--new', '-n', 'update', '-d', '--launch-id', self.launch_id, *args)
+        self.wait(lambda: (self.root / 'agent-pid').exists())
+        self.original = self.binding(self.name)
+        self.run_id = self.original['run_id']
+        self.card = self.inspect()['pending_questions'][0]
+
+    def count(self):
+        return len((self.root / 'launches').read_text().splitlines())
+
+    def released(self, success=True):
+        if success:
+            (self.root / 'success').touch()
+        (self.root / 'release').touch()
+
+    def wait_card(self):
+        self.wait(lambda: self.binding(self.name).get('codex_update_wait'))
+        self.card = self.inspect()['pending_questions'][0]
+        self.assertEqual(self.card['tool_call_id'], 'codex_update_restart')
+        probe = dict(question_id=self.card['question_id'], expected_run_id=self.run_id,
+                     expected_conversation_id='')
+        observed = subprocess.run([str(test_pause.HGS), 'answer', self.name, '--observe', '--json'],
+                                  input=json.dumps(probe), text=True, capture_output=True, env=self.env, timeout=10)
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        self.assertTrue(json.loads(observed.stdout)['found'])
+
+    def restarted(self):
+        # While awaiting a choice the binding names the supervisor. The second
+        # child can log its launch before the supervisor publishes its PID.
+        def second_child_bound():
+            launches = (self.root / 'launches').read_text().splitlines()
+            return len(launches) == 2 and launches[1] == str(self.binding(self.name)['pid'])
+
+        self.wait(second_child_bound)
+        record = self.binding(self.name)
+        self.assertNotEqual(record['pid'], self.original['pid'])
+        for key in ('session_id', 'run_id', 'launch_id', 'launch_dir', 'base', 'account_id', 'pane', 'supervisor'):
+            self.assertEqual(record.get(key), self.original.get(key), key)
+        self.assertFalse(record['codex_update_restart'])
+        self.assertNotIn('codex_installer', record)
+        self.assertNotIn('codex_update_wait', record)
+
+    def test_activity_success_then_second_update_requires_choice(self):
+        self.launch()
+        stale = self.payload('update_now')
+        self.assertEqual(self.answer(self.payload('update_now'))['codex_update'], 'installing')
+        state = self.inspect()
+        self.assertTrue(state.get('codex_updating'))
+        self.assertFalse(state['first_message_can_send'])
+        self.released()
+        self.restarted()
+        self.answer(stale, success=False)
+        self.card = self.inspect()['pending_questions'][0]
+        self.answer(self.payload('update_now'))
+        self.wait_card()
+        self.answer(self.payload('close'))
+        self.wait(lambda: self.binding(self.name).get('exited_at'))
+        self.assertEqual(self.count(), 2)
+
+    def test_terminal_success_through_project_launcher(self):
+        script = self.project / 'run_codex.sh'
+        script.write_text("""#!/bin/sh
+if test -f "$INPUT_FIXTURE/launches"; then
+  echo $$ >> "$INPUT_FIXTURE/launches"
+  printf '\nBitwarden master password: '
+  sleep 30
+  exit 1
+fi
+exec codex "$@"
+""")
+        script.chmod(0o755)
+        self.launch()
+        self.conversation_id = ''
+        self.terminal(self.input_payload(key='Enter'))
+        self.wait(lambda: (self.root / 'submitted').exists())
+        self.released()
+        self.restarted()
+        self.wait(lambda: self.inspect().get('codex_project_unlock'))
+        self.assertFalse(self.inspect()['first_message_can_send'])
+
+    def test_unconfirmed_waits_for_explicit_choice_without_duplicate(self):
+        self.launch()
+        self.released(False)
+        self.answer(self.payload('update_now'))
+        self.wait_card()
+        self.assertEqual(self.count(), 1)
+        self.answer(self.payload('restart', expected_run_id='stale'), success=False)
+        decision = self.payload('restart')
+        self.assertEqual(self.answer(decision), self.answer(decision))
+        self.restarted()
+        self.answer(self.payload('restart'), success=False)
+        self.assertEqual(self.count(), 2)
+
+    def test_untracked_enter_offers_manual_recovery_without_restart_authority(self):
+        self.launch()
+        self.t('send-keys', '-t', self.original['pane'], 'Enter')
+        self.wait(lambda: (self.root / 'submitted').exists())
+        self.released()
+        self.wait_card()
+        self.assertEqual(self.count(), 1)
+        self.answer(self.payload('close'))
+
+    def test_changed_command_in_terminal_does_not_authorize_restart(self):
+        self.launch()
+        (self.root / 'announce').write_text('npm install -g @openai/codex')
+        self.conversation_id = ''
+        self.terminal(self.input_payload(key='Enter'))
+        self.released()
+        self.wait_card()
+        self.assertEqual(self.count(), 1)
+        self.answer(self.payload('close'))
+
+    def test_termination_wins_even_with_a_successful_installer(self):
+        from test_terminal_termination_fence import terminating
+        self.launch()
+        self.assertEqual(self.answer(self.payload('update_now'))['codex_update'], 'installing')
+        with terminating(self.root, self.name, {"synthetic": True}):
+            self.released()
+            self.wait(lambda: self.binding(self.name).get('exited_at'))
+            self.assertEqual(self.count(), 1)
+            self.assertNotIn('codex_update_wait', self.binding(self.name))
+
+    def test_nonzero_even_with_success_text_never_restarts(self):
+        self.launch()
+        (self.root / 'failed').touch()
+        self.released()
+        self.answer(self.payload('update_now'))
+        self.wait_card()
+        self.assertEqual(self.count(), 1)
+        self.answer(self.payload('close'))
+
+    def test_launch_prompt_is_never_replayed(self):
+        self.launch('--', 'synthetic prompt')
+        self.released()
+        self.answer(self.payload('update_now'))
+        self.wait(lambda: self.binding(self.name).get('exited_at'))
+        self.assertEqual(self.count(), 1)
+
+    @unittest.skipUnless(sys.platform == 'linux' and os.environ.get('HGS_CODEX_TEST_BIN'),
+                         'needs native Codex and /proc to verify installer isolation')
+    def test_native_supervised_restart_in_same_pane(self):
+        # The real TUI and its real update handoff. Never invoke a package manager.
+        binary = os.environ['HGS_CODEX_TEST_BIN']
+        configure_native_home(self, binary)
+        self.script('npm', FAKE_NPM.replace('{python}', sys.executable))
+        self.env.update(CODEX_MANAGED_BY_NPM='1', CODEX_HOME=str(self.native_home),
+                        NPM_CONFIG_PREFIX=str(self.root / 'npm-prefix'), FIXTURE_BINARY=binary)
+        self.script('codex', '''#!/bin/sh
+case "$1" in --help|--version) exec "$FIXTURE_BINARY" "$@" ;; esac
+echo "$$" >> "$INPUT_FIXTURE/launches"
+exec "$FIXTURE_BINARY" "$@" -c tui.animations=false
+''')
+        self.hgs('codex', 'p', '--new', '-n', 'update', '-d', '--launch-id', str(uuid.uuid4()))
+        self.wait(lambda: 'enter continue' in self.t('capture-pane', '-p'))
+        self.original = self.binding(self.name)
+        self.run_id = self.original['run_id']
+        self.card = self.inspect()['pending_questions'][0]
+        self.assertEqual(self.card['questions'][0]['options'][0]['label'],
+                         'Update now (runs `npm install -g @openai/codex`)')
+        environ = pathlib.Path('/proc', str(self.original['pid']), 'environ')
+        path = dict(entry.split('=', 1) for entry in environ.read_text().split('\0') if '=' in entry)['PATH']
+        self.assertEqual(shutil.which('npm', path=path), str(self.bin / 'npm'))
+        self.assertEqual(self.answer(self.payload('update_now'))['codex_update'], 'installing')
+        self.wait(lambda: (self.root / 'npm-args').exists())
+        self.assertTrue(self.inspect()['codex_updating'])
+        self.released(False)  # Only the native Codex process prints the success message.
+        self.restarted()
+        self.wait(lambda: 'enter continue' in self.t('capture-pane', '-p'))
+        self.assertEqual(self.count(), 2)
+        self.assertFalse((self.root / 'npm-received').exists())
+        self.assertFalse((self.root / 'npm-prefix').exists())
+
+
+def configure_native_home(self, binary):
+    self.native_home = self.root / '.codex'
+    self.native_home.mkdir()
+    self.native_version = subprocess.check_output([binary, '--version'], text=True).strip().removeprefix('codex-cli ')
+    (self.native_home / 'config.toml').write_text('model="gpt-6.1-sol"\nmodel_provider="fixture"\n'
+        '[features]\nplugins=false\n'
+        '[model_providers.fixture]\nname="Fixture"\nbase_url="http://127.0.0.1:1/v1"\nwire_api="responses"\n')
+    test_clear_context_native.NativeCodexClear.assert_plugin_sync_off(self, self.native_home)
+    # A fresh cache keeps Codex from fetching release metadata during the test.
+    checked = datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+    self.version_file = self.native_home / 'version.json'
+    self.version_file.write_text(json.dumps(dict(latest_version='999.0.0', last_checked_at=checked, dismissed_version=None)))
+
+
 @unittest.skipUnless(os.environ.get('HGS_CODEX_TEST_BIN'), 'Set HGS_CODEX_TEST_BIN for the isolated native Codex update test')
 class NativeCodexUpdate(unittest.TestCase):
     """The real picker from a cached newer version; Update now runs only a fake npm."""
@@ -298,7 +518,6 @@ class NativeCodexUpdate(unittest.TestCase):
     inspect = Questions.inspect
     answer = Questions.answer
     payload = CodexUpdate.payload
-    assert_plugin_sync_off = test_clear_context_native.NativeCodexClear.assert_plugin_sync_off
 
     def wait_for(self, callback, timeout=15):
         deadline = time.monotonic() + timeout
@@ -311,18 +530,8 @@ class NativeCodexUpdate(unittest.TestCase):
     def setUp(self):
         fixtures.InputTransport.setUp(self)
         self.tmux('kill-session', '-t', self.name)
-        self.native_home = self.root / '.codex'
-        self.native_home.mkdir()
         binary = os.environ['HGS_CODEX_TEST_BIN']
-        self.native_version = subprocess.check_output([binary, '--version'], text=True).strip().removeprefix('codex-cli ')
-        (self.native_home / 'config.toml').write_text('model="gpt-6.1-sol"\nmodel_provider="fixture"\n'
-            '[features]\nplugins=false\n'
-            '[model_providers.fixture]\nname="Fixture"\nbase_url="http://127.0.0.1:1/v1"\nwire_api="responses"\n')
-        self.assert_plugin_sync_off(self.native_home)
-        # A fresh cache keeps Codex from fetching release metadata during the test.
-        checked = datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
-        self.version_file = self.native_home / 'version.json'
-        self.version_file.write_text(json.dumps(dict(latest_version='999.0.0', last_checked_at=checked, dismissed_version=None)))
+        configure_native_home(self, binary)
         width, height = os.environ.get('HGS_CODEX_TEST_SIZE', '110x35').split('x')
         # The npm install context selects a stable command without a package manager.
         # A private npm prefix keeps even a misplaced real npm out of global packages.

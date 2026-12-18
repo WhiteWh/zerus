@@ -110,6 +110,31 @@ class Placement:
                         return False
                     time.sleep(0.01)
 
+    def launch_while_busy(self, argv, env, name, busy):
+        # A detached launch can still wait for the child's startup. Check
+        # the other locks while placement waits, then release the catalog
+        # before collecting the CLI result so we do not exhaust its 3 s cap.
+        process = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.until(lambda: self.binding(name).get('run_id'), 'the child binding never appeared')
+            time.sleep(0.5)
+            busy()
+        except BaseException:
+            process.kill()
+            process.communicate()
+            raise
+
+        def finish():
+            try:
+                stdout, stderr = process.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            return name
+        return finish
+
     def check_placement(self):
         parents = self.catalog()
         # The parent's live project wins over the folder's.
@@ -188,20 +213,18 @@ class LifecycleChild(Placement, Base):
     def launch(self, tag, parent, busy=None):
         name = self.named(tag)
         env = self.env if parent is None else self.as_child_of(parent)
-        result = subprocess.run([str(HGS), 'claude', 'p', '-n', tag, '-d', '--new'], env=env,
-                                capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        path = self.state / (hashlib.sha256(name.encode()).hexdigest() + '.json')
+        argv = [str(HGS), 'claude', 'p', '-n', tag, '-d', '--new']
         # The supervisor places the child before its agent starts.
         started = lambda: self.until(lambda: self.binding(name).get('conversation_id'), 'the child never started')
         if busy is not None:
-            self.until(path.exists, 'the child binding never appeared')
-            time.sleep(0.5)
-            busy()
+            complete = self.launch_while_busy(argv, env, name, busy)
             def finish():
+                complete()
                 started()
                 return name
             return finish
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         started()
         self.assertEqual(self.binding(name).get('parent', {}).get('source'), None if parent is None else 'launch')
         return name
@@ -258,20 +281,7 @@ class NativeChild(Placement, unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(self.binding(name).get('parent', {}).get('source'), None if parent is None else 'launch')
             return name
-        process = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.until(lambda: self.binding(name).get('run_id'), 'the child binding never appeared')
-        time.sleep(0.5)
-        try:
-            busy()
-        except BaseException:
-            process.kill()
-            process.communicate()
-            raise
-        def finish():
-            stdout, stderr = process.communicate(timeout=30)
-            self.assertEqual(process.returncode, 0, stdout + stderr)
-            return name
-        return finish
+        return self.launch_while_busy(argv, env, name, busy)
 
     def test_a_deepseek_child_starts_in_its_parents_project(self):
         self.agent = 'dsh'

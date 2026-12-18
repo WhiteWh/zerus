@@ -1536,7 +1536,11 @@ impl Bar {
                     MenuAction::Updates,
                 ),
                 Entry::Restart => {
-                    chosen_by(&text!("Restart to finish update"), MenuAction::Restart)
+                    #[cfg(windows)]
+                    let label = text!("Restart Zerus");
+                    #[cfg(not(windows))]
+                    let label = text!("Restart to finish update");
+                    chosen_by(&label, MenuAction::Restart)
                 }
                 Entry::Separator => Item::Separator,
                 Entry::Label(text) => Item::Label {

@@ -297,3 +297,41 @@ it("offers Check result with the original request when the committed snapshot ne
     vi.useRealTimers();
   }
 });
+
+// Child startup trust is not offered on Windows; jsdom reports the host platform.
+const onWindows = /win32|windows/i.test(navigator.userAgent);
+it.skipIf(onWindows).each([["startup", "Trusted startup"], ["folders", "Trusted folders"], ["manual", "Manual"]])(
+  "keeps %s selectable before adding a child folder and leaves tool approvals alone", async (mode, label) => {
+    native.inTauri = true;
+    const page = { entries: [], next: 0, previous: 0 };
+    native.invoke.mockImplementation(async (command: string) => {
+      if (command === "child_startup_view") return { mode, revision: "", folders: [] };
+      if (command === "child_startup_change") return { mode, revision: "new", folders: [{ path: "/work/example" }] };
+      return page;
+    });
+    const host = mount();
+    await vi.waitFor(() => expect(host.querySelector<HTMLButtonElement>('[data-setting="child-sessions"] button')?.disabled).toBe(false));
+    const startup = () => host.querySelector<HTMLButtonElement>("#child-startup")!;
+    expect(startup().disabled).toBe(false);
+    expect(startup().textContent).toContain(label);
+    host.querySelector<HTMLButtonElement>('[data-setting="child-sessions"] button')!.click();
+    await vi.waitFor(() => expect(host.textContent).toContain("/work/example"));
+    expect(native.invoke).toHaveBeenCalledWith("child_startup_change", { revision: "", action: "add", remove: undefined });
+    expect(startup().disabled).toBe(false);
+    expect(startup().textContent).toContain(label);
+    expect(approvalCalls()).toHaveLength(0);
+  });
+
+it.skipIf(onWindows)("warns about Trust everything and hides the inactive folder list without enabling tool approvals", async () => {
+  native.inTauri = true;
+  native.invoke.mockImplementation(async (command: string) => command === "child_startup_view"
+    ? { mode: "all", revision: "saved", folders: [{ path: "/work/inactive" }] }
+    : { entries: [], next: 0, previous: 0 });
+  const host = mount();
+  const group = host.querySelector<HTMLElement>('[data-setting="child-sessions"]')!;
+  await vi.waitFor(() => expect(group.querySelector(".notice.danger")?.textContent).toContain("Hooks can run code"));
+  expect(group.querySelector("#child-startup")?.textContent).toContain("Trust everything (dangerous)");
+  expect(group.textContent).not.toContain("/work/inactive");
+  expect(group.textContent).not.toContain("Add folder");
+  expect(approvalCalls()).toHaveLength(0);
+});

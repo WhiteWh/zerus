@@ -7,7 +7,10 @@ cask "zerus@nightly" do
   desc "Daily build of the ADE for working with a fleet of AI coding agents"
   homepage "https://zerus.dev/"
 
-  conflicts_with cask: ["zerus", "zerus@dev"]
+  conflicts_with cask: [
+    "zerus",
+    "zerus@dev",
+  ]
   depends_on arch: :arm64
   depends_on formula: "tmux"
   depends_on macos: :sonoma

@@ -13,7 +13,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use zerus_client_core::desktop::creation_clone::{Scope, Verified};
+use zerus_client_core::desktop::creation_clone::Scope;
+use zerus_client_core::desktop::creation_clone::Verified;
 use zerus_desktop_ledger::operations::Ticket;
 use zerus_watch_protocol::Body;
 

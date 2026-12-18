@@ -1,6 +1,6 @@
 import { For, Show, createMemo, createSignal, onCleanup, lazy, Suspense } from "solid-js";
 import { windowLayer, setWindowLayer } from "../../../store/windowLayer";
-import { columnSize, pageWidths } from "../../components/CenteredPage";
+import { columnSize, defaultPageWidth, pageWidths } from "../../components/CenteredPage";
 import { motionReduced } from "../../motion";
 import { Icon } from "../../lib/icons";
 import { setContentScale, toast } from "../../../store/ui";
@@ -178,11 +178,12 @@ function liveSetting(key: string, preview?: (value: number | undefined) => void)
 function PageWidth(props: { page: keyof typeof pageWidths; slider: string; full: string; hint?: string }) {
   const keys = pageWidths[props.page];
   const width = liveSetting(keys.width);
+  const reset = props.page === "teams" ? trNoop("Reset to 1440 px") : trNoop("Reset to 1200 px");
   return (
     <Row label={keys.label} wide hint={props.hint}>
       <div class="col" style={{ gap: "8px", "align-items": "stretch" }}>
-        <Slider label={props.slider} resetLabel={trNoop("Reset to 1200 px")} value={width.value()}
-          min={columnSize.min} max={columnSize.max} step={20} defaultValue={columnSize.fallback} format={(v) => `${v} px`}
+        <Slider label={props.slider} resetLabel={reset} value={width.value()}
+          min={columnSize.min} max={columnSize.max} step={20} defaultValue={defaultPageWidth(props.page)} format={(v) => `${v} px`}
           disabled={flag(keys.full)} onInput={width.input} onCommit={width.commit} onEnd={width.end} />
         <Check label={props.full} checked={flag(keys.full)} onChange={(v) => void setSetting(keys.full, v)} />
       </div>
@@ -255,6 +256,9 @@ export function AppearanceSection() {
         <PageWidth page="overview" slider={trNoop("Default Overview width")} full={trNoop("Full-width Overview")}
           hint={trNoop("Drag the edges in Overview to resize it. Double-click an edge to return to this width.")} />
         <PageWidth page="analytics" slider={trNoop("Default Analytics width")} full={trNoop("Full-width Analytics")} />
+        <Show when={true}>
+          <PageWidth page="teams" slider={trNoop("Default team list width")} full={trNoop("Full-width team list")} />
+        </Show>
       </Group>
       <Group anchor="activity" title={trNoop("Activity and usage")}>
         <Row label={trNoop("Activity display")} hint={trNoop("Show tool activity and collapsed reasoning alongside messages.")}>

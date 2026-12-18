@@ -206,8 +206,8 @@ impl Runtime {
                 json!({"abi": wire::ABI, "read_only": false, "code": REFUSED}),
             );
         };
-        if self.mac_fence {
-            let value = self.released(&release, Outcome::Kept, MAC_UNAVAILABLE);
+        if self.image_unavailable {
+            let value = self.released(&release, Outcome::Kept, IMAGE_UNAVAILABLE);
             return answer_on(&epoch, &queue, seq, value);
         }
         self.refresh(store, exclusion);
@@ -403,7 +403,7 @@ impl Runtime {
     }
 
     /// Whether a claimed review's worker has finished; `None` without one.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::desktop::task_message) fn review_finished(&self) -> Option<bool> {
         match &self.removal {
             Some(Slot::Review(review)) => Some(review.worker.is_finished()),

@@ -21,10 +21,15 @@ internal class OutgoingSend(
     private val failed: suspend (status: String, message: String) -> Unit,
     private val release: suspend () -> Unit,
     private val timeoutMillis: Long = 45_000,
+    private val prepareAttachments: (suspend () -> Unit)? = null,
+    private val preparationMillis: Long = 45_000,
 ) {
     suspend fun run() {
         var rejected: RelayException? = null
         try {
+            // Preparation has no transport authority. A slow file read must
+            // not consume the receipt budget or mark the mutation enqueued.
+            prepareAttachments?.let { prepare -> withTimeout(preparationMillis) { prepare() } }
             settle(withTimeout(timeoutMillis) {
                 val initial = try { submit(attempt) }
                 catch (e: RelayException) { if (e.rejectsMutation) rejected = e; throw e }

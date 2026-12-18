@@ -123,7 +123,7 @@ export function severest(windows: readonly UsageWindow[]): Tone | undefined {
   return tone;
 }
 
-const PROVIDERS: Record<string, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", qwen: "Qwen Code", hermes: "Hermes Agent", opencode: "OpenCode", agy: "Google Antigravity", ollama: "Ollama", dsh: "DeepSeek", deepseek: "DeepSeek", sh: "Shell" };
+const PROVIDERS: Record<string, string> = { cursor: "Cursor", claude: "Claude", codex: "Codex", kimi: "Kimi", qwen: "Qwen Code", hermes: "Hermes Agent", opencode: "OpenCode", agy: "Google Antigravity", ollama: "Ollama", dsh: "DeepSeek", deepseek: "DeepSeek", sh: "Shell" };
 /** IdentityBadges::providerName. */
 export const providerName = (provider: string) => PROVIDERS[provider] ?? provider;
 
@@ -213,6 +213,7 @@ export function stateText(u: Usage) {
   if (s === "desktop_session_unavailable") return tr("Saved sign-in requires the Mac desktop session. Log in to macOS and check the HGS installation, then refresh.");
   if (s === "credentials_unavailable") return tr("The saved Keychain sign-in could not be used. Check account access or sign in again.");
   if (s === "unavailable" && u.provider === "opencode") return tr("The limits of this OpenCode session could not be read.");
+  if (s === "unavailable" && u.provider === "cursor" && u.auth_status === "signed_in") return tr("Signed in. Usage is unavailable. Check your subscription in the CLI in Terminal.");
   return tr("Usage is unavailable from this provider. Open its native account page or refresh after signing in.");
 }
 

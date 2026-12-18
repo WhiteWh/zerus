@@ -18,6 +18,7 @@ import uuid
 
 import test_clear_context as clear
 import test_clear_context_native as native
+import test_codex_async_questions as questions
 import test_codex_async_questions_native as wire
 import test_codex_input_native as input_native
 import test_input
@@ -39,11 +40,20 @@ QUEUE_COMMANDS = r'''
             return 0;
         }
         if (argc == 3 && !strcmp(argv[2], "--help")) {
+            const char *closing = getenv("FIXTURE_CLOSE_QUESTION");
+            if (closing) {
+                FILE *history = fopen(closing, "a");
+                if (!history) return 6;
+                fputs("{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"follow-up\"}}\n", history);
+                fclose(history);
+            }
             puts("--thread --message --resume");
             return 0;
         }
+        const char *message = getenv("FIXTURE_QUEUE_MESSAGE");
+        if (!message) message = "Exact message for the original private task";
         if (argc != 6 || strcmp(argv[2], "--thread") || strcmp(argv[4], "--message")
-                || strcmp(argv[5], "Exact message for the original private task") || !receipt)
+                || strcmp(argv[5], message) || !receipt)
             return 5;
         printf("Queued message %s for thread %s.\n", receipt, argv[3]);
         return 0;
@@ -63,6 +73,10 @@ class FakeNativeTaskQueue(unittest.TestCase):
     payload = test_input.InputTransport.payload
     send = test_input.InputTransport.send
     assert_refusal = test_input.InputTransport.assert_refusal
+    inspect_once = questions.CodexAsync.inspect_once
+    inspect = questions.CodexAsync.inspect
+    append = questions.CodexAsync.append
+    answer = questions.CodexAsync.answer
 
     def prepare_queue(self, *, explicit=False, outside=False, missing=False, linked=False,
                       creator_version='0.169.0'):
@@ -114,6 +128,73 @@ class FakeNativeTaskQueue(unittest.TestCase):
         self.assertEqual(self.send(request), receipt)
         self.assertEqual(self.queue_log.read_text().splitlines(),
                          [f'{command} {account}' for command in ('--version', 'queue --help', 'queue')])
+        self.assertEqual(self.received(), b'')
+
+    def optional_question(self, **kwargs):
+        self.prepare_queue(**kwargs)
+        self.transcript = self.rollout
+        self.options = ['One', 'Two']
+        card = questions.CodexAsync.request(self)
+        reply = [dict(questionItemId=card['native_question_id'], question='Which option?', answer='Accepted answer')]
+        self.env['FIXTURE_QUEUE_MESSAGE'] = '\n'.join((wire.REPLY[0], json.dumps(
+            reply, sort_keys=True, separators=(',', ':')), wire.REPLY[1]))
+        self.assertFalse(self.queue_log.exists(), 'inspection must not run Codex')
+        return card
+
+    def test_unverified_question_target_allows_only_a_local_skip(self):
+        card = self.optional_question(outside=True)
+        self.assertFalse(card['can_answer'])
+        self.assertIn('Shift+←', card['answer_unavailable_reason'])
+        self.assertNotEqual(self.answer(card)[0].returncode, 0)
+        result, _ = self.answer(card, dict(question_id='q_0', skip=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)['skipped'])
+        self.assertEqual(self.inspect()['pending_questions'], [])
+        self.assertFalse(self.queue_log.exists())
+        self.assertEqual(self.received(), b'')
+
+    def test_question_closes_during_the_queue_probe(self):
+        card = self.optional_question()
+        self.assertTrue(card['can_answer'], card['answer_unavailable_reason'])
+        self.env['FIXTURE_CLOSE_QUESTION'] = str(self.transcript)
+        result, payload = self.answer(card)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('question changed or closed', result.stderr)
+        self.assertEqual(len(self.queue_log.read_text().splitlines()), 2)
+        self.assertFalse((self.state / 'input_receipts' / (payload['request_id'] + '.json')).exists())
+        self.assertEqual(self.received(), b'')
+
+    def test_new_task_or_pending_settings_block_an_earlier_queue_choice(self):
+        card = self.optional_question()
+        self.assertEqual(card['answer_transport'], 'codex_queue')
+        self.record['codex_native_tasks']['pending'] = {'creating': True}
+        self.write_record()
+        self.assertFalse(self.inspect()['pending_questions'][0]['can_answer'])
+        self.assertNotEqual(self.answer(card)[0].returncode, 0)
+        self.record['codex_native_tasks']['pending'] = {}
+        self.record['pending_settings'] = dict(request_id=str(uuid.uuid4()), run_id=self.run_id,
+            conversation_id=self.conversation_id, model='gpt-5.5', effort='high')
+        self.write_record()
+        blocked = self.inspect()['pending_questions'][0]
+        self.assertFalse(blocked['can_answer'])
+        self.assertIn('model or effort', blocked['answer_unavailable_reason'])
+        self.assertNotEqual(self.answer(card)[0].returncode, 0)
+        self.assertFalse(self.queue_log.exists())
+        self.assertEqual(self.received(), b'')
+
+    def test_uncertain_question_queue_offer_cannot_replay_or_fall_back_to_keys(self):
+        card = self.optional_question()
+        self.env['FIXTURE_QUEUE_ID'] = 'malformed-ack'
+        result, payload = self.answer(card)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('delivery uncertain', result.stderr)
+        calls = self.queue_log.read_text()
+        self.assertEqual(len(calls.splitlines()), 3)
+        self.env['FIXTURE_QUEUE_ID'] = self.queue_id
+        retry, _ = self.answer(card, request_id=payload['request_id'])
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertIn('delivery uncertain', retry.stderr)
+        self.assertEqual(self.queue_log.read_text(), calls)
         self.assertEqual(self.received(), b'')
 
     def assert_queue_refused(self, reason):

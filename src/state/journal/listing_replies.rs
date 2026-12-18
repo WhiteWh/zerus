@@ -1,8 +1,8 @@
 use super::{latest_reply_in, root, string, Result, Value};
 use crate::platform::FileIdentity;
 use rusqlite::{Connection, OpenFlags};
-use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// A listing shares one lazy connection, including on publication retries.
@@ -10,7 +10,7 @@ use std::time::Duration;
 /// A missing or replaced journal is unavailable for this listing.
 pub(crate) struct ListingReplies {
     path: PathBuf,
-    reader: OnceCell<Result<Reader>>,
+    reader: OnceLock<Result<Mutex<Reader>>>,
 }
 
 impl Default for ListingReplies {
@@ -23,7 +23,7 @@ impl ListingReplies {
     fn at(root: &Path) -> Self {
         Self {
             path: root.join("events.sqlite3"),
-            reader: OnceCell::new(),
+            reader: OnceLock::new(),
         }
     }
 
@@ -33,9 +33,11 @@ impl ListingReplies {
         }
         let reader = self
             .reader
-            .get_or_init(|| Reader::open(&self.path))
+            .get_or_init(|| Reader::open(&self.path).map(Mutex::new))
             .as_ref()
-            .map_err(Clone::clone)?;
+            .map_err(Clone::clone)?
+            .lock()
+            .map_err(|_| "Listing reply reader unavailable".to_string())?;
         reader.verify(&self.path)?;
         let reply = latest_reply_in(&reader.db, record, recurring_schedules)?;
         reader.verify(&self.path)?;
@@ -163,8 +165,21 @@ mod tests {
         let replies = ListingReplies::at(fixture.path());
         let first = replies.latest(&codex, None).unwrap();
         assert_eq!(first["reply_at"], 10);
-        let db = &replies.reader.get().unwrap().as_ref().unwrap().db;
-        assert!(db.is_readonly(rusqlite::MAIN_DB).unwrap());
+        let reader = replies.reader.get().unwrap().as_ref().unwrap();
+        assert!(reader
+            .lock()
+            .unwrap()
+            .db
+            .is_readonly(rusqlite::MAIN_DB)
+            .unwrap());
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    assert_eq!(replies.latest(&codex, None).unwrap()["reply_at"], 10);
+                    assert_eq!(replies.latest(&kimi, Some(1)).unwrap()["reply_at"], 40);
+                });
+            }
+        });
         assert_eq!(replies.latest(&kimi, Some(1)).unwrap()["reply_at"], 40);
         let scheduled = replies.latest(&kimi, Some(0)).unwrap();
         assert_eq!(scheduled["reply_at"], 60);
@@ -182,8 +197,8 @@ mod tests {
             .unwrap();
         assert_eq!(replies.latest(&codex, None).unwrap()["reply_at"], 70);
         assert!(std::ptr::eq(
-            db,
-            &replies.reader.get().unwrap().as_ref().unwrap().db
+            reader,
+            replies.reader.get().unwrap().as_ref().unwrap()
         ));
     }
 

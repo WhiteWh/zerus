@@ -536,6 +536,39 @@ fn check_budget(db: &Connection) -> Result<()> {
 /// Captures a generation and insertion watermark. Replacement invalidates the
 /// cursor; updates/removals may change rows, but inserts cannot extend a walk.
 pub fn page(db: &Connection, computer: &str, cursor: Option<&Cursor>) -> Result<Page> {
+    viewport_page(db, computer, cursor, &[], &mut Default::default())
+}
+
+/// One small set of indexed lookups can move rows forward in a display walk.
+/// Only the actor retains the skipped insertion ids, for this cursor's lifetime.
+/// Never advance the sequential cursor past a row just because a hint found it.
+pub const VIEWPORT_KEYS: usize = 48;
+/// Bound the per-walk skip set even if the user keeps changing filters.
+pub const WINDOW_IDS: usize = 2048;
+pub fn viewport_page(
+    db: &Connection,
+    computer: &str,
+    cursor: Option<&Cursor>,
+    preferred: &[String],
+    promoted: &mut std::collections::BTreeSet<i64>,
+) -> Result<Page> {
+    display_page(db, computer, cursor, preferred, promoted, false)
+}
+
+/// A demand read borrows the same insertion fence and returns only ranked
+/// candidates. The next ordinary read resumes at the unchanged floor.
+pub fn display_page(
+    db: &Connection,
+    computer: &str,
+    cursor: Option<&Cursor>,
+    preferred: &[String],
+    promoted: &mut std::collections::BTreeSet<i64>,
+    window: bool,
+) -> Result<Page> {
+    ensure!(
+        preferred.len() <= VIEWPORT_KEYS && promoted.len() <= WINDOW_IDS,
+        "too many viewport keys"
+    );
     let old = state(db, computer)?.context("unknown catalog source")?;
     let Some(generation) = old.visible else {
         ensure!(cursor.is_none(), "stale catalog cursor");
@@ -567,17 +600,125 @@ pub fn page(db: &Connection, computer: &str, cursor: Option<&Cursor>) -> Result<
             )?,
         },
     };
+    read_rows(db, cursor, preferred, promoted, window, old.complete)
+}
+
+/// A display-only range of the first Watch snapshot. The actor obtains a
+/// fresh upper fence per read. A prior range cannot cross a generation,
+/// enter a retained replacement, or follow a legacy spool.
+pub fn loading_range(
+    db: &Connection,
+    computer: &str,
+    prior: Option<&Cursor>,
+) -> Result<Option<Cursor>> {
+    let source = state(db, computer)?.context("unknown catalog source")?;
+    let Some(generation) = source.staged.filter(|_| {
+        source.active
+            && !source.complete
+            && source.visible.is_none()
+            && !source.stream.is_empty()
+            && source.next_page > 0
+    }) else {
+        return Ok(None);
+    };
+    if prior.is_some_and(|c| c.computer != computer || c.generation != generation) {
+        return Ok(None);
+    }
+    let through = db.query_row(
+        "SELECT coalesce(max(id),0) FROM desktop_catalog_rows WHERE generation=?1",
+        [generation],
+        |r| r.get(0),
+    )?;
+    Ok(Some(Cursor {
+        computer: computer.into(),
+        generation,
+        after: prior.map_or(0, |c| c.after),
+        through,
+    }))
+}
+
+/// The same bounded ranking and skip rules as a published page, but
+/// explicitly restricted to an active first snapshot without coverage.
+pub fn loading_page(
+    db: &Connection,
+    cursor: &Cursor,
+    preferred: &[String],
+    promoted: &mut std::collections::BTreeSet<i64>,
+    window: bool,
+) -> Result<Page> {
+    ensure!(
+        cursor.after >= 0
+            && cursor.through >= cursor.after
+            && loading_range(db, &cursor.computer, Some(cursor))?.as_ref() == Some(cursor),
+        "stale catalog loading range"
+    );
+    read_rows(db, cursor.clone(), preferred, promoted, window, false)
+}
+
+fn read_rows(
+    db: &Connection,
+    cursor: Cursor,
+    preferred: &[String],
+    promoted: &mut std::collections::BTreeSet<i64>,
+    window: bool,
+    complete: bool,
+) -> Result<Page> {
+    ensure!(
+        preferred.len() <= VIEWPORT_KEYS && promoted.len() <= WINDOW_IDS,
+        "too many viewport keys"
+    );
+    let generation = cursor.generation;
+    let mut rows = Vec::new();
+    let mut bytes = 0usize;
+    if !preferred.is_empty() {
+        let mut lookup = db.prepare("SELECT id,key,json,bytes FROM desktop_catalog_rows WHERE generation=?1 AND key=?2 AND id>?3 AND id<=?4")?;
+        for key in preferred {
+            if promoted.len() >= if window { WINDOW_IDS } else { VIEWPORT_KEYS } {
+                break;
+            }
+            let mut query = lookup.query(params![generation, key, cursor.after, cursor.through])?;
+            let Some(row) = query.next()? else { continue };
+            let id = row.get(0)?;
+            let charge: i64 = row.get(3)?;
+            ensure!(
+                charge > 0 && charge as usize <= PAGE_BYTES,
+                "invalid stored catalog row"
+            );
+            if bytes + charge as usize > PAGE_BYTES {
+                break;
+            }
+            if promoted.insert(id) {
+                bytes += charge as usize;
+                rows.push(Row {
+                    id,
+                    key: row.get(1)?,
+                    json: row.get(2)?,
+                });
+            }
+        }
+    }
+    if window {
+        return Ok(Page {
+            rows,
+            next: Some(cursor),
+            complete,
+        });
+    }
     let mut statement = db.prepare("SELECT id,key,json,bytes FROM desktop_catalog_rows WHERE generation=?1 AND id>?2 AND id<=?3 ORDER BY id LIMIT ?4")?;
     let mut query = statement.query(params![
         generation,
         cursor.after,
         cursor.through,
-        (PAGE_ROWS + 1) as i64
+        (PAGE_ROWS + promoted.len() + 1) as i64
     ])?;
-    let mut rows = Vec::new();
-    let mut bytes = 0;
+    let mut after = cursor.after;
     let mut more = false;
     while let Some(row) = query.next()? {
+        let id = row.get(0)?;
+        if promoted.contains(&id) {
+            after = id;
+            continue;
+        }
         let charge: i64 = row.get(3)?;
         ensure!(
             charge > 0 && charge as usize <= PAGE_BYTES,
@@ -588,24 +729,22 @@ pub fn page(db: &Connection, computer: &str, cursor: Option<&Cursor>) -> Result<
             break;
         }
         bytes += charge as usize;
+        after = id;
         rows.push(Row {
-            id: row.get(0)?,
+            id,
             key: row.get(1)?,
             json: row.get(2)?,
         });
     }
     let next = if more {
-        Some(Cursor {
-            after: rows.last().context("catalog page cannot make progress")?.id,
-            ..cursor
-        })
+        Some(Cursor { after, ..cursor })
     } else {
         None
     };
     Ok(Page {
         rows,
         next,
-        complete: old.complete,
+        complete,
     })
 }
 

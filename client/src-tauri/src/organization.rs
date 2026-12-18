@@ -748,6 +748,10 @@ impl Organization {
         hub.sync
             .presented()
             .and_then(|(organization, _)| {
+                let local = self
+                    .windows_read_node(&hub)
+                    .and_then(|node| self.0.pump.local_windows_projects(organization, &node));
+                let organization = local.as_ref().unwrap_or(organization);
                 let merged = self.drive_organization(&hub, organization);
                 swarm::projects(merged.as_ref().unwrap_or(organization))
                     .iter()
@@ -1545,7 +1549,7 @@ impl RunsWorker {
         );
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     fn stop(&self) {
         let (lock, wake) = &*self.requests;
         let mut request = lock.lock().unwrap();
@@ -1842,6 +1846,9 @@ pub fn set_default_project(state: State<'_, Organization>, project: String) -> R
 pub fn set_project_collapsed(state: State<'_, Organization>, project: String, collapsed: bool) {
     state.0.pump.set_collapsed(&project, collapsed);
 }
+
+#[cfg(all(test, windows))]
+mod windows_native_tests;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -3397,9 +3404,24 @@ mod tests {
             fake.dir.join(draft_file(true)),
             true,
         );
+        // A slow token write can outlive the bounded exit flush. Hold this
+        // write through that boundary, then check where it actually landed.
+        let (entered, writing) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let worker = organization.runs_writer();
+        worker.state.lock().unwrap().stuck = Some((entered, blocked));
         pump.push(row("run:replay", "claude/sample-project/review"));
         flush_with_deadline(&organization);
-        assert!(fake.dir.join(runs::REPLAY_FILE).is_file());
+        writing.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!fake.runs().exists());
+        release.send(()).unwrap();
+        let replay = fake.dir.join(runs::REPLAY_FILE);
+        wait_until("the replay checkpoint", || replay.is_file());
+        let mut saved = runs::Runs::from_json(&std::fs::read(replay).unwrap()).unwrap();
+        assert_eq!(
+            saved.observe("workstation", "replay", "probe"),
+            Some(R.into())
+        );
         assert!(!fake.runs().exists());
         fake.finish(organization);
     }

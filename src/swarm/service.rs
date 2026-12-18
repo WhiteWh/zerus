@@ -276,13 +276,19 @@ impl Executable {
     /// size. None while the path is missing or not yet executable, which an
     /// upgrade may pass through.
     pub fn replacement(&self) -> Option<Replacement> {
+        self.installed().flatten()
+    }
+
+    /// Missing and non-executable files are distinct from an unchanged
+    /// image for display. Neither permits a restart.
+    pub(crate) fn installed(&self) -> Option<Option<Replacement>> {
         let (identity, metadata) = Identity::at(&self.path).ok()?;
         if !metadata.is_file() || !runnable(&metadata) {
             return None;
         }
         let size = metadata.len();
-        (identity != self.started || self.size.is_some_and(|started| started != size))
-            .then_some(Replacement { identity, size })
+        Some((identity != self.started || self.size.is_some_and(|started| started != size))
+            .then_some(Replacement { identity, size }))
     }
 }
 

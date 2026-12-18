@@ -124,7 +124,7 @@ class CodexAsync(unittest.TestCase):
         self.append(dict(type='response_item',payload=dict(type='function_call_output',call_id='call_one',output='{"accepted":true}')))
         return self.inspect()['pending_questions'][0]
     def inspect_once(self):
-        result=subprocess.run([str(fixtures.HGS),'inspect',self.name],env=self.env,text=True,capture_output=True,timeout=15)
+        result=fixtures.run_with_helpers(self, [str(fixtures.HGS),'inspect',self.name],env=self.env,text=True,capture_output=True,timeout=15)
         self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
     def inspect(self):
         # The receipt locator indexes each fixture's fresh question receipts in
@@ -141,7 +141,7 @@ class CodexAsync(unittest.TestCase):
     def optional(self,settled=True):
         until=time.monotonic()+20
         while True:
-            result=subprocess.run([str(fixtures.HGS),'ls','--json','--local'],env=self.env,text=True,capture_output=True,timeout=15)
+            result=fixtures.run_with_helpers(self, [str(fixtures.HGS),'ls','--json','--local'],env=self.env,text=True,capture_output=True,timeout=15)
             self.assertEqual(result.returncode,0,result.stderr)
             value=next(row for row in json.loads(result.stdout)['sessions'] if row['name']==self.name)['optional_questions']
             if value is not None or not settled or time.monotonic()>=until:
@@ -149,7 +149,7 @@ class CodexAsync(unittest.TestCase):
             time.sleep(0.2)
     def answer(self,card,answer=None,request_id=None):
         payload=dict(request_id=request_id or str(uuid.uuid4()),expected_run_id=self.run_id,expected_conversation_id=self.conversation_id,question_id=card['question_id'],expected_question_hash=card['question_hash'],answers=[answer or dict(question_id='q_0',text='Accepted answer')])
-        result=subprocess.run([str(fixtures.HGS),'answer',self.name,'--json'],input=json.dumps(payload),env=self.env,text=True,capture_output=True,timeout=15)
+        result=fixtures.run_with_helpers(self, [str(fixtures.HGS),'answer',self.name,'--json'],input=json.dumps(payload),env=self.env,text=True,capture_output=True,timeout=15)
         return result,payload
     @unittest.skipUnless(sys.platform.startswith(('linux','darwin')), 'native advisory flock control')
     def test_answer_priority_survives_its_later_native_acknowledgment_wait(self):
@@ -159,6 +159,7 @@ class CodexAsync(unittest.TestCase):
             expected_conversation_id=self.conversation_id,question_id=card['question_id'],
             expected_question_hash=card['question_hash'],answers=[dict(question_id='q_0',text='Accepted answer')])
         child=subprocess.Popen([str(fixtures.HGS),'answer',self.name,'--json'],env=self.env,
+            pass_fds=(fixtures.input_helpers(self).writer,),
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             child.stdin.write(json.dumps(payload));child.stdin.close();child.stdin=None
@@ -181,7 +182,7 @@ class CodexAsync(unittest.TestCase):
         payload = {
             'only_when_idle': True, 'request_id': str(uuid.uuid4()), 'text': 'queued',
             'expected_run_id': self.run_id, 'expected_conversation_id': self.conversation_id}
-        result = subprocess.run([str(fixtures.HGS), 'send', self.name, '--when-idle', '--json'],
+        result = fixtures.run_with_helpers(self, [str(fixtures.HGS), 'send', self.name, '--when-idle', '--json'],
                                 env=self.env, input=json.dumps(payload), text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['status'], 'waiting_for_idle')
@@ -266,7 +267,7 @@ class CodexAsync(unittest.TestCase):
         self.assertTrue(any(m.get('detail')=='Recent activity while indexing' for m in stopped['provider_messages']))
 
     def receipt_worker(self):
-        worker=subprocess.run([str(fixtures.HGS),'__state','receipt-index-worker'],env=self.env,text=True,capture_output=True,timeout=15)
+        worker=fixtures.run_with_helpers(self, [str(fixtures.HGS),'__state','receipt-index-worker'],env=self.env,text=True,capture_output=True,timeout=15)
         self.assertEqual(worker.returncode,0,worker.stderr)
         import sqlite3
         return sqlite3.connect('file:'+str(self.state/'delivery-receipts-v1.sqlite3')+'?mode=ro',uri=True)

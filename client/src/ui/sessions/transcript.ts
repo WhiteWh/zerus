@@ -465,8 +465,12 @@ export function localItem(row: LocalMessage, summary?: Record<string, unknown>):
     id: row.id,
     stamp: failed && row.uncertain ? tr("Delivery not confirmed")
       : tr(row.status === "sent" && row.source === OPENCODE_SOURCE ? OPENCODE_SUBMITTED : LOCAL_STAMP[row.status] ?? LOCAL_STAMP.sent),
-    stampHint: row.status === "sent" && row.source !== OPENCODE_SOURCE
-      ? row.codex_task_queue_id ? tr("Accepted into the Codex queue") : tr(TERMINAL_SUBMITTED) : undefined,
+    sent: row.status === "sent" && row.source !== OPENCODE_SOURCE,
+    ...(row.status === "sent" && (row.source == null || row.source === "zerus_terminal_status" || row.source === OUTBOX_SOURCE)
+      ? row.codex_task_queue_id
+        ? { transport: "codex-queue", stampHint: tr("Accepted into the Codex queue") }
+        : { transport: "terminal", stampHint: tr(TERMINAL_SUBMITTED) }
+      : {}),
     error: failed ? row.error : "",
     uncertain: failed && row.uncertain,
     actions,
@@ -618,7 +622,7 @@ export function mergeLocal(events: readonly ActivityEvent[], local: readonly Loc
   return merged;
 }
 
-const PROVIDER_SOURCES = new Set(["codex_transcript", "claude_transcript", "kimi_wire", "qwen_transcript", "agy_transcript"]);
+const PROVIDER_SOURCES = new Set(["codex_transcript", "claude_transcript", "kimi_wire", "qwen_transcript", "agy_transcript", "cursor_acp"]);
 const MESSAGE_TYPES = new Set(["SessionCleared", "UserPromptSubmit", "UserPromptQueued", "UserMessage", "TurnStarted", "QuestionAnswered", "AgentMessage", "Stop"]);
 
 /** The inspection keeps up to 100 main journal messages independently of its
@@ -1095,7 +1099,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
       items.push({ id, kind: role === "user" ? "user" : "agent", at: displayTime, body: role === "user" ? ownMessageText(e) : e.detail ?? "",
         ...(role === "user" ? { bodyTruncated: ownMessageTruncated(e) } : {}), ...(receiptQueued && { receiptQueued }),
         echoBody: typeof e.attachment_echo === "string" ? e.attachment_echo : undefined,
-        attachments: attachments(e), receipt, ...(receiptHint ? { receiptHint } : {}), label, replies, ...(receiptUnconfirmed ? { receiptUnconfirmed } : {}), ...(inbox ? { inbox } : {}) });
+        attachments: attachments(e), receipt, ...(receiptHint ? { receiptHint, terminalReceipt: true } : {}), label, replies, ...(receiptUnconfirmed ? { receiptUnconfirmed } : {}), ...(inbox ? { inbox } : {}) });
       i++; continue;
     }
     // Adjacent operational events form one group; messages and attention stay boundaries.
@@ -1852,7 +1856,7 @@ export function createTranscriptProjection() {
         const receipt: TerminalReceiptItem = {
           id: `local-${row.request_id}`, kind: "user", at: timeText(row.queued_at ?? undefined),
           body: row.text ?? row.preview, attachments: attachments({ attachments: row.attachments }),
-          receipt: tr("Sent"), receiptHint: tr(TERMINAL_SUBMITTED), [TERMINAL_RECEIPT]: true,
+          receipt: tr("Sent"), receiptHint: tr(TERMINAL_SUBMITTED), terminalReceipt: true, [TERMINAL_RECEIPT]: true,
         };
         items.push(receipt);
       }

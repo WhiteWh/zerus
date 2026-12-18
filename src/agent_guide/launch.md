@@ -2,37 +2,35 @@ Start a session (hgs guide launch)
 
   hgs [@h] AGENT DIRECTORY --new -n TAG -d --launch-id "$(uuidgen)" -- "first prompt"
 
-- AGENT is claude, codex or kimi; DIRECTORY is an absolute path on that
-  computer, or a project name from hgs [@h] project ls.
-- AGENT may also be dsh or opencode. Omit the first prompt and -- for those
-  native-API sessions; they print a ready message and open in Zerus.
-- -d detaches without switching your terminal; launches from inside a session
-  require it. Terminal agents print "hgs: started NAME". Without --new, an
-  existing name is reused. A resume never adopts its launcher.
-- A new session gets its own identity and the selected computer's default
-  account for AGENT (or --account ID), never your session's.
-- Text after -- is the first prompt; resume never replays it. Kimi receives it
-  once through guarded send after interactive startup. inspect shows
-  launch_prompt status; stopped or uncertain delivery needs manual review.
+- AGENT is claude, codex or kimi. DIRECTORY is an absolute path there
+  or a project from hgs [@h] project ls. For dsh or opencode omit -- and
+  the prompt. These API sessions print a ready message and open in Zerus.
+- Inside a session, -d (detach) is required. Terminals print "hgs: started NAME".
+  Without --new a name may be reused. Resume never adopts the launcher.
+- New sessions use a fresh identity and the target's default AGENT account
+  or --account ID. Resume never replays text after --. Kimi gets one guarded
+  send after startup. Review stopped or uncertain launch_prompt in inspect.
 - Early exits appear in hgs [@h] ls --json under ended_launches with launch_id,
   exit code and last screen lines. Answer a folder or hook trust prompt only
   at the person's request (a standing one counts) or for a member of a team
   whose confirm_trust setting is on.
-- A proven live terminal caller becomes the parent of a new session it launches
-  here, including native-API children. Terminal forks record their caller too.
-  Adopt an existing child on this computer:
+- Settings > Automatic approvals > Child sessions on the target computer
+  defaults to Trust everything (dangerous). The launcher can confirm
+  working folders, verified Git roots and Codex account and project hooks.
+  Remote launches need mutual peers and reverse SSH. This never authorizes
+  you to answer any remaining prompt, including a hook review.
+- A proven live terminal caller becomes the parent of local launches
+  (including API agents) and terminal forks. To adopt a local child, get RUN
+  and CONVERSATION from hgs inspect SESSION and run
     jq -n --arg run RUN --arg conv CONVERSATION \
       '{expected_run_id:$run, expected_conversation_id:$conv, action:"adopt"}' |
       hgs parent SESSION --json
-  RUN and CONVERSATION come from hgs inspect SESSION. "read" shows the link;
-  "clear" removes it. Adopt defaults to process proof.
-- DeepSeek/OpenCode tool shells obtain a claimed identity with hgs self --json.
-  New launches accept --parent "$(hgs self --json | jq -c .parent_identity)".
-  For adopt, include that object as parent. It must exactly match a live local
-  session's durable ID, run and conversation. Source "claimed" grants no
-  operation or permission authority. --parent refuses existing sessions;
-  peer launches need the claimed-parent-v1 marker and a parent live there.
+  "read" shows the link, "clear" removes it. Adopt defaults to process proof.
+- DeepSeek/OpenCode shells may claim a parent on new launches with
+  --parent "$(hgs self --json | jq -c .parent_identity)" or pass that object
+  as parent on adopt. Durable ID, run and conversation must match a live local
+  session. "claimed" grants no authority. --parent refuses existing sessions.
+  Peers need claimed-parent-v1 and a parent live there.
 
-Continue existing work:
   hgs [@h] resume SESSION -d          restore a Saved conversation
   hgs [@h] fork SESSION -n TAG -d     branch into a new conversation

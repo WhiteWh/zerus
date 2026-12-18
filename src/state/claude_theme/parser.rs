@@ -20,6 +20,8 @@ const PREVIEW: [&str; 4] = [
     "3 }",
 ];
 const FOOTER: &str = "Syntax theme: Monokai Extended (ctrl+t to disable)";
+// Claude Code 2.1.348 shows the same navigation hint across themes.
+const NAVIGATION: &str = "↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting";
 // Native2.1.322: these exact manual rows have different syntax previews.
 // They are read-only recognition, never additional Enter authority.
 const LIGHT_FOOTER: &str = "Syntax theme: GitHub (ctrl+t to disable)";
@@ -51,7 +53,9 @@ impl Panel {
     /// A selection elsewhere, or an incomplete current-value mark, is still
     /// reportable in Activity but never gets automatic navigation or input.
     pub(super) fn selected_default(&self) -> Option<DefaultTheme> {
-        if self.checked != Some(self.selected) || self.footer != FOOTER {
+        if self.checked != Some(self.selected)
+            || !matches!(self.footer.as_str(), FOOTER | NAVIGATION)
+        {
             return None;
         }
         match self.selected {
@@ -156,11 +160,14 @@ pub(super) fn parse(screen: &str) -> Option<Panel> {
     if !rule(rows.get(index)?) {
         return None;
     }
-    let footer = *rows.get(index + 1)?;
-    if footer != FOOTER && !matches!((selected, footer), (2, LIGHT_FOOTER) | (5, ANSI_FOOTER)) {
-        return None;
-    }
-    if rows[index + 2..].iter().any(|row| !row.is_empty()) {
+    let (footer, tail) = match rows.get(index + 1..)? {
+        ["", NAVIGATION, tail @ ..] => (NAVIGATION, tail),
+        [FOOTER, tail @ ..] => (FOOTER, tail),
+        [LIGHT_FOOTER, tail @ ..] if selected == 2 => (LIGHT_FOOTER, tail),
+        [ANSI_FOOTER, tail @ ..] if selected == 5 => (ANSI_FOOTER, tail),
+        _ => return None,
+    };
+    if tail.iter().any(|row| !row.is_empty()) {
         return None;
     }
     // Animation/spacing in the verified artwork never creates a new theme
@@ -202,6 +209,33 @@ mod tests {
             .unwrap()
             .selected_default()
             .is_none());
+    }
+
+    #[test]
+    fn navigation_footer_preserves_the_checked_default_only() {
+        let dark = SCREEN.replace(FOOTER, &format!("\n {NAVIGATION}"));
+        let panel = parse(&dark).unwrap();
+        assert_eq!(panel.selected_default(), Some(DefaultTheme::Dark));
+        assert_ne!(panel.fingerprint, parse(SCREEN).unwrap().fingerprint);
+        let plain = dark.replace(" ❯ ✔ Dark mode", "     Dark mode");
+        for (index, label) in OPTIONS.iter().enumerate() {
+            let frame = plain.replace(&format!("     {label}\n"), &format!(" ❯ ✔ {label}\n"));
+            let parsed = parse(&frame).unwrap();
+            assert_eq!(parsed.selected, index);
+            assert_eq!(parsed.selected_default().is_some(), index < 2);
+        }
+        let moved = dark
+            .replace(" ❯ ✔ Dark mode", "   ✔ Dark mode")
+            .replace("     Auto (match terminal)", " ❯   Auto (match terminal)");
+        assert!(parse(&moved).unwrap().selected_default().is_none());
+        for changed in [
+            SCREEN.replace(FOOTER, NAVIGATION),
+            dark.replace("enter to continue", "enter to accept"),
+            dark.replace(" · ctrl+t to disable highlighting", ""),
+            format!("{dark}\nSelect login method:"),
+        ] {
+            assert!(parse(&changed).is_none());
+        }
     }
 
     #[test]

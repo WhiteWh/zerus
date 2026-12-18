@@ -573,6 +573,7 @@ impl journal::engine::Session for OriginalSession<'_> {
         Ok(result)
     }
     fn start(&mut self) -> Result<Self::Started> {
+        self.fence.until = self.deadlines.limit_runex(Instant::now())?;
         self.check()?;
         self.timing.mark("runex.begin", self.fence.until, None);
         let result = instances::start(

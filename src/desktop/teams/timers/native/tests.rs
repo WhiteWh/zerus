@@ -22,12 +22,12 @@ raw = sys.stdin.buffer.read()
 mode = (root / 'stub-mode').read_text()
 if sys.argv[3] == 'send':
     q = json.loads(raw)
-    if mode == 'submitted':
+    if mode in ('submitted', 'cursor_acp'):
         folder = root / 'input_receipts'
         folder.mkdir(mode=0o700, exist_ok=True)
         receipt = {'request_id': q['request_id'], 'name': sys.argv[4], 'run_id': q['expected_run_id'],
                    'conversation_id': q['expected_conversation_id'], 'digest': hashlib.sha256(raw).hexdigest(),
-                   'status': 'submitted', 'transport': 'terminal'}
+                   'status': 'submitted', 'transport': 'cursor_acp' if mode == 'cursor_acp' else 'terminal'}
         p = folder / (q['request_id'] + '.json')
         p.write_text(json.dumps(receipt))
         p.chmod(0o600)
@@ -183,6 +183,38 @@ fn a_doorbell_is_submitted_only_by_its_own_receipt() {
     assert_eq!(f.native().ring(&f.h.store, &ring), Rung::Submitted);
     let args = f.args().unwrap();
     assert_eq!(args[2..], ["send", "claude/example/lead", "--json"]);
+}
+
+#[test]
+fn cursor_doorbells_require_an_established_conversation_and_an_acp_receipt() {
+    let mut f = Fixture::new();
+    let mut ring = f.ring("cursor");
+    f.mode("cursor_acp");
+    assert!(matches!(
+        f.native().ring(&f.h.store, &ring),
+        Rung::NotStarted(_)
+    ));
+    ring.name = "cursor/example/lead".into();
+    let conversation = std::mem::take(&mut ring.conversation);
+    assert!(matches!(
+        f.native().ring(&f.h.store, &ring),
+        Rung::NotStarted(_)
+    ));
+    assert!(f.args().is_none());
+    ring.conversation = conversation;
+    ring.only_when_idle = true;
+    assert_eq!(f.native().ring(&f.h.store, &ring), Rung::Submitted);
+    assert_eq!(
+        f.args().unwrap()[2..],
+        ["send", "cursor/example/lead", "--json"]
+    );
+
+    ring.id = uuid::Uuid::new_v4().to_string();
+    f.mode("submitted");
+    assert!(matches!(
+        f.native().ring(&f.h.store, &ring),
+        Rung::Uncertain(_)
+    ));
 }
 
 #[test]

@@ -35,7 +35,7 @@ pub(crate) use watch::{SavedChange, WatchCut, WatchIndexDisabled, WatchWalk};
 pub(crate) use watch::pause as pause_watch_paging;
 use model::{Key, Seed};
 pub(super) use publication::Publication;
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 pub(super) use repair::background_at;
 use store::Store;
 

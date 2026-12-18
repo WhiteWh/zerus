@@ -7,6 +7,10 @@ on:
         description: Product version matching VERSION (without v)
         required: true
         type: string
+      expected_commit:
+        description: Full commit checked by local preflight. Stop before building if main has moved.
+        required: false
+        type: string
       create_draft:
         description: Create a GitHub draft release after all checks pass
         type: boolean
@@ -40,11 +44,15 @@ jobs:
       - name: Check requested release version
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
           MACOS_CASK: ${{ inputs.macos_cask && vars.MACOS_CASKS_ENABLED == 'true' }}
           RUN_MACOS: ${{ inputs.run_macos }}
         run: |
           python3 - <<'PY'
           import os, pathlib, re
+          expected = os.environ.get('EXPECTED_COMMIT', '')
+          if expected and (not re.fullmatch(r'[0-9a-f]{40}', expected) or expected != os.environ['GITHUB_SHA']):
+              raise SystemExit('Release source differs from local preflight. Check the new main commit before dispatch.')
           version = os.environ['REQUESTED_VERSION']
           assert re.fullmatch(r'\d+\.\d+\.\d+', version), 'Use a stable semantic version.'
           assert version == pathlib.Path('VERSION').read_text().strip(), 'Update VERSION first.'

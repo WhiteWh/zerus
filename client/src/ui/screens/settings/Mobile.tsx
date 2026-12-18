@@ -1,4 +1,5 @@
-import { For, Show, createSignal, onCleanup, onMount, createMemo, lazy, Suspense } from "solid-js";
+import { For, Show, createSignal, onCleanup, onMount, createMemo, createEffect, lazy, Suspense } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { inTauri } from "../../../bridge";
@@ -6,7 +7,7 @@ import { Icon } from "../../lib/icons";
 import { Actions, Group, Lines, SectionHead, Select, Status, ToggleRow } from "./ui";
 import { flag, setSetting } from "../../../store/settings";
 import {createPhoneActions,targetOf,phoneKey,targetKey,type PhoneActions} from "./phone-actions";
-import { createMobile, type MobileState, type View } from "./mobile-page";
+import { createMobile, type MobileState, type Phone, type PhoneList, type View } from "./mobile-page";
 import WorkspacePanel from "./WorkspacePanel";
 import { tr, trNoop } from "../../../i18n";
 
@@ -35,17 +36,80 @@ export const listTitle = (list: { host: string; workspace_name: string }) =>
 
 const PhoneDialogs=lazy(()=>import("./PhoneDialogs"));
 const LegacyRelay=lazy(()=>import("./LegacyRelay"));
-export function PhonesPanel(props: { view?: View; refresh: () => void; actions:PhoneActions }) {
-  const [selected,setSelected]=createSignal<string>();
-  const phones=()=>props.view?.phones, reading=()=>!!props.view?.phones_busy, busy=()=>reading()||props.actions.busy();
-  const entries=createMemo(()=>phones()?.lists.flatMap(list=>list.phones.map(phone=>({list,phone,key:phoneKey(targetOf(list),phone.id)})))??[]);
-  const chosen=()=>entries().find(e=>e.key===selected());
-  const revoke=(origin:HTMLElement)=>{const entry=chosen();if(entry)void props.actions.openRevoke(targetOf(entry.list),entry.phone.id,origin);};
+type PhoneGroup = Omit<PhoneList, "phones"> & { key: string; phones: (Phone & { key: string })[] };
+
+export function PhonesPanel(props: { view?: View; failed: boolean; refresh: () => Promise<void>; actions: PhoneActions }) {
+  const [selected, setSelected] = createSignal<string>();
+  const [requesting, setRequesting] = createSignal(false);
+  const phones = () => props.view?.phones;
+  const reading = () => requesting() || !!props.view?.phones_busy;
+  const busy = () => reading() || props.actions.busy();
+  const locked = () => busy() || props.failed;
+  const refresh = async () => {
+    if (busy()) return;
+    setRequesting(true);
+    try { await props.refresh(); } finally { setRequesting(false); }
+  };
+  // Match the native workspace, route and phone together. A poll can
+  // update timestamps without replacing a selected or focused row.
+  const [groups, setGroups] = createStore<PhoneGroup[]>([]);
+  createEffect(() => {
+    const next = (phones()?.lists ?? []).map((list) => {
+      const target = targetOf(list);
+      return { ...list, key: targetKey(target), phones: list.phones.map((phone) => ({
+        ...phone, key: phoneKey(target, phone.id),
+      })) };
+    });
+    setGroups(reconcile(next.some((list) => list.phones.length) ? next : [], { key: "key" }));
+  });
+  const chosen = createMemo(() => {
+    for (const list of groups) {
+      const phone = list.phones.find((p) => p.key === selected());
+      if (phone) return { list, phone };
+    }
+  });
+  const revoke = (origin: HTMLElement) => {
+    const entry = chosen();
+    if (!locked() && entry) void props.actions.openRevoke(targetOf(entry.list), entry.phone.id, origin);
+  };
   return <section data-setting="phones" class="set-group set-phones"><div class="set-group-head"><h3>{tr("Phones")}</h3></div><p class="set-group-hint">{tr("Phones paired with your computers. A phone can control every computer of its workspace; revoke one you no longer use.")}</p>
-   <div class="set-table-wrap"><table class="set-table" aria-label={tr("Phones")}><thead><tr><th scope="col">{tr("Phone")}</th><th scope="col">{tr("Platform")}</th><th scope="col">{tr("Paired")}</th><th scope="col">{tr("Last active")}</th><th scope="col">{tr("Added from")}</th></tr></thead><tbody>
-    <Show when={!reading()&&entries().length} fallback={<tr class="set-table-empty"><td colspan={5}>{reading()?"":tr("No phones")}</td></tr>}><For each={phones()?.lists??[]}>{list=><><tr class="set-table-group"><td colspan={5}>{listTitle(list)}</td></tr><For each={list.phones}>{phone=>{const key=phoneKey(targetOf(list),phone.id);return <tr classList={{on:selected()===key}} tabIndex={0} aria-selected={selected()===key} onClick={()=>setSelected(key)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(key);}if(e.key==="Delete"){setSelected(key);revoke(e.currentTarget);}}}><td><span class="row"><Icon name="smartphone" size={13} class="dim"/>{phone.name}</span></td><td>{phone.platform}</td><td class="tabular">{when(phone.paired_at)}</td><td class="tabular">{when(phone.last_seen_at)}</td><td title={list.encrypted?tr("Verified device membership. Private device names are not stored by the relay."):tr("Paired with an administrator invitation, or before Zerus recorded it")}>{phone.added_from??<span class="dim">—</span>}</td></tr>;}}</For></>}</For></Show>
+   <div class="set-table-wrap"><table class="set-table" aria-label={tr("Phones")}><thead><tr><th scope="col">{tr("Phone")}</th><th scope="col">{tr("Platform")}</th><th scope="col">{tr("Paired")}</th><th scope="col">{tr("Last active")}</th><th scope="col">{tr("Added from")}</th></tr></thead><tbody aria-busy={reading()}>
+    <For each={groups} fallback={<tr class="set-table-empty"><td colspan={5}>{reading() || !props.view ? tr("Checking phones…") : tr("No phones")}</td></tr>}>
+      {(list) => <>
+        <tr class="set-table-group"><td colspan={5}>{listTitle(list)}</td></tr>
+        <For each={list.phones}>{(phone) => (
+          <tr classList={{ on: selected() === phone.key }} tabIndex={locked() ? -1 : 0}
+            aria-disabled={locked()} aria-selected={selected() === phone.key}
+            onClick={() => { if (!locked()) setSelected(phone.key); }}
+            onKeyDown={(e) => {
+              if (locked()) return;
+              if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setSelected(phone.key); }
+              if (e.key === "Delete") { setSelected(phone.key); revoke(e.currentTarget); }
+            }}>
+            <td><span class="row"><Icon name="smartphone" size={13} class="dim"/>{phone.name}</span></td>
+            <td>{phone.platform}</td>
+            <td class="tabular">{when(phone.paired_at)}</td>
+            <td class="tabular">{when(phone.last_seen_at)}</td>
+            <td title={list.encrypted ? tr("Verified device membership. Private device names are not stored by the relay.") : tr("Paired with an administrator invitation, or before Zerus recorded it")}>{phone.added_from ?? <span class="dim">—</span>}</td>
+          </tr>
+        )}</For>
+      </>}
+    </For>
    </tbody></table></div>
-   <Actions><button class="btn" disabled={busy()||!phones()?.lists.length} onClick={e=>{const targets=phones()!.lists.map(targetOf);const selected=chosen();const at=selected?targets.findIndex(t=>targetKey(t)===targetKey(targetOf(selected.list))):0;props.actions.pair(targets,at,e.currentTarget);}}><Icon name="plus" size={14}/>{tr("Pair a phone…")}</button><button class="btn danger" disabled={busy()||!chosen()} onClick={e=>revoke(e.currentTarget)}>{tr("Revoke…")}</button><button class="btn" disabled={busy()||!props.view} onClick={props.refresh}><Icon name="refresh-cw" size={13}/>{tr("Refresh")}</button><Status kind={reading()?"busy":"muted"}>{reading()?tr("Checking phones…"):phones()?.lines.join("\n")}</Status></Actions>
+   <Actions>
+     <button class="btn" disabled={locked() || !phones()?.lists.length} onClick={(e) => {
+       const targets = phones()!.lists.map(targetOf);
+       const selected = chosen();
+       const at = selected ? targets.findIndex((t) => targetKey(t) === targetKey(targetOf(selected.list))) : 0;
+       props.actions.pair(targets, at, e.currentTarget);
+     }}><Icon name="plus" size={14}/>{tr("Pair a phone…")}</button>
+     <button class="btn danger" disabled={locked() || !chosen()} onClick={(e) => revoke(e.currentTarget)}>{tr("Revoke…")}</button>
+     <button class="btn" disabled={busy() || !props.view} onClick={() => void refresh()}>
+       <span class="an-refresh" classList={{ "su-spin": reading() }}><Icon name="refresh-cw" size={13}/></span>
+       {tr("Refresh")}
+     </button>
+     <Show when={phones()?.lines.length}><Status>{phones()!.lines.join("\n")}</Status></Show>
+   </Actions>
    <Show when={props.actions.notice()}><Status>{props.actions.notice()}</Status></Show>
   </section>;
 }
@@ -79,7 +143,7 @@ export function MachinesPhones() {
   return (
     <>
       <Show when={state().error}>{(text) => <Status kind="error">{text()}</Status>}</Show>
-      <PhonesPanel view={state().view} refresh={() => page.refreshPhones()} actions={phoneActions}/>
+      <PhonesPanel failed={!!state().error} view={state().view} refresh={() => page.refreshPhones()} actions={phoneActions}/>
       <Show when={phoneActions.prompt()}>{prompt => <Suspense><PhoneDialogs prompt={prompt()} actions={phoneActions}/></Suspense>}</Show>
     </>
   );
@@ -90,16 +154,11 @@ function DeliveryPanel(props: { view?: View; set: (value: string) => void }) {
   const busy = () => !!props.view?.delivery_busy;
   // Qt disables the choice while the shared setting could not be read.
   const usable = () => !busy() && !props.view?.delivery_failed && !!props.view?.delivery;
-  // Made again when the value or its call changes, so a choice that was not
-  // saved never stays shown.
-  const shown = () => `${value()}|${usable()}`;
   return (
     <Group anchor="phone-notifications" title={trNoop("Phone notifications")}>
       <label class="set-label" for="mobile-delivery">{tr("When I'm not at a computer, send notifications to my phone")}</label>
-      <Show when={shown()} keyed>
-        <Select id="mobile-delivery" label={trNoop("When I'm not at a computer, send notifications to my phone")} value={value()}
+      <Select id="mobile-delivery" label={trNoop("When I'm not at a computer, send notifications to my phone")} value={value()}
           disabled={!usable()} onChange={props.set} options={DELIVERY} />
-      </Show>
       <Show when={props.view?.delivery_status}>{(text) => <Status kind={busy() ? "busy" : "muted"}>{text()}</Status>}</Show>
       <Show when={props.view?.delivery_outdated}>{(text) => <Status kind="warn">{text()}</Status>}</Show>
       <Show when={props.view?.delivery_worker}>{(text) => <Status kind="warn">{text()}</Status>}</Show>
@@ -186,7 +245,7 @@ export function MobileSection() {
       <button class="btn ghost set-disclosure" disabled={!!view()?.workspace?.encrypted} aria-expanded={legacyOpen()&&!view()?.workspace?.encrypted} title={view()?.workspace?.encrypted?tr("Unavailable while this computer uses an encrypted workspace"):undefined} onClick={()=>setLegacyOpen(!legacyOpen())}><Icon name={legacyOpen()&&!view()?.workspace?.encrypted?"chevron-down":"chevron-right"} size={14}/>{tr("Advanced: legacy connector configuration")}</button>
       <Show when={legacyOpen()&&!view()?.workspace?.encrypted}><Suspense><LegacyRelay/></Suspense></Show>
       <LocalServicesPanel />
-      <PhonesPanel view={view()} refresh={() => page.refreshPhones()} actions={phoneActions}/>
+      <PhonesPanel failed={!!state().error} view={view()} refresh={() => page.refreshPhones()} actions={phoneActions}/>
       <Show when={phoneActions.prompt()}>{prompt=><Suspense><PhoneDialogs prompt={prompt()} actions={phoneActions}/></Suspense>}</Show>
       <DeliveryPanel view={view()} set={(value) => page.setDelivery(value)} />
     </>

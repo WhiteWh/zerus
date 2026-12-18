@@ -1,8 +1,7 @@
 // The Archive's date range, after tray/src/ArchiveDatePicker.cpp: All dates,
 // Today, Last 7 days, Last 30 days and a custom range, both dates included in
 // local time. Presets and date edits change only the draft; Apply commits it.
-// Days are local calendar days written YYYY-MM-DD (what <input type="date">
-// reads and writes); they compare as text.
+// Days are local calendar days written YYYY-MM-DD. They compare as text.
 import { tr, trNoop } from "../../i18n";
 import { dayMonth } from "../lib/dates";
 
@@ -101,7 +100,11 @@ export function editDraft(d: Draft, edited: "from" | "until", value: string, now
  * A typed date input can hold others (an empty field, year 0099, 1970-01-01);
  * QDateEdit cannot, so those only keep Apply off.
  */
-export const dayInRange = (day: string) => /^\d{4}-\d{2}-\d{2}$/.test(day) && day >= MIN_DAY && day <= MAX_DAY;
+export function dayInRange(day: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < MIN_DAY || day > MAX_DAY) return false;
+  const ms = Date.parse(day);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+}
 
 export const draftValid = (d: Draft) => d.period === 0 || (dayInRange(d.from) && dayInRange(d.until) && d.from <= d.until);
 

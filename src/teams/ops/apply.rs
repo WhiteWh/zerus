@@ -245,6 +245,12 @@ fn apply_inputs(
         // its team. The snapshot cannot change under this writer transaction.
         intent.fresh(&tx, task_custody.as_ref())?;
     }
+    if matches!(request.operation, Operation::DeleteArchived { .. }) && gesture.is_none() {
+        return Err(Problem::new(
+            code::NOT_ALLOWED,
+            "Confirm archive deletion in the desktop window.",
+        ));
+    }
     let own_observations = gesture
         .as_mut()
         .map(|original| original.before_run(&tx, &state))
@@ -471,6 +477,11 @@ fn run(
         .checked_add(1)
         .filter(|n| *n <= i64::MAX as u64)
         .ok_or_else(|| over("Revision is exhausted."))?;
+    // The operation has already retired each team. Only the original request
+    // and its native receipt survive, never a new entry in a deleted feed.
+    if matches!(ctx.op, Operation::DeleteArchived { .. }) {
+        return Ok(ctx.reply.clone());
+    }
     ctx.db
         .execute(
             "UPDATE teams SET revision=?2 WHERE id=?1",
@@ -548,6 +559,7 @@ fn dispatch(ctx: &mut Context<'_>, config: Option<&crate::config::Config>) -> Re
         Operation::Resume => team::resume(ctx),
         Operation::Stop => team::stop(ctx),
         Operation::Archive => team::archive(ctx),
+        Operation::DeleteArchived { targets } => deletion::remove(ctx, targets),
         Operation::SetValidationConfig { .. } => provider_settings::select(ctx, config),
         Operation::ChangeSettings { .. } => team::change_settings(ctx),
         Operation::SetMemberSession { .. } => members::set_session(ctx),

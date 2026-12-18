@@ -271,6 +271,39 @@ class NativeCodexAsyncQuestions(unittest.TestCase):
         self.assertEqual(sorted(self.cards()), self.ids)
         self.assertFalse(any(text in r['texts'] for r in self.server.requests))
 
+    def test_multiple_tasks_queue_the_exact_answer_once_without_typing(self):
+        # A separate native task can own the visible composer. The original
+        # conversation still owns the question, even with a draft on screen.
+        self.record.update(activity='busy', phase='working', codex_native_tasks=dict(
+            parent=self.conversation_id, run=self.run_id, pending={},
+            threads={'11111111-1111-4111-8111-111111111111': True}))
+        self.write_record()
+        draft = 'Keep this terminal draft'
+        self.tmux('send-keys', '-t', self.pane, '-l', draft)
+        self.wait_for(lambda: draft in self.screen())
+        first = self.cards()[self.ids[0]]
+        self.assertTrue(first['can_answer'], first['answer_unavailable_reason'])
+        self.assertEqual(first['answer_transport'], 'codex_queue')
+        answer = dict(question_id='q_0', selected_option_ids=['opt_1'])
+        receipt, payload = self.answer(first, answer)
+        self.assertEqual(receipt['status'], 'submitted')
+        original = json.loads((self.state / 'input_receipts' / (payload['request_id'] + '.json')).read_text())
+        self.assertEqual(original['transport'], 'codex_queue')
+        self.assertEqual(original['conversation_id'], self.conversation_id)
+        self.assertTrue(original['native_queued_message_id'])
+        self.assertIn(draft, self.screen())
+        queued = self.inspect()['codex_queued_messages']
+        self.assertEqual([row['request_id'] for row in queued], [payload['request_id']])
+        self.assertEqual(queued[0]['question_replies'], [dict(question='Which option?', answer='Two')])
+        locked = self.cards()[self.ids[0]]
+        self.assertFalse(locked['can_answer'] or locked['can_skip'])
+        self.assertEqual(locked['answer_delivery']['request_id'], payload['request_id'])
+        self.assertEqual(self.answer(first, answer, payload['request_id'])[0], receipt)
+        duplicate, _ = synthetic.CodexAsync.answer(self, first, answer)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn('already submitted', duplicate.stderr)
+        self.finish([self.reply(first, 'Two')])
+
     def test_queued_send_after_native_interrupt_is_consumed_once(self):
         self.assertEqual(sorted(self.cards()), self.ids)
         self.tmux('send-keys', '-t', self.pane, 'C-c')

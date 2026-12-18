@@ -1,13 +1,13 @@
 import { captureEnd, type EndReference } from "./endActionBusy";
 import { batch as together, createSignal } from "solid-js";
 import { catalog as appCatalog, computerFresh, computerOffline, type CatalogState } from "./catalog";
-import { dismiss as appDismiss, notify as appNotify, pendingNotifications as appPendingNotifications, perform as appPerform, performComputer as appPerformComputer, setMute as appSetMute, updating as appUpdating, type Notice } from "./actions";
+import { archiveError, dismiss as appDismiss, notify as appNotify, pendingNotifications as appPendingNotifications, perform as appPerform, performComputer as appPerformComputer, setMute as appSetMute, updating as appUpdating, type Notice } from "./actions";
 import { markNeedsAttention as appMarkNeedsAttention, markRead as appMarkRead } from "./marks";
 import { compactRows, needsAttention, setCompactRows } from "./ui";
 import { archiveNameOccupied, liveNameIndex, nameKey, notificationsState, snapshotOf, type ActionRow } from "../ui/sessions/actions-ui";
 import {
-  changedText, confirmationCopy, markSummary, muteSummary, muteUnavailableText, progressText, restoreLimitText, sameInstance, selectionApplies, selectionCall,
-  selectionSnapshot, summaryText, SHOWN_ERRORS, type BatchConfirmation, type MuteOutcome, type SelectionAction, type SelectionRow, type WriteAction,
+  archiveConfirmation, canKeepOnArchive, changedText, confirmationCopy, markSummary, muteSummary, muteUnavailableText, progressText, restoreLimitText, sameInstance, selectionApplies, selectionCall,
+  selectionSnapshot, summaryText, SHOWN_ERRORS, type BatchAnswer, type BatchConfirmation, type MuteOutcome, type SelectionAction, type SelectionRow, type WriteAction,
 } from "../ui/sessions/selection";
 import type { Session } from "../ui/sessions/types";
 import type { Action, Outcome } from "../types";
@@ -56,7 +56,7 @@ export interface BatchDeps {
   online(computer: string): boolean;
   updating(computer: string, name: string): boolean;
   /** One guarded call that leaves the wording to the batch (the worktree lines still show). */
-  perform(row: ActionRow, action: Action, delay?: EndReference): Promise<Outcome>;
+  perform(row: ActionRow, action: Action, delay?: EndReference, folder?: "keep"): Promise<Outcome>;
   delay?(rows: SelectionRow[], action: WriteAction, execute: (refs: EndReference[], key: string) => Promise<void>): Promise<void>;
   notify(tone: Notice["tone"], text: string, sticky?: boolean, key?: string): number;
   dismiss(id: number): void;
@@ -68,8 +68,7 @@ export interface BatchDeps {
   notifications(s: SelectionRow): boolean;
   /** One guarded Mute or Unmute write with the row's own revision (store/actions.ts `setMute`). */
   setMute(row: ActionRow, muted: boolean): Promise<MuteOutcome>;
-  /** The Forget or Terminate confirmation: true only for its confirm button. */
-  confirm(copy: BatchConfirmation): Promise<boolean>;
+  confirm(copy: BatchConfirmation): Promise<BatchAnswer>;
   archive(): ArchiveCalls | undefined;
 }
 
@@ -84,6 +83,7 @@ export interface RunOptions {
    * and a row that no longer applies is counted as changed, not left out.
    */
   preconfirmed?: boolean;
+  keepFolders?: boolean;
   /** The summary's first line, naming what the batch was. */
   heading?: string;
 }
@@ -113,8 +113,9 @@ export function createBatch(deps: BatchDeps) {
     s.state === "archived" ? deps.archive()?.current(s) : deps.catalog.rows[s.key];
 
   /** One item's call; an archived row needs the archive calls. */
-  async function call(row: ActionRow, a: WriteAction, delay?: EndReference): Promise<Outcome | "limit"> {
+  async function call(row: ActionRow, a: WriteAction, delay?: EndReference, keep = false): Promise<Outcome | "limit"> {
     const step = selectionCall(row, a);
+    if (keep && a === "archive" && "call" in step) return deps.perform(row, step.call, delay, "keep");
     if ("call" in step) return delay ? deps.perform(row, step.call, delay) : deps.perform(row, step.call);
     const archive = deps.archive();
     if (!archive) return { outcome: "failed", detail: "session changed or is unavailable" };
@@ -148,7 +149,12 @@ export function createBatch(deps: BatchDeps) {
     if (a === "move" || running()) return;
     const targets = (options.preconfirmed ? [...rows] : rows.filter((r) => appliesNow(r))).map(selectionSnapshot);
     if (!targets.length) return;
-    if (!options.preconfirmed && (a === "forget" || a === "terminate")) {
+    let keepFolders = !!options.keepFolders;
+    if (!options.preconfirmed && a === "archive") {
+      const answer = await deps.confirm(archiveConfirmation(targets, rows.length));
+      if (!answer || running()) return;
+      keepFolders = answer === "keep";
+    } else if (!options.preconfirmed && (a === "forget" || a === "terminate")) {
       const copy = confirmationCopy(a, targets, rows.length, options.clearArchive ? { paged: !!options.paged } : undefined);
       if (!(await deps.confirm(copy)) || running()) return;
     }
@@ -200,6 +206,9 @@ export function createBatch(deps: BatchDeps) {
       let done = 0;
       let failed = 0;
       let unknown = 0;
+      let removed = 0;
+      let review = 0;
+      let unconfirmed = 0;
       const errors: string[] = [];
       const fail = (line: string, uncertain = false) => { if (uncertain) unknown++; else failed++; if (errors.length < SHOWN_ERRORS) errors.push(line); };
       let progress: number | undefined;
@@ -214,10 +223,17 @@ export function createBatch(deps: BatchDeps) {
             if (progress !== undefined) deps.dismiss(progress);
             progress = deps.notify("info", progressText(a, done + failed + unknown + 1, targets.length), false, noticeKey);
             const row = snapshotOf(live);
-            const out = await call(row, a, refs?.[at]);
+            // A stale Git badge must never silently drop Keep on a terminal archive.
+            const out = await call(row, a, refs?.[at], keepFolders && canKeepOnArchive(original));
             if (out === "limit") fail(restoreLimitText(row));
-            else if (out.outcome === "done") done++;
-            else fail(`${selectionCall(row, a).operation}: ${out.detail}`, out.outcome === "uncertain");
+            else if (out.outcome === "done") {
+              done++;
+              if (out.cleanup?.status === "removed") removed++;
+              if (out.cleanup?.status === "kept") review++;
+              if (out.cleanup?.status === "unconfirmed") unconfirmed++;
+            } else if (a === "archive" && !options.preconfirmed) {
+              fail(`${row.machine} / ${row.name}\n${archiveError(out.detail)}`, out.outcome === "uncertain");
+            } else fail(`${selectionCall(row, a).operation}: ${out.detail}`, out.outcome === "uncertain");
           } catch (error) {
             fail(`${selectionCall(original, a).operation}: ${errorText(error)}`);
           }
@@ -226,7 +242,20 @@ export function createBatch(deps: BatchDeps) {
         setRunning(false);
       }
       if (progress !== undefined) deps.dismiss(progress);
-      const summary = summaryText(a, done, targets.length, failed, errors, unknown);
+      const summary = a === "archive" && !options.preconfirmed
+        ? {
+          failed: !!(failed || unknown || unconfirmed),
+          text: [
+            tr("Archived %1 of %2 sessions.", done, targets.length),
+            keepFolders && done ? tr("Working folders kept.") : "",
+            removed ? removed === 1 ? tr("Removed one working folder.") : tr("Removed %1 working folders.", removed) : "",
+            review ? review === 1 ? tr("Kept one folder for review.") : tr("Kept %1 folders for review.", review) : "",
+            unconfirmed ? tr("Check the folder removal results before continuing.") : "",
+            unknown ? tr("Check unconfirmed sessions in Archive before retrying.") : "",
+            ...errors,
+          ].filter(Boolean).join("\n"),
+        }
+        : summaryText(a, done, targets.length, failed, errors, unknown);
       deps.notify(summary.failed ? "error" : "info", options.heading ? `${options.heading}\n${summary.text}` : summary.text, summary.failed, noticeKey);
       // Qt refreshes the archive when the batch is over (SessionsWindow.cpp 1916).
       try { deps.archive()?.refresh(); } catch { /* the summary stands; a refresh is only a read */ }
@@ -256,20 +285,19 @@ export function createBatch(deps: BatchDeps) {
    * one summary counts done, failed and unknown outcomes. A parent that did
    * not end, or ended with an unknown outcome, keeps every child as it is.
    */
-  async function endAfter(a: "terminate" | "archive", parent: ActionRow, out: Outcome | undefined, children: readonly SelectionRow[]): Promise<void> {
+  async function endAfter(a: "terminate" | "archive", parent: ActionRow, out: Outcome | undefined, children: readonly SelectionRow[], keepFolders = false): Promise<void> {
     if (!children.length) return;
     if (out?.outcome === "uncertain") { deps.notify("error", tr("The child sessions of %1 were kept: its own outcome is unknown.", parent.name), true); return; }
     if (out?.outcome !== "done") { deps.notify("info", tr("The child sessions of %1 were kept because it did not end.", parent.name), true); return; }
     if (running()) { deps.notify("error", tr("The child sessions of %1 were kept: another selection action is running. Nothing was retried.", parent.name), true); return; }
-    await run(a, children, { preconfirmed: true, heading: tr("Child sessions of %1", parent.name) });
+    await run(a, children, { preconfirmed: true, keepFolders, heading: tr("Child sessions of %1", parent.name) });
   }
 
   return { applies, run, running, exclusive, endAfter };
 }
 
-let confirmer: ((copy: BatchConfirmation) => Promise<boolean>) | undefined;
-/** Hands the store the dialog that confirms a selection's Forget or Terminate (ActionDialogs.tsx). */
-export function bindBatchConfirm(confirm: (copy: BatchConfirmation) => Promise<boolean>) { confirmer = confirm; }
+let confirmer: ((copy: BatchConfirmation) => Promise<BatchAnswer>) | undefined;
+export function bindBatchConfirm(confirm: (copy: BatchConfirmation) => Promise<BatchAnswer>) { confirmer = confirm; }
 
 let archiveCalls: ArchiveCalls | undefined;
 /** Hands the store the archive calls (store/restores.ts). */
@@ -279,7 +307,7 @@ const app = createBatch({
   catalog: appCatalog,
   online: (computer) => !computerOffline(computer),
   updating: appUpdating,
-  perform: (row, action, delay) => appPerform(row, action, { quiet: true, delay, skipDelay: !delay }),
+  perform: (row, action, delay, folder) => appPerform(row, action, { quiet: true, delay, skipDelay: !delay, folder: folder && { choice: folder } }),
   delay: async (rows, action, execute) => {
     const captures = rows.map((row) => {
       const step = selectionCall(row, action);

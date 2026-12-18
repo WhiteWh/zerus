@@ -368,7 +368,7 @@ fn installation_rules_match_qt() {
     );
     assert_eq!(
         update_command(&cask, Channel::Nightly),
-        "brew uninstall --cask zerus && brew install --cask ufna/zerus/zerus@nightly"
+        "brew fetch --cask ufna/zerus/zerus@nightly && brew uninstall --cask zerus && brew install --cask ufna/zerus/zerus@nightly"
     );
     let nightly = parse_feed(
         &bytes(&nightly_raw("0.38.0.r10.gaaaaaaa.n5")),
@@ -482,4 +482,81 @@ fn homebrew_and_bundle_installations_require_the_exact_bundle() {
     .unwrap();
     assert!(macos_bundle_installation(&executable).kind.is_empty());
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn arch_binary_switch_uses_the_selected_channel() {
+    for (from, channel, to) in [
+        ("zerus-ade-bin", Channel::Nightly, "zerus-ade-nightly-bin"),
+        ("zerus", Channel::Nightly, "zerus-ade-nightly-bin"),
+        ("zerus-ade-nightly-bin", Channel::Stable, "zerus-ade-bin"),
+    ] {
+        let local = Installation {
+            kind: "package".into(),
+            package: from.into(),
+            helper: "yay".into(),
+            arch: true,
+            ..Default::default()
+        };
+        assert_eq!(update_command(&local, channel), format!("yay -Syu {to}"));
+        let guide = installation_guide(&local, channel, &Feed::default(), "0.48.0");
+        assert!(guide.instructions.unwrap().english().contains("replaces"));
+    }
+}
+
+#[test]
+fn windows_nightly_sequences_are_bound_to_product_and_source() {
+    let dir = std::env::temp_dir().join(format!("zerus-update-nightly-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("hgs-tray.exe");
+    let commit = "a".repeat(40);
+    let version = "0.48.0.r10.gaaaaaaa.n5";
+    std::fs::write(
+        dir.join("build-info.json"),
+        bytes(&json!({
+            "platform":"Windows", "product":"Zerus", "version":"0.48.0",
+            "source_commit":commit, "release_version":version
+        })),
+    )
+    .unwrap();
+    for kind in ["portable", "installer"] {
+        if kind == "installer" {
+            std::fs::write(
+                dir.join("installation.json"),
+                bytes(&json!({
+                    "schema":1,"kind":"installer","product":"Zerus","version":version,
+                    "source_commit":commit,"product_version":"0.48.0"
+                })),
+            )
+            .unwrap();
+        }
+        let local = windows_installation(&exe, "0.48.0", &commit);
+        assert_eq!(local.kind, kind);
+        assert_eq!(local.version, version);
+        assert_eq!(preferred_channel(&local), Some(Channel::Nightly));
+        assert!(windows_installation(&exe, "0.48.1", &commit)
+            .version
+            .is_empty());
+        assert!(windows_installation(&exe, "0.48.0", &"b".repeat(40))
+            .version
+            .is_empty());
+        for run in [4, 5, 6] {
+            let feed = parse_feed(
+                &bytes(&nightly_raw(&format!("0.48.0.r11.gaaaaaaa.n{run}"))),
+                Channel::Nightly,
+            );
+            assert_eq!(windows_update_available(&local, "0.48.0", &feed), run > 5);
+            let text = comparison_message(&local, &feed, "0.48.0", 0, false, "windows").english();
+            assert_eq!(text.contains("Setup"), run > 5 && kind == "installer");
+            assert_eq!(text.contains("zip"), run > 5 && kind == "portable");
+        }
+        let stable = parse_feed(&bytes(&stable_raw("0.49.0")), Channel::Stable);
+        assert_eq!(
+            comparison_message(&local, &stable, "0.48.0", 0, false, "windows")
+                .english()
+                .contains("Setup"),
+            kind == "installer"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -3,6 +3,8 @@
 import { batch } from "solid-js";
 import { render } from "solid-js/web";
 import { applyBatch } from "../store/catalog";
+import { catalogBudget } from "../bridge";
+import { priorities } from "../store/catalogStart";
 import { observeMarks } from "../store/marks";
 import { applyGrouping } from "../store/organization";
 import { projectListFixture } from "../store/projectListFixture";
@@ -25,6 +27,7 @@ const settle = async () => { await frame(); await frame(); };
 
 function apply(part: Partial<Batch>) {
   const update = { ...emptyBatch(), ...part };
+  priorities.apply(update);
   batch(() => { applyBatch(update); applyGrouping(update); });
   observeMarks(update);
 }
@@ -50,31 +53,41 @@ async function run() {
   const mixed = import.meta.env.VITE_BENCH_MIXED === "1";
   const paged = Number(import.meta.env.VITE_BENCH_PAGES);
   if (paged) {
-    if (![2_000, 50_000, 100_000].includes(paged)) throw new Error("Unsupported catalog size");
+    if (![2_000, 10_000, 50_000, 100_000].includes(paged)) throw new Error("Unsupported catalog size");
     const { initial, rows, row } = projectListFixture(paged, projects, mixed);
     const pageSize = Number(import.meta.env.VITE_BENCH_PAGE_SIZE ?? 1000);
+    const adaptive = import.meta.env.VITE_BENCH_ADAPTIVE === "1" ? catalogBudget() : undefined;
     if (!Number.isInteger(pageSize) || pageSize < 10 || pageSize > paged) throw new Error("Unsupported page size");
     const live = import.meta.env.VITE_BENCH_LIVE === "1";
     const scattered = import.meta.env.VITE_BENCH_SCATTER === "1";
     const emptyHost = import.meta.env.VITE_BENCH_EMPTY_HOST === "1";
     if (emptyHost) initial.computers.push({ computer: "empty", status: "live", attempt: 0 });
     const order = rows.map((_, i) => i);
-    if (!scattered) order.sort((a, b) => a % projects - b % projects);
+    const lookahead = Number(import.meta.env.VITE_BENCH_LOOKAHEAD ?? 0);
+    if (lookahead) {
+      if (!Number.isInteger(lookahead) || lookahead < 128 || lookahead > 8192) throw new Error("Unsupported grouping window");
+      for (let from = 128; from < paged; from += lookahead) {
+        const sorted = order.slice(from, from + lookahead).sort((a, b) => a % projects - b % projects);
+        order.splice(from, sorted.length, ...sorted);
+      }
+    } else if (!scattered) order.sort((a, b) => a % projects - b % projects);
     const panel = document.querySelector<HTMLElement>(".sp-scroll")!;
     let viewport;
     const started = performance.now();
-    for (let from = 0; from < paged; from += pageSize) {
-      const ids = order.slice(from, from + pageSize);
+    for (let from = 0, pageNumber = 0; from < paged; pageNumber++) {
+      const ids = order.slice(from, from + (adaptive?.rows() ?? pageSize));
       const page = {
         ...(!from ? { grouping: initial.grouping, computers: initial.computers, machines: initial.machines } : {}),
         upserts: ids.map(i => rows[i]), groups: ids.map(i => initial.groups[i]),
       };
       // Include a status for the already mounted first card. Each page
       // must reach the actual badge before the next page is admitted.
-      const working = (from / pageSize) % 2 === 1;
+      const working = pageNumber % 2 === 1;
       if (live && from) page.upserts.push(row(0, working));
       const start = performance.now();
       measure("append", () => apply(page));
+      adaptive?.sample(page.upserts.length, performance.now() - start);
+      (samples.pageRows ??= []).push(ids.length);
       await frame();
       record("appendFirstFrame", start);
       if (live && from) {
@@ -85,7 +98,7 @@ async function run() {
       }
       if (!from) {
         await frame();
-        viewport = check(panel, pageSize);
+        viewport = check(panel, ids.length);
         record("firstPage", started);
       }
       if (filterCounts().all !== from + ids.length || shownSummary().shown !== from + ids.length) {
@@ -94,11 +107,36 @@ async function run() {
       if (emptyHost && !machineChoices().some(m => m.computer === "empty" && m.id === "empty" && !m.count)) {
         throw new Error("Missing empty computer or incorrect count");
       }
+      from += ids.length;
     }
     await frame();
     const shownMs = performance.now() - started;
     check(panel, paged);
     setSelectedKey("\nrun:0");
+    if (import.meta.env.VITE_BENCH_GIT === "1") {
+      const key = "/fixture/checkout", first = row(0);
+      apply({ upserts: [{ ...first, row: { ...first.row, branch: "main", git_root: key, git_metadata_state: "ok" } }] });
+      await settle();
+      const card = panel.querySelector<HTMLElement>('.vrow[data-type="card"]');
+      if (card?.dataset.key !== "\nrun:0") throw new Error("Missing Git benchmark row");
+      let arrow: Element | null = null;
+      for (let i = 0; i <= 1000; i++) {
+        const files = 1 + i % 99;
+        const update: Partial<Batch> = { git: [{ computer: "", key, kind: "state", payload: { rev: i + 1,
+          value: { root: key, state: "ok", branch: "main", upstream: "origin/main", remote_state: "verified",
+            remote_age_seconds: 1, changed_files: files, ahead: 0, behind: 15 } } }] };
+        const start = performance.now();
+        apply(update);
+        if (i) record("gitApply", start);
+        await frame();
+        if (i) record("gitFirstFrame", start);
+        const incoming = card.querySelector(".gmark.t-incoming");
+        if (!card.isConnected || !incoming || (arrow && incoming !== arrow)
+            || card.querySelector(".gmark.t-attention")?.textContent !== String(files)
+            || card.querySelector(".gmark.t-muted")) throw new Error(`Git badge changed identity or lost freshness at ${i}`);
+        arrow = incoming;
+      }
+    }
     measure("move", () => apply({ groups: [{ ...initial.groups[0], group: "p499" }] }));
     setProjectFilter(["p499"]);
     await settle();
@@ -108,7 +146,7 @@ async function run() {
     await settle();
     check(panel, paged);
     return { harness: "Mounted session list, synthetic upsert pages", platform: {}, size: paged, projects,
-      pageSize, scattered, live, emptyHost, viewport, mixed, shownMs, summary: shownSummary(), samples, starts };
+      pageSize: adaptive ? "adaptive" : pageSize, scattered, lookahead, live, emptyHost, viewport, mixed, shownMs, summary: shownSummary(), samples, starts };
   }
   const { initial, row } = projectListFixture(size, projects, mixed);
   if (mixed) {

@@ -143,11 +143,51 @@ fn pts_device_numbers_decode() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_process_tty_matches_proc() {
-    let expected = std::fs::read_link("/proc/self/fd/0")
-        .ok()
-        .and_then(|link| link.to_str().map(str::to_owned))
-        .filter(|link| link.starts_with("/dev/pts/"));
-    assert_eq!(launch::tty_of_pid(std::process::id() as i32), expected);
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    // Cargo can redirect stdin while retaining the caller's controlling tty.
+    // Give each probe its own session and report the slave name independently
+    // of /proc. Keep the child alive until the parent closes the original pipe.
+    let probe = r#"
+import fcntl, os, signal, sys, termios
+signal.alarm(15)
+os.setsid()
+pipe = os.dup(0)
+mode = sys.argv[1]
+if mode == "none":
+    print("none", flush=True)
+else:
+    master, slave = os.openpty()
+    if mode == "controlling":
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    else:
+        os.dup2(slave, 0)
+    print(os.ttyname(slave), flush=True)
+os.read(pipe, 1)
+"#;
+    for mode in ["controlling", "stdin", "none"] {
+        let mut child = Command::new("python3")
+            .args(["-I", "-S", "-c", probe, mode])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut name = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut name)
+            .unwrap();
+        let actual = launch::tty_of_pid(child.id() as i32);
+        assert!(child.wait().unwrap().success(), "{mode}");
+        let name = name.trim();
+        if mode == "none" {
+            assert_eq!(name, "none");
+            assert_eq!(actual, None);
+        } else {
+            assert!(name.starts_with("/dev/pts/"));
+            assert_eq!(actual.as_deref(), Some(name), "{mode}");
+        }
+    }
 }
 
 #[test]

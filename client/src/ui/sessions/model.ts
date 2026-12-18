@@ -1,3 +1,4 @@
+import { terminalHidden, terminalVisibility } from "../../store/discovered";
 import { countBlocks, countRow, stableBlocks } from "../../store/countBlocks";
 import { appendFlatCards, addHeader, projectHeader, groupRows, type Row, type ListInput } from "./group-rows";
 export { groupRows, withContainers, endedParent, type Row, type ListInput, type Container } from "./group-rows";
@@ -8,11 +9,11 @@ import { machineCards } from "../../store/machines";
 import { archiveMachineChoices, archiveProjectChoices } from "./archive-filters";
 import { createMembershipReader, defaultProject, grouping, groups } from "../../store/organization";
 import { teams } from "../../store/teams";
-import { stateFilter, listedByFilter, type StateFilter, search,machineFilter, projectFilter, accountFilter, folderFilter, expandedChildren, compactRows, compactSection, selected, selectedKey, subagentOpen, teamsCollapsed } from "../../store/ui";
+import { stateFilter, listedByFilter, orderedRowBlocks, type StateFilter, search,machineFilter, projectFilter, accountFilter, folderFilter, expandedChildren, compactRows, compactSection, selected, selectedKey, subagentOpen, teamsCollapsed } from "../../store/ui";
 import { teamCollapsed, teamExpanded } from "../../store/teamCollapse";
 import { favorite } from "../../store/favorites";
 import { compileScopes, scopeCounts } from "./scope-filters";
-import { withCreations } from "../../store/creations";
+import { launchPlacement, withCreations } from "../../store/creations";
 import { countedAttention, isWorking } from "../../store/attention";
 import { followedFor } from "../../store/actions";
 import { flag } from "../../store/settings";
@@ -48,11 +49,11 @@ export function groupMembers(order: readonly string[], rows: Record<string, Sess
     // Preserve first-seen project order, including a move of the first
     // arrival. Unaffected groups need no proxy lookups or rank comparisons.
     if (reuse && !reuse.affected.has(group)) {
-      if (!map.has(group)) map.set(group, reuse.previous.get(group)!);
+      if (!map.has(group) && reuse.previous.has(group)) map.set(group, reuse.previous.get(group)!);
       continue;
     }
     const s = rows[id];
-    if (!s) continue;
+    if (!s || terminalHidden(s)) continue;
     const value = a?.rank ?? Number.MAX_SAFE_INTEGER;
     if (value < (lastRank.get(group) ?? -Infinity)) unsorted.add(group);
     lastRank.set(group, value);
@@ -66,14 +67,23 @@ export function groupMembers(order: readonly string[], rows: Record<string, Sess
 
 /** The window's online state of a row (Qt's `entry.online`). */
 const online = (s: Session) => computerFresh(s.computer);
-const projectOf = (s: Session) => (s as { group?: string }).group ?? groups[s.key]?.group ?? defaultProject();
+function listedProject(key: string) {
+  const target = launchPlacement();
+  return target?.key === key ? target.group : groups[key]?.group;
+}
+const projectOf = (s: Session) => (s as { group?: string }).group ?? listedProject(s.key) ?? defaultProject();
 const scopes = () => ({ machines: machineFilter(), projects: projectFilter(), accounts: accountFilter(), folder: folderFilter() });
 const scoped = createMemo(() => compileScopes(scopes()));
 
 /** The list's rows by project, from the row ids and the assignments only. */
 const readMembership = createMembershipReader();
+let lastVisibility = 0;
 export const membersByGroup = createMemo<Map<string, Session[]>>(previous => {
-  const { order, from, affected, fallback, assigned } = readMembership();
+  const membership = readMembership();
+  const { order, fallback, assigned } = membership;
+  const reset = terminalVisibility() !== lastVisibility;
+  lastVisibility = terminalVisibility();
+  const from = reset ? 0 : membership.from, affected = reset ? undefined : membership.affected;
   return untrack(() => {
     const page = groupMembers(from ? order.slice(from) : order, catalog.rows, assigned, fallback,
       affected ? { previous, affected } : undefined);
@@ -100,13 +110,32 @@ export const membersByGroup = createMemo<Map<string, Session[]>>(previous => {
     return result;
   });
 }, new Map());
+
+// Keep the live row in the placeholder's slot for the first reveal. Only
+// the two displayed projects change. Native assignments, incremental rank
+// tracking and actions on project members still use the real membership.
+const listedMembers = createMemo(() => {
+  const members = membersByGroup();
+  const target = launchPlacement();
+  if (!target) return members;
+  const fallback = defaultProject();
+  const source = members.get(fallback);
+  const session = catalog.rows[target.key];
+  if (!source || !session || !source.includes(session)) return members;
+  const result = new Map(members);
+  if (source.length === 1) result.delete(fallback);
+  else result.set(fallback, source.filter(row => row !== session));
+  result.set(target.group, [...(members.get(target.group) ?? []), session]);
+  return result;
+});
+
 // Key Solid's owned computations by stable project membership. mapArray
 // disposes subscriptions as soon as a project disappears or changes.
 type ProjectBlock = { id: string; rows: Session[] };
 type ProjectRows = { rows: Session[]; blocks: ProjectBlock[] };
 const projectRows = createMemo<Map<string, ProjectRows>>(previous => {
   const next = new Map<string, ProjectRows>();
-  for (const [id, rows] of membersByGroup()) {
+  for (const [id, rows] of listedMembers()) {
     const old = previous.get(id);
     if (old?.rows === rows) next.set(id, old);
     else {
@@ -131,7 +160,7 @@ export function listedSessionIgnoringCollapse(id: string): boolean {
   if (stateFilter() === "archived") return false;
   const s = catalog.rows[id];
   return !!s && listedByFilter(s, stateFilter()) && sessionMatchesSearch(s, search().trim())
-    && compileScopes(scopes())(s, groups[id]?.group ?? defaultProject());
+    && compileScopes(scopes())(s, listedProject(id) ?? defaultProject());
 }
 
 /**
@@ -249,6 +278,23 @@ const rosterSelection = createMemo(() => {
 // any listed session belongs to a team changes the list's structure.
 const anyTeam = createMemo(() => orderedRows().some((s) => !!teams.teamOf(s)));
 
+// A draft, a pending send and a running turn can all describe the same
+// visible card. Keep structural layout subscribed to membership alone.
+// Card contents and counters still read the live session proxies.
+function visibleBlock(rows: Session[], visible: (s: Session) => boolean) {
+  return createMemo(() => rows.filter(visible), undefined, {
+    equals: (a, b) => a.length === b.length && a.every((row, i) => row === b[i]),
+  });
+}
+
+// A shared list or a parent tree must keep hidden members for grouping.
+// Resolve its visibility in bounded blocks before traversing the tree.
+function blockVisibility(blocks: () => Session[][], visible: (s: Session) => boolean) {
+  const parts = createMemo(mapArray(blocks, rows => visibleBlock(rows, visible)));
+  const shown = createMemo(() => new Set(parts().flatMap(part => part())));
+  return (s: Session) => shown().has(s);
+}
+
 /** The live list's inputs: the filters, grouping and row state the list reads. */
 function listScope(byProject = false) {
   const f = stateFilter();
@@ -262,7 +308,8 @@ function listScope(byProject = false) {
   const independent = byProject && !anyTeam() && grouping().loaded && grouping().headers.length > 1 && hideEmptyProjects();
   const projects = independent ? [] : projectFilter();
   const matches = compileScopes({ machines: hosts, projects, accounts: accountFilter(), folder: folderFilter() });
-  const visible = (s: Session) => listedByFilter(s, f) && matches(s, projects.length ? projectOf(s) : "") && sessionMatchesSearch(s, q);
+  const matchesRow = (s: Session) => listedByFilter(s, f) && matches(s, projects.length ? projectOf(s) : "") && sessionMatchesSearch(s, q);
+  const visible = byProject && !independent && f === "active" ? blockVisibility(orderedRowBlocks, matchesRow) : matchesRow;
   return {
     independent, grouping: grouping(), members: independent ? new Map<string, Session[]>() : membersByGroup(), visible, online, projects,
     connected: (s: Session) => computerConnected(s.computer),
@@ -347,7 +394,7 @@ function flatSection(view: ReturnType<typeof projectView>, input: ProjectInput,
     return { parts: () => [heading(), ...(tree?.parts() ?? []), ...cards().map(part => part())], summary: () => summary };
   }
   const parts = createMemo(mapArray(blocks, ({ rows }) => {
-    const listed = createMemo(() => rows.filter(input.visible));
+    const listed = visibleBlock(rows, input.visible);
     const section = listSection(() => {
       const out: Row[] = [];
       appendFlatCards(out, listed(), input, header.collapsed);
@@ -395,7 +442,7 @@ function treePrefix(blocks: ProjectBlock[], targets: Map<string, string>, childr
 
 function linkedSection(view: ReturnType<typeof projectView>, project: ProjectInput) {
   const { id, inputs } = view;
-  const members = createMemo(() => membersByGroup().get(id));
+  const members = createMemo(() => listedMembers().get(id));
   // A new page anywhere can change a parent's identity. Only look up
   // linked children and keep the tree if their targets still agree.
   const linkBlocks = createMemo(mapArray(inputs, block => createMemo(() => block.rows.filter(row => row.parent))));
@@ -408,7 +455,8 @@ function linkedSection(view: ReturnType<typeof projectView>, project: ProjectInp
     }
     return keys;
   }, undefined, { equals: sameEntries });
-  const build = (rows: Session[], forceHeader: boolean) => groupRows({ ...project, forceHeader,
+  const visible = project.filter === "active" ? blockVisibility(() => inputs().map(block => block.rows), project.visible) : project.visible;
+  const build = (rows: Session[], forceHeader: boolean) => groupRows({ ...project, forceHeader, visible,
     members: new Map([[id, rows]]), parentKey: row => targets().get(row.key) });
   const eligible = createMemo(() => !project.selected && showAll(project) && !view.totals().rosters);
   const prefix = createMemo<ProjectBlock[] | undefined>(previous => {

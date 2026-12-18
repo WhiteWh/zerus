@@ -20,6 +20,59 @@ with patch.object(sys, "path", [str(ROOT / "scripts/ci"), *sys.path]):
 
 
 class WorkflowBodies(unittest.TestCase):
+    def test_only_linux_uses_the_mounted_diagnostic_harness(self):
+        for opts, expected in [({}, 'python3 -B scripts/ci/'),
+                               ({'windows': True}, 'python -B scripts/ci/'),
+                               ({'linux': True}, 'python3 -B /mnt/runner/')]:
+            report = {}
+            CI.focus_plan(report, '{}', **opts)
+            step = report['jobs'][0]['steps'][0]
+            self.assertTrue(step['body'].startswith(expected + 'release_focus.py '))
+            self.assertEqual(step['body_sha256'], CI.digest(step['body'].encode()))
+
+    def test_windows_timestamp_fallback_refuses_links_and_changes_plain_files(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(os, 'supports_follow_symlinks', set()):
+            source = Path(tmp) / 'source'
+            source.write_bytes(b'plain')
+            stamp = 1_700_000_000_000_000_000
+            CI.stamp_source(source, stamp)
+            self.assertEqual(source.stat().st_mtime_ns, stamp)
+            link = source.with_suffix('.hardlink')
+            os.link(source, link)
+            with self.assertRaises(ValueError):
+                CI.stamp_source(link, stamp + 1000000000)
+            self.assertEqual(source.stat().st_mtime_ns, stamp)
+            if os.name == 'posix':
+                link.unlink()
+                link.symlink_to(source)
+                with self.assertRaises(ValueError):
+                    CI.stamp_source(link, stamp + 1000000000)
+
+    def test_only_the_same_unfiltered_linux_suite_can_be_shared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = SimpleNamespace(pristine=ROOT, output=Path(tmp))
+            log = runner.output / 'units.log'
+            log.write_text('test result: ok')
+            root = dict(body=f'cargo +{CI.RUST} test --locked', directory='.', index=8,
+                        status='pass', exit_code=0, execution_started=True, log=log.name,
+                        log_sha256=CI.file_digest(log), env={'CARGO_INCREMENTAL': '0',
+                            'CARGO_PROFILE_DEV_DEBUG': '0', 'CARGO_PROFILE_TEST_DEBUG': '0'})
+            report = dict(jobs=[dict(id='quick', steps=[root])])
+            debug = dict(directory='.', body='bash scripts/ci/cli.sh debug\n')
+            self.assertEqual(CI.shared_linux_units(runner, report, debug)['status'], 'pass')
+            with patch.dict(root, status='fail', exit_code=101):
+                self.assertIsNone(CI.shared_linux_units(runner, report, debug))
+                log.write_text('test result: FAILED. 1 passed; 1 failed')
+                root['log_sha256'] = CI.file_digest(log)
+                self.assertEqual(CI.shared_linux_units(runner, report, debug)['status'], 'fail')
+            log.write_text('test result: ok')
+            for change in (dict(execution_started=False), dict(exit_code=124), dict(env={}),
+                           dict(body=root['body']+' -- --skip example'), dict(directory='other')):
+                with patch.dict(root, change):
+                    self.assertIsNone(CI.shared_linux_units(runner, report, debug))
+            log.write_text('replaced')
+            self.assertIsNone(CI.shared_linux_units(runner, report, debug))
+
     def test_explicit_docker_subnet_only_applies_to_new_labelled_networks(self):
         subnet = CI.docker_subnet("192.168.77.0/28")
         for invalid in ("192.168.1.1/28", "fd00::/64", "10.0.0.0/8", "192.168.0.0/31",
@@ -149,6 +202,8 @@ class WorkflowBodies(unittest.TestCase):
             expected = {
                 'Keyless latest Codex, Claude Code and OpenCode compatibility':
                     f"bash scripts/ci/native-compatibility.sh '{sha}'",
+                'Keyless latest Cursor CLI and Grok Build ACP compatibility':
+                    'python3 scripts/ci/cursor-native.py --hgs "$GITHUB_WORKSPACE/target/debug/hgs"',
                 'Keyless latest Antigravity terminal compatibility':
                     'scripts/ci/agy-native.py --hgs "$PWD/target/debug/hgs"',
                 'Keyless latest Qwen Code and Hermes Agent compatibility':
@@ -227,11 +282,14 @@ python3() { echo "verify $*"; }
             self.assertEqual(row['status'], 'not run')
 
     def test_native_checks_require_private_python_and_the_current_cli(self):
+        acp = {"run": "python3 scripts/ci/cursor-native.py --hgs ./target/debug/hgs"}
+        self.assertEqual(CI.infrastructure(acp, online=False)[0], "not run")
+        self.assertIsNone(CI.infrastructure(acp, online=True))
         for build, setup, path, expected in (
             ("fail", "pass", True, []),
-            ("pass", "fail", True, ["agy"]),
-            ("pass", "pass", False, ["agy"]),
-            ("pass", "pass", True, ["agy", "qwen"]),
+            ("pass", "fail", True, ["acp", "agy"]),
+            ("pass", "pass", False, ["acp", "agy"]),
+            ("pass", "pass", True, ["acp", "agy", "qwen"]),
         ):
             with self.subTest(build=build, setup=setup, path=path), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -253,6 +311,7 @@ python3() { echo "verify $*"; }
 
                 runner.run = execute
                 steps = [("Rebuild exact-SHA CLI", "cargo build --locked"),
+                         ("acp", "python3 scripts/ci/cursor-native.py"),
                          ("agy", "python3 scripts/ci/agy-native.py"),
                          ("setup", CI.PYTHON_314_SETUP),
                          ("qwen", "python scripts/ci/qwen-hermes.py")]
@@ -453,6 +512,29 @@ class RealIsolation(unittest.TestCase):
         self.runner.rustup = self.base / "rustup"
         self.runner.rustup.mkdir()
         self.runner.rustup_source = self.runner.rustup
+
+    def test_fast_inspects_its_own_generated_files_without_other_builds(self):
+        self.runner.pristine.mkdir()
+        self.runner.new_checkout(dict(id='fast'))
+        (self.runner.target / 'old.rmeta').write_text('unrelated build')
+        (self.runner.workspace / 'target' / 'generated').write_text('from this job')
+        step = dict(name='source isolation', index=0, directory='.', env={}, timeout=10,
+                    body='test -f target/generated && test ! -e target/old.rmeta && test ! -e /mnt/build/old.rmeta')
+        self.runner.run(dict(id='fast'), step)
+        self.assertEqual(step['status'], 'pass', step)
+
+    def test_private_host_umask_does_not_change_permissions_inside_the_fixture(self):
+        self.runner.pristine.mkdir()
+        self.runner.new_checkout(dict(id='quick'))
+        step = dict(name='fixture modes', index=0, directory='.', env={}, timeout=10,
+                    body='mkdir public && test "$(stat -c %a public)" = 755')
+        previous = os.umask(0o077)
+        try:
+            self.runner.run(dict(id='quick'), step)
+            self.assertEqual(step['status'], 'pass', step)
+            self.assertEqual(os.umask(0o077), 0o077)
+        finally:
+            os.umask(previous)
 
     def test_root_cargo_target_is_a_real_directory_for_no_follow_fixtures(self):
         self.runner.pristine.mkdir()

@@ -1407,9 +1407,12 @@ These rules follow `AttachmentViewer.h`, `MessageComposer.cpp` and
 
 ## File references
 
-Activity's existing File reference dialog keeps destinations behind a Rust
-id. Download… uses the native Save local copy dialog; Download and open uses
-Settings > Files' configured DownloadCache root. Automatic requests join by
+Activity's File reference dialog keeps destinations behind a Rust id.
+**Open folder** for a local file and **Show file** for a downloaded copy
+ask the system file manager to select the file. If selection fails, Zerus
+can still open its containing folder. **Download…** uses the native Save local
+copy dialog. **Download and open** uses the DownloadCache root configured
+in Settings > Files. Automatic requests join by
 (root, machine, remote path), with a requested refresh winning over an older
 cache lookup. The existing cache worker owns lookup, reserve, publication and
 trim; one timer repeats trim after the opening grace period plus five seconds.
@@ -1431,7 +1434,8 @@ python3 client/scripts/file-reference-smoke.py --app target/tauri/debug/zerus-cl
 
 This walk creates private D-Bus, Xvfb, HOME, XDG, temporary and tmux directories
 from a fresh environment, selects a fake hgs, and mocks open/show effects. It
-walks the real native save chooser, cached open/show, failure, Escape/focus and
+checks the exact file URIs sent to FileManager1 for local and downloaded files,
+and covers the native save chooser, cached opens, failure, Escape/focus and
 completion after close. Captures and logs remain in its printed scratch root.
 
 ## Questions and the native queue
@@ -1871,11 +1875,25 @@ is followed (newest 100 events); scrolling to the top reads earlier events with
 `after`.
 
 The session list anchors the first surviving visible row when entries change
-above it. It commits the new range and row keys together. Activity measures
-each virtual row at its final position and moves the card inside it. A new
-event during a transition continues from the card's current position. The
-outgoing card keeps its enqueue time and updates its delivery label in place.
-Reduce motion applies the new layout immediately.
+above it. It commits the new range and row keys together. A selected launch
+can arrive in the default project before the creation worker places it.
+For up to one second after adoption, the list keeps that exact launch in
+the requested open project. Placement, a selection change or loss of the
+live identity ends the preview. It never writes the project assignment.
+The live card replaces the progress card without an exit copy. Neighbours
+glide for local edits and the incoming card appears as space opens. Rows
+changing order take their final positions together.
+
+Draft changes use the name and session ID indexes. When the selected
+session sends its draft,
+the Active list and tab count keep its place during delivery and for up to
+five seconds afterwards while waiting for the first active status. Changing
+selection or run ends this immediately. Manual erasure has no delay.
+
+Activity measures each virtual row at its final position and moves the card
+inside it. A new event during a transition continues from the card's current
+position. The outgoing card keeps its enqueue time and updates its delivery
+label in place. Reduce motion applies the new layout immediately.
 
 Run `scripts/list-flicker-smoke.html` and
 `scripts/activity-conversation-preview.html?send-transition&with-file&narrow`
@@ -1900,8 +1918,9 @@ timer and composer controls, or `?stress&tools` for code and command output.
 Run `scripts/activity-conversation-preview.html?attachments` through
 `scripts/menu-smoke.py` with `--title "Zerus Activity conversation preview"`
 and `--paint-column 510` (use `160` with `&narrow`). The fixture pastes a
-synthetic image, opens its preview, removes it and exercises Undo with a
-message already queued. It checks the painted card, reading position, focus
+synthetic image, opens its preview, mentions it again with the row's @ button,
+undoes the text edit, then removes and restores the file with a message
+already queued. It checks the painted card, reading position, focus
 and transcript rebuild count. A fixed-height slot reserves the editor's space
 while a draft change replaces the textarea to reset native undo. Without the
 slot, WebKit can expand the viewport and clamp the scroll position for one

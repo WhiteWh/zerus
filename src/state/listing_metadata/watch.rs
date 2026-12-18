@@ -3,6 +3,17 @@ use super::*;
 
 const START_RETRY_BUDGET: Duration = Duration::from_millis(400);
 
+// Only an admission timeout can carry this marker. Once a walk opens,
+// a later failure must pay the normal backoff for all the work it did.
+#[derive(Debug)]
+struct AdmissionSleep(Duration);
+
+impl std::fmt::Display for AdmissionSleep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for the initial catalog publication")
+    }
+}
+
 fn profile_time(at: Instant) -> u128 {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     at.saturating_duration_since(*ORIGIN.get_or_init(|| at)).as_millis()
@@ -25,9 +36,26 @@ pub(crate) struct WatchWalk {
 }
 
 impl WatchWalk {
-    pub(crate) fn start(root: &Path) -> anyhow::Result<Self> {
+    /// Recheck only the first bounded page, without advancing this walk or
+    /// admitting a newer publication. The full walk must still finish.
+    pub(crate) fn verify_first_page(&self, root: &Path) -> anyhow::Result<()> {
+        let until = Instant::now() + Duration::from_millis(150);
+        let scope = storage::listing_scope::Scope::enter(until);
+        self.witnesses.borrow().verify(root, self.reader.source_checks(true), until, false)?;
+        self.original.reopen(root)?;
+        scope.verify().map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(Instant::now() < until, "Startup page timed out");
+        Ok(())
+    }
+
+    pub(crate) fn admission_sleep(error: &anyhow::Error) -> Duration {
+        error.downcast_ref::<AdmissionSleep>().map_or(Duration::ZERO, |s| s.0)
+    }
+
+    pub(crate) fn start(root: &Path, initial: bool) -> anyhow::Result<Self> {
         Self::start_with_retry(
             root,
+            initial,
             #[cfg(all(test, target_os = "linux"))]
             || {},
         )
@@ -35,6 +63,7 @@ impl WatchWalk {
 
     pub(super) fn start_with_retry(
         root: &Path,
+        initial: bool,
         #[cfg(all(test, target_os = "linux"))] mut before_reopen: impl FnMut(),
     ) -> anyhow::Result<Self> {
         let started = Instant::now();
@@ -43,11 +72,27 @@ impl WatchWalk {
         let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
         let mut certificate = profile.then(coverage::CertificateObservation::default);
         let mut retries = 0;
+        let mut slept = Duration::ZERO;
+        let mut delay = Duration::from_millis(20);
         let mut waiting_since = None;
         let mut result = Self::start_once(root, certificate.as_mut());
         while result.as_ref().is_err_and(publication_pending) {
             waiting_since.get_or_insert_with(Instant::now);
-            if !wait_for_publication(until) {
+            // Give short publications a quick retry, then space out opens
+            // while a cold publisher is scanning thousands of records.
+            if initial {
+                let before = Instant::now();
+                let left = until.saturating_duration_since(before);
+                if left <= Duration::from_millis(20) {
+                    break;
+                }
+                std::thread::sleep(delay.min(left - Duration::from_millis(10)));
+                slept += before.elapsed();
+                delay = (delay * 2).min(Duration::from_millis(100));
+                if Instant::now() >= until {
+                    break;
+                }
+            } else if !wait_for_publication(until) {
                 break;
             }
             #[cfg(all(test, target_os = "linux"))]
@@ -75,12 +120,16 @@ impl WatchWalk {
                 "start_ms": profile_time(started),
                 "finish_ms": profile_time(finished),
                 "start_wait_count": retries,
+                "initial_sleep_ms": slept.as_millis(),
                 "start_wait_ms": waiting_since.map_or(0, |since| finished.duration_since(since).as_millis()),
                 "outcome": outcome,
                 "certificate": certificate,
             }));
         }
-        result
+        match result {
+            Err(error) if initial && publication_pending(&error) => Err(error.context(AdmissionSleep(slept))),
+            other => other,
+        }
     }
 
     fn start_once(
@@ -124,28 +173,70 @@ impl WatchWalk {
         Ok(())
     }
 
-    pub(crate) fn finish(self, root: &Path) -> anyhow::Result<WatchCut> {
+    pub(crate) fn finish(mut self, root: &Path) -> anyhow::Result<(WatchCut, Vec<SavedRow>)> {
         let started = Instant::now();
         let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
         let mut certificate = profile.then(coverage::CertificateObservation::default);
-        let result = self.verify_finish(root, certificate.as_mut());
+        let mut updates = Vec::new();
+        let result = self
+            .verify_finish(root, certificate.as_mut())
+            .or_else(|error| {
+                // A write behind the page cursor used to discard the entire
+                // walk. Only the exact retained predecessor can repair it.
+                if !matches!(
+                    error.downcast_ref::<PublicationPending>(),
+                    Some(PublicationPending::Listing(_))
+                ) {
+                    return Err(error);
+                }
+                // A retired predecessor is an ordinary reason for the original
+                // full retry. An optional repair cannot turn it into listing_failed.
+                let Ok(SavedChange::Replace(change)) = self.original.saved_change(root) else {
+                    return Err(error);
+                };
+                let stamps: std::collections::BTreeMap<_, _> = change
+                    .rows
+                    .iter()
+                    .map(|r| (r.source.as_str(), r.stamp.as_str()))
+                    .collect();
+                let extra: usize = change.rows.iter().map(|r| r.row.to_string().len()).sum();
+                if stamps.is_empty()
+                    || stamps.len() != change.rows.len()
+                    || self.row_bytes.get().saturating_add(extra) > 512 << 20
+                    || !self.witnesses.borrow_mut().advance(&stamps)
+                {
+                    return Err(error);
+                }
+                if change.verify(root).is_err() {
+                    return Err(error);
+                }
+                self.original = change.cut;
+                updates = change.rows;
+                // Repeat all source and membership checks. Never loop under
+                // a racing writer or substitute a changed membership.
+                self.verify_finish(root, certificate.as_mut())
+            });
         if profile {
             let outcome = match &result {
                 Ok(()) => "validated",
                 Err(error) if publication_pending(error) => "publication_pending",
                 Err(_) => "refused",
             };
-            eprintln!("ZERUS_WATCH_WALK={}", json!({
-                "stage": "finish",
-                "start_ms": profile_time(started),
-                "finish_ms": profile_time(Instant::now()),
-                "outcome": outcome,
-                "admitted_generation": self.original.cut.generation,
-                "admitted_revision": self.original.cut.high_water,
-                "certificate": certificate,
-            }));
+            eprintln!(
+                "ZERUS_WATCH_WALK={}",
+                json!({
+                    "stage": "finish",
+                    "start_ms": profile_time(started),
+                    "finish_ms": profile_time(Instant::now()),
+                    "outcome": outcome,
+                    "reprojected": updates.len(),
+                    "admitted_generation": self.original.cut.generation,
+                    "admitted_revision": self.original.cut.high_water,
+                    "certificate": certificate,
+                })
+            );
         }
-        result.map(|()| self.original)
+        result.map(|()| (self.original, updates))
     }
 
     fn verify_finish(
@@ -160,7 +251,7 @@ impl WatchWalk {
         check_disable_marker(root)?;
         let until = Instant::now() + Duration::from_secs(10);
         let observation = storage::listing_scope::Scope::enter(until);
-        self.witnesses.borrow().verify(root, &self.reader, until, true)?;
+        self.witnesses.borrow().verify(root, self.reader.source_checks(true), until, true)?;
         observation.verify().map_err(anyhow::Error::msg)?;
         let original = &self.original.cut;
         let store = WatchCut::read(
@@ -294,6 +385,10 @@ pub(super) fn require_bound_store<T>(result: anyhow::Result<T>) -> anyhow::Resul
 }
 
 impl WatchCut {
+    pub(crate) fn retry_listing() -> anyhow::Error {
+        pending()
+    }
+
     /// During sustained writes the next complete walk can be superseded
     /// indefinitely. Use the retained journal only to find candidates. Read
     /// their values from the certified snapshot, even after a history gap.
@@ -378,7 +473,7 @@ impl WatchCut {
             return Ok(SavedChange::Rebuild);
         }
         let old = point::predecessor(&store, &cut.cut.epoch, cut.cut.generation, self.revision(), cut.revision())?;
-        let mut rows = Vec::with_capacity(old.len());
+        let mut candidates = Vec::with_capacity(old.len());
         for (index, old) in old.into_iter().enumerate() {
             let key = Key(old.source);
             key.validate()?;
@@ -396,16 +491,21 @@ impl WatchCut {
                 return Err(pending());
             }
             let record = Seed::decode(&key, &seed)?;
-            let row = listing::project_saved_point(&record["record"])?;
-            rows.push(SavedRow { source: key.0, row, stamp });
+            candidates.push((key.0, stamp, record));
         }
+        // All members of the proof share one bounded observation of marks,
+        // routing and notification preferences.
+        let values = listing::project_saved_points(candidates.iter().map(|(_, _, seed)| &seed["record"]))?;
+        let rows = candidates.into_iter().zip(values).map(|((source, stamp, _), row)| {
+            SavedRow { source, stamp, row }
+        }).collect();
         store.verify()?;
         Ok(SavedChange::Replace(SavedReplacement { cut, rows }))
     }
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn observe(root: &Path) -> anyhow::Result<Self> {
-        Ok(WatchWalk::start(root)?.original)
+        Ok(WatchWalk::start(root, false)?.original)
     }
 
     pub(crate) fn revision(&self) -> i64 {

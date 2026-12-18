@@ -629,6 +629,8 @@ pub enum Op {
     /// broke: a Git Bash wrapper (`bash -c`, `env`, `timeout`, ...) ends the
     /// Windows process between the session and hgs, but never leaves the job.
     CallerSession,
+    /// Independently supervise voice delivery for this host and user.
+    VoiceWorker,
     /// An op this host does not know; answered with `unsupported`.
     #[serde(other)]
     Unsupported,

@@ -1,4 +1,4 @@
-//! Linux verified input adds the ordinary input state gates to the launch proof.
+//! Verified input adds the ordinary input state gates to the launch proof.
 use super::*;
 pub(super) use crate::state::native_launch::Witness;
 

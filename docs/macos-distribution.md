@@ -196,6 +196,14 @@ Do not delete records or the database to recover.
 
 The signed app's fixed `--desktop-notification-host` entry keeps
 `com.hgdev.hgs-tray` without a window, Dock tile or ordinary GUI instance.
+It runs the UserNotifications delegate on a Foundation run loop. Creating
+an `NSApplication`, even with prohibited activation, registers the host with
+LaunchServices. After Command-Q, Finder could then direct a new launch to
+that surviving host and fail with error -600. To test a release, leave the
+notification host running, quit the GUI with Command-Q and open the app
+twice more, quitting between launches. Each ordinary launch must show a
+window without `open -n` or another `zerus-setup`.
+
 Its sealed `HGSDesktopNotificationHostABI` capability lets the desktop service
 refuse older apps before attempting that entry. This is an internal entry:
 it requires the factory's inherited connected socket and private owner lock,
@@ -365,8 +373,9 @@ Dev assembly adds the signed ZIP and DMG through `prepare-dev-update.py --macos`
 to the existing desktop candidate. Its optional top-level `macos` object contains
 the signing provenance plus exact `downloads` entries (`name`, `url`, `size`,
 `sha256`); the source/Arch `artifacts` array stays compatible with older clients.
-The mirror retains these bytes under the same three-build/72-hour grace/20 GiB
-policy as other Dev files. Deploy `macos_release.py`, `dev_updates.py` and
+The mirror protects three recent builds and the current catalog, with a 12-hour
+grace period and a shared 28 GiB budget for Dev and release downloads.
+Deploy `macos_release.py`, `dev_updates.py` and
 `update_feed.py` together before the first Mac Dev candidate arrives.
 
 After the mirror job succeeds, `publish-dev.yml` runs `publish-dev-cask.py` in

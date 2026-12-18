@@ -6,7 +6,6 @@ use crate::{
     actions::tag_problem,
     creation,
     launch::{self, Launch},
-    paths::{self, Style},
     ComputerId, Exit,
 };
 use serde::{de::IgnoredAny, Deserialize, Serialize};
@@ -24,8 +23,7 @@ pub const PROFILE: &str = "creation-launch-v1";
 /// The closed agent set this leaf launches. Each starts detached (`-d`);
 /// DeepSeek hosts and OpenCode, external terminals and remote hosts keep
 /// the direct path.
-pub const AGENTS: [&str; 6] = ["codex", "claude", "kimi", "qwen", "hermes", "agy"];
-const PATH_BYTES: usize = 4096;
+pub const AGENTS: [&str; 7] = ["codex", "claude", "kimi", "qwen", "hermes", "cursor", "agy"];
 const NAME_BYTES: usize = 512;
 const ACCOUNT_BYTES: usize = 256;
 /// The launch child's retained diagnostic, as the direct path keeps it.
@@ -64,12 +62,6 @@ pub struct Plan {
     pub name: String,
     pub account: String,
 }
-fn posix_path(path: &str) -> bool {
-    paths::absolute(path, Style::Posix)
-        && !paths::windows_shaped(path)
-        && path.len() <= PATH_BYTES
-        && !path.chars().any(char::is_control)
-}
 fn account(value: &str) -> bool {
     value.len() <= ACCOUNT_BYTES
         && !value.starts_with('-')
@@ -104,7 +96,7 @@ impl Plan {
         uuid(&self.launch_id)
             && uuid(&self.expected_machine)
             && supported(&self.agent)
-            && posix_path(&self.target)
+            && super::local_creation_path(&self.target)
             && self.name.len() <= NAME_BYTES
             && tag_problem(&self.name).is_none()
             && account(&self.account)
@@ -625,6 +617,12 @@ pub(super) fn test_intent() -> Intent {
 
 #[cfg(test)]
 mod tests {
+    const REPO: &str = if cfg!(windows) {
+        "C:/srv/repo"
+    } else {
+        "/srv/repo"
+    };
+    const PARENT: &str = if cfg!(windows) { "C:/srv" } else { "/srv" };
     use super::*;
     use crate::creation::{Answer, Call, Creations, Effect, Journal, Placement};
     use serde_json::json;
@@ -655,7 +653,7 @@ mod tests {
         reducer.load(Journal::Missing);
         let (admitted, effects) = reducer.submit_reserved(
             json!({
-                "cmd":"codex", "tag":"example", "target":"/srv/repo", "parent":"/srv",
+                "cmd":"codex", "tag":"example", "target":REPO, "parent":PARENT,
                 "host":"", "auto":false
             }),
             ID,
@@ -677,7 +675,7 @@ mod tests {
                         flight,
                         Answer {
                             ok: true,
-                            data: json!({"creation_identity_v1":true,"computer_id":MACHINE,"path":"/srv/repo"}),
+                            data: json!({"creation_identity_v1":true,"computer_id":MACHINE,"path":REPO}),
                             error: String::new(),
                         },
                         &mut NeverPlace,
@@ -779,7 +777,7 @@ mod tests {
         // The reducer's first launch ID is the creation's own UUID.
         assert_eq!(verified.plan.launch_id, ID);
         assert_eq!(verified.plan.agent, "codex");
-        assert_eq!(verified.plan.target, "/srv/repo");
+        assert_eq!(verified.plan.target, REPO);
         assert_eq!(verified.plan.name, "example");
         assert_eq!(verified.plan.expected_machine, MACHINE);
         let operation: Value = serde_json::from_str(&original).unwrap();
@@ -791,7 +789,7 @@ mod tests {
                 "--expect-machine",
                 MACHINE,
                 "codex",
-                "/srv/repo",
+                REPO,
                 "--new",
                 "-n",
                 "example",
@@ -1133,7 +1131,10 @@ mod tests {
             ("launch_id", json!(OTHER)),
             ("launch_id", json!("not-a-uuid")),
             ("target", json!("relative/repo")),
-            ("target", json!("C:\\repo")),
+            (
+                "target",
+                json!(if cfg!(windows) { "/posix" } else { "C:\\repo" }),
+            ),
             ("target", json!("/srv/repo\n")),
             ("tag", json!("a/b")),
             ("tag", json!(" padded")),

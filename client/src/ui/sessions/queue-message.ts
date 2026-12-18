@@ -41,7 +41,7 @@ export function queueEntries(text: string): Entry[] {
       finish(); codex = true; continue;
     }
     if (codex && ((!current && line.trim() === "(press esc to interrupt and send immediately)")
-      || (i === last && line.trim() === "shift+← edit last queued message"))) continue;
+      || (i === last && /^(?:shift\+←|⇧←) edit last queued message$/.test(line.trim())))) continue;
     const marker = /^( *)([❯↳›])( ?)(.*)$/.exec(line);
     if (marker && marker[1].length <= 2) {
       // An indented Claude/Kimi prompt can also be literal continuation text.

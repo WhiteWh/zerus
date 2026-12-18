@@ -396,31 +396,35 @@ pub(super) fn offered_launch_model(
         return Err("Choose provider/model for OpenCode".into());
     }
     let deadline = Instant::now() + LAUNCH_MODEL_WAIT;
+    let mut ready = false;
     while Instant::now() < deadline {
-        let (snapshot, _) =
-            read_snapshot_with_limits(service, location, &home(), false, None, Some(deadline)).map_err(
-                |reason| {
-                    if Instant::now() >= deadline {
-                        "OpenCode model catalog did not finish loading; refresh it and try again"
-                            .into()
-                    } else {
-                        reason
-                    }
-                },
-            )?;
+        let snapshot =
+            match read_snapshot_with_limits(service, location, &home(), false, None, Some(deadline)) {
+                Ok((snapshot, _)) => snapshot,
+                Err(_) if Instant::now() >= deadline => break,
+                Err(reason) => return Err(reason),
+            };
         if snapshot.models.iter().any(|row| row["value"] == value) {
             return model_ref(&snapshot.models, value, effort);
         }
+        // A final poll may run out of time between the three GETs. In that
+        // case use the last complete observation, just as when the deadline
+        // falls during sleep. Only an exact live match above can start a session.
+        ready = snapshot.loaded && !snapshot.models_truncated;
         std::thread::sleep(
             LAUNCH_MODEL_POLL.min(deadline.saturating_duration_since(Instant::now())),
         );
     }
-    // A model server's provider exists only in a service Zerus started after
-    // the server was configured; Zerus never restarts a running service.
-    if value.starts_with("hgs-") {
-        return Err(format!("{MODEL_NOT_OFFERED}. Model servers reach OpenCode when Zerus starts its service: stop the running service (opencode service stop) and start the session again"));
+    if ready {
+        // A model server's provider exists only in a service Zerus started after
+        // the server was configured; Zerus never restarts a running service.
+        if value.starts_with("hgs-") {
+            return Err(format!("{MODEL_NOT_OFFERED}. Model servers reach OpenCode when Zerus starts its service: stop the running service (opencode service stop) and start the session again"));
+        }
+        Err(MODEL_NOT_OFFERED.into())
+    } else {
+        Err("OpenCode model catalog did not finish loading; refresh it and try again".into())
     }
-    Err(MODEL_NOT_OFFERED.into())
 }
 
 fn cache_path() -> PathBuf {
@@ -1748,6 +1752,82 @@ mod tests {
     /// The path of a recorded request line.
     fn path_of(line: &str) -> &str {
         target_of(line).split('?').next().unwrap_or("")
+    }
+
+    fn stalled_launch_catalog(ready: bool) -> String {
+        // Let one complete read through. Keep the next HTTP response pending
+        // until the original launch deadline, without racing a sleep.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (service, seen, _stop) = serve_by(move |line, earlier| match path_of(line) {
+            "/api/model" if !earlier.is_empty() => {
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+                http(200, r#"{"data":[]}"#)
+            }
+            "/api/model" => http(
+                200,
+                r#"{"data":[{"providerID":"fixture","id":"vendor/slash","enabled":true}]}"#,
+            ),
+            "/api/model/default" => http(200, r#"{"data":null}"#),
+            "/api/provider" if ready => http(200, r#"{"data":[{"id":"fixture"}]}"#),
+            "/api/provider" => http(200, r#"{"data":[]}"#),
+            _ => http(404, "{}"),
+        });
+        let result = offered_launch_model(&service, Path::new("/project"), "fixture/vendor", "");
+        drop(release);
+        let lines = seen.lock().unwrap();
+        assert_eq!(
+            lines.iter().map(|line| path_of(line)).collect::<Vec<_>>(),
+            [
+                "/api/model",
+                "/api/model/default",
+                "/api/provider",
+                "/api/model"
+            ]
+        );
+        result.unwrap_err()
+    }
+
+    #[test]
+    fn launch_catalog_final_timeout_keeps_a_ready_missing_model_result() {
+        assert_eq!(stalled_launch_catalog(true), MODEL_NOT_OFFERED);
+    }
+
+    #[test]
+    fn launch_catalog_final_timeout_does_not_invent_a_missing_model_while_loading() {
+        assert_eq!(
+            stalled_launch_catalog(false),
+            "OpenCode model catalog did not finish loading; refresh it and try again"
+        );
+    }
+
+    #[test]
+    fn launch_catalog_with_no_ready_providers_keeps_the_loading_reason() {
+        let (service, _seen, _stop) = serve(vec![
+            ("/api/model", http(200, r#"{"data":[]}"#)),
+            ("/api/model/default", http(200, r#"{"data":null}"#)),
+            ("/api/provider", http(200, r#"{"data":[]}"#)),
+        ]);
+        assert_eq!(
+            offered_launch_model(&service, Path::new("/project"), "fixture/vendor", "")
+                .unwrap_err(),
+            "OpenCode model catalog did not finish loading; refresh it and try again"
+        );
+    }
+
+    #[test]
+    fn launch_catalog_preserves_a_service_error_before_the_deadline() {
+        let (service, _seen, _stop) = serve_by(|line, earlier| match path_of(line) {
+            "/api/model" if !earlier.is_empty() => http(503, "{}"),
+            "/api/model" => http(200, r#"{"data":[]}"#),
+            "/api/model/default" => http(200, r#"{"data":null}"#),
+            "/api/provider" => http(200, r#"{"data":[{"id":"fixture"}]}"#),
+            _ => http(404, "{}"),
+        });
+        assert_eq!(
+            offered_launch_model(&service, Path::new("/project"), "fixture/vendor", "")
+                .unwrap_err(),
+            "OpenCode HTTP 503"
+        );
     }
 
     /// OpenCode 2.0.32 lists a folder's own providers only after that folder's

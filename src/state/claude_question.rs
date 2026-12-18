@@ -202,8 +202,10 @@ fn empty_hint(rows: &[Vec<(char, OtherStyle)>]) -> bool {
 fn hint_styled(row: &[(char, OtherStyle)]) -> bool {
     // ConPTY moves the cursor over blank cells instead of writing them, so
     // the hint's spaces carry no colour on Windows. Only its letters must.
+    // Claude Code 2.1.348 uses 248 for secondary text when focus leaves
+    // Other. Its focused hint can still be dim, and typed text is plain.
     row.iter().enumerate().all(|(i, (ch, style))| {
-        ch.is_whitespace() || style.dim || style.color == Some(246) || (i == 0 && style.inverse)
+        ch.is_whitespace() || style.dim || matches!(style.color, Some(246 | 248)) || (i == 0 && style.inverse)
     })
 }
 // This checks only text we have just pasted into a proven empty editor. It
@@ -2657,12 +2659,15 @@ mod tests {
         let card = card();
         // The caret on the first letter; unfocused, secondary gray; a committed answer, its mark removed first.
         for hint in ["\x1b[7mT\x1b[0;2mype something else\x1b[0m", "\x1b[38;5;246mType something else\x1b[39m",
+            "\x1b[38;5;248mType something else\x1b[39m",
+            "\x1b[38;2;168;168;168mType\x1b[39m \x1b[38;2;168;168;168msomething else\x1b[39m",
             "\x1b[2mWrite your own answer\x1b[0m", "\x1b[38;5;246mWrite your own answer \x1b[38;5;114m✔\x1b[39m"] {
             let screen = TABS_OTHER_FILLED.replace("hello", hint);
             assert!(matches!(parse(&screen, &card).unwrap(), Panel::Question { index: 0, focused: 2, empty_other: true, .. }), "{hint:?}");
         }
         // A draft is not empty, whatever it spells: typed text has no secondary style.
         for draft in ["Type something else", "Type something", "Write your own answer", "x\x1b[7m \x1b[0m",
+            "\x1b[38;5;247mType something else\x1b[39m", "\x1b[38;5;248mType\x1b[39m something else",
             "\x1b[7mT\x1b[0mype something else", "Type something.\x1b[7m \x1b[0m"] {
             let screen = TABS_OTHER_FILLED.replace("hello", draft);
             assert!(matches!(parse(&screen, &card).unwrap(), Panel::Question { empty_other: false, .. }), "{draft:?}");
@@ -2833,6 +2838,31 @@ mod tests {
         }
     }
     const GRAY_HINT: &str = "\x1b[38;5;246mType something else\x1b[39m";
+    #[test]
+    fn leaving_the_empty_other_editor_accepts_the_2_1_348_secondary_gray() {
+        let page = |focus: usize, first: &str| {
+            let hint = if focus == 2 {
+                "\x1b[7mT\x1b[0;2mype something else\x1b[0m"
+            } else {
+                "\x1b[38;2;168;168;168mType something else\x1b[39m"
+            };
+            one_multi_page([first, "[ ]"], Some(focus)).replace("Type something else", hint)
+        };
+        let mut io = ClearingFixture::new(
+            page(0, "[ ]"),
+            vec![
+                ("Down", page(1, "[ ]")),
+                ("Down", page(2, "[ ]")),
+                ("Up", page(1, "[ ]")),
+                ("1", page(1, "[✔]")),
+                ("Tab", page(3, "[✔]")),
+            ],
+        );
+        let answers = json!([{"question_id":"q_0","selected_option_ids":["opt_0_0"],"text":""}]);
+        drive(&mut io, &one(true), &answers).unwrap();
+        assert_eq!(io.keys, ["Down", "Down", "Up", "1", "Tab", "Enter"]);
+        assert!(io.pastes.is_empty());
+    }
     #[test]
     fn one_multi_select_question_is_answered_from_its_page_on_2_1_341() {
         let card = one(true);

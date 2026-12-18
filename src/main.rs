@@ -9,6 +9,7 @@ mod claude_gateway;
 mod cli;
 mod config;
 mod external_workstreams;
+mod cursor;
 mod desktop;
 mod delegate;
 mod download;
@@ -63,6 +64,13 @@ fn json_file_position(argv: &[String]) -> Option<usize> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--cursor-native") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        match state::cursor::run(&args) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => { eprintln!("hgs: {error}"); std::process::exit(1); }
+        }
+    }
     #[cfg(target_os = "linux")]
     if remote_shell::fleet_ssh_child() {
         return;
@@ -105,7 +113,7 @@ fn main() {
     // own lifetime only: marked close-on-exec before anything else starts;
     // after the pure raw-input capture, which reads the unmodified
     // environment and starts nothing.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Err(error) = desktop::creation_launch::adopt_custody() {
         eprintln!("hgs: {error}");
         std::process::exit(2);
@@ -116,31 +124,31 @@ fn main() {
         std::process::exit(2);
     }
     // The same for a task message child, with its own descriptor.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Err(error) = desktop::task_message::adopt_custody() {
         eprintln!("hgs: {error}");
         std::process::exit(2);
     }
     // The same for a deferred send child, with its own descriptor.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Err(error) = desktop::deferred_send::adopt_custody() {
         eprintln!("hgs: {error}");
         std::process::exit(2);
     }
     // The same for a deferred answer child, with its own descriptor.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Err(error) = desktop::deferred_answer::adopt_custody() {
         eprintln!("hgs: {error}");
         std::process::exit(2);
     }
     // The same for a compact-to-send child, with its own descriptor.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Err(error) = desktop::compact_to_send::adopt_custody() {
         eprintln!("hgs: {error}");
         std::process::exit(2);
     }
     // The same for a session resume child, with its own descriptor.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Err(error) = desktop::session_resume::adopt_custody() {
         eprintln!("hgs: {error}");
         std::process::exit(2);
@@ -212,7 +220,15 @@ fn main() {
     #[cfg(windows)]
     let result = cli::dispatch_at(argv, entered);
     #[cfg(not(windows))]
-    let result = cli::dispatch_process(argv);
+    let result = {
+        #[cfg(target_os = "macos")]
+        let argv = if argv.as_slice() == [desktop::mac_original::ENTRY] {
+            desktop::mac_original::read().unwrap_or_else(|_| std::process::exit(2))
+        } else {
+            argv
+        };
+        cli::dispatch_process(argv)
+    };
     let code = match result {
         Ok(code) => code,
         Err(err) => {

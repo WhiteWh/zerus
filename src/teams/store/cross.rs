@@ -6,7 +6,7 @@ pub(super) fn teams_sql(live: bool) -> String {
     let filter = if live {
         format!(" AND {LIVE_PREDICATE}")
     } else {
-        String::new()
+        " AND project<>''".into()
     };
     format!("SELECT id,project,name,status,lead,home,revision FROM teams WHERE id>?1 AND rowid<=?2{filter} ORDER BY id LIMIT ?3")
 }

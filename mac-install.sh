@@ -148,7 +148,7 @@ REMOTE
 # their build caches stay. A numbered Dev build needs a clean Git checkout on the
 # Mac instead (docs/macos-distribution.md).
 # Cargo resolves target-specific dependency manifests on the Mac too, including
-# the Linux notification adapter.
+# the Linux notification adapter and Windows private file helpers.
 tar czf - -C "$here" \
   --exclude='client/node_modules' --exclude='client/dist' --exclude='client/*/target' \
   --exclude='client/src-tauri/gen' \
@@ -157,6 +157,7 @@ tar czf - -C "$here" \
   crates/desktop-migration/Cargo.toml crates/desktop-migration/src \
   crates/file-lock/Cargo.toml crates/file-lock/src \
   crates/team-plan/Cargo.toml crates/team-plan/src \
+  services/mobile/windows-private/Cargo.toml services/mobile/windows-private/src \
   crates/freedesktop-notify/Cargo.toml crates/freedesktop-notify/src DEV_VERSION VERSION \
   | ssh -o BatchMode=yes "$host" 'mkdir -p ~/.local/src/hgs && cd ~/.local/src/hgs && rm -rf client/src client/core/src client/media/src client/src-tauri/src client/src-tauri/capabilities crates/watch-protocol/src crates/desktop-read-policy/src crates/desktop-migration/src crates/file-lock/src crates/team-plan/src crates/freedesktop-notify/src && tar xzf -'
 # PATH неинтерактивного ssh на маке — без Homebrew; npm packaging/desktop/install.sh ищет сам

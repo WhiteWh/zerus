@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -113,10 +113,17 @@ fn write(root: &Path, input: &Input, at: f64) -> Result<Record> {
     crate::platform::private_dir(root).context("create the hgs state directory")?;
     let path = root.join(FILE);
     let record = next(read(&path).as_ref(), input, at);
-    let mut file = tempfile::NamedTempFile::new_in(root)?;
-    file.write_all(&serde_json::to_vec(&record)?)?;
-    file.as_file().sync_all()?;
-    crate::platform::persist(file, &path).map_err(|e| e.error)?;
+    let bytes = serde_json::to_vec(&record)?;
+    #[cfg(windows)]
+    crate::platform::windows_rename::write_json(root, FILE, &bytes)?;
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(root)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        crate::platform::persist(file, &path).map_err(|e| e.error)?;
+    }
     Ok(record)
 }
 
@@ -171,6 +178,15 @@ pub fn listing(root: &Path, at: f64) -> Option<Value> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_directory() -> tempfile::TempDir {
+    // OpenSSH can start the test binary with Administrators as the default
+    // file owner. Match CLI startup before creating private presence files.
+    #[cfg(windows)]
+    crate::platform::own_new_files().unwrap();
+    tempfile::tempdir().unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -183,11 +199,34 @@ mod tests {
         (temp, root.join("state"))
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn publishes_and_replaces_presence_while_the_state_directory_is_pinned() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ};
+        let dir = test_directory();
+        let root = dir.path().canonicalize().unwrap();
+        // A live directory reader denies write and delete sharing. A path
+        // rename tries to reopen that directory for write access.
+        let pin = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&root)
+            .unwrap();
+        for (now, locked) in [(100.0, false), (110.0, true)] {
+            assert!(write_sample(&root, sample(1, true, Some(locked)), now).unwrap());
+            assert_eq!(listing(&root, now).unwrap()["locked"], locked);
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        drop(pin);
+    }
+
     #[cfg(unix)]
     #[test]
     fn first_presence_write_creates_the_missing_state_directory_privately() {
         use std::os::unix::fs::MetadataExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = test_directory();
         let state = temp.path().join("hgs/sessions");
         write(
             &state,

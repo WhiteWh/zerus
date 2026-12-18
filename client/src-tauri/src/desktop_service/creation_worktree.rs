@@ -9,6 +9,17 @@ use zerus_client_core::{
     desktop::{creation_worktree as wire, ui_requests::Request},
 };
 
+/// A UNC checkout cannot be submitted to the Windows service. Keep
+/// creation, status and cancellation on the same direct route for it.
+#[cfg(windows)]
+fn network_share(operation: &Value) -> bool {
+    ["worktree_source", "worktree_common", "destination", "target"].iter().any(|key| {
+        operation[*key].as_str().is_some_and(|path| {
+            path.starts_with(r"\\") || path.starts_with("//")
+        })
+    })
+}
+
 /// A create this client never sent: nothing reached the service, so the
 /// request ID is retired as definitely effect-free and Continue setup can try
 /// again.
@@ -78,6 +89,10 @@ pub(crate) fn call(
     wait: bool,
     shutdown: &AtomicBool,
 ) -> Option<creation::Answer> {
+    #[cfg(windows)]
+    if network_share(operation) {
+        return None;
+    }
     let sent = std::cell::Cell::new(false);
     let result = (|| -> Result<Option<creation::Answer>, ()> {
         let read = Read::new(service).map_err(drop)?;
@@ -256,6 +271,10 @@ pub(crate) fn cancel(
     operation: &Value,
     shutdown: &AtomicBool,
 ) -> Option<creation::Answer> {
+    #[cfg(windows)]
+    if network_share(operation) {
+        return None;
+    }
     let result = (|| {
         let read = Read::new(service).map_err(drop)?;
         if shutdown.load(Ordering::Acquire) || !creation::valid_operation(id, operation) {

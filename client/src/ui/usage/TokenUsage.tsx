@@ -1,5 +1,9 @@
+import { viewSlot } from "../view-memory";
 import { AnalyticsScreen, type TokenProps } from "./AnalyticsScreen";
 import { Pager } from "./Pager";
+import { ChartForecast, AccountLimits } from "./Outlook";
+import { historyFloor, limitOutlook, tokenOutlook, weekBands, updateLimits, weeklyReset } from "./forecast";
+import { accountsView } from "../../bridge";
 import {
   batch,
   For,
@@ -42,11 +46,14 @@ import {
   caption,
   clock,
   dateLabel,
+  defaultInterval,
   presets,
   range,
   stamp,
   valid,
+  type Interval,
   type Period,
+  revisit,
   type Range,
 } from "./time";
 import { loader } from "./data";
@@ -73,8 +80,9 @@ const share = (n: Count | undefined, d: number) =>
   d && n != null ? (n / d).toLocaleString(uiLanguage(), { style: "percent", maximumFractionDigits: 1 }) : "—";
 const groups: Group[] = [...dimensions, "component"];
 const total = (v: Count[]) => v.reduce<number>((s, n) => s + (n ?? 0), 0);
-const empty = (): Query => ({
+const empty = (interval: Interval): Query => ({
   time: [],
+  interval,
   focus: -1,
   group: "account",
   color: "component",
@@ -198,10 +206,29 @@ function Metric(p: { label: string; value: string; children: JSX.Element }) {
 export default function Analytics(props:{profile?:UsageProfile}) {
   return <AnalyticsScreen profile={props.profile} tokens={TokenUsage} />;
 }
+interface TokenView {
+  scope: string;
+  period: Range;
+  query: Query;
+  labels: Map<string, Label>;
+  scroll: number;
+  future: boolean;
+}
+
+const useTokenView = viewSlot<{ report?: TokenView }>(() => ({}));
+
 function TokenUsage(props:TokenProps) {
   let initial = props.profile;
-  const [r, setRange] = createSignal(range("24h", Date.now()));
-  const [q, setQ] = createSignal(empty());
+  // Capture the route before Solid disposes a keyed report on a scope change.
+  const direct = props.profileVisit;
+  const scope = props.scope;
+  const saved = useTokenView();
+  const report = !direct && saved.report?.scope === scope ? saved.report : undefined;
+  const [r, setRange] = createSignal(report ? revisit(report.period, Date.now()) : range("24h", Date.now()));
+  const moved = report && (r().period === "24h" || report.period.from !== r().from || report.period.until !== r().until);
+  const [q, setQ] = createSignal(report
+    ? { ...report.query, focus: moved ? -1 : report.query.focus }
+    : empty(defaultInterval(r())));
   const [response, setResponse] = createSignal<Result>();
   const [meta, setMeta] = createSignal<Coverage>();
   const [busy, setBusy] = createSignal(true),
@@ -214,13 +241,59 @@ function TokenUsage(props:TokenProps) {
   const overflow=()=>meta()?.sources?.some(s=>s.state==="limit");
   const remote=()=>props.hosts.length>1 || !!props.hosts[0];
   const [hover, setHover] = createSignal(-1);
+  const [now, setNow] = createSignal(Date.now());
+  const [showFuture, setShowFuture] = createSignal(report?.future ?? true);
+  const [refreshing, setRefreshing] = createSignal(false);
+  const [limitError, setLimitError] = createSignal(false);
+  const [predictedDay, setPredictedDay] = createSignal(-1);
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+  });
+  async function refreshLimits() {
+    if (refreshing()) return;
+    setRefreshing(true);
+    setLimitError(false);
+    try {
+      // Only a deliberate request can start provider checks. Follow the
+      // existing two-slot Accounts queue briefly, without a subscription.
+      let view = await accountsView(true);
+      for (let i = 0; i < 8 && view.busy && !disposed; i++) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(3000, 500 * (i + 1))));
+        if (disposed) return;
+        view = await accountsView(false);
+      }
+      if (disposed) return;
+      setNow(Date.now());
+      setMeta((m) => (m?.limits ? { ...m, limits: updateLimits(m.limits, view.accounts) } : m));
+    } catch {
+      if (!disposed) setLimitError(true);
+    } finally {
+      if (!disposed) setRefreshing(false);
+    }
+  }
   let anchor!: HTMLButtonElement;
   const history: { r: Range; q: Query; scroll: number }[] = [];
-  let restore: number | undefined;
+  let restore = report?.scroll;
   const [canBack, setBack] = createSignal(false);
   const [source, setSource] = createSignal<ReturnType<typeof loader>>();
-  const time = createMemo(() => bounds(shown()));
-  const hourly = () => shown().period === "24h" || shown().from === shown().until;
+  const time = () => appliedQuery()?.time ?? [];
+  const hourly = () => (appliedQuery()?.interval ?? defaultInterval(shown())) === "hour";
+  const canSwitch = () => shown().period !== "24h" && defaultInterval(shown()) === "hour";
+  const multipleDays = () => hourly() && shown().period !== "24h" && shown().from !== shown().until;
+  const dayBands = createMemo(() => {
+    const bands: { day: string; first: number; hours: number }[] = [];
+    if (multipleDays()) {
+      const edges = time();
+      for (let i = 0; i < edges.length - 1; i++) {
+        const day = bucketDay(edges[i], shown().utc);
+        const last = bands.at(-1);
+        if (last?.day === day) last.hours++;
+        else bands.push({ day, first: i, hours: 1 });
+      }
+    }
+    return bands;
+  });
   const remember = () => {
     history.push({ r: r(), q: q(), scroll: props.page().scrollTop });
     if (history.length > 32) history.shift();
@@ -231,7 +304,7 @@ function TokenUsage(props:TokenProps) {
     const old = q();
     const next = { ...old, page: 0, ...change };
     // Only changes to the report belong in history. Picker state can change on its own.
-    const fields = ["page", "group", "focus", "filters", "color", "search", "sort", "desc"] as const;
+    const fields = ["page", "group", "focus", "filters", "color", "search", "sort", "desc", "interval"] as const;
     if (fields.some((key) => old[key] !== next[key])) remember();
     setQ(next);
   };
@@ -239,17 +312,22 @@ function TokenUsage(props:TokenProps) {
     const old = r();
     const changed = next.period !== old.period || next.utc !== old.utc || next.from !== old.from || next.until !== old.until;
     if (changed || q().focus >= 0 || q().page !== 0) remember();
-    patch({ focus: -1, page: 0 });
+    patch({ focus: -1, page: 0, interval: changed ? defaultInterval(next) : q().interval });
     setRange(next);
   }
+  function switchInterval(interval: Interval) {
+    if (q().interval === interval || busy()) return;
+    setHover(-1);
+    narrow({ interval, focus: -1 });
+  }
   function refresh() {
-    const old = r();
-    setRange(old.period === "custom" ? { ...old, now: Date.now() } : range(old.period, Date.now(), old.utc));
+    setRange(revisit(r(), Date.now()));
   }
   function back() {
     const prev = history.pop();
     if (!prev) return;
     restore = prev.scroll;
+    setHover(-1);
     setQ(prev.q);
     setRange(prev.r);
     setBack(!!history.length);
@@ -289,7 +367,23 @@ function TokenUsage(props:TokenProps) {
     else delete next[q().facet];
     setDraft(next);
   }
-  const names = new Map<string, Label>();
+  const names = new Map<string, Label>(report?.labels);
+  onCleanup(() => {
+    if (direct) return;
+    // Keep only the applied controls and one chip label per dimension. Worker
+    // slots, picker drafts, result rows and history belong to the old visit.
+    const { interval, filters, group, color, focus, page, search, sort, desc } = q();
+    const labels = new Map<string, Label>();
+    for (const k of applied()) {
+      const key = categoryKey(k, filters[k]![0]);
+      const label = names.get(key);
+      if (label) labels.set(key, { ...label, slot: undefined });
+    }
+    saved.report = {
+      scope, period: r(), labels, scroll: restore ?? props.page().scrollTop, future: showFuture(),
+      query: { ...empty(interval), filters, group, color, focus, page, search, sort, desc },
+    };
+  });
   const count = () => Object.values(q().filters).reduce((n, v) => n + v.length, 0);
   const applied = () => groups.filter((k) => !!q().filters[k]?.length);
   function remove(k: Group) {
@@ -304,8 +398,13 @@ function TokenUsage(props:TokenProps) {
         ? clock(time()[i], shown().utc) + "–" + clock(time()[i + 1], shown().utc)
         : dateLabel(bucketDay(time()[i], shown().utc));
   function focus(i: number) {
+    if (busy() || appliedQuery()?.interval !== q().interval) return;
     if (hourly()) {
       narrow({ focus: i === q().focus ? -1 : i });
+      return;
+    }
+    if (shown().from === shown().until) {
+      switchInterval("hour");
       return;
     }
     const day = bucketDay(time()[i], shown().utc);
@@ -314,10 +413,12 @@ function TokenUsage(props:TokenProps) {
   createEffect(() => {
     const requested = r(),
       times = bounds(requested);
+    let coverage: Coverage | undefined;
     let live = true;
     setSource(undefined);
     setBusy(true);
     setError(false);
+    setPredictedDay(-1);
     setHover(-1);
     const failed = () => {
       if (live) {
@@ -332,9 +433,15 @@ function TokenUsage(props:TokenProps) {
       worker = loader((rep, query) => {
         if (!live) return;
         batch(() => {
+          // A slot only has meaning within its own worker snapshot.
+          if (coverage) {
+            setMeta(coverage);
+            coverage = undefined;
+          }
           setShown(requested);
           setApplied(query);
           setResponse(rep);
+          setNow(Date.now());
           setBusy(false);
         });
         if (restore !== undefined) {
@@ -360,7 +467,7 @@ function TokenUsage(props:TokenProps) {
               patch({ filters: { account: [id] }, group: "session" });
             }
             if(info.salt) initial = undefined;
-            setMeta(info);
+            coverage = info;
             setSource(worker);
           })
           .catch(failed),
@@ -375,7 +482,7 @@ function TokenUsage(props:TokenProps) {
     if (!worker) return;
     const value = {
       ...q(),
-      time: bounds(r()),
+      time: bounds(r(), q().interval),
       facet: panel() === "picker" ? q().facet : ("component" as const),
       choices: q().selected ? picked() : [],
       unknown: tr("Unknown"),
@@ -386,6 +493,7 @@ function TokenUsage(props:TokenProps) {
   });
   onMount(() => {
     const tick = setInterval(() => {
+      setNow(Date.now());
       if (!document.hidden && !busy() && !panel() && q().focus < 0 && r().period !== "custom") refresh();
     }, 60000);
     onCleanup(() => clearInterval(tick));
@@ -402,11 +510,49 @@ function TokenUsage(props:TokenProps) {
   };
   const full = () => result()?.full;
   const inputs = () => [0, 2, 3].reduce((n, i) => n + (full()?.parts[i] ?? 0), 0);
+  const focused = () => appliedQuery()?.focus ?? -1;
   const peak = createMemo(() => {
     const bins = result()?.bins ?? [];
-    return q().focus >= 0 ? q().focus : bins.reduce((best, row, i) => (total(row) > total(bins[best]) ? i : best), 0);
+    return focused() >= 0 ? focused() : bins.reduce((best, row, i) => (total(row) > total(bins[best]) ? i : best), 0);
   });
-  const ceiling = createMemo(() => Math.max(1, ...(result()?.bins || []).map(total)));
+  const peakLabel = () => {
+    const label = focused() >= 0 ? tr("Selected hour") : hourly() ? tr("Peak hour") : tr("Peak day");
+    return multipleDays() && time()[peak()] != null && (totalCount() || focused() >= 0)
+      ? label + ", " + dateLabel(bucketDay(time()[peak()], shown().utc))
+      : label;
+  };
+  const recorded = createMemo(() => (result()?.bins || []).map(total));
+  const livePeriod = () => shown().until === bucketDay(now(), shown().utc) && !error();
+  const prediction = createMemo(() =>
+    livePeriod() && meta() ? tokenOutlook(shown(), time(), recorded(), meta()!, hourly()) : undefined,
+  );
+  const future = createMemo(() => (showFuture() ? (prediction()?.future ?? []) : []));
+  const columns = () => recorded().length + future().length;
+  const weeks = createMemo(() => (!hourly() && recorded().length > 7 ? weekBands(time(), shown().utc) : []));
+  const weekLabel = (first: string, last: string) => {
+    const month = (iso: string) =>
+      new Date(iso + "T12:00Z").toLocaleString(uiLanguage(), { month: "short", timeZone: "UTC" }).replace(/\.$/, "");
+    const span = first.slice(5, 7) === last.slice(5, 7) ? "" : " " + month(first);
+    return Number(first.slice(-2)) + span + "–" + Number(last.slice(-2)) + " " + month(last);
+  };
+  const limits = createMemo(() => limitOutlook(meta()?.limits ?? [], result()?.limitSlots ?? [], now() / 1000));
+  const accountCount = createMemo(() => {
+    const groups = new Set<string>();
+    for (const i of result()?.limitSlots ?? []) {
+      const p = meta()?.limits?.[i];
+      if (p && (p.windows.length || ["codex", "claude", "kimi", "agy"].includes(p.agent))) groups.add(p.group);
+    }
+    return groups.size;
+  });
+  const resetPosition = createMemo(() => {
+    const seconds = accountCount() === 1 && weeklyReset(limits());
+    if (!livePeriod() || !seconds || !future().length) return;
+    const reset = seconds * 1000;
+    const edges = [...time(), ...future().map((d) => d.end)];
+    const i = edges.findIndex((t) => t > reset);
+    return i > 0 ? ((i - 1 + (reset - edges[i - 1]) / (edges[i] - edges[i - 1])) / columns()) * 100 : undefined;
+  });
+  const ceiling = createMemo(() => Math.max(1, ...recorded(), ...future().map((d) => d.tokens)));
   const visible = () => categories.filter((i) => i < 4 || result()?.other);
   const ring = createMemo(() => {
     let at = 0;
@@ -533,9 +679,9 @@ function TokenUsage(props:TokenProps) {
             </Show>
           </button>
           <div class="tu-inline tu-strip">
-            <Show when={q().focus >= 0}>
-              <button class="btn" onClick={() => narrow({ focus: -1 })}>
-                {when(q().focus)}
+            <Show when={focused() >= 0 && time()[focused()] != null}>
+              <button class="btn" title={binTitle(focused())} onClick={() => narrow({ focus: -1 })}>
+                {multipleDays() ? dateLabel(bucketDay(time()[focused()], shown().utc)) + " " : ""}{when(focused())}
                 <Icon name="x" size={12} />
               </button>
             </Show>
@@ -564,7 +710,7 @@ function TokenUsage(props:TokenProps) {
               aria-label={tr("Reset filters")}
               onClick={() => {
                 remember();
-                setQ(empty());
+                setQ(empty(q().interval));
               }}
             >
               <Icon name="rotate-ccw" size={15} />
@@ -609,13 +755,13 @@ function TokenUsage(props:TokenProps) {
             </Show>
           </Metric>
           <Metric
-            label={q().focus >= 0 ? tr("Selected hour") : hourly() ? tr("Peak hour") : tr("Peak day")}
-            value={totalCount() || q().focus >= 0 ? when(peak()) : "—"}
+            label={peakLabel()}
+            value={totalCount() || focused() >= 0 ? when(peak()) : "—"}
           >
             <Show when={measured() && result()?.bins[peak()]}>
               {(bin) => (
                 <button onClick={() => focus(peak())}>
-                  {q().focus >= 0 ? tr("Clear hour") : number(total(bin()))}
+                  {focused() >= 0 ? tr("Clear hour") : number(total(bin()))}
                 </button>
               )}
             </Show>
@@ -623,8 +769,36 @@ function TokenUsage(props:TokenProps) {
         </div>
         <div class="tu-chart">
           <div class="tu-main">
-            <div class="tu-line">
-              <h3>{hourly() ? tr("By hour") : tr("By day")}</h3>
+            <div class="tu-line tu-chart-head">
+              <div class="tu-chart-caption">
+                <Show when={canSwitch()} fallback={<h3>{hourly() ? tr("By hour") : tr("By day")}</h3>}>
+                  <div class="tu-segment tu-interval" role="group" aria-label={tr("Chart interval")}>
+                    <For each={["hour", "day"] as const}>
+                      {(interval) => (
+                        <button
+                          aria-pressed={q().interval === interval}
+                          disabled={busy()}
+                          onClick={() => switchInterval(interval)}
+                        >
+                          {interval === "hour" ? tr("By hour") : tr("By day")}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+                <Show when={prediction()}>
+                  {(value) => (
+                    <ChartForecast
+                      prediction={value()}
+                      showFuture={showFuture()}
+                      toggle={() => {
+                        setPredictedDay(-1);
+                        setShowFuture((v) => !v);
+                      }}
+                    />
+                  )}
+                </Show>
+              </div>
               <div class="tu-segment">
                 <For each={["component", "account", "session"] as const}>
                   {(k) => (
@@ -635,7 +809,7 @@ function TokenUsage(props:TokenProps) {
                 </For>
               </div>
             </div>
-            <div class="tu-plot">
+            <div class="tu-plot" classList={{ "tu-multiday": multipleDays() }}>
               <Show when={notice() && !meta()?.entries}>
                 <div class="tu-notice" role="status">
                   <span>{notice()}</span>
@@ -653,11 +827,60 @@ function TokenUsage(props:TokenProps) {
                   </div>
                 )}
               </For>
+              <For each={dayBands()}>
+                {(band) => (
+                  <div class="tu-day-band" aria-hidden="true" style={{
+                    left: (100 * band.first / (time().length - 1)) + "%",
+                    width: (100 * band.hours / (time().length - 1)) + "%",
+                  }}>
+                    <span>{dateLabel(band.day)}</span>
+                  </div>
+                )}
+              </For>
+              <For each={weeks()}>
+                {(week, index) => {
+                  const days = () => (week.count === 1 ? week.from.slice(-2) : weekLabel(week.from, week.until));
+                  const sum = () =>
+                    recorded()
+                      .slice(week.first, week.first + week.count)
+                      .reduce((a, b) => a + b, 0);
+                  const label = () => dateLabel(week.from) + " – " + dateLabel(week.until) + " / " + number(sum());
+                  return (
+                    <div
+                      class="tu-week"
+                      classList={{
+                        alternate: index() % 2 === 1,
+                        active: hover() >= week.first && hover() < week.first + week.count,
+                        "tip-end": week.first + week.count / 2 > columns() / 2,
+                      }}
+                      style={{
+                        left: (100 * week.first) / columns() + "%",
+                        width: (100 * week.count) / columns() + "%",
+                      }}
+                    >
+                      <button
+                        aria-label={label()}
+                        disabled={busy()}
+                        onClick={() => period({ ...shown(), period: "custom", from: week.from, until: week.until })}
+                      >
+                        <span class="tu-long-week">{days()}</span>
+                        <span class="tu-short-week">
+                          {week.count === 1 ? week.from.slice(-2) : week.from.slice(-2) + "–" + week.until.slice(-2)}
+                        </span>
+                        <span class="tu-tiny-week">{Number(week.from.slice(-2))}</span>
+                      </button>
+                      <span class="tu-week-tip">{label()}</span>
+                    </div>
+                  );
+                }}
+              </For>
               <div class="tu-bars">
                 <Index each={result()?.bins}>
                   {(values, i) => {
-                    const selected = () => i === q().focus;
-                    const visibleTick = () => i % Math.ceil((time().length - 1) / 8) === 0;
+                    const selected = () => i === focused();
+                    const visibleTick = () => multipleDays()
+                      ? dayBands().some((band) => band.first === i) || ["06", "12", "18"].includes(label())
+                      : i % Math.ceil((time().length - 1) / 8) === 0;
                     const label = () =>
                       time()[i] == null
                         ? ""
@@ -668,14 +891,12 @@ function TokenUsage(props:TokenProps) {
                       <button
                         class="tu-bar"
                         aria-pressed={selected()}
-                        disabled={time()[i] > r().now}
+                        disabled={time()[i] > shown().now}
                         aria-label={binTitle(i) + " " + number(total(values()))}
                         classList={{
-                          ghost: q().focus >= 0 && !selected(),
-                          partial: time()[i] < r().now && time()[i + 1] > r().now,
-                          missing:
-                            time()[i + 1] <
-                            Math.max(meta()?.trimmed || 0, (meta()?.now || 0) - (meta()?.days || 0) * 86400000),
+                          ghost: focused() >= 0 && !selected(),
+                          partial: time()[i] < shown().now && time()[i + 1] > shown().now,
+                          missing: !!meta() && time()[i + 1] <= historyFloor(meta()!),
                         }}
                         onMouseEnter={() => setHover(i)}
                         onMouseLeave={() => setHover(-1)}
@@ -690,14 +911,51 @@ function TokenUsage(props:TokenProps) {
                             )}
                           </Index>
                         </span>
-                        <Show when={visibleTick()}>
+                        <Show when={!weeks().length && visibleTick()}>
                           <small>{label()}</small>
                         </Show>
                       </button>
                     );
                   }}
                 </Index>
+                <For each={future()}>
+                  {(d, i) => (
+                    <div
+                      class="tu-future"
+                      tabindex="0"
+                      role="img"
+                      aria-label={tr("Forecast") + " / " + dateLabel(d.day) + " / " + number(d.tokens)}
+                      onMouseEnter={() => setPredictedDay(i())}
+                      onMouseLeave={() => setPredictedDay(-1)}
+                      onFocus={() => setPredictedDay(i())}
+                      onBlur={() => setPredictedDay(-1)}
+                    >
+                      <Show when={d.tokens}>
+                        <i style={{ height: (100 * d.tokens) / ceiling() + "%" }} />
+                      </Show>
+                      <Show when={i() === 0}>
+                        <span>{tr("Forecast")}</span>
+                      </Show>
+                    </div>
+                  )}
+                </For>
               </div>
+              <Show when={future()[predictedDay()] && !panel() ? future()[predictedDay()] : undefined}>
+                {(d) => (
+                  <div class="tu-tooltip left">
+                    <b>{dateLabel(d().day)}</b>
+                    <div class="tu-line">
+                      {tr("Forecast")}
+                      <span>≈{number(d().tokens)}</span>
+                    </div>
+                  </div>
+                )}
+              </Show>
+              <Show when={resetPosition() !== undefined}>
+                <div class="tu-reset" style={{ left: resetPosition() + "%" }}>
+                  <span>{tr("Resets")}</span>
+                </div>
+              </Show>
               <Show when={hover() >= 0 && result()?.bins[hover()] && !panel()}>
                 <div class="tu-tooltip" classList={{ left: hover() > time().length / 2 }}>
                   <b>{binTitle(hover())}</b>
@@ -785,6 +1043,17 @@ function TokenUsage(props:TokenProps) {
           </aside>
         </div>
       </section>
+      <Show when={livePeriod() && accountCount() > 0}>
+        <AccountLimits
+          accounts={limits()}
+          count={accountCount()}
+          now={now() / 1000}
+          utc={shown().utc}
+          refreshing={refreshing()}
+          refresh={refreshLimits}
+          failed={limitError()}
+        />
+      </Show>
       <section class="tu-box" aria-busy={busy()}>
         <div class="tu-line tu-tabletop">
           <div class="tu-inline">

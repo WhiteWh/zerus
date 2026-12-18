@@ -804,6 +804,7 @@ mod tests {
             assert_eq!(untracked_request(&other), None, "{other}");
         }
         let row = |name: &str, created| backend::SessionRow {
+            discovery: None,
             name: name.into(),
             id: String::new(),
             attached: 1,

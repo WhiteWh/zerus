@@ -454,8 +454,15 @@ fn team_action(change: &TeamAction, team: &str, labels: &Labels) -> Option<Promp
             text!("Resume team"),
             text!("Resume handing out work for team “%1”.", team),
         ),
-        Stop {} => Prompt::new(text!("Stop team"), shared(None)?),
+        Stop {} => Prompt::new(text!("Stop permanently"), shared(None)?),
         Archive {} => Prompt::new(text!("Archive team"), shared(None)?),
+        DeleteArchived { targets } => {
+            let mut prompt = Prompt::new(text!("Delete permanently"), shared(None)?);
+            for target in targets {
+                prompt = prompt.with(text!("“%1” — %2", visible(&target.name), target.id.clone()));
+            }
+            prompt
+        }
         AdvanceBase { commit } => Prompt::new(
             text!("Advance base"),
             shared(Some(Text::verbatim(short_commit(commit))))?,

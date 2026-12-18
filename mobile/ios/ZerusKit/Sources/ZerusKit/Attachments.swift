@@ -182,8 +182,12 @@ public struct ComputerFileReference: Hashable, Sendable {
         return true
     }
 
-    /// POSIX file destinations, with the same line suffixes as desktop file references.
-    public static func parse(_ destination: String) -> ComputerFileReference? {
+    /// Drive paths travel in the same form as file:///C:/ links.
+    public static func parse(_ raw: String) -> ComputerFileReference? {
+        let prefix = Array(raw.utf8.prefix(3))
+        let drive = prefix.count == 3 && ((65...90).contains(prefix[0]) || (97...122).contains(prefix[0]))
+            && prefix[1] == 58 && (prefix[2] == 47 || prefix[2] == 92)
+        let destination = drive ? "/" + raw.replacingOccurrences(of: "\\", with: "/") : raw
         if destination.trimmingCharacters(in: .whitespaces).isEmpty || destination.unicodeScalars.contains(where: { PairingInvite.isISOControl($0) || $0 == "\\" }) {
             return nil
         }

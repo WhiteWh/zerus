@@ -17,7 +17,7 @@ pub fn list(reply: &Value) -> TeamList {
         .map(|row| TeamSummary {
             id: name(row, "id"),
             project: name(row, "project"),
-            name: name(row, "name"),
+            name: text(row, "name", 256),
             status: name(row, "status"),
             lead: name(row, "lead"),
             home: name(row, "home"),

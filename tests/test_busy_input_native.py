@@ -168,6 +168,40 @@ class NativeBusyCodex(codex.NativeCodexInput):
         finally:
             release.touch()
 
+    def test_stop_names_the_ordinary_follow_ups_returned_to_codex_input(self):
+        from test_session_actions import SessionActions, RETURNED_FOLLOW_UPS, DRAFT
+
+        transport = codex.test_input.InputTransport
+        try:
+            terminal_send(self, PROMPT)
+            self.wait_for((self.root / 'tool-started').exists)
+            SessionActions.working(self, 'codex')
+            # Tab queues ordinary follow-ups. Enter would request a steer.
+            for text in (FIRST, SECOND):
+                self.tmux('send-keys', '-t', self.pane, '-l', text)
+                self.wait_for(lambda: '› ' + text in self.screen())
+                self.tmux('send-keys', '-t', self.pane, 'Tab')
+                self.wait_for(lambda: '↳ ' + text in self.screen())
+            queue = transport.inspect(self)['input_queue']
+            self.assertFalse(queue['can_send_now'])
+            self.assertIn(queue['text'].splitlines()[-1], (
+                '    shift+← edit last queued message', '    ⇧← edit last queued message'))
+            receipt = SessionActions.request(self, 'interrupt', dict(
+                SessionActions.identity(self), expected_turn_started=self.record['turn_started']))
+            self.assertEqual(receipt['status'], 'submitted')
+            self.wait_for(lambda: f'› {FIRST}\n  {SECOND}' in self.screen())
+            # As in the scripted PTY test, deliver the hook to the private record
+            # only after the actual native terminal has returned both messages.
+            transport.interrupted_turn(self)
+            info = transport.inspect(self)
+            self.assertIsNone(info.get('input_queue'))
+            self.assertFalse(info['interrupted_message_can_send'])
+            self.assertEqual(info['interrupted_message_reason'], RETURNED_FOLLOW_UPS)
+            self.tmux('send-keys', '-t', self.pane, '-l', ' edited')
+            self.wait_for(lambda: SECOND + ' edited' in self.screen())
+            self.assertEqual(transport.inspect(self)['interrupted_message_reason'], DRAFT)
+        finally:
+            (self.root / 'tool-release').touch()
 
     def test_busy_attachment_send_is_queued_and_delivered_once(self):
         # zerus-iitw8: Codex shows a pasted image path or a long paste at once
@@ -286,6 +320,11 @@ class NativeBusyClaude(claude.NativeClaudeInput):
     test_leading_absolute_path_is_literal_message_text = None
 
     def setUp(self):
+        if self._testMethodName.startswith('test_busy_long_hgs_reports'):
+            # These sends exercise one continuous foreground queue through a
+            # draft refusal and the final follow-up. Claude 2.1.350 can move
+            # Bash to the background to consume a queued message mid-test.
+            self.native_env = (*self.native_env, 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1')
         if self._testMethodName.startswith('test_no_color_'):
             self.native_env = (*self.native_env, 'NO_COLOR=1')
         super().setUp()
@@ -383,6 +422,7 @@ class NativeBusyClaude(claude.NativeClaudeInput):
             receipt = self.send(payload)
             self.assertEqual(receipt['status'], 'submitted')
             self.assertEqual(self.send(payload), receipt)
+            self.assertEqual(self.queued_messages(), [], "the tool must still hold the queue before release")
             release.touch()
             self.wait_for(lambda: LAST in self.queued_messages())
             queued = self.queued_messages()
@@ -767,7 +807,7 @@ class NativeHookedImagesClaude(NativeBusyClaude):
         self.tmux('paste-buffer', '-p', '-r', '-d', '-b', 'person-kept-message', '-t', self.pane)
         # Native attachment IDs advance across Clear; they do not restart at 1.
         prior = max(map(int, re.findall(r'\[(?:Image|Pasted text) #(\d+)', receipt['composer'])))
-        expected = f'[Image #{prior + 1}] [Image #{prior + 2}][Pasted text #{prior + 3} '
+        expected = f'[Image #{prior + 1}] [Image #{prior + 2}] [Pasted text #{prior + 3} '
         self.wait_for(lambda: expected in self.screen() and 'Pasting…' not in self.screen())
         time.sleep(.3)
         self.tmux('send-keys', '-t', self.pane, 'Enter')

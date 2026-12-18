@@ -41,6 +41,7 @@ struct RawEvent {
 
 #[derive(Default)]
 struct State {
+    root: PathBuf,
     events: VecDeque<RawEvent>,
     restart: bool,
 }
@@ -135,11 +136,7 @@ extern "C" fn deliver(
     let mut state = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if count > QUEUE_EVENTS - state.events.len()
-        || paths.is_null()
-        || flags.is_null()
-        || ids.is_null()
-    {
+    if count > 4096 || paths.is_null() || flags.is_null() || ids.is_null() {
         state.restart = true;
         return;
     }
@@ -158,9 +155,24 @@ extern "C" fn deliver(
             state.restart = true;
             continue;
         }
+        // The stream is recursive. SQLite and the worker's own leases
+        // live below this root and must never start another barrier.
+        let path = Path::new(OsStr::from_bytes(bytes));
+        if *flags & EVENT_LOSS == 0
+            && path.strip_prefix(&state.root).is_ok_and(|rel| {
+                rel.starts_with("listing-metadata")
+                    && rel != Path::new("listing-metadata/.hgs-display-barrier")
+            })
+        {
+            continue;
+        }
+        if state.events.len() >= QUEUE_EVENTS {
+            state.restart = true;
+            return;
+        }
         state.events.push_back(RawEvent {
             id: *id,
-            path: PathBuf::from(OsStr::from_bytes(bytes)),
+            path: path.to_owned(),
             flags: *flags,
         });
     }
@@ -174,7 +186,7 @@ pub(in crate::state::listing_metadata) struct Changes {
     root: PathBuf,
     namespaces: BTreeSet<PathBuf>,
     existing_namespaces: BTreeMap<PathBuf, Directory>,
-    sentinels: BTreeMap<PathBuf, PathBuf>,
+    marker: PathBuf,
     pending: BTreeSet<PathBuf>,
     after: u64,
     barrier_started: Option<Instant>,
@@ -227,7 +239,10 @@ impl Changes {
             }
             unsafe { CFArrayAppendValue(array.0.cast_mut(), value.0) };
         }
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State {
+            root: root.into(),
+            ..State::default()
+        }));
         let mut context = StreamContext {
             version: 0,
             info: Arc::as_ptr(&state).cast_mut().cast(),
@@ -257,10 +272,7 @@ impl Changes {
             return Err(unavailable("cannot create the native callback queue"));
         }
         unsafe { FSEventStreamSetDispatchQueue(stream, queue) };
-        let sentinels = namespaces
-            .iter()
-            .map(|path| (path.clone(), path.join(BARRIER)))
-            .collect();
+        let marker = root.join("listing-metadata").join(BARRIER);
         let mut changes = Self {
             stream,
             queue,
@@ -269,7 +281,7 @@ impl Changes {
             root: root.to_path_buf(),
             namespaces,
             existing_namespaces,
-            sentinels,
+            marker,
             pending: BTreeSet::new(),
             after: 0,
             barrier_started: None,
@@ -290,11 +302,16 @@ impl Changes {
         eprintln!("native listing barrier sampled after={}", self.after);
         let nonce = uuid::Uuid::new_v4().to_string();
         self.pending.clear();
-        for (namespace, directory) in &self.existing_namespaces {
+        // FSEvents orders this entire stream. A fence in the private
+        // index directory leaves every source membership stamp untouched.
+        for directory in self.existing_namespaces.values() {
             checked(directory.verify())?;
-            checked(directory.replace_file(BARRIER, nonce.as_bytes()))?;
-            self.pending.insert(self.sentinels[namespace].clone());
         }
+        let root = &self.existing_namespaces[&self.root];
+        let index = checked(root.ensure_child("listing-metadata"))?;
+        checked(index.replace_file(BARRIER, nonce.as_bytes()))?;
+        checked(index.verify())?;
+        self.pending.insert(self.marker.clone());
         self.barrier_started = Some(Instant::now());
         Ok(())
     }
@@ -340,7 +357,7 @@ impl Changes {
                 batch.restart = true;
                 break;
             }
-            if self.sentinels.values().any(|path| *path == event.path) {
+            if self.marker == event.path {
                 if event.id > self.after {
                     self.pending.remove(&event.path);
                 }
@@ -353,7 +370,6 @@ impl Changes {
                 );
                 continue;
             }
-            self.dirty = true;
             let rename = event.path.starts_with(self.root.join("renames"));
             let control = rename
                 || ["name_routes", "labels"]
@@ -372,6 +388,7 @@ impl Changes {
                 break;
             }
             if let Some(key) = Key::at(&self.root, &event.path) {
+                self.dirty = true;
                 keys.insert(key.0);
             }
         }

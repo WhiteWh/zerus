@@ -78,6 +78,8 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
   };
   const check = (ok: boolean, label: string) => { if (!ok) failures.push(label); };
   const q = <T extends HTMLElement = HTMLElement>(selector: string) => root.querySelector<T>(selector)!;
+  const updateStatus = (status: string, caption: string) =>
+    applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key, row: { ...row, status, caption } }] });
   for (const [index, width] of [880, 452, 360].entries()) {
     const rev = draft.rev + index * 6;
     root.style.width = `${width}px`;
@@ -181,8 +183,6 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
     }) && Math.abs(group.left + group.width / 2 - bar.left - bar.width / 2) < .5
       && (statusBounds.right <= group.left || statusBounds.top >= group.bottom),
       `four centered Activity controls clear of the status at ${width}`);
-    const updateStatus = (status: string, caption: string) =>
-      applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key, row: { ...row, status, caption } }] });
     updateStatus("ready", "Ready");
     await frame();
     const readyLabel = q(".cmp-live-label").getBoundingClientRect();
@@ -224,15 +224,19 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
     apply({ ...draft, rev: rev + 4, waiting, status: waiting, can_send: false });
     await frame();
     const notice = q<HTMLButtonElement>(".cmp-status-row .cmp-draft-notice");
-    // Narrow layouts put elapsed time on a second row. The notice replaces
-    // both lines and stays centered in the original status area.
+    // The full notice needs the space below navigation even at 880px.
+    // Only the top edge may move. The editor and send button stay put.
     const noticeBounds = notice.getBoundingClientRect();
+    const waitingStatus = q(".cmp-session-status").getBoundingClientRect();
     check(notice.textContent === waiting && !!notice.closest(".waiting")
       && noticeBounds.x === labelBounds.x && noticeBounds.height === labelBounds.height
-      && Math.abs(noticeBounds.y + noticeBounds.height / 2 - statusBounds.y - statusBounds.height / 2) < .5
+      && Math.abs(noticeBounds.y + noticeBounds.height / 2 - waitingStatus.y - waitingStatus.height / 2) < .5
+      && navigation.getBoundingClientRect().bottom <= waitingStatus.top
+      && (width === 880 ? notice.firstElementChild!.scrollWidth <= notice.firstElementChild!.clientWidth
+        : composer.getBoundingClientRect().height === composerHeight)
       && q(".cmp-work-indicator") === indicatorNode && q(".cmp-metrics").getBoundingClientRect().x === metrics.x
-      && composer.getBoundingClientRect().height === composerHeight && editor.getBoundingClientRect().top === field.top
-      && send.getBoundingClientRect().top === button.top, `waiting status preserves geometry at ${width}`);
+      && editor.getBoundingClientRect().top === field.top && send.getBoundingClientRect().top === button.top,
+      `waiting status keeps the editor in place at ${width}`);
     check(controls.every((b, i) => b.isConnected && b.getBoundingClientRect().x === positions[i]),
       `Activity controls stay put across status and draft changes at ${width}`);
     notice.click();
@@ -242,6 +246,37 @@ async function actionBar(root: HTMLElement, apply: (next: ComposerView) => void)
     details.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     editor.blur();
   }
+  // With the full context label alone, the centered controls fit below the
+  // old 560px breakpoint. Changing the content can change the layout too.
+  root.style.width = "572px"; // 540px inside the fixture padding
+  const contextOnly: ComposerView = { ...draft, cache: view.cache,
+    context: { ...draft.context, text: "84% (216.4k/258.4k)", percent: 84, tone: "warning" } };
+  updateStatus("ready", "Ready");
+  apply({ ...contextOnly, rev: 20 });
+  await frame();
+  const bar = q(".cmp-status-row");
+  const navigation = q(".cmp-activity-controls");
+  const centered = () => {
+    const row = bar.getBoundingClientRect(), group = navigation.getBoundingClientRect();
+    return Math.abs(group.left + group.width / 2 - row.left - row.width / 2) < .5;
+  };
+  const inline = () => {
+    const group = navigation.getBoundingClientRect();
+    const left = q(".cmp-session-status").getBoundingClientRect(), right = q(".cmp-metrics").getBoundingClientRect();
+    return centered() && left.right <= group.left && group.right <= right.left
+      && bar.getBoundingClientRect().height === 26;
+  };
+  check(inline() && q(".cmp-metrics > button").textContent === contextOnly.context.text, "full context and Ready fit at 540px");
+  updateStatus("working", "Working");
+  await frame();
+  check(inline() && !!q(".cmp-elapsed"), "the timer fits beside centered navigation at 540px");
+  apply({ ...contextOnly, rev: 21, cache: { ...draft.cache, label: "Cache expires in 46 minutes" } });
+  await frame();
+  check(centered() && navigation.getBoundingClientRect().bottom <= q(".cmp-metrics").getBoundingClientRect().top
+    && q(".cache-chip").textContent === "Cache expires in 46 minutes", "wide metrics move navigation above without shortening labels");
+  apply({ ...contextOnly, rev: 22 });
+  await frame();
+  check(inline(), "navigation returns to the status row when metrics shrink");
   if (captureNotice) {
     root.style.width = "880px";
     apply({ ...draft, rev: 32, text: "" });

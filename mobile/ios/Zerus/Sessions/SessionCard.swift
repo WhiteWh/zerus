@@ -21,9 +21,9 @@ struct SessionCard: View {
         let team = children.isEmpty ? entry.team : (entry.team ?? SessionTeam()).withSubagents(children)
         let collapsed = model.teamCollapsed(session)
         let expanded = !children.isEmpty && !collapsed
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 5) {
             NavigationLink(value: SessionRoute(target: session.target)) {
-                VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 10) {
                         ProviderBadge(agent: session.agent, size: 22)
                         if let parent = ChildSessions.parent(session.raw), parent.live {
@@ -32,10 +32,13 @@ struct SessionCard: View {
                                 .accessibilityLabel("Supervised by \(parent.shortName). Only requests that need you notify you.")
                         }
                         Text(SessionFilters.label(session))
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                             .foregroundStyle(Theme.onSurface)
                         Spacer(minLength: 4)
+                        if SessionFavorites.read(session)?.on == true {
+                            Image(systemName: "star.fill").font(.caption).foregroundStyle(Theme.amber).accessibilityLabel("Favorite")
+                        }
                         if SessionNotificationPreferences.muted(session) {
                             Image(systemName:"bell.slash").foregroundStyle(Theme.muted).accessibilityLabel("Notifications muted on all devices")
                         }
@@ -53,7 +56,7 @@ struct SessionCard: View {
                     if !archived.isEmpty { Text("Archived \(archived)").font(.caption2).foregroundStyle(Theme.muted) }
                     Text(online && SessionFilters.waitingIdle(session) ? SessionFilters.waitingLabel(session)
                          : (session.preview.isEmpty ? "Open to view activity" : session.preview))
-                        .font(.subheadline)
+                        .font(.footnote)
                         .foregroundStyle(Theme.muted)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
@@ -80,8 +83,11 @@ struct SessionCard: View {
                 }
             }
         }
-        .padding(14)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
+        .padding(10)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 11))
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            FavoriteAction(row: session).tint(.orange)
+        }
         .contextMenu { SessionCopyMenu(session: session) }
     }
 }
@@ -281,6 +287,7 @@ struct SessionCopyMenu: View {
     var body: some View {
         let conversation = model.conversation!
         let target = session.target
+        FavoriteAction(row: session)
         ForEach(Array(conversation.sessionMenu(session).enumerated()), id: \.offset) { _, section in
             Section {
                 ForEach(section) { item in

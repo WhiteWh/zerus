@@ -6,7 +6,6 @@ hooks or a conversation.
 """
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -20,7 +19,7 @@ Base = type('ThemeFixture', (unittest.TestCase,), {
     if name not in ('__dict__', '__weakref__') and not name.startswith('test_')})
 
 AGENT = r'''#!PYTHON
-import os, pathlib, signal, sys, termios, tty
+import os, pathlib, select, sys, termios, tty
 root=pathlib.Path.home()
 if sys.argv[1:]==['--help']:
     print('Usage: claude [options] [prompt]');sys.exit(0)
@@ -29,20 +28,32 @@ if sys.argv[1:]==['--version']:
 fd=sys.stdin.fileno();original=termios.tcgetattr(fd);tty.setraw(fd)
 def draw(text):
     os.write(1,('\x1b[?2004h\x1b[2J\x1b[H'+text.replace('\n','\r\n')).encode())
-def repaint(*_):
+def repaint():
     draw((root/'theme-screen').read_text())
+pipe=root/f'theme-repaint-{os.getpid()}'
+os.mkfifo(pipe,0o600)
+redraw=os.open(pipe,os.O_RDWR|os.O_NONBLOCK)
 repaint()
-signal.signal(signal.SIGUSR1, repaint)
-(root/'theme-agent-ready').touch()
+ready_path = root/'theme-agent-ready'
+pending = ready_path.with_suffix('.tmp')
+pending.write_text(str(os.getpid()))
+pending.replace(ready_path)
 try:
     while True:
+        ready,_,_=select.select([fd,redraw],[],[])
+        if redraw in ready:
+            if os.read(redraw,1)!=b'R':raise RuntimeError('invalid redraw request')
+            repaint()
+        if fd not in ready:continue
         value=os.read(fd,4096)
         if not value:break
         if value==b'\x04':break
         with (root/'theme-received').open('ab') as log:log.write(value)
         if value==b'\r' and not (root/'theme-remains').exists():
             draw("Welcome to Claude Code v2.1.322\n\nSelect login method:\n\n❯ 1. Claude account with subscription\n  2. Anthropic Console account\n  3. 3rd-party platform\n")
-finally:termios.tcsetattr(fd,termios.TCSANOW,original)
+finally:
+    os.close(redraw)
+    termios.tcsetattr(fd,termios.TCSANOW,original)
 '''
 
 
@@ -68,9 +79,20 @@ class ClaudeTheme(Base):
         subprocess.run([test_pause.TMUX, '-S', self.socket, '-f', str(config), 'start-server'],
                        env=self.env, capture_output=True, check=True, timeout=5)
         self.hgs('claude','p','-n',tag,'-d')
-        self.wait(lambda:(self.root/'theme-agent-ready').exists())
-        self.wait(lambda:self.binding(self.name).get('pid'))
-        return self.binding(self.name)
+        # A new binding initially names the supervisor. The scripted agent
+        # can create its PID-specific pipe before its own binding is published.
+        ready = self.root/'theme-agent-ready'
+        self.wait(ready.exists)
+        agent_pid = int(ready.read_text())
+        record = {}
+
+        def bound():
+            nonlocal record
+            record = self.binding(self.name)
+            return record.get('pid') == agent_pid
+
+        self.wait(bound)
+        return record
 
     def claims(self):
         directory=self.root/'state/claude-theme-confirmations'
@@ -108,13 +130,17 @@ class ClaudeTheme(Base):
         screen = (test_pause.REPO/'tests/fixtures/claude-security-notes-first-run.txt').read_text()
         (self.root/'theme-screen').write_text(screen)
         record = self.launch('security-notes', height=40)
+        # Only the ready scripted TUI owns this pipe. Queue each redraw in its
+        # input loop without signalling a PID or injecting terminal keystrokes.
+        redraw_fd = os.open(self.root/f"theme-repaint-{record['pid']}", os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, redraw_fd)
 
         def inspect():
             return json.loads(self.hgs('inspect', self.name))
 
         def repaint(frame, marker):
             (self.root/'theme-screen').write_text(frame)
-            os.kill(record['pid'], signal.SIGUSR1)
+            self.assertEqual(os.write(redraw_fd, b'R'), 1)
 
             def visible():
                 result = subprocess.run(

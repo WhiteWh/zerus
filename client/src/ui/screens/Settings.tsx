@@ -1,15 +1,27 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onMount } from "solid-js";
+import { rememberList, viewSlot, type ListPosition } from "../view-memory";
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
 import { Dynamic } from "solid-js/web";
 import { CatalogHeader, CatalogSidebar } from "../components/CatalogSidebar";
 import { CatalogSearch } from "../components/CatalogSearch";
 import { Icon } from "../lib/icons";
-import { available, section, setSection, type SectionId } from "./settings/sections";
+import { available, section, setSection, settingsDestination, type SectionId } from "./settings/sections";
 import { settingsIndex, type SettingsResult } from "./settings/search";
 import { tr } from "../../i18n";
 
+const useSettingsView = viewSlot(() => ({
+  query: "", previous: "", previousTop: 0, destination: settingsDestination, id: section(), nav: {} as ListPosition, body: {} as ListPosition,
+}));
+
 export function SettingsScreen() {
   let scroller!: HTMLDivElement, nav!: HTMLElement;
-  const [query, setQuery] = createSignal("");
+  const saved = useSettingsView();
+  const returning = saved.destination === settingsDestination && saved.id === section() && saved.nav.top !== undefined;
+  const [query, setQuery] = createSignal(returning ? saved.query : "");
+  const [previousSearch, setPreviousSearch] = createSignal(!returning && saved.query ? saved.query : saved.previous);
+  if (!returning && saved.query) saved.previousTop = saved.nav.top ?? 0;
+  onCleanup(() => Object.assign(saved, {
+    query: query(), previous: previousSearch(), id: section(), destination: settingsDestination,
+  }));
   const filtering = () => !!query().trim();
   const current = createMemo(() => available().find(s => s.id === section()) ?? available()[0]);
   const index = createMemo(() => settingsIndex(available(), tr));
@@ -23,15 +35,33 @@ export function SettingsScreen() {
     marked = undefined;
     scroller.scrollTop = 0;
   };
+  const leaveSearch = () => {
+    if (filtering()) {
+      setPreviousSearch(query());
+      saved.previousTop = nav.scrollTop;
+    }
+    setQuery("");
+  };
+  const returnToSearch = () => {
+    setQuery(previousSearch());
+    setPreviousSearch("");
+    queueMicrotask(() => {
+      nav.scrollTop = saved.previousTop;
+      nav.parentElement?.querySelector<HTMLInputElement>("input[type=search]")?.focus({ preventScroll: true });
+    });
+  };
   // Also handle direct opens from the rail, shortcuts and other pages. Each
   // component owns its first read, including when returning from another page.
   createEffect(on(section, (id, previous) => {
+    if (previous === undefined && returning) return;
     if (previous === id) current().refresh?.();
     setFocused(undefined);
-    setQuery("");
+    leaveSearch();
     reset();
     queueMicrotask(reveal);
   }));
+  rememberList(saved.nav, () => nav, returning);
+  rememberList(saved.body, () => scroller, returning);
   createEffect(on(filtering, searching => {
     if (searching) nav.scrollTop = 0;
     else queueMicrotask(reveal);
@@ -40,7 +70,7 @@ export function SettingsScreen() {
   const select = (id: SectionId) => {
     // A match on the current page is a scroll, not a request to reload a form.
     if (section() !== id) { setSection(id); return; }
-    setQuery("");
+    leaveSearch();
     reset();
   };
   const openResult = (result?: SettingsResult) => {
@@ -78,8 +108,15 @@ export function SettingsScreen() {
   return (
     <div class="catalog-layout set-page">
       <CatalogSidebar class="catalog-list-pane set-sidebar">
-        <CatalogHeader title={tr("Settings")} />
-        <CatalogSearch label={tr("Search settings")} value={query()} onChange={value => { setQuery(value); nav.scrollTop = 0; }}
+        <CatalogHeader title={tr("Settings")}>
+          <Show when={previousSearch() && !filtering()}>
+            <button type="button" class="icon-btn" title={tr("Back to search “%1”", previousSearch())}
+              aria-label={tr("Back to search “%1”", previousSearch())} onClick={returnToSearch}>
+              <Icon name="chevron-left" size={16} />
+            </button>
+          </Show>
+        </CatalogHeader>
+        <CatalogSearch label={tr("Search settings")} value={query()} onChange={value => { setPreviousSearch(""); setQuery(value); nav.scrollTop = 0; }}
           openFirst={() => { if (filtering()) openResult(results()[0]); else activeTab()?.focus(); }}
           focusFirst={() => (filtering() ? navButtons()[0] : activeTab())?.focus()} />
         <nav class="set-nav" ref={nav} aria-label={tr("Settings sections")} onKeyDown={onNavKey}>
@@ -101,7 +138,7 @@ export function SettingsScreen() {
           }>
             <div class="set-nav-list">
               <For each={results()} fallback={<div class="catalog-empty" role="status">{tr("No matching settings")}</div>}>
-                {result => <button type="button" class="set-nav-item set-result" onClick={() => openResult(result)}>
+                {result => <button type="button" class="set-nav-item set-result" data-view-key={result.section.id + "/" + result.anchor} onClick={() => openResult(result)}>
                   <Icon name={result.section.icon} size={16} />
                   <span>{tr(result.topic ?? result.section.label)}
                     <Show when={result.topic}><small>{tr(result.section.label)}</small></Show>

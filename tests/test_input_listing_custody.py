@@ -17,7 +17,7 @@ import test_input as fixtures
 import test_watch as watch
 
 
-@unittest.skipUnless(sys.platform == "linux" and fixtures.TMUX, "requires a private Linux tmux")
+@unittest.skipUnless(sys.platform in ("linux", "darwin") and fixtures.TMUX, "requires a private Linux or macOS tmux")
 class InputListingCustody(unittest.TestCase):
     def test_claude_inspect_helpers_settle_before_removing_the_receipt_database(self):
         from test_claude_settings import ClaudeSettings
@@ -63,6 +63,7 @@ class InputListingCustody(unittest.TestCase):
             if case._listing_worker.gate is not None:
                 case.tearDown()
 
+    @unittest.skipUnless(sys.platform == "linux", "checks the worker's open descriptors through /proc")
     def test_raw_watch_uses_the_owned_publisher_reaped_before_root_removal(self):
         case = watch.WatchStream("test_hello_catalog_snapshot_and_meta_match_the_listing_then_eof_ends_the_stream")
         case.setUp()
@@ -143,8 +144,17 @@ class InputListingCustody(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         worker = case._listing_worker
-        self.assertIn(case.name, {row["name"] for row in case.listing()["sessions"]})
-        previous = worker.process
+
+        def publisher_after(previous):
+            self.assertIn(case.name, {row["name"] for row in case.listing()["sessions"]})
+            # A complete listing can precede the monitor's return from Popen.
+            case.wait_for(lambda: worker.process is not None and worker.process is not previous)
+            current = worker.process
+            self.assertIsNone(current.poll())
+            worker.verify_gate()
+            return current
+
+        previous = publisher_after(None)
         for _ in range(2):
             disabled = subprocess.check_output(
                 [fixtures.HGS, "listing-index", "disable", "--json"], env=case.env, timeout=5,
@@ -153,12 +163,8 @@ class InputListingCustody(unittest.TestCase):
             self.assertEqual(previous.wait(timeout=5), 0)
             subprocess.run([fixtures.HGS, "listing-index", "enable", "--json"], env=case.env,
                            capture_output=True, check=True, timeout=5)
-            self.assertIn(case.name, {row["name"] for row in case.listing()["sessions"]})
-            self.assertIsNot(worker.process, previous)
-            self.assertIsNone(worker.process.poll())
-            worker.verify_gate()
+            previous = publisher_after(previous)
             self.assertFalse((case.state / "listing-coverage-v1/certified-attempt.json").exists())
-            previous = worker.process
         case.tearDown()
         self.assertEqual(previous.returncode, 0)
         self.assertFalse(case.root.exists())

@@ -4,13 +4,22 @@ use rusqlite::TransactionBehavior;
 use serde_json::json;
 use zerus_client_core::desktop::creation_worktree::{self as wire, Intent, Phase, Verified};
 
+// These plans exercise local service admission, including retry geometry.
+fn local(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.to_owned()
+    }
+}
+
 fn original(configuration: &str, epoch: &str) -> Verified {
     let creation = uuid::Uuid::new_v4().to_string();
     let request = uuid::Uuid::new_v4().to_string();
     let value = json!({"id":creation,"creation_schema":1,"created":1,"revision":4,
         "cmd":"codex","tag":"example","host":"","state":"worktree","auto":true,
-        "parent":"/srv","target":"/srv/repo","branch":"zerus-example",
-        "destination":"/srv/repo-zerus-example","worktree_common":"/srv/repo/.git",
+        "parent":local("/srv"),"target":local("/srv/repo"),"branch":"zerus-example",
+        "destination":local("/srv/repo-zerus-example"),"worktree_common":local("/srv/repo/.git"),
         "worktree_id":request,"worktree_receipts":true,
         "expected_machine":"22222222-2222-4222-8222-222222222222"});
     Intent {
@@ -158,7 +167,7 @@ fn shared_resource_total_counts_task_cache_and_worktree_exactly_once() {
             preparation_id: uuid::Uuid::new_v4().to_string(),
             operation_id: uuid::Uuid::new_v4().to_string(),
             configuration: location.configuration.clone(),
-            root: "/srv/example/cache".into(),
+            root: local("/srv/example/cache"),
             limit: 1,
             defer_ms: 0,
             policy_change: true,
@@ -425,9 +434,9 @@ fn retry_requires_literal_no_effects_and_the_same_original_geometry() {
         let mut next = retry(&original).intent;
         let mut value: serde_json::Value = serde_json::from_str(&next.original).unwrap();
         value[key] = json!(match key {
-            "expected_machine" => "33333333-3333-4333-8333-333333333333",
-            "branch" => "another-branch",
-            _ => "/other/path",
+            "expected_machine" => "33333333-3333-4333-8333-333333333333".to_owned(),
+            "branch" => "another-branch".to_owned(),
+            _ => local("/other/path"),
         });
         next.original = value.to_string();
         let tx = store
@@ -1489,7 +1498,7 @@ mod actor {
 
     /// The real owned executor, through the actor's own step checks, for a
     /// repository without an inherited upstream.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn real_owned_executor_creates_a_no_upstream_checkout_through_every_actor_step() {
         crate::self_exec::private_probe_with(
@@ -1498,7 +1507,7 @@ mod actor {
             96,
         );
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "run by real_owned_executor_creates_a_no_upstream_checkout_through_every_actor_step"]
     fn real_git_no_upstream_probe() {

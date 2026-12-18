@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it, vi } from "vitest";
-import { createComponent } from "solid-js";
+import { createComponent, createSignal } from "solid-js";
 import { render } from "solid-js/web";
+import { ViewMemory } from "../view-memory";
 import { translateWithCatalog } from "../../i18n";
 import ru from "../../i18n.ru.json";
 import { SettingsScreen } from "./Settings";
@@ -9,6 +10,7 @@ import { available, openSettings, resolveSection, section, setSection } from "./
 import { settingsIndex } from "./settings/search";
 import { keys, nativeText } from "../../store/shortcuts";
 import { modelServers } from "../../store/modelServers";
+import { teams } from "../../store/teams";
 
 const reads = vi.hoisted(() => ({ mount: vi.fn(), refresh: vi.fn() }));
 vi.mock("./settings/Worktrees", () => ({
@@ -63,8 +65,20 @@ it("ranks labels ahead of related terms, preserving distinct groups and English 
     expect(matches[0]?.anchor, q).toBe(anchor);
   }
   expect(search("width").filter(m => m.section.id === "appearance")).toHaveLength(1);
-  expect(search("notifications").map(m => m.anchor)).toEqual(["questions", "phone-notifications"]);
+  // WhiteWh fork: the Windows integration topic names Windows notifications.
+  const windows = /win32|windows/i.test(navigator.userAgent);
+  expect(search("notifications").map(m => m.anchor)).toEqual(["questions", "phone-notifications", ...(windows ? ["windows-integration"] : [])]);
   expect(search("   ")).toEqual([]);
+});
+
+// WhiteWh fork: Agent Teams are always on, so the team list width is always offered.
+it("shows the team list width in Appearance and search", () => {
+  mount();
+  const slider = () => document.querySelector<HTMLInputElement>('[aria-label="Default team list width"]');
+  const search = find(".set-sidebar input");
+  type(search, "Team list width");
+  expect(slider()?.value).toBe("1440");
+  expect(find(".set-result").textContent).toContain("Team list width");
 });
 
 // WhiteWh fork: the fork keeps its own Model servers section form (msf-*), so
@@ -132,4 +146,29 @@ it("filters commands by name or actual chord, and never resets an invisible row"
   expect(find(".kb-row[tabindex='0']").textContent).toContain("Go to Overview");
   key(field, "Escape");
   expect(document.querySelectorAll(".kb-row").length).toBeGreaterThan(10);
+});
+
+it("restores a window search, opens a direct destination and can go back to results", async () => {
+  const memory = new Map<symbol, unknown>();
+  const open = () => {
+    dispose = render(() => createComponent(ViewMemory.Provider, {
+      value: memory, get children() { return createComponent(SettingsScreen, {}); },
+    }), document.body.appendChild(document.createElement("div")));
+  };
+  open();
+  type(find(".set-sidebar input"), "worktree");
+  dispose!();
+  open();
+  expect((find(".set-sidebar input") as HTMLInputElement).value).toBe("worktree");
+  expect(find(".set-result")).toBeTruthy();
+  dispose!();
+  openSettings("keyboard");
+  open();
+  expect((find(".set-sidebar input") as HTMLInputElement).value).toBe("");
+  expect(find("#set-nav-keyboard").getAttribute("aria-selected")).toBe("true");
+  find(".catalog-header button").click();
+  await Promise.resolve();
+  expect((find(".set-sidebar input") as HTMLInputElement).value).toBe("worktree");
+  key(find(".set-sidebar input"), "Escape");
+  expect(find(".set-result")).toBeNull();
 });

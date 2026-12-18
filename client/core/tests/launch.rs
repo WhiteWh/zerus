@@ -1739,3 +1739,26 @@ fn a_chosen_folder_mode_rides_in_the_plan() {
     assert_eq!(folder.worktree_choice.as_deref(), Some("none"));
     assert!(!folder.auto);
 }
+
+#[test]
+fn cursor_launch_is_a_native_project_session() {
+    let mut launch = launch_of("cursor");
+    launch.account = "native-cursor".into();
+    let call = launch_invocation(&ComputerId::local(), &launch, "");
+    assert_eq!(
+        call.args,
+        [
+            "cursor",
+            "/srv/repo",
+            "--new",
+            "-n",
+            "fix",
+            "--launch-id",
+            "L-1",
+            "-d",
+            "--account",
+            "native-cursor"
+        ]
+    );
+    assert!(zerus_client_core::desktop::creation_launch::AGENTS.contains(&"cursor"));
+}

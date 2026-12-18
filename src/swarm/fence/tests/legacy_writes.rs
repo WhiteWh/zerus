@@ -226,7 +226,11 @@ fn g1_legacy_optional_readers_keep_the_original_local_budget() {
     g1_legacy_with_optional_readers(true);
 }
 
-struct G1DeadlineSource<'a>(G1LegacyTimeouts<'a>);
+struct G1DeadlineSource<'a> {
+    peers: G1LegacyTimeouts<'a>,
+    fast_export: Option<Value>,
+}
+
 impl Net for G1DeadlineSource<'_> {
     fn call(
         &self,
@@ -244,13 +248,34 @@ impl Net for G1DeadlineSource<'_> {
             .into());
         }
         let started = Instant::now();
-        let healthy = command == "replica-task"
-            && !self.0.optional.contains(route.nodes.last().unwrap());
-        let answer = self.0.call(swarm, route, command, input, deadline);
+        let healthy =
+            command == "replica-task" && !self.peers.optional.contains(route.nodes.last().unwrap());
+        let export = self
+            .fast_export
+            .as_ref()
+            .filter(|_| healthy && input.is_some_and(|v| v["cutover"]["action"] == "export"));
+        let answer = if let Some(reply) = export {
+            let request = input.unwrap();
+            assert_eq!(request["swarm_id"], swarm);
+            assert_eq!(request["project"], "p");
+            assert_eq!(request["task"], reply["task"]);
+            assert_eq!(request["store"], reply["store"]);
+            assert_eq!(reply["node_id"], route.nodes.last().unwrap().as_str());
+            let seal = request["cutover"]["seal"].as_str().unwrap();
+            assert!(seal.is_empty() || reply["cutover"]["seal"] == seal);
+            assert!(request["remaining_ms"].as_u64().unwrap() > 0);
+            Ok(reply.clone())
+        } else {
+            self.peers.call(swarm, route, command, input, deadline)
+        };
         if healthy {
-            eprintln!("G1 source action={:?} budget={:?} elapsed={:?} ok={}",
+            eprintln!(
+                "G1 source action={:?} budget={:?} elapsed={:?} ok={}",
                 input.and_then(|v| v["cutover"]["action"].as_str()),
-                deadline.saturating_duration_since(started), started.elapsed(), answer.is_ok());
+                deadline.saturating_duration_since(started),
+                started.elapsed(),
+                answer.is_ok()
+            );
         }
         let answer = answer?;
         if left(deadline).is_zero() {
@@ -324,7 +349,7 @@ fn g1_legacy_existing_admitted_source(
             .retain_cutover_proposal(&original.snapshot().unwrap(), &capture)
             .unwrap();
     }
-    let net = G1DeadlineSource(G1LegacyTimeouts {
+    let peers = G1LegacyTimeouts {
         inner: InProcess::new(&m, Faults::default()),
         optional: m
             .ids
@@ -334,7 +359,35 @@ fn g1_legacy_existing_admitted_source(
             .collect(),
         wait,
         wait_action: if pending { "export" } else { wait_action },
+    };
+    // The slow-reader cases require a fast, unchanged source. Generate its
+    // actual immutable Export before the timed round so native store latency
+    // cannot consume the last peer's turn. The immediate controls exercise
+    // the live exporter. All other calls and both deadline checks stay live.
+    let fast_export = (wait && peers.wait_action == "export").then(|| {
+        let source = &m.configs[&healthy];
+        let request = TaskRequest {
+            swarm_id: LockedStore::load(source)
+                .unwrap()
+                .data
+                .catalog
+                .swarm_id
+                .clone(),
+            project: "p".into(),
+            task: task.uuid().into(),
+            version: Default::default(),
+            updates: Vec::new(),
+            store: ProjectStore::store_id(&source.state.join("replica")).unwrap(),
+            remaining_ms: 2_000,
+            cutover: Some(reachable::Request::Export {
+                seal: original.cutover_seal().unwrap().unwrap().identity(),
+            }),
+        };
+        let reply = task_using(source, request, &peers.inner).unwrap();
+        assert_eq!(reply["cutover"]["kind"], "admitted");
+        reply
     });
+    let net = G1DeadlineSource { peers, fast_export };
     let started = Instant::now();
     let deadline = started + Duration::from_secs(15);
     let answer = if writer {
@@ -602,6 +655,7 @@ struct G1UnconfirmedSource<'a> {
     inner: InProcess<'a>,
     source: String,
     mode: u8,
+    expired: std::cell::Cell<bool>,
 }
 impl Net for G1UnconfirmedSource<'_> {
     fn call(
@@ -619,8 +673,15 @@ impl Net for G1UnconfirmedSource<'_> {
             let value = input.unwrap();
             let node = route.nodes.last().unwrap();
             if value["cutover"]["action"] == "export" && node == &self.source {
-                if self.mode == 2 {
-                    return self.inner.call(swarm, route, command, input, deadline);
+                if matches!(self.mode, 2 | 5) {
+                    let reply = self.inner.call(swarm, route, command, input, deadline)?;
+                    if self.mode == 5 {
+                        assert_eq!(reply["cutover"]["kind"], "admitted");
+                        assert_eq!(reply["cutover"]["seal"], value["cutover"]["seal"]);
+                        self.expired.set(true);
+                        TEST_ONE_SHOT_EXPIRY.set(Some(deadline));
+                    }
+                    return Ok(reply);
                 }
                 let answer = match self.mode {
                     0 => json!({}),
@@ -694,12 +755,16 @@ fn g1_confirm_retained_original(mode: u8) {
         capture
     };
     synced(&m, "a");
+    let _restore = RestoreExpiry(TEST_ONE_SHOT_EXPIRY.replace(None));
     let net = G1UnconfirmedSource {
         inner: InProcess::new(&m, Faults::default()),
         source: healthy_id,
         mode,
+        expired: std::cell::Cell::new(false),
     };
     let answer = catch_up_writer(&m.configs["a"], &net, "p", task.uuid(), soon());
+    assert_eq!(net.expired.get(), mode == 5);
+    assert!(TEST_ONE_SHOT_EXPIRY.get().is_none());
     let current = held(&m, "a", task.uuid()).unwrap();
     let exportable = ProjectStore::open(&m.configs["a"].state.join("replica"), "p")
         .unwrap()
@@ -750,4 +815,8 @@ fn g1_retained_confirmation_refuses_exact_seal_without_kind() {
 #[test]
 fn g1_retained_confirmation_refuses_exact_seal_with_wrong_kind() {
     g1_confirm_retained_original(4);
+}
+#[test]
+fn g1_retained_confirmation_refuses_exact_original_after_deadline() {
+    g1_confirm_retained_original(5);
 }

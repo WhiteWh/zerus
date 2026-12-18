@@ -4,6 +4,7 @@ use super::*;
 use crate::teams::ops::tests::{Harness, TEAM};
 use zerus_client_core::upstream_teams::action::TeamAction;
 mod controls;
+mod deletion;
 mod placement;
 
 fn sample() -> (Harness, Runtime, Arc<wire::Plan>, Arc<platform::FileLock>) {

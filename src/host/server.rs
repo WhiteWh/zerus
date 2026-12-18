@@ -499,14 +499,18 @@ mod windows {
             enabled,
         );
         host.complete_launch_reports_in(crate::state::launches::folder_in(state));
-        host.supervise_recovery_with(|| {
-            crate::self_exec::ensure().map_err(|error| error.to_string())?;
-            let cli = worker::stable_cli()?;
-            Worker::start("hgs-recovery-worker", move || {
-                console::spawn_hidden(&cli, &["recovery".into(), "worker".into()])
-            })
-            .map_err(|error| error.to_string())
-        });
+        let supervisor = |command: &'static str, thread: &'static str| {
+            move || {
+                crate::self_exec::ensure().map_err(|error| error.to_string())?;
+                let cli = worker::stable_cli()?;
+                Worker::start(thread, move || {
+                    console::spawn_hidden(&cli, &[command.into(), "worker".into()])
+                })
+                .map_err(|error| error.to_string())
+            }
+        };
+        host.supervise_recovery_with(supervisor("recovery", "hgs-recovery-worker"));
+        host.supervise_voice_with(supervisor("voice", "hgs-voice-worker"));
         let accepting = {
             let (host, listener) = (host.clone(), listener.clone());
             thread::Builder::new()

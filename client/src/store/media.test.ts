@@ -59,7 +59,7 @@ describe("media store", () => {
     expect(notices).toEqual(["Loading run.mp4 from arch…"]);
     expect(media.mediaViewer()).toBeUndefined();
     event!({ request: calls[1].request, state: "ready", code: "", detail: "", token: "b".repeat(32), kind: "video", size: 9, name: "run.mp4" });
-    expect(media.mediaViewer()).toMatchObject({ kind: "video", remote: true, machine: "arch" });
+    expect(media.mediaViewer()).toMatchObject({ kind: "video", remote: true, machine: "arch", size: 9 });
   });
 
   it("keeps an event's answer when the late loading reply comes after it", async () => {

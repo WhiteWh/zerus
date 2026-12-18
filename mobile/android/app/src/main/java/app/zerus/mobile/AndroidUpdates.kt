@@ -21,9 +21,18 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+// Only a numbered Dev build opts in. A preview label or debug signing key
+// alone is not consent to switch channels. Preserve existing selections.
+internal fun initialUpdateChannel(saved: String? = null, dev: Boolean = BuildConfig.DEV_UPDATE_CHANNEL): String =
+    when (saved) {
+        "stable", "dev" -> saved
+        null -> if (dev) "dev" else "stable"
+        else -> error("Invalid saved update channel.")
+    }
+
 data class UpdateState(val status: String = "loading", val available: AndroidUpdate? = null,
     val downloaded: AndroidUpdate? = null, val lastCheck: Long = 0, val sessionId: Int = -1,
-    val nonce: String = "", val error: String = "", val bytes: Long = 0, val channel: String = "dev",
+    val nonce: String = "", val error: String = "", val bytes: Long = 0, val channel: String = initialUpdateChannel(),
     val installProgress: Float? = null)
 
 class AndroidUpdates private constructor(private val context: Context) {
@@ -63,8 +72,7 @@ class AndroidUpdates private constructor(private val context: Context) {
                     output.toByteArray()
                 }
                 val value = JSONObject(bytes.toString(Charsets.UTF_8))
-                val channel = value.optString("channel", "dev")
-                require(channel in setOf("stable", "dev"))
+                val channel = initialUpdateChannel(if (value.has("channel")) value.getString("channel") else null)
                 UpdateState(value.getString("status"), (value.opt("available") as? String)?.let(UpdatePolicy::parseSaved),
                     (value.opt("downloaded") as? String)?.let(UpdatePolicy::parseSaved), value.optLong("lastCheck"),
                     value.optInt("sessionId",-1),value.optString("nonce"),value.optString("error"),channel=channel).also {

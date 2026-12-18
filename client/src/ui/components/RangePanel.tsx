@@ -1,6 +1,8 @@
-import { For, Show, createSignal, onMount, onCleanup, type JSX } from "solid-js";
+import { For, createSignal, onMount, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
-import { panelPlace, tabTarget } from "../sessions/archive-dates";
+import { RangeCalendar } from "./RangeCalendar";
+import { TextInput } from "../lib/TextField";
+import { dayInRange, localDay, panelPlace, tabTarget } from "../sessions/archive-dates";
 import { tr } from "../../i18n";
 
 /** Shared popup shell for archive and usage. Opening by pointer leaves text
@@ -39,7 +41,8 @@ export function AnchoredPanel(props: {
         return;
       }
       if (e.key !== "Tab") return;
-      const controls = [...panel.querySelectorAll<HTMLElement>("input:enabled, button:enabled, select:enabled")];
+      const controls = [...panel.querySelectorAll<HTMLElement>("input, button, select")]
+        .filter((el) => !el.hasAttribute("disabled") && el.tabIndex >= 0);
       const next = tabTarget(controls.length, controls.indexOf(document.activeElement as HTMLElement), e.shiftKey);
       e.preventDefault();
       if (next !== undefined) controls[next].focus();
@@ -97,51 +100,67 @@ export function RangePanel(props: {
   close: () => void;
   children?: JSX.Element;
 }) {
+  const available = (day: string) => dayInRange(day) && day >= props.min && day <= props.max;
+  const initialDay = () => [props.from, props.until, localDay(new Date())].find(available) ?? props.max;
+  const [cursor, setCursor] = createSignal(initialDay());
+  const [field, setField] = createSignal<"from" | "until">();
+  const invalidDate = () => [props.from, props.until].some((day) => day && !available(day));
+  // WebKit does not always focus a button when clicked. Start on the
+  // opener so an earlier text editor cannot keep receiving keystrokes.
+  onMount(() => props.anchor.focus({ preventScroll: true }));
+  function activate(key: "from" | "until", day: string) {
+    setField(key);
+    if (available(day)) setCursor(day);
+  }
   return (
-    <AnchoredPanel anchor={props.anchor} title={props.title} close={props.close}>
+    <AnchoredPanel anchor={props.anchor} title={props.title} close={props.close} class="range-panel">
       <div class="archive-pop-title">{props.title}</div>
       <div class="archive-pop-body">
         <div class="archive-pop-custom">
-          <label class="archive-pop-label" for={props.id + "-from"}>
-            {tr("From")}
-          </label>
-          <input
-            id={props.id + "-from"}
-            class="field"
-            type="date"
-            min={props.min}
-            max={props.max}
-            aria-label={props.fromLabel}
-            value={props.from}
-            onInput={(e) => props.edit("from", e.currentTarget.value)}
-          />
-          <label class="archive-pop-label" for={props.id + "-until"}>
-            {tr("Through")}
-          </label>
-          <input
-            id={props.id + "-until"}
-            class="field"
-            type="date"
-            min={props.min}
-            max={props.max}
-            aria-label={props.untilLabel}
-            value={props.until}
-            onInput={(e) => props.edit("until", e.currentTarget.value)}
-          />
-          {props.children}
-          <Show when={props.hint}>
-            <div class="hint archive-pop-hint" classList={{ invalid: props.invalid }}>
-              {props.hint}
-            </div>
-          </Show>
-          <div class="archive-pop-actions">
-            <button type="button" class="btn primary" disabled={!props.valid} onClick={props.apply}>
-              {tr("Apply range")}
-            </button>
-            <button type="button" class="btn" onClick={props.close}>
-              {tr("Cancel")}
-            </button>
+          <div class="range-fields">
+            <For each={["from", "until"] as const}>
+              {(key) => (
+                <label class="archive-pop-label" classList={{ active: field() === key }} for={props.id + "-" + key}>
+                  {key === "from" ? tr("From") : tr("Through")}
+                  <TextInput
+                    id={props.id + "-" + key}
+                    class="field"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck={false}
+                    placeholder={tr("YYYY-MM-DD")}
+                    aria-label={key === "from" ? props.fromLabel : props.untilLabel}
+                    aria-invalid={!!props[key] && !available(props[key])}
+                    value={props[key]}
+                    onFocus={() => activate(key, props[key])}
+                    onKeyDown={(e) => {
+                      if (e.key !== "ArrowDown" || e.isComposing) return;
+                      e.preventDefault();
+                      e.currentTarget.closest(".range-panel")?.querySelector<HTMLButtonElement>('.range-days [tabindex="0"]')?.focus();
+                    }}
+                    onInput={(e) => {
+                      const value = e.currentTarget.value;
+                      activate(key, value);
+                      props.edit(key, value);
+                    }}
+                  />
+                </label>
+              )}
+            </For>
           </div>
+          <RangeCalendar
+            cursor={available(cursor()) ? cursor() : initialDay()}
+            min={props.min} max={props.max}
+            from={available(props.from) ? props.from : ""}
+            until={available(props.until) ? props.until : ""}
+            label={field() === "until" ? props.untilLabel : props.fromLabel}
+            move={setCursor}
+            pick={(day) => {
+              const key = field() ?? "from";
+              props.edit(key, day);
+              setField(key === "from" ? "until" : undefined);
+            }}
+          />
         </div>
         <div class="archive-pop-quick">
           <div class="archive-pop-label">{tr("Quick ranges")}</div>
@@ -151,13 +170,32 @@ export function RangePanel(props: {
                 type="button"
                 class="archive-preset"
                 aria-pressed={props.active === i()}
-                onClick={() => props.stage(i())}
+                onClick={(e) => {
+                  e.currentTarget.focus({ preventScroll: true });
+                  props.stage(i());
+                  setField(undefined);
+                  setCursor(initialDay());
+                }}
               >
                 {caption}
               </button>
             )}
           </For>
+          {props.children}
         </div>
+      </div>
+      <div class="archive-pop-actions">
+        <div class="hint archive-pop-hint" classList={{ invalid: props.invalid || invalidDate() }} role="status">
+          {invalidDate() ? tr("Enter a valid date (YYYY-MM-DD).")
+            : props.until && props.from > props.until ? tr("End date must be on or after the start date.")
+            : props.hint}
+        </div>
+        <button type="button" class="btn primary" disabled={!props.valid || invalidDate()} onClick={props.apply}>
+          {tr("Apply range")}
+        </button>
+        <button type="button" class="btn" onClick={props.close}>
+          {tr("Cancel")}
+        </button>
       </div>
     </AnchoredPanel>
   );

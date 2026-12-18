@@ -1563,6 +1563,7 @@ dependencies = [
  "zerus-file-lock",
  "zerus-team-plan",
  "zerus-watch-protocol",
+ "zerus-windows-private",
 ]
 
 [[package]]
@@ -1624,6 +1625,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "zerus-windows-private"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

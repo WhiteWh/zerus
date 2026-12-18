@@ -1410,6 +1410,7 @@ fn action_kinds() -> Vec<String> {
             | TeamAction::Resume {}
             | TeamAction::Stop {}
             | TeamAction::Archive {}
+            | TeamAction::DeleteArchived { .. }
             | TeamAction::AdvanceBase { .. }
             | TeamAction::PauseMember { .. }
             | TeamAction::ResumeMember { .. }
@@ -1644,6 +1645,7 @@ fn action_kinds() -> Vec<String> {
         TeamAction::LeaveLeadNote {
             text: "Note".into(),
         },
+        TeamAction::DeleteArchived { targets: vec![] },
         TeamAction::ReadLeadNotice { card: 1 },
     ];
     let mut kinds: Vec<String> = samples

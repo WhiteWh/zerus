@@ -1,6 +1,211 @@
 use super::*;
 
 #[test]
+fn watch_checks_reopen_every_leaf_and_isolate_binding_folders() {
+    let root = fixture();
+    let store = Store::open(root.path()).unwrap();
+    let name = format!("{}.json", storage::label_key("codex/example/one"));
+    let mut stamps = Vec::new();
+    for folder in storage::BINDING_DIRS {
+        let parent = root.path().join(folder);
+        fs::create_dir_all(&parent).unwrap();
+        let file = if folder.ends_with("sessions") {
+            parent.join("11111111-1111-4111-8111-111111111111.json")
+        } else {
+            parent.join(&name)
+        };
+        fs::write(&file, b"one").unwrap();
+        let key = Key::at(root.path(), &file).unwrap();
+        let stamp = store.source_stamp(&key).unwrap().unwrap();
+        stamps.push((key.0, stamp));
+    }
+
+    let reader = pages::Reader::open_watch(store);
+    let mut checks = reader.source_checks(true);
+    for (source, stamp) in &stamps {
+        checks.verify(source, stamp).unwrap();
+    }
+    let (source, stamp) = &stamps[0];
+    checks.verify(source, stamp).unwrap();
+    let file = root.path().join(source);
+    fs::rename(&file, root.path().join("retired")).unwrap();
+    fs::write(&file, b"two").unwrap();
+    assert!(!checks.matches(source, stamp).unwrap());
+    fs::remove_file(&file).unwrap();
+    assert!(!checks.matches(source, stamp).unwrap());
+    checks.finish().unwrap();
+
+    std::os::unix::fs::symlink("retired", &file).unwrap();
+    assert!(reader.source_checks(true).matches(source, stamp).is_err());
+    assert!(reader.source_checks(true).matches("../bad.json", stamp).is_err());
+}
+
+#[test]
+fn watch_checks_refuse_a_detached_parent_at_finish_and_folder_change() {
+    for switch in [false, true] {
+        let root = fixture();
+        let store = Store::open(root.path()).unwrap();
+        let parent = root.path().join("bindings");
+        fs::create_dir_all(&parent).unwrap();
+        let file = path(&parent);
+        fs::write(&file, b"original").unwrap();
+        let key = Key::at(root.path(), &file).unwrap();
+        let stamp = store.source_stamp(&key).unwrap().unwrap();
+        let reader = pages::Reader::open_watch(store);
+        let mut checks = reader.source_checks(true);
+        checks.verify(&key.0, &stamp).unwrap();
+        fs::rename(&parent, root.path().join("detached")).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(&file, b"replacement").unwrap();
+        let error = if switch {
+            checks.matches(key.0.strip_prefix("bindings/").unwrap(), &stamp).unwrap_err()
+        } else {
+            checks.finish().unwrap_err()
+        };
+        assert!(matches!(error.downcast_ref(), Some(PublicationPending::ListingDirectoryStamp(_))));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn rename_staging_preserves_only_the_pinned_read_until_publication() {
+    let root = fixture();
+    let root = root.path();
+    let index = store::Index::Certified;
+    drop(Store::open(root).unwrap());
+    let mut work = None;
+    let mut step = || repair::background_for(root, index, &mut work).unwrap();
+    let cut = (0..128).find_map(|_| step().published_cut).unwrap();
+    let reader = pages::Reader::open_index(root, index).unwrap();
+    let page = reader.page(None).unwrap();
+    assert!(page.fresh);
+
+    let guard = storage::lock(Some(&root.join(".lock"))).unwrap();
+    let folder = root.join("renames");
+    let temp = tempfile::Builder::new()
+        .prefix(storage::ATOMIC_PREFIX)
+        .tempfile_in(&folder)
+        .unwrap();
+    // The worker can drain IN_CREATE even before the first byte.
+    assert!(step().entries > 0);
+    let transaction = json!({
+        "version": 1, "old": "claude/a", "new": "claude/b", "listing_epoch": cut.epoch
+    });
+    fs::write(temp.path(), transaction.to_string()).unwrap();
+    step();
+    assert!(repair::rename_writer_active(root).unwrap().is_none());
+    assert!(!reader.page(None).unwrap().fresh);
+
+    let journal = folder.join(format!("{}.json", uuid::Uuid::new_v4()));
+    temp.persist(&journal).unwrap();
+    step();
+    let pending = repair::rename_writer_active(root).unwrap().unwrap();
+    assert!(reader.unchanged_during_rename(&page, &pending.epoch).unwrap());
+    drop(guard);
+    step();
+    assert!(repair::rename_writer_active(root).unwrap().is_none());
+    assert!(!reader.unchanged_during_rename(&page, &pending.epoch).unwrap());
+    fs::remove_file(journal).unwrap();
+    assert!((0..128).any(|_| step().published_cut.is_some()));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_busy_shared_read_rechecks_the_same_pinned_rename_only() {
+    let root = fixture();
+    let root = root.path();
+    let index = store::Index::Certified;
+    drop(Store::open(root).unwrap());
+    let mut work = None;
+    let cut = (0..128)
+        .find_map(|_| repair::background_for(root, index, &mut work).unwrap().published_cut)
+        .unwrap();
+    let reader = pages::Reader::open_index(root, index).unwrap();
+    let page = reader.page(None).unwrap();
+    assert!(page.fresh);
+    let guard = storage::lock(Some(&root.join(".lock"))).unwrap();
+    let journal = root.join("renames").join(format!("{}.json", uuid::Uuid::new_v4()));
+    let record = json!({
+        "version": 1, "old": "claude/a", "new": "claude/b", "listing_epoch": cut.epoch
+    });
+    storage::atomic(&journal, &record.to_string()).unwrap();
+
+    let block = || {
+        let db = Connection::open(root.join("listing-metadata/index.sqlite3")).unwrap();
+        db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE").unwrap();
+        db
+    };
+    let deadline = || Instant::now() + Duration::from_secs(2);
+    let check = |epoch: &str| reader.unchanged_during_rename(&page, epoch);
+    let mut blocked = Some(block());
+    let mut attempts = 0;
+    assert!(listing::confirm_rename(root, deadline(), |epoch| {
+        attempts += 1;
+        let result = check(epoch);
+        if let Some(db) = blocked.take() {
+            assert!(result.as_ref().is_err_and(sqlite_busy));
+            drop(db);
+        }
+        result
+    }).unwrap());
+    assert_eq!(attempts, 2);
+
+    let blocked = block();
+    assert!(!listing::confirm_rename(root, deadline(), check).unwrap());
+    drop(blocked);
+    assert!(!listing::confirm_rename(root, Instant::now(), |_| panic!("expired")).unwrap());
+    assert!(!listing::confirm_rename(root, deadline(), |epoch| {
+        let result = check(epoch)?;
+        assert!(result);
+        // Even an identical transaction on a replacement inode is a new writer.
+        storage::atomic(&journal, &record.to_string()).unwrap();
+        Ok(result)
+    }).unwrap());
+    drop(guard);
+    assert!(!listing::confirm_rename(root, deadline(), |_| panic!("abandoned")).unwrap());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn rename_staging_cannot_cover_a_replacement_an_extra_entry_or_an_abandoned_write() {
+    for interruption in ["replacement", "extra", "abandoned", "other control"] {
+        let root = fixture();
+        let root = root.path();
+        fs::create_dir_all(root.join("labels")).unwrap();
+        let index = store::Index::Certified;
+        drop(Store::open(root).unwrap());
+        let mut work = None;
+        let mut step = || repair::background_for(root, index, &mut work).unwrap();
+        let cut = (0..128).find_map(|_| step().published_cut).unwrap();
+        let reader = pages::Reader::open_index(root, index).unwrap();
+        let page = reader.page(None).unwrap();
+        let guard = storage::lock(Some(&root.join(".lock"))).unwrap();
+        let folder = root.join("renames");
+        let temp = tempfile::Builder::new()
+            .prefix(storage::ATOMIC_PREFIX)
+            .tempfile_in(&folder)
+            .unwrap();
+        assert!(step().entries > 0);
+        match interruption {
+            "replacement" => {
+                let path = folder.join(format!("{}.json", uuid::Uuid::new_v4()));
+                let transaction = json!({
+                    "version": 1, "old": "claude/a", "new": "claude/b", "listing_epoch": cut.epoch
+                });
+                fs::write(path, transaction.to_string()).unwrap();
+                drop(temp);
+                assert!(repair::rename_writer_active(root).unwrap().is_some());
+            }
+            "extra" => fs::write(folder.join("extra"), []).unwrap(),
+            "abandoned" => drop(guard),
+            _ => fs::write(root.join("labels/changed"), []).unwrap(),
+        }
+        assert!((0..16).any(|_| !step().complete), "{interruption}");
+        assert!(!reader.unchanged_during_rename(&page, &cut.epoch).unwrap(), "{interruption}");
+    }
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn resident_repair_rebuilds_an_in_place_rollback_to_the_retained_cut() {
     let root = fixture();

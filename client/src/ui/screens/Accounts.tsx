@@ -1,10 +1,11 @@
+import { rememberList, viewSlot, type ListPosition } from "../view-memory";
 import { CatalogHeader, CatalogSidebar } from "../components/CatalogSidebar";
 import { CatalogSearch } from "../components/CatalogSearch";
 import { Dropdown } from "../lib/Dropdown";
 import { TextInput } from "../lib/TextField";
 import { For, Index, Show, Switch, Match, createEffect, createMemo, createSignal, lazy, Suspense, on, onCleanup } from "solid-js";
 import { accountCards, keepAccountList } from "./account-list";
-import { Icon } from "../lib/icons";
+import { AGENT_LABEL, Icon } from "../lib/icons";
 import { MachineTile } from "../components/MachineTile";
 import { MachineLabel } from "../components/MachineLabel";
 import { Actions, Spinner, Status } from "../components/Status";
@@ -15,7 +16,7 @@ import type { Account, Profile, AccountHost, LocalUsage, ModelUsage, Spend, Subs
 import type { UsageKeyAction } from "../../bridge";
 import { agentKind, catalog } from "../../store/catalog";
 import { machineCards } from "../../store/machines";
-import { accountMachine, accountsPage, activeAccounts, loadAccounts, requestedProfile, setAccountMachine, setRequestedProfile } from "../../store/accounts";
+import { accountDestination, accountMachine, accountsPage, activeAccounts, loadAccounts, requestedProfile, setAccountMachine, setRequestedProfile } from "../../store/accounts";
 import { connectionOf, osOf } from "../../store/overview";
 import { useNow } from "../../store/latest";
 import { setPage, showProfileUsage } from "../../store/ui";
@@ -92,13 +93,14 @@ function AccountRow(props: { a: Account; now: number; selected: boolean }) {
   const pick = () => {
     closeManagement();clearManagementNotice();
     setSelectedSubscription(undefined);
+    setRequestedProfile(undefined);
     setSelectedAccount(props.a.key);
     setSelectedProfile(memberOf(props.a, undefined, accountMachine())?.key);
   };
   return (
     <button class="acct-row" classList={{ on: on() }} aria-current={on()} title={props.a.members.map((m) => `${m.machine}${tags().has(m.key) ? ` ${tags().get(m.key)}` : ""}: ${trText(m.permission_label)}`).join("\n")} onClick={pick}>
       {/* Keep the same large agent tile and small account mark as session cards. */}
-      <span class="acct-av"><AgentTile agent={agentKind(props.a.provider)} /></span>
+      <span class="acct-av" role="img" aria-label={AGENT_LABEL[agentKind(props.a.provider)]}><AgentTile agent={agentKind(props.a.provider)} /></span>
       <span class="acct-l1">
         <AccountGlyph mark={accountBadge(props.a)} />
         <b class="ell grow">{props.a.label}</b>
@@ -146,7 +148,7 @@ function UsagePanel(props: { a: Account } | { s: Subscription }) {
       <Show when={subscription()} fallback={<>
         <Show when={u().offline}><Status>{tr("Machine is offline. Showing the last available account data.")}</Status></Show>
         <Show when={u().refreshing}><Status kind="busy">{tr("Updating… Previous values remain visible.")}</Status></Show>
-        <Show when={!u().refreshing && u().refresh_error}><Status kind="warn">{tr("Update failed. Showing the last available values.")}</Status></Show>
+        <Show when={!u().refreshing && u().refresh_error && (u().provider !== "cursor" || u().windows.length > 0)}><Status kind="warn">{tr("Update failed. Showing the last available values.")}</Status></Show>
         <Show when={rateLimitNotice(u(), now())}><Status kind="warn">{rateLimitNotice(u(), now())}</Status></Show>
         <Show when={!u().windows.length && !u().balances.length && !u().offline}><p>{stateText(u())}</p></Show>
       </>}>
@@ -284,10 +286,10 @@ function Detail(props: { a: Account }) {
     });
   };
   const shown = () => visibleMembers(props.a, m().key);
-  const nativeConfig = () => props.a.provider === "opencode" || props.a.provider === "hermes";
+  const nativeConfig = () => props.a.provider === "opencode" || props.a.provider === "hermes" || props.a.provider === "cursor";
   // zerus-f0uz8: one permission mode for the account unless it keeps one per computer.
   const perComputer = () => !!props.a.permissions_per_computer;
-  const defaultable = () => props.a.provider !== "dsh" && props.a.provider !== "agy" && !nativeConfig();
+  const defaultable = () => props.a.provider !== "dsh" && props.a.provider !== "agy" && (!nativeConfig() || props.a.provider === "cursor");
   const tags = createMemo(() => profileTags(props.a));
   const [markEditor, setMarkEditor] = createSignal<{ origin: HTMLElement }>();
   // The selected machine, with its profile tag when another profile shares it.
@@ -315,7 +317,9 @@ function Detail(props: { a: Account }) {
     <div class="acct-detail">
       <div class="acct-title">
         <div class="acct-title-main">
-          <AccountGlyph mark={accountBadge(props.a)} size={32} />
+          <AgentTile agent={agentKind(props.a.provider)} />
+          <span class="sr-only">{AGENT_LABEL[agentKind(props.a.provider)]}</span>
+          <AccountGlyph mark={accountBadge(props.a)} size={24} />
           <h2 class="ell" title={props.a.label} aria-label={props.a.label}>{props.a.label}</h2>
           <AgentBadge agent={agentKind(props.a.provider)} />
           <SignPill state={signState(m())} />
@@ -486,6 +490,7 @@ function SubscriptionRow(props: { s: Subscription; now: number; selected: boolea
   const tier = () => props.s.usage.identity.plan;
   const pick = () => {
     closeManagement();clearManagementNotice();
+    setRequestedProfile(undefined);
     setSelectedSubscription(props.s.key);
   };
   return (
@@ -547,14 +552,15 @@ function SubscriptionDetail(props: { s: Subscription }) {
   );
 }
 
-function AccountFilterLabel(props: { label: string; icon: string; provider?: string }) {
+function AccountFilterLabel(props: { label: string; short?: string; icon: string; provider?: string }) {
   return <>
     <span class="acct-filter-icon" style={{ color: props.provider ? `var(--z-agent-${agentKind(props.provider)})` : undefined }}>
       <Show when={props.provider} fallback={<Icon name={props.icon} size={14} />}>
         {(provider) => <ProviderGlyph agent={agentKind(provider())} size={14} />}
       </Show>
     </span>
-    <span class="acct-filter-label ell">{props.label}</span>
+    <span class="acct-filter-label ell" classList={{ "has-short": !!props.short }}>{props.label}</span>
+    <Show when={props.short}><span class="acct-filter-short ell">{props.short}</span></Show>
   </>;
 }
 
@@ -583,6 +589,10 @@ function AccountConnection(props: { offline: readonly AccountHost[]; allOffline:
   </details>;
 }
 
+const useAccountsView = viewSlot(() => ({
+  query: "", provider: "*", sort: "agent" as AccountSort, list: {} as ListPosition, destination: accountDestination,
+}));
+
 export function AccountsScreen() {
   onCleanup(() => { closeManagement(); clearManagementNotice(); });
   // An edit can remove the selected row or change its identity. Never render
@@ -595,9 +605,12 @@ export function AccountsScreen() {
     }));
   }
   const view = accountsPage;
-  const [query, setQuery] = createSignal("");
-  const [provider, setProvider] = createSignal("*");
-  const [sort, setSort] = createSignal<AccountSort>("agent");
+  const saved = useAccountsView();
+  const returning = saved.destination === accountDestination && !requestedProfile();
+  const [query, setQuery] = createSignal(returning ? saved.query : "");
+  const [provider, setProvider] = createSignal(returning ? saved.provider : "*");
+  const [sort, setSort] = createSignal(saved.sort);
+  onCleanup(() => Object.assign(saved, { query: query(), provider: provider(), sort: sort(), destination: accountDestination }));
   const accounts = createMemo(() => activeAccounts(view().accounts));
   const providerOptions = createMemo(() => {
     const values = new Set(accounts().map((a) => a.provider));
@@ -645,12 +658,12 @@ export function AccountsScreen() {
     const selected = accountMachine();
     if (!options.some((option) => option.value === selected))
       options.push({ value: selected, label: cachedMachineName() ?? tr("Unavailable"), icon: "wifi-off" });
-    return options.map(({ value, label, icon }) => ({ value, textValue: label, label: () => <AccountFilterLabel label={label} icon={icon} /> }));
+    return options.map(({ value, label, icon }) => ({ value, textValue: label, label: () => <AccountFilterLabel label={label} short={value === "*" ? tr("Machines") : undefined} icon={icon} /> }));
   });
   const agentOptions = createMemo(() => [
     { value: "*", label: tr("All agents"), provider: undefined },
     ...providerOptions().map((value) => ({ value, label: providerName(value), provider: value })),
-  ].map(({ value, label, provider }) => ({ value, textValue: label, label: () => <AccountFilterLabel label={label} icon="users" provider={provider} /> })));
+  ].map(({ value, label, provider }) => ({ value, textValue: label, label: () => <AccountFilterLabel label={label} short={value === "*" ? tr("Agents") : undefined} icon="users" provider={provider} /> })));
   const sortOptions = createMemo(() => [
     { value: "agent", label: tr("Agent type, then name"), icon: "list-tree" },
     { value: "name", label: tr("Account name"), icon: "arrow-down" },
@@ -668,6 +681,8 @@ export function AccountsScreen() {
   // Only deliberate navigation reveals the selection. A catalog or usage
   // update can change even the selected account's key without a gesture.
   createEffect(on([query, provider, accountMachine, sort], reveal));
+  // A dashboard snapshot can arrive before the full account catalog.
+  rememberList(saved.list, () => list, returning, () => view().snapshot && (cards().size > 0 || plans().size > 0));
   // An Overview card asks for a profile: select its account once it is listed.
   createEffect(() => {
     const key = requestedProfile();
@@ -725,9 +740,15 @@ export function AccountsScreen() {
       pane.querySelector<HTMLElement>(selector)?.focus();
     });
   });
-  const current = createMemo(() => pickedSubscription() ? undefined
-    : visible().find((a) => a.key === selectedAccount())
-      ?? visible().find((a) => a.members.some(m => m.key === selectedProfile()))
+  // A stale profile must never transfer controls to another member of the
+  // same account. Wait for the requested key or a deliberate new selection.
+  const profileMissing = createMemo(() => {
+    const key = requestedProfile() ?? selectedProfile();
+    return !!key && !!accounts().length && !accounts().some(a => a.members.some(m => m.key === key));
+  });
+  const current = createMemo(() => pickedSubscription() || profileMissing() ? undefined
+    : visible().find((a) => a.members.some(m => m.key === selectedProfile()))
+      ?? visible().find((a) => a.key === selectedAccount())
       ?? visible()[0]);
   const filterName = () => view().hosts.find((h) => h.computer === accountMachine())?.name ?? cachedMachineName() ?? tr("Unavailable");
   let details: HTMLDivElement | undefined;
@@ -750,13 +771,13 @@ export function AccountsScreen() {
       <CatalogSidebar ref={element => { pane = element; }} class="acct-pane" label={tr("Agent accounts")}>
         <div class="acct-panel">
           <div class="acct-toolbar">
-            <CatalogHeader class="acct-head" title={tr("Agent accounts")}>
+            <CatalogHeader class="acct-head" title={tr("Accounts")}>
+              <span class="grow" />
               <button type="button" class="icon-btn acct-refresh" aria-label={tr("Refresh accounts")} aria-busy={view().busy} disabled={view().busy || managementBusy()}
                 title={view().busy ? tr("Updating accounts… %1 remaining", view().pending) : tr("Refresh accounts")} onClick={() => void loadAccounts(true)}>
                 <Show when={!view().busy} fallback={<Spinner />}><Icon name="refresh-cw" size={16} /></Show>
               </button>
-              <span class="grow" />
-              <button type="button" class="btn primary acct-header-add" aria-label={tr("Add account")} title={view().no_hosts ?? (allOffline() ? tr("All machines are offline") : tr("Add account"))}
+              <button type="button" class="btn primary catalog-add acct-header-add" aria-label={tr("Add account")} title={view().no_hosts ?? (allOffline() ? tr("All machines are offline") : tr("Add account"))}
                 disabled={controlsDisabled() || allOffline() || managementBusy()} onClick={event=>{accountManagement.close();accountUsageKeys.close();accountManagement.clearNotice();accountUsageKeys.clearNotice();void accountSetup.open("add",event.currentTarget,"","",accountMachine());}}>
                 <Icon name="add" size={16} /><span>{tr("Add account")}</span>
               </button>
@@ -778,9 +799,9 @@ export function AccountsScreen() {
                 if (row) { layout.cancel(); row.focus(); row.click(); }
               }} />
             <div class="acct-filters">
-              <Dropdown class="acct-filter" aria-label={tr("Machine")} value={accountMachine()} disabled={controlsDisabled()}
+              <Dropdown class="acct-filter" title={machineOptions().find(option => option.value === accountMachine())?.textValue} aria-label={tr("Machine")} value={accountMachine()} disabled={controlsDisabled()}
                 onChange={(value) => { changed(); setAccountMachine(value); }} options={machineOptions()} />
-              <Dropdown class="acct-provider-filter" aria-label={tr("Agent")} value={provider()} disabled={controlsDisabled()}
+              <Dropdown class="acct-provider-filter" title={agentOptions().find(option => option.value === provider())?.textValue} aria-label={tr("Agent")} value={provider()} disabled={controlsDisabled()}
                 onChange={(value) => { changed(); setProvider(value); }} options={agentOptions()} />
               <Dropdown class="acct-sort" aria-label={tr("Sort accounts")} title={sortLabel()} value={sort()} disabled={controlsDisabled()}
                 onChange={(value) => { changed(); setSort(value === "name" ? "name" : "agent"); }} options={sortOptions()} />
@@ -818,7 +839,7 @@ export function AccountsScreen() {
                   </Show>}>
                     <For each={[...cards().keys()]}>{key => {
                       const account = () => cards().get(key)!;
-                      return <div role="listitem"><AccountRow a={account()} now={now()} selected={current()?.key === account().key} /></div>;
+                      return <div role="listitem" data-view-key={account().key}><AccountRow a={account()} now={now()} selected={current()?.key === account().key} /></div>;
                     }}</For>
                   </Show>
                   <Show when={view().truncated > 0}><p class="dim acct-none">{tr("%1 more accounts are not shown.", view().truncated)}</p></Show>
@@ -849,10 +870,13 @@ export function AccountsScreen() {
                 <Show when={view().snapshot}>
                   <div class="empty acct-empty">
                     <Icon name={filtered() ? "search" : "user-round-cog"} size={28} />
-                    <h3>{filtered() ? tr("No accounts match these filters.") : tr("Add your first account")}</h3>
-                    <Show when={filtered()} fallback={<button class="btn primary" disabled={managementBusy() || allOffline()}
+                    <h3>{profileMissing() ? tr("Profile unavailable. Select another account.")
+                      : filtered() ? tr("No accounts match these filters.") : tr("Add your first account")}</h3>
+                    <Show when={!filtered() && !profileMissing()}><button class="btn primary" disabled={managementBusy() || allOffline()}
                       onClick={event => void accountSetup.open("add", event.currentTarget, "", "", accountMachine())}>
-                      <Icon name="add" size={16} />{tr("Add account")}</button>}>
+                      <Icon name="add" size={16} />{tr("Add account")}</button>
+                    </Show>
+                    <Show when={filtered()}>
                       <button class="btn" onClick={clearFilters}>{tr("Clear filters")}</button>
                     </Show>
                   </div>

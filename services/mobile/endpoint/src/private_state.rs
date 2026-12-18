@@ -61,6 +61,9 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
+    /// The same file coordinates Windows snapshot readers and private writers.
+    pub const LOCK_NAME: &'static str = "workspace-state.lock";
+
     /// Mutation guard. Creating the private lock is intentional; status reads
     /// should inspect an existing atomic snapshot without invoking this method.
     pub fn lock(path: &Path, create: bool) -> Result<Self> {
@@ -93,10 +96,9 @@ impl Store {
         #[cfg(windows)]
         let directory = zerus_windows_private::directory(path, create)?;
         #[cfg(unix)]
-        let lock = open_at(&directory, "workspace-state.lock", true, false)?;
+        let lock = open_at(&directory, Self::LOCK_NAME, true, false)?;
         #[cfg(windows)]
-        let lock =
-            zerus_windows_private::open_file(&path.join("workspace-state.lock"), true, true)?;
+        let lock = zerus_windows_private::open_file(&path.join(Self::LOCK_NAME), true, true)?;
         if fsguard::lock_exclusive(&lock).is_err() {
             return Ok(None);
         }

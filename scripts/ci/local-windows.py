@@ -5,13 +5,16 @@ Owner-machine mode refuses installer/autostart, hosted adversaries, breakaway
 and wildcard cleanup. Missing checks stay NOT RUN, never local-only passes.
 """
 import argparse
+from contextlib import contextmanager
 import datetime
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -131,6 +134,62 @@ def settle_original_worker(process):
             process.kill()
             process.wait(timeout=5)
 
+@contextmanager
+def target_lease(target):
+    """Keep simultaneous guests from sharing a producer. Consume before work."""
+    import msvcrt
+    target.mkdir(exist_ok=True)
+    path = target / '.zerus-focus-lease'
+    if path.is_symlink():
+        raise ValueError('Unsafe cache lease')
+    with path.open('a+b') as stream:
+        if os.fstat(stream.fileno()).st_nlink != 1:
+            raise ValueError('Unsafe cache lease')
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            previous = stream.read(1024)
+            stream.seek(0)
+            stream.truncate()
+            stream.flush()
+            os.fsync(stream.fileno())
+            yield stream, io.BytesIO(previous)
+        finally:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def focus_jobs(report, requests):
+    """One checkout and one controlled process tree per selection."""
+    if not requests:
+        return
+    if len(requests) > 16 or sum(map(len, requests)) > 60000:
+        raise ValueError('Oversized Windows diagnostic batch')
+    jobs = []
+    for i, request in enumerate(requests):
+        item = {}
+        CI.focus_plan(item, request, windows=True)
+        job, = item['jobs']
+        if i:
+            job['id'] = f'focus{i}'
+        jobs.append(job)
+    report.update(diagnostic_only=True, jobs=jobs)
+
+
+def reuse_checkout(workspace, target, receipt, report, job):
+    if not report.get('diagnostic_only'):
+        return None
+    # Include the controlling harness and native build tools, even when testing
+    # an older source. Never reuse a receipt for a different toolchain or disk.
+    identity = {key: report[key] for key in ('runner_sha256', 'harness_files',
+                                             'tool_versions', 'compiler_identity')}
+    token = dict(commit=report['commit'], diagnostic_only=True,
+                 runner_sha256=CI.digest(json.dumps(identity, sort_keys=True).encode()))
+    record = CI.prepare_focus_source(workspace, receipt, target, token)
+    job['same_source_mtimes'] = token['same_source_mtimes']
+    return record
+
+
 def immutable_checkout(repository, commit, destination, environment):
     """Materialize only Git objects; the caller's index/worktree are not input."""
     subprocess.run(['git', '-c', 'core.autocrlf=false', '-c', 'core.hooksPath=/dev/null',
@@ -163,7 +222,11 @@ class Runner:
     def __init__(self, args, report):
         self.args, self.report = args, report
         self.root, self.output = args.root.resolve(), args.output.resolve()
-        self.target = self.root / 'target'
+        self.created_output = False
+        # A lab may mount its build volume through a directory junction.
+        # Windows worker custody verifies every ancestor of the image. Pass
+        # Cargo the physical path so the executable has no reparse ancestor.
+        self.target = (self.root / 'target').resolve()
         self.python = self.root / 'tools/python-nuget/tools/python.exe'
         self.node = self.root / 'tools/node' / args.node_directory
         self.cargo = self.root / 'cargo'
@@ -174,6 +237,7 @@ class Runner:
         if self.output.exists() or not self.output.is_relative_to(self.root):
             raise RuntimeError('output must be new and under the private root')
         self.output.mkdir(parents=True)
+        self.created_output = True
         self.target.mkdir(exist_ok=True)
         self.sdk = vc_environment(self.root)
         self.report['tool_versions'] = {}
@@ -195,9 +259,11 @@ class Runner:
         self.report['custody_source_sha256'] = CI.file_digest(self.snapshot / 'scripts/ci/outside-job.py')
         self.report.update(workers=4, min_free_gib=10, slot_until=self.args.until)
         harness = self.output / 'harness'; harness.mkdir()
-        for path in Path(__file__).parent.glob('local*.py'):
+        for path in [*Path(__file__).parent.glob('local*.py'),
+                     Path(__file__).with_name('release_focus.py'), Path(__file__).with_name('release_cases.py')]:
             shutil.copy2(path, harness / path.name)
         self.report['harness_files'] = {p.name: CI.file_digest(p) for p in harness.iterdir()}
+        self.report['compiler_identity'] = CI.digest(json.dumps(self.sdk, sort_keys=True).encode())
 
     def environment(self, home):
         home.mkdir(parents=True, exist_ok=True)
@@ -229,6 +295,7 @@ class Runner:
         workspace = self.output / 'checkouts' / job['id'];workspace.parent.mkdir(exist_ok=True)
         immutable_checkout(self.snapshot, self.report['commit'], workspace,
                            self.environment(self.output / 'homes' / job['id']))
+        record = reuse_checkout(workspace, self.target, self.receipt, self.report, job)
         subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J', str(workspace / 'target'), str(self.target)], check=True,
                        stdout=subprocess.DEVNULL, env=self.environment(self.output / 'homes' / job['id']))
         job['checkout'] = str(workspace)
@@ -256,6 +323,16 @@ class Runner:
             if directory.is_absolute() or '..' in directory.parts:
                 step.update(status='not run', reason='working directory escapes source')
                 continue
+            if record:
+                # The diagnostic worker belongs to the reviewed runner. Test
+                # modules and all binaries still come from the selected commit.
+                worker = self.output / 'harness/release_focus.py'
+                for name in ('release_focus.py', 'release_cases.py'):
+                    if CI.file_digest(worker.with_name(name)) != self.report['harness_files'][name]:
+                        raise ValueError('Diagnostic worker changed')
+                step['body'] = step['body'].replace('scripts/ci/release_focus.py',
+                                                     shlex.quote(worker.as_posix()), 1)
+                step['body_sha256'] = CI.digest(step['body'].encode())
             script = self.output / (job['id'] + '-' + str(step['index']) + '.sh')
             script.write_text('set -euo pipefail\nmkdir -p artifacts/test-results\n' + step['body'], newline='\n')
             log = script.with_suffix('.log')
@@ -308,6 +385,8 @@ class Runner:
                 job['status'] = CI.summarize(job['steps']);CI.save(self.output / 'report.json', self.report)
             print(step['status'].upper(), job['id'], step['name'], step['seconds'], flush=True)
         job['status'] = CI.summarize(job['steps'])
+        if record and job['status'] == 'pass':
+            self.receipt = io.BytesIO(json.dumps(record).encode())
 
 
 def main():
@@ -315,7 +394,9 @@ def main():
     parser.add_argument('--root', type=Path, required=True);parser.add_argument('--repo', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True);parser.add_argument('--sha', required=True)
     parser.add_argument('--node-directory', required=True);parser.add_argument('--until', required=True)
-    parser.add_argument('--jobs')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--focus', action='append', help='repeat for independent selections on one source')
+    selection.add_argument('--jobs')
     args = parser.parse_args()
     if os.name != 'nt':parser.error('requires Windows')
     commit = CI.resolve(args.repo, args.sha)
@@ -323,19 +404,30 @@ def main():
     report = dict(version=1, commit=commit, platform='native Windows owner-machine preflight', completed=False,
                   workflow_sha256=CI.digest(workflow_bytes), runner_sha256=CI.file_digest(Path(__file__)),
                   jobs=plan(CI.load_workflow(workflow_bytes), set(args.jobs.split(',')) if args.jobs else None))
+    focus_jobs(report, args.focus)
     runner = Runner(args, report)
     try:
-        runner.prepare()
-        order = {'windows-encrypted-runtime': 0, 'windows-tests': 1, 'client-native-windows': 2, 'windows-desktop': 3, 'windows-host': 4}
-        for job in sorted(report['jobs'], key=lambda j: order.get(j['id'], 9)):
-            if any('body' in step for step in job['steps']):runner.run_job(job)
-        report['completed'] = True
+        with target_lease(runner.target) as (lease, runner.receipt):
+            runner.prepare()
+            order = {'windows-encrypted-runtime': 0, 'windows-tests': 1, 'client-native-windows': 2, 'windows-desktop': 3, 'windows-host': 4}
+            for job in sorted(report['jobs'], key=lambda j: order.get(j['id'], 9)):
+                if any('body' in step for step in job['steps']):
+                    runner.run_job(job)
+            report['completed'] = True
+            CI.save(runner.output / 'report.json', report)
+            if args.focus and all(j['status'] == 'pass' for j in report['jobs']):
+                lease.write(runner.receipt.getvalue())
+                lease.flush()
+                os.fsync(lease.fileno())
     except Exception as error:
         report['preparation_or_runner_error'] = type(error).__name__ + ': ' + str(error)
         raise
     finally:
-        if runner.output.exists():CI.save(runner.output / 'report.json', report)
+        if runner.created_output and not report['completed']:
+            CI.save(runner.output / 'report.json', report)
     print('Report:', runner.output / 'report.json')
+    if args.focus and report['completed'] and all(j['status'] == 'pass' for j in report['jobs']):
+        return 0
     return 1 if any(j['status'] == 'fail' for j in report['jobs']) else 2
 
 

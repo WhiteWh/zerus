@@ -85,19 +85,27 @@ class FreshLifecycle(test_pause.Harness):
         blocked.write_text("blocked archive directory")
         self.t("send-keys", "-t", "=" + name + ":", "quiet-exit", "Enter")
         test_pause.Archive.wait_stopped(self, name)
-        self.assertEqual(self.binding(name)["completion_reason"], "exit_before_first_message")
+        pending = self.binding(name)
+        self.assertEqual(pending["run_id"], original["run_id"])
+        self.assertEqual(pending["completion_reason"], "exit_before_first_message")
         blocked.unlink()
         self.hgs("ls", "--local", "--json", "--no-archives")
-        if sys.platform == "darwin":
-            # Ordinary Mac ls is a display read. The canonical pass used
-            # by local status and Watch owns reconciliation on this host.
-            self.assertEqual(self.binding(name)["run_id"], original["run_id"])
-            self.hgs("status", "--local", "--json")
-        elif sys.platform == "linux":
-            # The first complete display snapshot may precede the worker's
-            # canonical retry. Wait for publication in this empty fixture
-            # before querying the archive preview, without repeating ls.
-            self.wait(lambda: any(blocked.glob("*.json")))
+        if sys.platform in ("darwin", "linux"):
+            # The resident worker can finish on either side of the first
+            # display response. Observe its retry before any further command.
+            def settled():
+                try:
+                    return any(blocked.glob("*.json")) and not self.binding(name)
+                except FileNotFoundError:
+                    # The worker unlinked the binding between glob and read.
+                    return False
+
+            self.wait(settled)
+            archives = list(blocked.glob("*.json"))
+            self.assertEqual(len(archives), 1)
+            saved = json.loads(archives[0].read_bytes())
+            for key in ("name", "session_id", "run_id", "completion_reason"):
+                self.assertEqual(saved[key], pending[key], key)
         rows = test_pause.Archive.rows(self, name)
         self.assertEqual([(row["state"], row["run_id"]) for row in rows],
                          [("archived", original["run_id"])])

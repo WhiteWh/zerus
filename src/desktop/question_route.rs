@@ -21,8 +21,7 @@
 //! each question identity in the same transaction, and settles it from the
 //! actor's receipt only: `submitted`, `refused` (verified before any child
 //! ran, or the per-parent bound) or `unknown`. Nothing is retried or
-//! replayed. v1 routes on Linux only.
-// The router runs on Linux only in v1; elsewhere only the schema exists.
+//! replayed. v1 routes on Linux, macOS and Windows.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod ledger;
 /// The person's global switch (zerus-sa9qn.32).
@@ -39,9 +38,9 @@ pub(super) use latch::{
     frontend as latch_frontend, person_request as latch_person, result_request as latch_result,
     status_request as latch_status,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod runtime;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) use runtime::Runtime;
 
 // Merge-order allocation: the next free Store version when this lands. A

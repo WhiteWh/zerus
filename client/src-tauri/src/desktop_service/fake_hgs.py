@@ -66,10 +66,16 @@ STATE_REFUSAL = ('desktop folders must be private directories: /fixture/state/se
 
 
 def counter(name):
-    path = root / name
-    number = int(path.read_text()) + 1 if path.exists() else 1
-    path.write_text(str(number))
-    return number
+    import fcntl
+    # Independent catalog relays share the fixture. Protect only the
+    # increment, never the requests whose overlap the tests exercise.
+    with (root / name).open('a+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.seek(0)
+        number = int(handle.read() or '0') + 1
+        handle.truncate(0)
+        handle.write(str(number))
+        return number
 
 
 def status():
@@ -329,6 +335,31 @@ def desktop_request():
     elif op == 'catalog_page':
         number = counter('page-number')
         page = dict(common, start_revision='0', revision='0', items=[row('row')])
+        if config.get('progressive'):
+            page.update(items=[resumed('run:row', 'row', 'running')])
+        if config.get('progressive') and not (root / 'publish').exists():
+            page.update(projection=None, revision=None, start_revision=None,
+                        complete=False, last_known=True, loading=True)
+            if not value.get('cursor'):
+                assert value.get('progressive') is True
+                page.update(next_cursor=cursor)
+            else:
+                assert 'progressive' not in value and value['cursor'] == cursor
+                (root / 'loading-second').touch()
+                wait(root / 'release-second')
+                page.update(items=[resumed('run:prefix-only', 'prefix-only', 'stopped')], next_cursor=None)
+        if config.get('window_walk'):
+            if number == 1:
+                page.update(items=[row('first')], window_limit=48, next_cursor=cursor)
+            elif number == 2:
+                assert value['window']['query'] == 'wanted'
+                page.update(items=[row('wanted')], window_limit=48, window_more=False,
+                            next_cursor=str(uuid.UUID(int=102)))
+            else:
+                assert 'window' not in value
+                (root / 'tail-started').touch()
+                wait(root / 'release-tail')
+                page.update(items=[row('last')])
         if config.get('local_catalog_failure'):
             page['items'][0]['row'].update(run_id='run-before-walk', conversation_id='conversation-before-walk',
                                            reply_id='reply-before-walk', runtime_state='live', process_state='running',
@@ -338,6 +369,11 @@ def desktop_request():
                                            git_metadata_state='ok', activity_summary=f'catalog write {number}')
         if config.get('peer_choices') and value['computer'] == 'offline':
             page['start_revision'] = None
+        if config.get('startup_preview') and not (root / 'publish').exists():
+            sample = resumed('run:pending', 'pending', 'stopped')
+            sample['row']['cwd_source'] = 'saved'
+            page.update(projection=None, revision=None, start_revision=None, items=[],
+                        complete=False, last_known=True, preview=[sample])
         if config.get('dirty_walk'):
             if number == 1:
                 (root / 'page-started').touch()
@@ -783,6 +819,9 @@ elif args == ['desktop', 'watch', '--json']:
         frame(3, 'heartbeat', status())
     if config.get('details'):
         frame(7, 'status', status())  # No replacement lease on ordinary status.
+    if config.get('startup_preview') or config.get('progressive'):
+        wait(root / 'publish')
+        hint(1, '0')
     if config.get('dirty_walk'):
         wait(root / 'page-started')
         hint(1, '2')
@@ -815,14 +854,6 @@ elif args == ['desktop', 'watch', '--json']:
         wait(root / 'initial-complete')
         wait(root / 'release-offline')
         hint(1, '0', online=False)
-    if config.get('online_resync'):
-        wait(root / 'initial-complete')
-        wait(root / 'release-staging')
-        hint(1, '1', staging=True)
-        wait(root / 'staging-page')
-        wait(root / 'release-resync')
-        (root / 'resynced').touch()
-        hint(2, '0', 'b' * 32)
     if config.get('resume_delta'):
         wait(root / 'initial-complete')
         hint(1, '1')
@@ -845,9 +876,20 @@ elif args == ['desktop', 'watch', '--json']:
     seq, seen = max(100, watch_seq), set()
     heartbeat = time.monotonic() + 1
     git_catalog_failure_sent = False
+    staging = False
     while not select.select([sys.stdin], [], [], .005 if config.get('details') else .1)[0]:
         if cycle == 1 and (root / 'restart-watch').exists():
             raise SystemExit(0)
+        # Keep delivering Git detail frames while the catalog is being rebuilt.
+        if config.get('online_resync'):
+            if not staging and (root / 'initial-complete').exists() and (root / 'release-staging').exists():
+                staging = True
+                seq += 1
+                hint(seq, '1', staging=True)
+            if staging and (root / 'staging-page').exists() and (root / 'release-resync').exists() and not (root / 'resynced').exists():
+                (root / 'resynced').touch()
+                seq += 1
+                hint(seq, '0', 'b' * 32)
         if config.get('catalog_git_delay') and not git_catalog_failure_sent and (root / 'fail-catalog').exists():
             git_catalog_failure_sent = True
             seq += 1

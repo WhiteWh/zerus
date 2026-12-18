@@ -768,6 +768,14 @@ impl ChildJob {
 /// in the job too. A child that cannot join is ended before it has run. The
 /// command keeps `flags` as its creation flags afterwards.
 fn spawn_contained(command: &mut Command, flags: u32) -> io::Result<Spawned> {
+    spawn_admitted(command, flags, |_| Ok(()))
+}
+
+fn spawn_admitted(
+    command: &mut Command,
+    flags: u32,
+    admit: impl FnOnce(&Child) -> io::Result<()>,
+) -> io::Result<Spawned> {
     let flags = console_flags(flags, console_attached());
     let job = Job::new(Limits::CHILD)?;
     let spawned = command.creation_flags(CREATE_SUSPENDED | flags).spawn();
@@ -775,6 +783,7 @@ fn spawn_contained(command: &mut Command, flags: u32) -> io::Result<Spawned> {
     let mut child = spawned?;
     if let Err(error) = job
         .assign(child.as_handle())
+        .and_then(|()| admit(&child))
         .and_then(|()| resume(child.id()))
     {
         let _ = child.kill();
@@ -787,7 +796,7 @@ fn spawn_contained(command: &mut Command, flags: u32) -> io::Result<Spawned> {
     })
 }
 /// Resume the threads of a process created suspended (it has only its first).
-fn resume(pid: u32) -> io::Result<()> {
+pub(crate) fn resume(pid: u32) -> io::Result<()> {
     // SAFETY: plain call; a valid snapshot handle is closed by Owned below.
     let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if handle == INVALID_HANDLE_VALUE {
@@ -1922,6 +1931,7 @@ fn wait_interactive_from(command: &mut Command, input: Option<fs::File>) -> Resu
 pub use self::process::*;
 #[path = "windows_repair.rs"]
 mod repair;
+pub(crate) use repair::ownership::Review as FolderOwnership;
 pub use repair::repair_private;
 /// Process, file and control primitives for `state`.
 mod process {
@@ -2391,55 +2401,7 @@ mod process {
         let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
         Some(unsafe { sid_bytes(user.User.Sid) }.to_vec())
     }
-    /// An elevated administrator's token names BUILTIN\Administrators as the default owner of what it creates.
-    /// Windows OpenSSH starts every command of such a user elevated, so a peer's
-    /// `hgs __peer serve` made the state folders Administrators' and the
-    /// private-store checks refused them: sends on that computer stalled ("could
-    /// not retain the pre-input refusal"). The process's new files and folders
-    /// belong to its own user instead, as for a session started on the desktop.
-    /// Answers whether the default owner was changed.
-    pub fn own_new_files() -> io::Result<bool> {
-        use windows_sys::Win32::Security::{SetTokenInformation, TokenOwner, TOKEN_ADJUST_DEFAULT, TOKEN_OWNER};
-        let mut token = std::ptr::null_mut();
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let token = Owned(token);
-        let read = |class| -> io::Result<Vec<u64>> {
-            let mut size = 0;
-            unsafe { GetTokenInformation(token.0, class, std::ptr::null_mut(), 0, &mut size) };
-            if size == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
-            if unsafe { GetTokenInformation(token.0, class, buffer.as_mut_ptr().cast(), size, &mut size) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(buffer)
-        };
-        let user = read(TokenUser)?;
-        let owner = read(TokenOwner)?;
-        let user_sid = unsafe { (*(user.as_ptr() as *const TOKEN_USER)).User.Sid };
-        let owner_sid = unsafe { (*(owner.as_ptr() as *const TOKEN_OWNER)).Owner };
-        // Preserve custom token policies and never request an adjustable
-        // token from an ordinary user who already owns new files.
-        if unsafe { IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) } == 0 {
-            return Ok(false);
-        }
-        let mut adjustable = std::ptr::null_mut();
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut adjustable) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let adjustable = Owned(adjustable);
-        let wanted = TOKEN_OWNER { Owner: user_sid };
-        if unsafe {
-            SetTokenInformation(adjustable.0, TokenOwner, (&wanted as *const TOKEN_OWNER).cast(), std::mem::size_of::<TOKEN_OWNER>() as u32)
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(true)
-    }
+    pub use zerus_windows_private::own_new_files;
     pub(super) fn current_user() -> Option<&'static [u8]> {
         static USER: OnceLock<Option<Vec<u8>>> = OnceLock::new();
         USER.get_or_init(|| token_user(unsafe { GetCurrentProcess() }))
@@ -3086,7 +3048,18 @@ mod process {
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), RunError> {
-        run_bounded_with_flags(command, input, limits, deadline, cancelled, CREATE_NEW_PROCESS_GROUP)
+        run_bounded_with_flags(command, input, limits, deadline, cancelled, CREATE_NEW_PROCESS_GROUP, |_| Ok(()))
+    }
+
+    /// Bounded execution whose child joins its job and passes `admit` before it runs.
+    pub(crate) fn run_bounded_admitted(
+        command: &mut Command,
+        limits: [usize; 2],
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+        admit: impl FnOnce(&Child) -> io::Result<()>,
+    ) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), RunError> {
+        run_bounded_with_flags(command, Stdio::null(), limits, deadline, cancelled, CREATE_NEW_PROCESS_GROUP, admit)
     }
 
     /// Keep bounded Git operations detached, with the same job and pipe limits.
@@ -3103,6 +3076,7 @@ mod process {
             deadline,
             cancelled,
             CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+            |_| Ok(()),
         )
     }
 
@@ -3113,12 +3087,13 @@ mod process {
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
         flags: u32,
+        admit: impl FnOnce(&Child) -> io::Result<()>,
     ) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), RunError> {
         command
             .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = spawn_contained(command, flags).map_err(RunError::Spawn)?;
+        let mut child = spawn_admitted(command, flags, admit).map_err(RunError::Spawn)?;
         let mut readers = [
             read_limited(child.stdout.take(), limits[0]),
             read_limited(child.stderr.take(), limits[1]),

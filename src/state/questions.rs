@@ -332,6 +332,7 @@ fn collect(
     partial: bool,
     listing: bool,
 ) -> Result<Option<(Vec<Value>, bool)>> {
+    if record["agent"] == "cursor" { return Ok(Some((cursor::cards(record), true))); }
     let mut by_tool = BTreeMap::new();
     if let Some(pending) = record["pending_questions"].as_object() {
         for card in pending.values() {
@@ -625,13 +626,18 @@ pub(super) fn inspection(
                 .filter(|c| string(c, "source") == "codex_async")
                 .cloned()
                 .collect();
+            let queue = (!codex.is_empty() && codex_tasks::multiple(record))
+                .then(|| codex_questions::queue_available(record));
             for card in &mut pending {
                 if string(card,"source")=="codex_async" {
                     card["can_skip"]=json!(card["answer_delivery"]["status"] != "submitted");
-                    codex_questions::fit(record,card);
-                    match codex_questions::available_among(record,card,&codex) {
-                        Ok(())=>{card["can_answer"]=json!(true);card["answer_transport"]=json!("codex_tui");card["answer_unavailable_reason"]=json!("");}
-                        Err(error)=>card["answer_unavailable_reason"]=json!(error),
+                    match codex_questions::transport_among(record, card, &codex, queue.as_ref()) {
+                        Ok(transport) => {
+                            card["can_answer"] = json!(true);
+                            card["answer_transport"] = json!(transport);
+                            card["answer_unavailable_reason"] = json!("");
+                        }
+                        Err(error) => card["answer_unavailable_reason"] = json!(error),
                     }
                 }
                 if string(card, "source") == codex_approval::SOURCE {
@@ -816,6 +822,7 @@ fn startup_question_id(id: &str) -> bool {
 }
 
 fn has_native_response_identity(record: &Value, question: &Value) -> bool {
+    if record["agent"] == "cursor" && question["source"] == cursor::SOURCE { return true; }
     [
         "codex_sandbox_setup",
         "codex_hooks_trust",
@@ -1011,6 +1018,18 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         return Err("answer payload exceeds128 KiB".into());
     }
     let input = crate::state::without_bom(&input);
+    let receipt = submit(&args[0], input, |_, _| Ok(()))?;
+    println!("{receipt}");
+    Ok(0)
+}
+
+/// Extra admission runs under the regular per-run answer and state locks.
+/// The native adapter still verifies the exact screen before every delivery.
+pub(super) fn submit(
+    name: &str,
+    input: &[u8],
+    check: impl FnOnce(&Value, &[Value]) -> Result<()>,
+) -> Result<Value> {
     let request = read_request(input)?;
     let request_id = uuid::Uuid::parse_str(&request.request_id)
         .map_err(|_| "request_id must be a UUID")?
@@ -1019,7 +1038,6 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let receipt_path = absolute_root()?
         .join("question_receipts")
         .join(format!("{request_id}.json"));
-    let name = &args[0];
     // N20: a session never answers its own question. A subagent or background
     // job of the lead runs inside the lead's own session, so its caller record
     // (or the session marker it inherited) names the very session it would
@@ -1046,8 +1064,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
                 return Err("answer request ID was already used for different content".into());
             }
             if receipt["status"] == "answered" || receipt["status"] == "submitted" {
-                println!("{contents}");
-                return Ok(0);
+                return Ok(receipt);
             }
             if receipt["status"] == "rejected" {
                 return Err(string(&receipt, "error").to_owned());
@@ -1056,8 +1073,9 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         }
         receipt_wait.prioritize(&absolute_root()?)?;
         let record = matching_record(name, &request)?;
-        let question = current(&record)?
-            .into_iter()
+        let questions = current(&record)?;
+        check(&record, &questions)?;
+        let question = questions.into_iter()
             .find(|question| string(question, "question_id") == request.question_id)
             .ok_or("question is no longer pending; refresh before answering")?;
         if string(&question, "question_hash") != request.expected_question_hash {
@@ -1067,9 +1085,11 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
             return Err("this question has no native response identity; open Terminal".into());
         }
         let answers = validated_answers(&question, &request.answers)?;
-        if string(&question,"source")=="codex_async" {
+        if question["source"] == cursor::SOURCE {
+            cursor::available(&record, &question)?;
+        } else if string(&question,"source")=="codex_async" {
             if question["answer_delivery"]["status"] == "submitted" {
-                return Err("An answer was already submitted. Wait for Codex to record it.".into());
+                return Err(codex_questions::SUBMITTED.into());
             }
             if answers[0]["skip"]!=true {codex_questions::available(&record,&question)?;}
         } else if string(&record,"agent")=="claude" && string(&question,"source")=="hook" {
@@ -1150,7 +1170,15 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         receipt["status"]=json!(status);receipt["skipped"]=json!(answers[0]["skip"]==true);
         if status == "answered" { receipt["answered_at"]=json!(now()); }
         receipt_index::persist(&receipt_path,&receipt).map_err(|e|format!("delivery uncertain: {e}"))?;
-        println!("{receipt}");return Ok(0);
+        return Ok(receipt);
+    }
+    if question["source"] == cursor::SOURCE {
+        cursor::answer(&record, &question, &answers, &request_id)?;
+        receipt["status"] = json!("answered");
+        receipt["answered_at"] = json!(now());
+        receipt["transport"] = json!(cursor::SOURCE);
+        receipt_index::persist(&receipt_path, &receipt).map_err(|e| format!("delivery uncertain: {e}"))?;
+        return Ok(receipt);
     }
     // Update now says whether Codex still runs its installer.
     let mut update_phase = None;
@@ -1263,8 +1291,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         receipt["answered_at"] = json!(now());
         receipt_index::persist(&receipt_path, &receipt)
             .map_err(|e| format!("delivery uncertain: {e}"))?;
-        println!("{receipt}");
-        return Ok(0);
+        return Ok(receipt);
     }
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
@@ -1290,8 +1317,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
             receipt["answered_at"] = json!(now());
             receipt_index::persist(&receipt_path, &receipt)
                 .map_err(|error| format!("delivery uncertain: {error}"))?;
-            println!("{receipt}");
-            return Ok(0);
+            return Ok(receipt);
         }
         if Instant::now() >= deadline {
             return Err("delivery uncertain: provider has not confirmed the answer; inspect Terminal before retrying".into());

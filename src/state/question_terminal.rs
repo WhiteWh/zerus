@@ -832,7 +832,9 @@ impl Native<'_> {
     pub(super) fn touched(&self) -> bool {
         self.touched
     }
-    pub(super) fn identity(&self) -> Result<Value> {
+    /// A shared Codex process can own this conversation without displaying
+    /// it. This check alone never authorizes reading a panel or typing keys.
+    pub(super) fn live_record(&self) -> Result<Value> {
         let current = read_run(
             string(self.original, "name"),
             string(self.original, "run_id"),
@@ -848,6 +850,11 @@ impl Native<'_> {
         {
             return Err("session identity changed; open Terminal".into());
         }
+        terminating::check_mutation(&current)?;
+        Ok(current)
+    }
+    pub(super) fn identity(&self) -> Result<Value> {
+        let current = self.live_record()?;
         input::checked_terminal(&current, false)?;
         Ok(current)
     }

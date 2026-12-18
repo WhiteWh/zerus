@@ -35,7 +35,7 @@ const PAGES: Page[] = ["dashboard", "sessions", "projects", "machines", "account
 // `?page=settings` opens a screen (headless screenshots), as in the mockup.
 export const [page, setPage] = createSignal<Page>(PAGES.find((p) => p === params.get("page")) ?? "sessions");
 // An Accounts shortcut applies to just this visit, even if a lazy import is
-// still loading when the user leaves. Direct rail and keyboard visits start unfiltered.
+// still loading when the user leaves. Ordinary visits restore the standalone report.
 export type UsageProfile = Pick<Profile, "id" | "provider" | "label" | "machine"> & { host?: string };
 const [analyticsProfile, setAnalyticsProfile] = createSignal<UsageProfile>();
 export { analyticsProfile };
@@ -55,6 +55,8 @@ export function setSelectedKey(value?: string | ((previous: string | undefined) 
     const next = setSelectedKeyRaw((current) => typeof value === "function" ? value(current) : value);
     if (next !== previous) forgetListReveal();
     if (next !== previous && untrack(detailTab) === "taskview") setDetailTab("activity");
+    if (previous && next !== previous && untrack(detailTab) === "terminal" &&
+        untrack(() => catalog.rows[previous]?.discovered && !(next && catalog.rows[next]?.discovered))) setDetailTab("activity");
     return next;
   });
 }
@@ -253,9 +255,17 @@ export function matchesFilter(s: Session, f: StateFilter): boolean {
  */
 export const [readSelectionKey, setReadSelectionKey] = createSignal<string | undefined>();
 
+// A submitted draft can leave the hub before the session's first working
+// status arrives. This is list membership only, never work or attention.
+export const [activeSend, setActiveSend] = createSignal<{ row: Session; run?: string; conversation?: string; session?: string }>();
+
 /** The state filter with the open row kept after its read (SessionsWindowRows.cpp:272-275). */
 export function listedByFilter(s: Session, f: StateFilter): boolean {
   if (matchesFilter(s, f)) return true;
+  // The draft change wakes its own block. Only that block needs to subscribe
+  // to release, otherwise every send invalidates the entire catalog.
+  const sent = f === "active" && untrack(activeSend);
+  if (sent && sent.row.key === s.key && activeSend() === sent) return true;
   return (f === "attention" || f === "active") && s.state !== "archived" && s.key === readSelectionKey() && s.key === selectedKey();
 }
 

@@ -311,7 +311,7 @@ class RemoteLoginShells(unittest.TestCase):
         self.assertIn('send', session_commands)
         # The launch verbs are pinned here, not only read from the table they
         # check (zerus-ppd26.10): dropping one from the table fails this test.
-        launches = ['claude', 'codex', 'kimi', 'qwen', 'hermes', 'agy', 'dsh', 'opencode', 'fork']
+        launches = ['claude', 'codex', 'kimi', 'qwen', 'hermes', 'cursor', 'agy', 'dsh', 'opencode', 'fork']
         self.assertEqual(table('LAUNCH_COMMANDS'), launches)
         machine = '33333333-3333-4333-8333-333333333333'
         reference = (f'zerus://session?machine={machine}&host=peer&name=codex%2Fp%2Fa&conversation=c&run=r')

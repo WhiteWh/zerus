@@ -13,6 +13,20 @@ pub(crate) enum TeamKind {
     LaunchBrief,
 }
 
+/// An exact child launch reserves the same native identity as other
+/// delegations. A second path to the same question can never replay it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn begin_child(db: &mut Connection, mut payload: Value, hooks: bool) -> Result<Value> {
+    let (kind, answers) = if hooks {
+        ("child_hook_trust", hook_answers(&payload, "child_hook_trust"))
+    } else {
+        ("child_folder_trust", folder_answers(&payload))
+    };
+    let Some(answers) = answers else { return Ok(json!({"eligible":false})); };
+    payload["categories"] = json!([kind]);
+    reserve(db, &payload, answers, true)
+}
+
 pub(crate) fn begin_team(db: &mut Connection, payload: &Value, kind: TeamKind) -> Result<Value> {
     let mut payload = payload.clone();
     let category = match kind {
@@ -30,7 +44,7 @@ pub(crate) fn begin_team(db: &mut Connection, payload: &Value, kind: TeamKind) -
             answers
         }
         TeamKind::HookTrust => {
-            let Some(answers) = hook_answers(&payload) else {
+            let Some(answers) = hook_answers(&payload, "team_hook_trust") else {
                 return Ok(json!({"eligible":false}));
             };
             answers
@@ -67,10 +81,10 @@ pub(crate) fn begin_team(db: &mut Connection, payload: &Value, kind: TeamKind) -
 /// Codex hook trust Zerus recorded before a team member's Codex started
 /// (zerus-f67qp): no native card is answered, so the question is Zerus's own
 /// record of the exact hook keys and hashes it trusted, and it has no answer.
-fn hook_answers(payload: &Value) -> Option<Value> {
+fn hook_answers(payload: &Value, source: &str) -> Option<Value> {
     let q = &payload["question"];
     if payload["provider"] != "codex"
-        || q["source"] != "team_hook_trust"
+        || q["source"] != source
         || q["can_answer"] != false
         || !q["question_id"]
             .as_str()
