@@ -4624,6 +4624,22 @@ to an hour, and the next full list starts over. A lead in its own turn, or
 asking on its screen, is not reminded, and one tick still sends the lead at
 most one message.
 
+Previously announced terminal input blocks count toward periodic reminders
+only while the affected member has unfinished assigned work beyond the draft
+stage, an open attempt or a pipeline stage in its queue. Drafts and other
+members' work do not keep the reminder active. Decided proposals and notices
+explicitly marked as requiring no action still appear in the initial digest
+and inbox. They do not count toward periodic reminders or raise their urgency.
+A new block or a changed refusal reason still alerts the lead.
+
+If the dispatcher later observes that member live and idle with a newer
+session event and no such work, the old refusal becomes an informational
+notice. The owner or lead can acknowledge its exact key with
+`hgs team seen --json` using the inbox item's `seen` field. Zerus rechecks
+eligibility when processing the command. It retains the member's refusal
+history and never types into the terminal or assumes delivery. A new refusal
+after acknowledgement alerts again even if its reason is unchanged.
+
 The lead's inbox message reaches a lead in its own turn the same way: for a
 Claude or Codex lead it is stored at once (`InboxWaits`, journal
 `message_waits`) and never typed. A Claude lead takes an urgent one at its next
@@ -7004,6 +7020,18 @@ The desktop shows the reason as the tooltip of the disabled **Clear context**,
 **Clear session** and **Compact and continue** actions, and as a line in the
 cold-cache confirmation.
 Hosts from before these fields leave the actions disabled without a reason.
+
+If the old Codex thread finishes after a clear has opened its successor,
+Zerus can follow a later main prompt from the same supervised process.
+The old history must be closed and the matching new user history open.
+For an already missed Windows handoff with a pending terminal message,
+run `hgs repair-codex-binding --check NAME SESSION RUN OLD CLEAR_REQUEST PENDING_REQUEST NEW TRANSCRIPT`
+with the exact IDs and absolute successor transcript path. Only a matching
+native acknowledgement qualifies. From the owner's local terminal,
+`--apply` repeats the checks and backs up the session record before replacing
+the binding. Neither operation sends input.
+
+
 **Clear session** requires confirmation naming the session and host, preserves
 unsent drafts and rechecks identity. While Claude shows an approval, question or
 another chooser, **Clear session** asks for a separate **Dismiss and clear**
@@ -15113,12 +15141,17 @@ submitted answers from this session's question receipts within one shared
 one-second budget, saving its progress so the next inspection resumes. Its
 recent messages never wait for that work, and it never scans a long transcript
 or every question receipt unbounded: recovery reads one bounded page of the
-session's receipts at a time through the receipt locator. While the index or
+session's receipts at a time through the receipt locator. If the complete
+transcript contains no question cards, a bounded inspection has no answers to
+recover. It does not wait for unrelated receipt history. Any card, including
+a closed one, still requires recovery. The receipt worker checks for newly
+invalidated question coverage during long walks of other sources and alternates
+bounded repair steps with that work. While the transcript index or required
 recovery is incomplete, or held by another process, `pending_questions_complete`
 is `false`, `pending_questions` lists no optional Codex question and
 `pending_questions_error` says the questions are still being indexed. That is
 unknown, never an empty list, and nothing becomes answerable from it. A
-completed earlier check grants nothing: each inspection and each answer checks
+completed earlier check grants nothing: each inspection with cards and each answer checks
 the locator's current coverage again from its head. A receipt indexed since is
 recovered, and a gap the locator records (a receipt it cannot attribute) makes
 `pending_questions_error` say earlier answers cannot all be checked. An answer

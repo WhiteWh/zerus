@@ -937,6 +937,13 @@ fn recover_submissions(
     pages: &dyn ReceiptPages,
     deadline: Option<Instant>,
 ) -> Result<(bool, bool)> {
+    // Both callers have finished indexing the exact transcript. A receipt
+    // can annotate an existing question, never create one (recover_receipt).
+    // Only skip an empty, well-formed map on a bounded inspection. A real
+    // answer still requires full coverage, as does even one historical card.
+    if deadline.is_some() && cache["items"].as_object().is_some_and(|items| items.is_empty()) {
+        return Ok((true, false));
+    }
     // An older cache's completion marker grants nothing.
     let mut changed = cache
         .as_object_mut()
@@ -1692,6 +1699,27 @@ mod tests {
         assert_eq!(again, 301_usize.div_ceil(RECEIPTS_PER_CALL));
         assert_eq!(settled(&validated), settled(&complete));
     }
+    #[test]
+    fn empty_transcript_does_not_wait_for_unrelated_receipts_but_new_questions_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        let cache = dir.path().join("cache.json");
+        let record = closing_session(dir.path(), 0);
+        let path = Path::new(string(&record, "transcript"));
+        let full = fs::read_to_string(path).unwrap();
+        let header = full.split_inclusive('\n').next().unwrap();
+        fs::write(path, header).unwrap();
+        let gap = Rows { gap: true, ..Rows::default() };
+        let budget = || Some(Instant::now() + Duration::from_secs(30));
+        let scanned = try_bounded(&record, &cache, &root, &gap, budget()).unwrap().unwrap();
+        assert!(pending(&record, &scanned).is_empty());
+        assert_eq!(try_bounded(&record, &cache, &root, &gap, None), Err(INCOMPLETE_RECEIPTS.into()));
+        fs::write(path, full).unwrap();
+        assert_eq!(try_bounded(&record, &cache, &root, &gap, budget()), Err(INCOMPLETE_RECEIPTS.into()));
+        let ready = bounded(&record, &cache, &root, &Rows::default(), budget()).unwrap();
+        assert!(!pending(&record, &ready).is_empty());
+    }
+
     /// zerus-a4mub.8: a page that must restart, or a gap, is never complete
     /// for a bounded call, and an answer (unbounded) refuses to act on a gap.
     /// Large receipt counts are read one page per call.

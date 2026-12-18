@@ -421,3 +421,49 @@ fn a_busy_background_step_keeps_its_unadvanced_walk() {
     while !background.step().unwrap() {}
     assert!(background.catalog.coverage_verified());
 }
+
+#[test]
+fn late_question_gap_is_repaired_without_losing_the_terminal_walk() {
+    let (temp, mut main) = seeded(128);
+    finishing(&mut main, 128);
+    let state = temp.path();
+    let directory = state.join(Source::Question.directory());
+    fs::create_dir_all(&directory).unwrap();
+    for n in 1..=100u128 {
+        let id = uuid::Uuid::from_u128(n).to_string();
+        let receipt = json!({"request_id":id,"name":"codex/p/fixture","run_id":"run",
+            "conversation_id":"chat","status":"submitted","question_id":format!("q-{n}"),
+            "question_hash":"hash","digest":"digest","submitted_at":n as f64});
+        fs::write(directory.join(format!("{id}.json")),receipt.to_string()).unwrap();
+    }
+    main.catalog.error(Source::Question, "@source", "index_schema_unverified").unwrap();
+    let mut repair = QuestionRepair::new();
+    let _clock = CountOnlySlice::new();
+    assert!(repair.take_slice(&main));
+    assert!(!repair.take_slice(&main), "terminal walk gets the next turn");
+    for _ in 0..30 {
+        if repair.walk.is_none() { break; }
+        repair.take_slice(&main);
+    }
+    assert!(repair.walk.is_none());
+    assert_eq!(main.walk.as_ref().unwrap().source, Source::Terminal);
+    let status: (bool, i64, i64) = main.catalog.db.query_row(
+        "SELECT complete,indexed,errors FROM receipt_sources WHERE source='question'", [],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).unwrap();
+    assert_eq!(status, (true, 100, 0));
+    assert!(QuestionRepair::start(&main).unwrap().is_none());
+}
+
+#[test]
+fn failed_witness_read_is_not_evidence_for_global_invalidation() {
+    let (_temp, main) = seeded(1);
+    let db = &main.catalog.db;
+    assert!(main.catalog.witness_present().unwrap());
+    db.execute_batch("BEGIN; ALTER TABLE receipt_meta RENAME TO inaccessible_meta;").unwrap();
+    assert!(main.catalog.witness_present().is_err());
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(main.catalog.witness_present().unwrap());
+    db.execute("DELETE FROM receipt_meta WHERE key='rowset_witness:question'", []).unwrap();
+    assert!(!main.catalog.witness_present().unwrap());
+}

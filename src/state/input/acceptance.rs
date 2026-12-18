@@ -711,7 +711,7 @@ pub(in crate::state) fn reconcile_locked(record: &mut Value) -> Result<()> {
 }
 
 /// Read through the same receipt gates without publishing the evidence.
-pub(super) fn reconcile_observed(record: &mut Value) -> Result<()> {
+pub(in crate::state) fn reconcile_observed(record: &mut Value) -> Result<()> {
     reconcile(record, false)
 }
 

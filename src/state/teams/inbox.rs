@@ -1054,6 +1054,7 @@ pub(crate) fn all_items(team: &Team) -> Vec<Item> {
         let block = member.input_block.as_ref().unwrap();
         let name = team.name_of(&member.id);
         let terminal = member.session.as_ref().map(|session| session.name.clone()).unwrap_or_default();
+        let historical = historical_block(team, member, block);
         items.push(Item {
             subagents: Value::Null,
             kind: "input_blocked",
@@ -1061,9 +1062,13 @@ pub(crate) fn all_items(team: &Team) -> Vec<Item> {
             task: None,
             member: name.clone(),
             since: block.since,
-            summary: summary(&format!("{name}'s terminal is busy: {}", block.reason)),
-            command: String::new(),
-            detail: input_block_action(&terminal, &block.screen),
+            summary: if historical {
+                summary(&format!("{name} was idle after the last refused hand-out and has no work queued"))
+            } else {
+                summary(&format!("{name}'s terminal is busy: {}", block.reason))
+            },
+            command: if historical { "no action required".into() } else { String::new() },
+            detail: if historical { String::new() } else { input_block_action(&terminal, &block.screen) },
         });
     }
     // U52: a member whose session crashed too often this hour stays stopped
@@ -1824,6 +1829,22 @@ pub(crate) fn all_items(team: &Team) -> Vec<Item> {
 
 /// What a Terminal-only request asks: its tool and title ("Edit: Apply these
 /// edits?").
+/// A historical refusal concerns one member, even while another phase runs.
+/// Include first hand-outs (which have no attempt yet) and pipeline work.
+pub(super) fn has_handout_work(team: &Team, member: &str) -> bool {
+    team.tasks.iter().any(|task| task.status != TaskStatus::Draft && !task.status.finished()
+        && (task.assignee == member || task.open_attempt().is_some_and(|a| a.member == member)))
+        || !super::stages::queue(team, member).is_empty()
+}
+
+fn historical_block(team: &Team, member: &Member, block: &InputBlock) -> bool {
+    block.own_paste.is_empty() && member.session.is_some()
+        && member.seen.is_some_and(|seen| seen.live)
+        && member.seen_activity == "idle" && member.seen_phase == "idle"
+        && member.seen_event_at.is_some_and(|at| at > block.at)
+        && !has_handout_work(team, &member.id)
+}
+
 /// Task #24: whether `member` holds an open attempt now.
 fn has_open_work(team: &Team, member: &str) -> bool {
     team.tasks.iter().any(|task| task.attempts.iter().any(|attempt| attempt.member == member && attempt.state.open()))
@@ -2413,6 +2434,7 @@ pub(crate) fn attention(team: &Team, now: f64) -> Vec<Value> {
         for member in &team.members {
             let Some(block) = member.input_block.as_ref().filter(|block| block.raised) else { continue };
             let terminal = member.session.as_ref().map(|session| session.name.clone()).unwrap_or_default();
+            if historical_block(team, member, block) { continue; }
             out.push(json!({"kind":"input_blocked","member":team.role_of(&member.id),"member_id":member.id,"since":block.since,
                 "minutes":((now - block.since).max(0.0) / 60.0).round() as u64,"count":block.count,"reason":block.reason,
                 "screen":block.screen,"session":terminal,

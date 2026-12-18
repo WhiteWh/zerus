@@ -137,3 +137,161 @@ fn last_lines_drop_colors_titles_and_blank_lines() {
     assert_eq!(last_lines("", 3), Vec::<String>::new());
     assert_eq!(last_lines(&format!("{}\n", "x".repeat(300)), 1)[0].chars().count(), 200);
 }
+
+#[test]
+fn decided_terminal_blocks_stay_visible_without_waking_the_lead() {
+    let mut t = team();
+    t.status = TeamStatus::Running;
+    for task in &mut t.tasks { task.status = TaskStatus::Accepted; }
+    for member in t.members.iter_mut().filter(|m| m.id == "dev" || m.id == "qa") {
+        member.input_block = Some(InputBlock {
+            raised: true, since: 1.0, at: 2.0, count: 4, reason: REFUSED.into(), ..Default::default()
+        });
+    }
+    let seen = free_sessions();
+    let at = now();
+    let items = inbox::items(&t);
+    assert_eq!(items.iter().filter(|i| i.kind == "input_blocked").count(), 2);
+    assert!(steps(&t, &seen, at).contains(&Step::Inbox));
+    t.inbox.told = items.iter().map(|i| i.key.clone()).collect();
+    t.inbox.told_at = at - 7200.0;
+    t.inbox.reminded = 12;
+    let due = |team: &Team| steps(team, &seen, at).contains(&Step::InboxReminder);
+    assert!(!due(&t));
+    assert!(!steps(&t, &seen, at).contains(&Step::Inbox));
+    assert_eq!(inbox::items(&t).len(), items.len());
+
+    // A reminder already selected before the final decision must recheck.
+    let mut pending = t.clone();
+    pending.task_mut(1).unwrap().status = TaskStatus::Pending;
+    assert!(due(&pending));
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open_at(&root.path().join("teams.sqlite3"), true).unwrap();
+    stored(&mut store, &t);
+    let calls = fake_terminal(0, false);
+    remind_lead_inbox(&mut store, &pending).unwrap();
+    set_fake_hgs(None);
+    assert!(calls.borrow().is_empty());
+    assert!(!event_kinds(&store, &t.id).iter().any(|kind| kind == "inbox_reminded"));
+
+    // Other notices keep their count and urgency, and an untold block alerts.
+    let mut mixed = items.clone();
+    let mut other = items[0].clone();
+    other.kind = "report";
+    other.key = "report:other".into();
+    mixed.push(other);
+    assert_eq!(reminder_items(&t, &mixed).map(|i| i.kind).collect::<Vec<_>>(), ["report"]);
+    t.inbox.told.retain(|key| key != "input_blocked:dev");
+    assert!(steps(&t, &seen, at).contains(&Step::Inbox));
+}
+
+#[test]
+fn changed_terminal_refusal_alerts_again_but_the_same_reason_does_not() {
+    let (_dir, mut store, t) = running();
+    let key = "input_blocked:dev";
+    let _calls = fake_terminal(0, false);
+    let session = t.member("dev").unwrap().session.clone().unwrap();
+    let refusal = Sent::Refused(REFUSED.into());
+    for _ in 0..InputBlock::RAISE_AFTER {
+        input_blocked(&mut store, &t.id, "dev", &session, &refusal).unwrap();
+    }
+    change(&mut store, &t.id, |team, _| {
+        team.inbox.told.push(key.into());
+        Ok(())
+    }).unwrap();
+    input_blocked(&mut store, &t.id, "dev", &session, &refusal).unwrap();
+    assert!(store.load(&t.id).unwrap().unwrap().inbox.knows(key, now()));
+    let changed = Sent::Refused(format!("changed: {REFUSED}"));
+    input_blocked(&mut store, &t.id, "dev", &session, &changed).unwrap();
+    assert!(!store.load(&t.id).unwrap().unwrap().inbox.knows(key, now()));
+    set_fake_hgs(None);
+}
+
+#[test]
+fn idle_block_can_be_acknowledged_while_another_member_works_and_rearms_on_refusal() {
+    use crate::state::teams::ops::{self, Actor};
+    let (_dir, mut store, mut t) = running();
+    let key = "input_blocked:dev";
+    for task in &mut t.tasks { task.status = TaskStatus::Accepted; }
+    t.task_mut(3).unwrap().status = TaskStatus::Pending;
+    let dev = t.members.iter_mut().find(|member| member.id == "dev").unwrap();
+    dev.input_block = Some(InputBlock {
+        raised: true, since: 1.0, at: 2.0, count: 4, reason: REFUSED.into(), ..Default::default()
+    });
+    dev.seen = Some(MemberSeen { at: 1.0, live: true });
+    dev.seen_activity = "idle".into();
+    dev.seen_phase = "idle".into();
+    dev.seen_event_at = Some(2.0);
+    let session = dev.session.clone().unwrap();
+    let mark = |team: &mut Team| ops::apply(team, "seen", &json!({"items":[key]}),
+        &Actor::Member("lead".into()), &BTreeSet::new(), &mut Vec::new()).unwrap();
+    assert_eq!(mark(&mut t)["unknown"], json!([key]));
+    t.members.iter_mut().find(|m| m.id == "dev").unwrap().seen_event_at = Some(3.0);
+    let items = inbox::items(&t);
+    assert!(items.iter().any(|i| i.key == key && inbox::closable(i)));
+    assert!(!reminder_items(&t, &items).any(|i| i.key == key));
+    t.task_mut(1).unwrap().status = TaskStatus::Pending;
+    assert_eq!(mark(&mut t)["unknown"], json!([key]));
+    assert!(reminder_items(&t, &inbox::items(&t)).any(|i| i.key == key));
+    t.task_mut(1).unwrap().status = TaskStatus::Accepted;
+    assert_eq!(mark(&mut t)["seen"], json!([key]));
+    assert!(!inbox::items(&t).iter().any(|i| i.key == key));
+    t.inbox.told.push(key.into());
+    change(&mut store, &t.id, |saved, _| { *saved = t.clone(); Ok(()) }).unwrap();
+    let _calls = fake_terminal(0, false);
+    input_blocked(&mut store, &t.id, "dev", &session, &Sent::Refused(REFUSED.into())).unwrap();
+    set_fake_hgs(None);
+    let fresh = store.load(&t.id).unwrap().unwrap();
+    assert!(!fresh.inbox.knows(key, now()));
+    assert!(inbox::items(&fresh).iter().any(|i| i.key == key && !inbox::closable(i)));
+}
+
+#[test]
+fn five_decided_proposals_and_a_historical_refusal_never_ring_twice() {
+    use crate::state::teams::ops::{self, Actor};
+    let mut t = team();
+    t.status = TeamStatus::Running;
+    for task in &mut t.tasks { task.status = TaskStatus::Accepted; }
+    // Even a draft for the affected member has no hand-out yet.
+    t.task_mut(1).unwrap().status = TaskStatus::Draft;
+    let dev = t.members.iter_mut().find(|m| m.id == "dev").unwrap();
+    dev.input_block = Some(InputBlock {
+        raised: true, since: 1.0, at: 2.0, count: 4, reason: REFUSED.into(), ..Default::default()
+    });
+    dev.seen = Some(MemberSeen { at: 1.0, live: true });
+    dev.seen_event_at = Some(3.0);
+    dev.seen_activity = "idle".into();
+    dev.seen_phase = "idle".into();
+    let keys: Vec<_> = (1..=5).map(|n| {
+        t.proposals.push(json!({"id":format!("p{n}"),"kind":"add-member",
+            "state":"accepted","at":1.0,"decided_at":100.0 + f64::from(n)}));
+        format!("proposal:p{n}")
+    }).collect();
+    let at = now();
+    let seen = free_sessions();
+    let items = inbox::items(&t);
+    assert_eq!(items.len(), 6, "{items:?}");
+    assert!(steps(&t, &seen, at).contains(&Step::Inbox));
+    t.inbox.told = items.iter().map(|item| item.key.clone()).collect();
+    t.inbox.told_at = at - 7200.0;
+    assert!(!steps(&t, &seen, at).contains(&Step::InboxReminder));
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_at(&dir.path().join("teams.sqlite3"), true).unwrap();
+    stored(&mut store, &t);
+    let calls = fake_terminal(0, false);
+    remind_lead_inbox(&mut store, &t).unwrap();
+    set_fake_hgs(None);
+    assert!(calls.borrow().is_empty());
+    assert!(!event_kinds(&store, &t.id).iter().any(|kind| kind == "inbox_reminded"));
+    let answer = ops::apply(&mut t, "seen", &json!({"items":keys}), &Actor::Member("lead".into()),
+        &BTreeSet::new(), &mut Vec::new()).unwrap();
+    assert_eq!(answer["seen"], json!(keys));
+    let left = inbox::items(&t);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].value()["notice"], true);
+    assert!(left[0].value()["seen"].is_string());
+    assert!(!steps(&t, &seen, at).contains(&Step::InboxReminder));
+    t.task_mut(1).unwrap().status = TaskStatus::Pending;
+    assert!(steps(&t, &seen, at).contains(&Step::InboxReminder));
+    assert!(!inbox::closable(&inbox::items(&t).into_iter().find(|i| i.kind == "input_blocked").unwrap()));
+}
