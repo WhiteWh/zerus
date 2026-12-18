@@ -235,7 +235,10 @@ fn display_seed_preserves_the_original_envelope_and_digest_bytes() {
 #[test]
 #[cfg(target_os = "linux")]
 fn certified_census_borrows_only_settled_current_writer_seeds() {
-    for case in ["current", "replaced", "checksum", "old", "damaged", "pending", "issue", "tombstone"] {
+    for case in [
+        "current", "replaced", "checksum", "old", "damaged", "pending", "issue", "tombstone",
+        "empty_hint", "pending_after_hint",
+    ] {
         let root = fixture();
         let source = path(root.path());
         let mut value = record();
@@ -247,7 +250,7 @@ fn certified_census_borrows_only_settled_current_writer_seeds() {
         {
             let mut store = Store::open(root.path()).unwrap();
             match case {
-                "current" => {}
+                "current" | "empty_hint" => {}
                 "replaced" => {
                     value["phase"] = json!("working");
                     storage::atomic(&source, &value.to_string()).unwrap();
@@ -262,7 +265,7 @@ fn certified_census_borrows_only_settled_current_writer_seeds() {
                     let key = Key::at(root.path(), &source).unwrap();
                     store.db.execute("UPDATE sources SET seed=?1", [damage::encode(&key).unwrap()]).unwrap();
                 }
-                "pending" => {
+                "pending" | "pending_after_hint" => {
                     let key = Key::at(root.path(), &source).unwrap();
                     store.reserve(&key, None).unwrap();
                 }
@@ -277,17 +280,19 @@ fn certified_census_borrows_only_settled_current_writer_seeds() {
         }
         let mut work = None;
         let mut bytes = 0;
+        let pending = matches!(case, "pending" | "pending_after_hint");
+        let skip = matches!(case, "empty_hint" | "pending_after_hint");
         for _ in 0..64 {
-            let step = repair::background_for(root.path(), store::Index::Certified, &mut work).unwrap();
+            let step = repair::background_with_hint(root.path(), store::Index::Certified, &mut work, skip).unwrap();
             bytes += step.bytes;
             if step.done {
-                assert_eq!(step.complete, case != "pending", "{case}");
+                assert_eq!(step.complete, !pending, "{case}");
                 break;
             }
         }
         assert_eq!(bytes == 0, case == "current", "{case}");
         let reader = Store::read_index(root.path(), store::Index::Certified).unwrap();
-        if case == "pending" {
+        if pending {
             assert!(reader.active_cut().unwrap().is_none());
             continue;
         }

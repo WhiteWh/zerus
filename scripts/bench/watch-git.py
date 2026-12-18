@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -29,11 +30,11 @@ def auto_worker(hgs, env, root):
         scale.disable_worker(hgs, env, root)
 
 
-def startup(hgs, env, root, size, run, preview):
+def startup(hgs, env, root, size, run, preview, label):
     """Time one new Watch process against a disposable catalog."""
     watch = scale.Watch(hgs, env, root, 240, private_log=True)
     try:
-        catalog = watch.first_catalog(preview)
+        catalog = watch.first_catalog(preview, fingerprint=True)
         if (catalog["unique_keys"] != size or catalog["rows"] != size
                 or len(catalog["cursors"]) != 1 or catalog["listing_failures"]):
             raise RuntimeError("Incomplete or inconsistent first catalog")
@@ -55,6 +56,7 @@ def startup(hgs, env, root, size, run, preview):
             raise RuntimeError("Missing admission of the first catalog")
         admitted = starts[-1]
         print(json.dumps(dict(
+            **label,
             **({k: catalog[k] for k in ("preview_seconds", "preview_rows")} if preview else {}),
             run=run, rows=size, mode="warm" if run else "cold",
             attempts=len(starts), opens=sum(1 + s["start_wait_count"] for s in starts),
@@ -64,18 +66,48 @@ def startup(hgs, env, root, size, run, preview):
             first_page_seconds=catalog["first_page_seconds"], catalog_seconds=catalog["seconds"],
             pages=catalog["pages"], output_bytes=catalog["output_bytes"], watch_peak_bytes=peak,
         )), flush=True)
+        return catalog["key_digest"]
     finally:
         watch.stop()
 
 
-def measure(hgs, root, size, visible, startup_runs, foreground, preview):
+def publisher(hgs, env, root, size, jobs):
+    """Measure one isolated Linux census, including the CPU of retired helpers."""
+    started = time.monotonic()
+    with scale.counted_worker(hgs, env, root, 240) as (worker, log):
+        while not (scale.last_counter(log, scale.WORKER_ACCOUNTING) or {}).get("cut"):
+            if worker.poll() is not None or time.monotonic() - started > 240:
+                raise RuntimeError("No complete publication")
+            time.sleep(0.005)
+        elapsed = time.monotonic() - started
+        # /proc/PID/stat aggregates all threads. The name can contain spaces.
+        fields = Path(f"/proc/{worker.pid}/stat").read_text().rsplit(")", 1)[1].split()
+        cpu = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        counters = scale.sample(worker)
+        path = root / "state/listing-metadata/certified/index.sqlite3"
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        try:
+            count, = db.execute("SELECT count(*) FROM snapshots WHERE generation="
+                                "(SELECT generation FROM meta WHERE id=1 AND ready=1)").fetchone()
+            if count != size:
+                raise RuntimeError("Incomplete publication")
+        finally:
+            db.close()
+        print(json.dumps(dict(rows=count, jobs_per_record=jobs, seconds=elapsed,
+                              cpu_seconds=cpu, **counters)), flush=True)
+
+
+def measure(hgs, root, size, visible, startup_runs, foreground, preview, publisher_only,
+            with_jobs, reference):
     generator = scale.generator(ROOT)
-    generator.generate(root, size, 0)
+    fixture = generator.generate(root, size, 0, with_jobs=with_jobs)
     env = {k: v for k, v in generator.environment(root).items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CEILING_DIRECTORIES=str(root),
                ZERUS_WATCH_PROFILE="1")
     for name in ("CONFIG", "STATE", "CACHE", "DATA"):
         env[f"XDG_{name}_HOME"] = str(root / name.lower())
+    if publisher_only:
+        return publisher(hgs, env, root, size, fixture["jobs_per_record"])
     git = shutil.which("git")
     paths = []
     for i, record in enumerate(sorted((root / "state").glob("*.json"))[:visible]):
@@ -94,13 +126,26 @@ def measure(hgs, root, size, visible, startup_runs, foreground, preview):
     wrapper.chmod(0o700)
     env["PATH"] = str(wrapper.parent) + os.pathsep + env["PATH"]
 
-    worker = (auto_worker(hgs, env, root) if startup_runs and not foreground
-              else scale.counted_worker(hgs, env, root, 240))
-    with worker:
-        if startup_runs:
-            for run in range(startup_runs):
-                startup(hgs, env, root, size, run, preview)
-            return
+    if startup_runs:
+        expected = None
+        order = [reference, hgs, hgs, reference] if reference else [hgs]
+        for i, binary in enumerate(order):
+            # Only rotate the disposable indexes after the prior private
+            # worker has released its leases. Keep the same canonical files.
+            if i:
+                for name in ("listing-metadata", "listing-coverage-v1"):
+                    (root / "state" / name).rename(root / f"{name}-{i}")
+            label = dict(trial=i, reference=binary == reference) if reference else {}
+            worker = (scale.counted_worker(binary, env, root, 240) if foreground
+                      else auto_worker(binary, env, root))
+            with worker:
+                for run in range(startup_runs):
+                    digest = startup(binary, env, root, size, run, preview, label)
+                    if expected is not None and digest != expected:
+                        raise RuntimeError("Catalog membership changed on a static fixture")
+                    expected = digest
+        return
+    with scale.counted_worker(hgs, env, root, 240):
         watch = scale.Watch(hgs, env, root, 240, private_log=True)
         try:
             baseline = watch.first_catalog()
@@ -157,7 +202,17 @@ def main():
     parser.add_argument("--preview", action="store_true", help="Request a display-only startup sample")
     parser.add_argument("--foreground-worker", action="store_true",
                         help="Start the publisher before Watch for startup measurements")
+    parser.add_argument("--publisher-only", action="store_true",
+                        help="Measure the first certified publication without Watch (Linux)")
+    parser.add_argument("--without-jobs", action="store_true",
+                        help="Use compact records with an empty shell job map")
+    parser.add_argument("--compare-hgs", type=Path,
+                        help="Run startup on the same records in reference, candidate, candidate, reference order")
     args = parser.parse_args()
+    if args.compare_hgs and not args.startup_runs:
+        parser.error("--compare-hgs requires --startup-runs")
+    if args.publisher_only and (args.startup_runs or args.preview or args.foreground_worker):
+        parser.error("Use --publisher-only separately from Watch startup options")
     if not 0 <= args.startup_runs <= 20:
         parser.error("Use at most 20 startup runs")
     if not sys.platform.startswith("linux") and not (sys.platform == "darwin" and args.startup_runs):
@@ -171,7 +226,8 @@ def main():
         with tempfile.TemporaryDirectory(dir=args.scratch_parent) as tmp:
             scale.compile_darwin_metrics(Path(tmp))
             measure(args.hgs.resolve(strict=True), Path(tmp).resolve(), size, args.visible,
-                    args.startup_runs, args.foreground_worker, args.preview)
+                    args.startup_runs, args.foreground_worker, args.preview, args.publisher_only,
+                    not args.without_jobs, args.compare_hgs.resolve(strict=True) if args.compare_hgs else None)
 
 
 if __name__ == "__main__":
