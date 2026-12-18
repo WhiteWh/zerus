@@ -96,8 +96,42 @@ fn replacement_restart_offline_and_unavailable_counts_never_claim_complete_zero(
 }
 
 #[test]
+fn prepared_projection_requires_exact_bytes_and_bounds_legacy_fallback() {
+    let db = Connection::open_in_memory().unwrap();
+    let cache = register(&db).unwrap();
+    let read = |raw: &str| {
+        db.query_row(
+            "SELECT desktop_shared_flags(?1), desktop_window_hint(?1)",
+            [raw],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+    };
+    let mut row = item(1).row;
+    row["tool_detail"] = json!("東京 \"quoted\"\n");
+    row["last_event_at"] = json!(1234.56789);
+    let original = row.to_string();
+    cache.prepare(&original, &row);
+    assert_eq!(read(&original).unwrap(), project(&row));
+    // Same identity, different terms, counts and ordering.
+    row["state"] = json!("archived");
+    row["tool_detail"] = json!("updated");
+    let changed = row.to_string();
+    assert_eq!(read(&changed).unwrap(), project(&row));
+    assert_ne!(read(&original).unwrap(), project(&row));
+    assert!(read("{").is_err());
+
+    row["extra"] = json!("x".repeat(CACHE_BYTES));
+    let large = row.to_string();
+    cache.prepare(&large, &row);
+    assert_eq!(read(&large).unwrap(), project(&row));
+    assert_eq!(cache.last().as_ref().unwrap().0, original);
+}
+
+#[test]
 fn shared_read_mute_archive_background_and_deltas_reuse_the_existing_projection() {
     let (mut db, source) = fixture();
+    let cache = register(&db).unwrap();
+    super::super::catalog_read::windows::install(&db).unwrap();
     // Use a real watch source so deltas exercise update/removal triggers.
     let hello = Frame {
         v: 1,
@@ -116,7 +150,14 @@ fn shared_read_mute_archive_background_and_deltas_reuse_the_existing_projection(
     catalog::connect(&mut db, &source, &hello).unwrap();
     let mut rows: Vec<_> = (0..5).map(item).collect();
     rows[1].row["read"] = json!({"conversation_id":"c-1","attention_signature":"sig"});
-    rows[2].row["notifications"] = json!({"muted":true});
+    rows[2].row["notification_preferences"] = json!({
+        "conversation_id":"c-2", "muted":true, "revision":1, "suppressed":{
+            "reply_id":null, "attention_signature":null, "optional_question_ids":[],
+            "main_attention":null, "child_attention":{}
+        }
+    });
+    let muted = zerus_client_core::view::row(&rows[2].row);
+    assert!(muted.muted && muted.needs_attention);
     rows[3].row["state"] = json!("archived");
     rows[4].row["phase"] = json!("idle");
     rows[4].row["activity"] = json!("idle");
@@ -144,11 +185,15 @@ fn shared_read_mute_archive_background_and_deltas_reuse_the_existing_projection(
             cursor: 1,
         }),
     };
-    catalog::apply(&mut db, &source, &frame).unwrap();
+    catalog::apply_with_rows(&mut db, &source, &frame, |raw, value| {
+        cache.prepare(raw, value)
+    })
+    .unwrap();
     assert_eq!(
         projection(&db, "epoch-1", |_| true, None).unwrap()["aggregate"]["attention"],
         expected
     );
+    rows[0].row["name"] = json!("codex/example/new-search-term");
     rows[0].row["read"] = json!({"conversation_id":"c-0","attention_signature":"sig"});
     let frame = Frame {
         v: 1,
@@ -163,10 +208,21 @@ fn shared_read_mute_archive_background_and_deltas_reuse_the_existing_projection(
             }],
         }),
     };
-    catalog::apply(&mut db, &source, &frame).unwrap();
+    catalog::apply_with_rows(&mut db, &source, &frame, |raw, value| {
+        cache.prepare(raw, value)
+    })
+    .unwrap();
     let counts = projection(&db, "epoch-1", |_| true, None).unwrap();
     assert_eq!(counts["aggregate"]["attention"], expected - 1);
     assert_eq!(counts["aggregate"]["total"], 4);
+    let terms: String = db
+        .query_row(
+            "SELECT terms FROM desktop_window_rows WHERE key=?1",
+            [&rows[0].key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(terms.contains("new-search-term"));
 }
 
 #[test]

@@ -501,7 +501,11 @@ impl Broker {
                 catalog::connect(&mut store.db, &source, frame)?;
                 Applied::Incomplete
             }
-            Packet::Watch { frame, .. } => catalog::apply(&mut store.db, &source, frame)?,
+            Packet::Watch { frame, .. } => {
+                catalog::apply_with_rows(&mut store.db, &source, frame, |raw, row| {
+                    store.row_cache.prepare(raw, row)
+                })?
+            }
             Packet::LegacyBegin {
                 metadata,
                 rows,

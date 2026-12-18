@@ -332,6 +332,7 @@ pub(super) fn operation_undrained(db: &Connection) -> Result<u64> {
 
 pub struct Store {
     pub(super) db: Connection,
+    pub(super) row_cache: super::counts::RowCache,
     // On Windows the connection closes before its original handle. Unix's
     // registry keeps that one original descriptor for the whole process.
     _startup_pin: Option<std::sync::Arc<fs::File>>,
@@ -439,7 +440,7 @@ impl Store {
         around_open(&path, true);
         #[cfg(unix)]
         crate::sqlite_file::bind_private(&db, &path, identity).context("desktop state changed")?;
-        super::counts::register(&db)?;
+        let row_cache = super::counts::register(&db)?;
         db.busy_timeout(Duration::from_secs(2))?;
         // Validate the empty shape before SQLite itself creates its rollback
         // journal. The deferred snapshot and its upgrade remain one atomic
@@ -471,7 +472,12 @@ impl Store {
             "desktop state belongs to another configuration"
         );
         initial.commit()?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA journal_size_limit=67108864;")?;
+        // A catalog page touches several identity indexes. Give the actor's
+        // single connection an 8 MiB pager target shared across all hosts.
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+             PRAGMA journal_size_limit=67108864; PRAGMA main.cache_size=-8192;",
+        )?;
         // A 3 KiB catalog row often occupies its own 4 KiB leaf. Budget
         // physical pages separately for indexes, metadata and the ledger.
         let page_size: i64 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
@@ -792,6 +798,7 @@ impl Store {
         platform::sync_dir(&location.root)?;
         Ok(Self {
             db,
+            row_cache,
             _startup_pin: startup.map(|startup| startup.pin().file()),
             generation,
             recovery_error: false,
@@ -1371,6 +1378,8 @@ mod tests {
         let _owner = location.lock().unwrap();
         let epoch = uuid::Uuid::new_v4().to_string();
         let mut store = Store::open(&location, &epoch).unwrap();
+        let cache: i64 = store.db.query_row("PRAGMA main.cache_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(cache, -8192);
         let baseline = zerus_desktop_ledger::put_baseline(
             &mut store.db,
             &zerus_desktop_ledger::Identity {

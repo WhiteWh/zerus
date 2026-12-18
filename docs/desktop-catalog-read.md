@@ -65,6 +65,11 @@ The desktop clears remaining provisional rows on invalidation or completion.
 The bounded overlap avoids depending on a provisional row for the identity
 or content of a published one.
 
+The [desktop ingest measurements](benchmarks/2026-12-19-desktop-ingest.md)
+separate provisional reads, SQLite staging and publication. The count and
+search triggers can reuse the projection of one validated Watch row after
+matching the exact JSON bytes. Only the transaction changes the catalog.
+
 ## Closing a cursor
 
 To abandon a retained continuation explicitly:
