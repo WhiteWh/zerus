@@ -165,6 +165,14 @@ impl WatchWalk {
         })
     }
 
+    /// A timeout can follow a burst of different writers that has already
+    /// invalidated this walk. This check can only reject the walk.
+    pub(super) fn check_after_writer_timeout(&self, root: &Path) -> anyhow::Result<()> {
+        #[cfg(test)]
+        pause("writer-timeout", None)?;
+        self.original.reopen(root).map(drop)
+    }
+
     pub(super) fn page(&self, cursor: Option<&pages::Cursor>, limit: usize) -> anyhow::Result<pages::Page> {
         self.reader.cut_page(&self.original.cut, cursor, limit)
     }

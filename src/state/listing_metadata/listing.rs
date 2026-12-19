@@ -799,8 +799,12 @@ pub(in crate::state) fn merge(
             .transpose()?;
         let lock_until = Instant::now() + Duration::from_millis(250);
         let lock_until = if query.watch.is_some() { lock_until } else { lock_until.min(until) };
-        let _capture = checked(storage::lock_until(&root.join(".lock"), lock_until))?
-            .ok_or(CanonicalWriterBusy)?;
+        let Some(_capture) = checked(storage::lock_until(&root.join(".lock"), lock_until))? else {
+            if let Some(walk) = query.watch {
+                walk.check_after_writer_timeout(&root)?;
+            }
+            return Err(CanonicalWriterBusy.into());
+        };
         let mut canonical = if indexed {
             None
         } else {

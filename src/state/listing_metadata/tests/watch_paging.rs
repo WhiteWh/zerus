@@ -1504,6 +1504,27 @@ fn disabled_index_during_continuation_switches_to_legacy_on_the_same_stream() {
 }
 
 #[test]
+fn writer_timeout_on_a_superseded_walk_retries_without_publishing_an_error() {
+    let mut fixture = Fixture::new(ROWS);
+    let (first, _) = fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("continuation,writer-timeout");
+    fixture.held("continuation", &mut stream);
+    fixture.remove_first_source();
+    fixture.add(ROWS);
+    fixture.publish(first);
+    let writer = fs::File::open(fixture.state.join(".lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&writer).unwrap();
+    fixture.write_gate("continuation-release", "");
+    fixture.held("writer-timeout", &mut stream);
+    stream.ping();
+    stream.quiescent_through_pong();
+    drop(writer);
+    fixture.write_gate("writer-timeout-release", "");
+    stream.snapshot(&fixture.names);
+}
+
+#[test]
 fn an_enabled_index_still_reports_a_held_canonical_writer() {
     let mut fixture = Fixture::new(ROWS);
     fixture.publish(0);
