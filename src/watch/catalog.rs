@@ -145,6 +145,7 @@ pub(super) fn slots(rows: &mut [(String, Value)]) -> BTreeMap<String, Slot> {
 pub(super) struct Packed {
     wire: blocks::Wire,
     pub digest: Digest32,
+    digest_masks_clocks: bool,
     pub workspace_missing: bool,
 }
 
@@ -182,9 +183,10 @@ impl Packed {
         }
         // Most stopped rows have no observation clocks. Their exact wire
         // bytes are already the masked digest input, including key order.
-        let digest = if VOLATILE_ROW.iter().any(|path| {
+        let digest_masks_clocks = VOLATILE_ROW.iter().any(|path| {
             path.iter().try_fold(&*row, |value, field| value.get(*field)).is_some()
-        }) {
+        });
+        let digest = if digest_masks_clocks {
             row_digest(row)
         } else {
             Sha256::digest(wire.get().as_bytes()).into()
@@ -197,7 +199,17 @@ impl Packed {
             "runtime_state" | "attached" | "process_work" | "phase" |
             "terminal_supported" | "schedules" | "native_readiness"
         ));
-        Some(Self { wire: blocks::Wire::Plain(wire), digest, workspace_missing })
+        Some(Self { wire: blocks::Wire::Plain(wire), digest, digest_masks_clocks, workspace_missing })
+    }
+
+    // The change detector can ignore clocks. Staging must include every
+    // byte of the immutable wire, even when only a clock changed.
+    pub fn wire_digest(&self, reader: &mut Reader) -> Digest32 {
+        if self.digest_masks_clocks {
+            Sha256::digest(reader.bytes(&self.wire)).into()
+        } else {
+            self.digest
+        }
     }
 
     pub fn expand(&self) -> Value {

@@ -11405,18 +11405,21 @@ When all 2,048 positions match, Watch can continue
 [staging saved rows](benchmarks/2026-12-19-catalog-pipeline.md) on the
 same snapshot. It checks new sources in groups against the original
 listing cut and queues up to four additional frames per internal page.
-The combined staging limit is 65,536 rows or 192 MiB of encoded frames,
-including the prefix. This measures cumulative traffic. The writer queue
-and the desktop loading cursor keep their own smaller limits. If the
-writer falls behind or a body cannot be reused, the verified snapshot
-can resume at the last queued position.
+The [combined staging limit](benchmarks/2026-12-19-watch-tail.md) is
+131,072 rows or 384 MiB of encoded frames, including the prefix. This
+measures cumulative traffic. The writer queue and the desktop loading
+cursor keep their own smaller limits. If the writer falls behind or a
+body cannot be reused, the verified snapshot can resume at the last
+queued position.
 
 Watch compares every staged frame with the final verified and ordered
-catalog before continuing the snapshot. A failed walk or mismatch after
-staging sends a `catalog` gap with reason `reset`. Discard that staging
-generation and await a new page zero with a fresh cursor. Only the final
-page commits membership. Clients without the subscription retain the
-ordinary snapshot path.
+catalog before continuing the snapshot. For the saved rows after the
+prefix it checks the ordered keys and exact serialized row contents
+within each frame, including observation timestamps. A failed walk or
+mismatch after staging sends a `catalog` gap with reason `reset`. Discard
+that staging generation and await a new page zero with a fresh cursor.
+Only the final page commits membership. Clients without the subscription
+retain the ordinary snapshot path.
 
 Watch publishes session rows without waiting for Git to locate a checkout
 or name its branch. A row can initially have `git_metadata_state` set to

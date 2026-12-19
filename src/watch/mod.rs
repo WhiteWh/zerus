@@ -505,7 +505,7 @@ fn same_saved_row(old: &Value, next: &Value) -> bool {
 }
 
 struct Listing {
-    staged_rows: usize,
+    staged: BTreeMap<String, Sent>,
     workspaces: workspaces::Plan,
     rows: Vec<(String, Value)>,
     packed: Vec<Option<Packed>>,
@@ -535,8 +535,9 @@ impl Listing {
         } else {
             (crate::cli::local_listing(config)?, None, Vec::new())
         };
+        let assembled = Instant::now();
         let (mut rows, meta) = catalog::split(listing);
-        let mut saved = std::mem::take(&mut prefix.saved).finish()?;
+        let mut saved = prefix.finish_saved()?;
         // The builder sorts pages together. Bind bodies by source before
         // slots removes the private marker and disables duplicate keys.
         let mut packed: Vec<_> = rows
@@ -571,11 +572,28 @@ impl Listing {
         }
         let live_subset = catalog::live_subset(&rows, &slots, &by_name);
         let parents = rows.iter().any(|(_, row)| row["parent"].is_object());
-        let digests = rows.iter().zip(&packed).map(|((_, row), body)| {
+        let digests: Vec<_> = rows.iter().zip(&packed).map(|((_, row), body)| {
             body.as_ref().map_or_else(|| catalog::row_digest(row), |body| body.digest)
         }).collect();
+        let confirmation = Instant::now();
         let staged_rows = prefix.confirm(&rows, &packed);
-        Ok(Self { staged_rows, rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces: Default::default() })
+        // Build the matching sent state on the listing thread. The control
+        // loop only installs it after accepting this exact initial walk.
+        let confirmed = Instant::now();
+        let mut staged = BTreeMap::new();
+        for (index, (key, row)) in rows.iter().take(staged_rows).enumerate() {
+            staged.insert(key.clone(), Sent::of(row, digests[index]));
+        }
+        anyhow::ensure!(staged.len() == staged_rows, "Duplicate staged key");
+        if initial && indexed && std::env::var_os("ZERUS_WATCH_PROFILE").is_some() {
+            eprintln!("ZERUS_WATCH_STAGE={}", json!({
+                "rows": staged_rows, "pages": prefix.pages(),
+                "prepare_ms": confirmation.duration_since(assembled).as_millis(),
+                "confirm_ms": confirmed.duration_since(confirmation).as_millis(),
+                "sent_ms": confirmed.elapsed().as_millis(),
+            }));
+        }
+        Ok(Self { staged, rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces: Default::default() })
     }
 }
 
@@ -999,7 +1017,7 @@ impl<'a> Watch<'a> {
             // rejected walk must retire it before a replacement page zero.
             debug_assert_eq!(self.revision, 0);
             self.revision += 1;
-            if mode_changed || !self.indexed || !result.as_ref().is_ok_and(|listing| listing.staged_rows > 0) {
+            if mode_changed || !self.indexed || !result.as_ref().is_ok_and(|listing| !listing.staged.is_empty()) {
                 self.out.put(&Body::Gap(protocol::Gap {
                     topic: topic::CATALOG.into(), key: None, reason: reason::RESET.into(),
                 }));
@@ -1010,12 +1028,10 @@ impl<'a> Watch<'a> {
             return;
         }
         match result {
-            Ok(Listing { staged_rows, rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces }) => {
-                if self.indexed && staged_rows > 0 {
-                    self.snapshot_page = Some((staged_rows, pages));
-                    for (index, (key, row)) in rows.iter().take(staged_rows).enumerate() {
-                        self.sent.insert(key.clone(), Sent::of(row, digests[index]));
-                    }
+            Ok(Listing { staged, rows, packed, digests, slots, meta, cut, structure, live_subset, by_name, parents, workspaces }) => {
+                if self.indexed && !staged.is_empty() {
+                    self.snapshot_page = Some((staged.len(), pages));
+                    self.sent = staged;
                 }
                 self.workspaces.plan = workspaces;
                 if let Some(counters) = &mut self.listing_counters {
