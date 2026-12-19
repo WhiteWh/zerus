@@ -63,6 +63,8 @@ mod scope;
 
 pub(crate) struct Tmux;
 
+mod watch_screens;
+
 /// `tmux ARGS` with captured output. With `check`, a failure becomes tmux's own
 /// message, or "tmux command failed" when it printed none.
 fn tmux(args: &[String], check: bool) -> Result<Output> {
@@ -818,6 +820,9 @@ impl TerminalBackend for Tmux {
             true,
         )?
         .stdout)
+    }
+    fn watch_screens(&self, panes: &[(&str, &str)], until: std::time::Instant) -> Option<Vec<Vec<u8>>> {
+        watch_screens::capture(panes, until)
     }
     fn capture_until(
         &self,

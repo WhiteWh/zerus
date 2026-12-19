@@ -13,6 +13,8 @@ pub(crate) use super::scan_cache::enter_listing_worker;
 pub(crate) use super::workspace::deferred;
 pub(crate) use super::git_status::watch_remote_interval;
 
+pub(crate) const LIVE_REFRESH_LIMIT: usize = 20;
+
 /// Internal first-page terminal rows awaiting ownership resolution by Watch.
 pub(crate) const UNCLAIMED_TERMINAL: &str = "_watch_unclaimed_terminal";
 
@@ -312,6 +314,8 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
     let question_routing = question_routing::load();
     let route_outcomes = question_route_outcomes::Reader::load();
     let replies = ListingReplies::default();
+    let until = std::time::Instant::now() + Duration::from_millis(100);
+    let mut screens = watch_screens(&records, &snapshot, until);
     let shared = Shared {
         replies: &replies,
         marks: &marks,
@@ -323,9 +327,9 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
         #[cfg(target_os = "linux")]
         readiness_until: native_launch::catalog_deadline(),
     };
-    let mut process_work = processes::WorkSample::default();
+    let mut process_work = processes::WorkSample::watch();
     let mut rows = Vec::with_capacity(records.len());
-    for record in records {
+    for (index, record) in records.into_iter().enumerate() {
         if record["backend"] == "agy" {
             rows.push(retired_agy::row(&record, None));
             continue;
@@ -345,11 +349,31 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
             .as_object_mut()
             .ok_or("invalid session")?
             .extend(telemetry::unavailable().as_object().unwrap().clone());
-        live_row(&mut session, record, &shared, &mut process_work)?;
+        let screen = screens.remove(&index).filter(|_| std::time::Instant::now() < until);
+        live_row_with_screen(&mut session, record, &shared, &mut process_work, screen)?;
         rows.push(session);
     }
     finish_rows(&mut rows, &marks, &names);
     Ok(Some((rows, shape)))
+}
+
+fn watch_screens(
+    records: &[Value], snapshot: &Snapshot, until: std::time::Instant,
+) -> BTreeMap<usize, Vec<u8>> {
+    if !(2..=LIVE_REFRESH_LIMIT).contains(&records.len()) {
+        return BTreeMap::new();
+    }
+    // Keep approval reconciliation and Kimi completion on the original
+    // path. They may change the record before the display observation.
+    let (indices, panes): (Vec<_>, Vec<_>) = records.iter().enumerate().filter(|(_, record)| {
+        !matches!(string(record, "agent"), "kimi" | "cursor")
+            && record["backend"] != "agy" && record["phase"] != "approval"
+            && matches(record, panes_of(snapshot, record))
+    }).map(|(i, record)| (i, (string(record, "pane"), string(record, "run_id")))).unzip();
+    let Some(screens) = backend::current().watch_screens(&panes, until) else {
+        return BTreeMap::new();
+    };
+    indices.into_iter().zip(screens).collect()
 }
 
 /// The DeepSeek and OpenCode rows of `ls --json --local --no-archives`. Their
@@ -397,7 +421,7 @@ pub(crate) fn probe(rows: &[&Value]) -> Result<Probe> {
     local_sessions()?;
     let (sessions, ids) = terminal()?;
     let (snapshot, names) = live_sessions()?;
-    let mut sample = processes::WorkSample::default();
+    let mut sample = processes::WorkSample::watch();
     let mut stale = Vec::new();
     #[cfg(target_os = "linux")]
     let readiness_until = native_launch::catalog_deadline();

@@ -1051,6 +1051,7 @@ pub(in crate::state) fn merge(
                                         record.into_owned(),
                                         &shared,
                                         &mut process_work,
+                                        None,
                                     ))
                                 })?;
                             } else if query.counts {

@@ -23,7 +23,7 @@ mod writer;
 
 use crate::cli::{Error, Result};
 use crate::config::Config;
-use crate::state::watch_source as source;
+use crate::state::watch_source::{self as source, LIVE_REFRESH_LIMIT};
 use activity::Subscription;
 use catalog::{Digest32, Packed, Sent};
 use serde_json::{json, Value};
@@ -651,8 +651,6 @@ enum Probe {
 }
 
 type RefreshResult = std::result::Result<Option<Vec<Value>>, String>;
-
-const LIVE_REFRESH_LIMIT: usize = 20;
 
 fn small_live_batch(names: &BTreeSet<String>, by_name: &BTreeMap<String, Vec<usize>>, rows: &[(String, Value)]) -> bool {
     (1..=LIVE_REFRESH_LIMIT).contains(&names.len()) && names.iter().all(|name| {

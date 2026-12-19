@@ -2650,6 +2650,62 @@ os.execv({str(original)!r}, [{str(original)!r}, *sys.argv[1:]])
         self.assertNotIn('native_readiness', changed)
         self.assertEqual(stream.close(), 0)
 
+    def test_watch_captures_distinct_live_footers_together_and_falls_back_on_bad_framing(self):
+        import sqlite3
+        from contextlib import closing
+        from test_watch import Stream
+
+        agent = self.bin / 'codex'
+        entry = '\nfor line in sys.stdin:'
+        agent.write_text(agent.read_text().replace(entry, entry + '''
+    if line.strip() in ('low', 'high'):
+        print('\\n' * 100 + 'gpt-6 ' + line.strip(), flush=True)
+        continue''', 1))
+        names = [self.start('codex', f'watch-frames-{n}') for n in range(2)]
+        records = [self.binding(name) for name in names]
+        state = self.root / 'state'
+        for record in records:
+            path = next(p for p in (state / 'sessions' / (record['session_id'] + '.json'),
+                                    state / (hashlib.sha256(record['name'].encode()).hexdigest() + '.json'))
+                        if p.is_file() and json.loads(p.read_text()) == record)
+            record.update(model='gpt-6', effort='medium')
+            self.save_listing_binding(path, record)
+        self.hgs('listing-index', 'enable', '--json')
+        self.ready_rows()
+        original = self.bin / 'original-tmux'
+        shutil.copy2(self.bin / 'tmux', original)
+        trace = self.root / 'captures'
+        broken = self.root / 'truncate'
+        (self.bin / 'tmux').write_text(f'''#!/bin/sh
+if [ "$1" = display-message ] && [ "$7" = capture-pane ]; then
+    echo group >> "{trace}"
+    if [ -e "{broken}" ]; then printf "truncated"; exit 0; fi
+elif [ "$1" = capture-pane ]; then
+    echo single >> "{trace}"
+fi
+exec "{original}" "$@"
+''')
+        stream = Stream(self, executable=HGS)
+        stream.next(lambda f: f['t'] == 'snapshot' and f['topic'] == 'catalog' and f['last'], timeout=20)
+        for levels in [('high', 'low'), ('low', 'high')]:
+            for record, level in zip(records, levels):
+                pane = record['pane']
+                self.t('send-keys', '-t', pane, level, 'Enter')
+                self.wait(lambda: 'gpt-6 ' + level in self.t('capture-pane', '-p', '-t', pane))
+            trace.write_text('')
+            # One journal commit invalidates both rows on the same pulse.
+            with closing(sqlite3.connect(state / 'events.sqlite3')) as db, db:
+                for record in records:
+                    db.execute('INSERT INTO events(name, conversation, payload) VALUES(?,?,?)',
+                               (record.get('journal_name') or record['name'], record['conversation_id'],
+                                json.dumps(dict(type='Stop', at=time.time(), detail='Fixture reply'))))
+            delta = stream.next(lambda f: f['t'] == 'delta' and len(f['upsert']) == 2, timeout=10)
+            got = {item['row']['name']: item['row'].get('effort') for item in delta['upsert']}
+            self.assertEqual(got, dict(zip(names, levels)))
+            self.assertEqual(trace.read_text().splitlines(), ['group'] + ['single'] * (2 if broken.exists() else 0))
+            broken.touch()
+        self.assertEqual(stream.close(), 0)
+
     def test_indexed_watch_journal_reply_and_attention_match_listing(self):
         from test_watch import Stream
 
@@ -2798,6 +2854,29 @@ class BackgroundListingIndex(unittest.TestCase):
             if reply.returncode==0:return json.loads(reply.stdout)['sessions']
             time.sleep(.05)
         self.fail(reply.stderr)
+
+    def test_watch_rechecks_owned_work_after_a_child_exits_without_a_hook(self):
+        import signal
+        from test_watch import Stream
+
+        self.record.update(phase='idle', activity='idle', active_tools={})
+        self.write_record()
+        enabled = self.call('listing-index', 'enable', '--json')
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        self.ready_rows()
+        stream = Stream(self, executable=HGS)
+        key = 'run:' + self.run_id
+        initial = stream.next(lambda f: f['t'] == 'snapshot' and f['topic'] == 'catalog' and f['last'])
+        row = next(item['row'] for item in initial['items'] if item['key'] == key)
+        self.assertEqual(row['process_work']['count'], 2)
+        for pid, remaining in zip(self.children, (1, 0)):
+            os.killpg(pid, signal.SIGKILL)
+            stream.next(lambda f: f['t'] == 'delta' and any(
+                item['key'] == key and item['row']['process_work']['count'] == remaining
+                for item in f['upsert']), timeout=20)
+            canonical = next(row for row in self.ready_rows() if row['name'] == self.name)
+            self.assertEqual(canonical['process_work']['count'], remaining)
+        self.assertEqual(stream.close(), 0)
 
     def test_background_unknown_and_recorded_jobs_match_the_canonical_live_rows(self):
         import signal
