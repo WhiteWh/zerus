@@ -168,8 +168,16 @@ denominator for category percentages. A filter includes any checked value
 within one dimension and must match all constrained dimensions. Table search
 and paging affect only the visible rows. Back restores the previous scope.
 
+The chart offers **Machines** when at least two distinct computers contribute
+tokens in the selected range and filters. Select a computer in the legend
+to see its sessions. Focusing one hour keeps the computers and colors of
+the full chart. Narrowing the report to one computer returns the chart to
+**Categories** if it was grouped by computer.
+
 Attribution identifies a recorded local profile ID. It cannot verify a
-billing identity. A delta across a detected profile switch is unassigned.
+billing identity. **Unassigned** includes usage with no recorded profile
+and deltas across a detected profile switch. A default profile shown in
+the session list does not establish which account supplied those tokens.
 Reusing one profile for another login does not separate those logins. Current
 profile, session and project labels come from the already loaded catalogs.
 Unresolved references keep distinct pseudonyms. Model IDs retain the reported

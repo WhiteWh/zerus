@@ -192,6 +192,42 @@ describe("Computer reports", () => {
     expect(f.facts.map(fact => fact[0])).toEqual([10, 30]);
     expect(f.accept(page(a), bins, "alias", a, true).state).toBe("duplicate");
   });
+  it("only offers Machines for positive contributions in the filtered chart, independent of hour focus", () => {
+    const labels = { ...names, machines: new Map([[a, "one"], [b, "two"], ["c", "idle"]]) };
+    const facts: Fact[] = [
+      [10, "codex", "s", "a", "", 4, 0, null, null, null, null, null, a],
+      [10, "codex", "t", "a", "", 3, 0, null, null, null, null, null, a],
+      [20, "claude", "u", "b", "", 0, 5, null, null, null, null, null, b],
+      [20, "codex", "v", "", "", 0, null, null, null, null, null, null, "c"],
+    ];
+    const chart = (changes: Partial<Query>) => project(facts, labels, request({ color: "machine", ...changes }));
+    expect(chart({})).toMatchObject({
+      machineCount: 2,
+      color: "machine",
+      bins: [[7, null], [null, 5]],
+      legend: [{ label: { name: "one" }, value: 7 }, { label: { name: "two" }, value: 5 }],
+    });
+    expect(chart({ focus: 1, search: "hidden" })).toMatchObject({
+      machineCount: 2,
+      bins: [[7, null], [null, 5]],
+      legend: [{ value: null }, { value: 5 }],
+    });
+    for (const changes of [{ time: [10, 20] }, { filters: { component: ["0"] } }, { filters: { machine: [b] } }]) {
+      const single = chart(changes);
+      expect(single).toMatchObject({ machineCount: 1, color: "component" });
+      expect(single.bins).toEqual(chart({ ...changes, color: "component" }).bins);
+    }
+    expect(chart({ filters: { machine: ["c"] } })).toMatchObject({ machineCount: 0, color: "component" });
+  });
+  it("includes the remaining computers in Others without dropping their tokens", () => {
+    const facts: Fact[] = [1, 2, 3, 4, 5, 6].map((n) => [
+      10, "codex", "s", "", "", n, null, null, null, null, null, null, String(n),
+    ]);
+    const result = project(facts, names, request({ color: "machine" }));
+    expect(result.machineCount).toBe(6);
+    expect(result.bins[0]).toEqual([6, 5, 4, 3, 3]);
+    expect(result.legend.at(-1)).toMatchObject({ label: { id: "others" }, value: 3 });
+  });
   it("isolates aliases, accounts, provider names and partial reasoning coverage", () => {
     const f = new Fleet();
     expect(f.accept(page(a), bins, "one", a).state).toBe("ok");
@@ -200,6 +236,7 @@ describe("Computer reports", () => {
     expect(f.accept(page(b), bins, "three", b).state).toBe("ok");
     const labels = { ...names, machines: f.machines };
     const r = project(f.facts, labels, request({ group: "machine", facet: "provider" }));
+    expect(r.machineCount).toBe(2);
     expect(r.choices[0].name).toBe("DeepSeek");
     expect(r.groups.map((g) => g.label.name).sort()).toEqual(["one", "three"]);
     expect(r.full).toMatchObject({ reason: 4, covered: 8, total: 46 });
