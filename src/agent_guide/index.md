@@ -31,7 +31,7 @@ on that peer over SSH (hgs machine ls). Names look like provider/project/tag.
   hgs guide launch        start a session
   hgs guide delegate      another model
   hgs guide stop          interrupt, pause, kill, archive
-  hgs guide tasks         the project task list
+  hgs guide tasks         project tasks
 
 Rules
 - ls --json lists 50 archives; older: hgs archives --json --bounded.

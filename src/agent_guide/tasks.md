@@ -19,9 +19,9 @@ REF: T-xxxxxx or PROJECT/T-xxxxxx. Text on stdin.
   hgs task cancel-attempt REF --attempt UUID [--reason TEXT]
 
 Add queues. Start never resends. Accept only on person request.
-For reviewed work with a missing local executor, only on person request:
+Reviewed work, missing local executor, person request only:
   hgs task recover-execution REF --json (done, docs/reference.md)
-add-reviewed requires personal review.
+add-reviewed needs personal review.
 hgs task add-technical --start --criterion 'Acceptance check' for technical review.
 ACK once as prompted. Managed: begin-attempt then pinned report UUID.
 Legacy start prints report command. History-only: saved, never retry.
@@ -41,7 +41,7 @@ Review/Done on submission. Same UUID/mode/anchor/content: receipt lookup only.
 Coordinator receipts never prove child ownership.
 Submitted means transport only. Unknown stays unknown.
 
-Reviewers check scope, report and criterion.
+Reviewers check scope, report, criterion.
 hgs task quick-review REF --json with op verify,
 history_revision, report_id, observation and evidence_reference records an
 independent verdict and Done together. Ready alone cannot pass technical review.

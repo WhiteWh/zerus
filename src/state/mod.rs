@@ -721,6 +721,13 @@ std::thread_local! {
     static TEST_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// WhiteWh fork: `with_test_state_root` acts as the owner; a test of an
+/// agent's refusal turns that off for its agent identities.
+#[cfg(test)]
+pub(crate) fn set_test_owner(owner: bool) {
+    TEST_OWNER.with(|cell| cell.set(owner));
+}
+
 pub(super) fn home() -> PathBuf {
     crate::platform::home_dir().unwrap_or_else(|| "/".into())
 }

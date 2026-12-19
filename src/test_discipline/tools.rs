@@ -801,7 +801,9 @@ install = { winget = "Acme.LintRunner", pip = "lint-runner" }
             let id = offers[0].id.clone();
             assert!(decide(&json!({"offer":id,"allow":true})).unwrap_err().to_string().contains("by\":\"human"));
             crate::state::teams::commands::set_test_caller_identities(Some((None, Some("claude/x/y".into()), None)));
+            crate::state::set_test_owner(false);
             let error = decide(&json!({"offer":id,"allow":true,"by":"human"})).unwrap_err().to_string();
+            crate::state::set_test_owner(true);
             crate::state::teams::commands::set_test_caller_identities(Some((None, None, None)));
             assert!(error.contains("An agent session cannot change a tool install"), "{error}");
             // Nothing was installed: the offer still waits.

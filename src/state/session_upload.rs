@@ -361,6 +361,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::state::with_test_state_root(dir.path(), || {
             let request = "11111111-1111-4111-8111-111111111111";
+            crate::state::set_test_owner(false);
             for identities in [
                 (Some("conversation".to_owned()), None, None),
                 (None, Some("hgs/x/dev".to_owned()), None),
@@ -372,6 +373,7 @@ mod tests {
                 assert!(block(), "a refused change wrote nothing");
             }
             crate::state::teams::commands::set_test_caller_identities(Some((None, None, None)));
+            crate::state::set_test_owner(true);
             let error = set(&json!({"request_id":request,"block":false})).unwrap_err();
             assert!(error.contains("by"), "{error}");
             assert_eq!(set(&json!({"request_id":request,"block":false,"by":"human"})).unwrap(), json!({"block":false}));
