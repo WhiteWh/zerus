@@ -2072,7 +2072,15 @@ class LiveListingIndex(test_pause.Harness):
         (self.root/'state/sessions'/(sid+'.json')).write_text(json.dumps(record))
         for n in range(3):self.saved_page_row(f'codex/example/id-before-{n}')
         untracked='codex/example/untracked'
-        self.native_mux('new-session','-d','-s',untracked,'sleep 120')
+        # A shell command can still be launching sleep at the first read.
+        # Compare the same foreground program in both catalog views.
+        pane = self.native_mux('new-session','-d','-P','-F','#{pane_id}','-s',untracked,'sleep','120')
+        self.assertRegex(pane, r'^%[0-9]+$')
+        deadline = time.monotonic() + 4
+        while self.native_mux('display-message','-p','-t',pane,'#{pane_current_command}') != 'sleep':
+            if time.monotonic() >= deadline:
+                self.fail('Untracked test pane did not start sleep')
+            time.sleep(.02)
         self.hgs('listing-index','enable','--json');expected=self.ready_rows()
         rows,counts=self.page_rows()
         self.assertEqual(len(rows),len(expected))
