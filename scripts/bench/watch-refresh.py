@@ -106,7 +106,14 @@ def initial(watch, spool, size, forward=None):
     return keys
 
 
-def paced_updates(watch, forward, fixture, child, output, keys, rate, worker_log):
+def cpu_seconds(process):
+    # Linux process totals include all threads. The name can contain spaces
+    # and parentheses. Fields 14 and 15 follow the final ')' and state.
+    fields = Path(f"/proc/{process.pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def paced_updates(watch, forward, fixture, child, output, keys, rate, worker, worker_log):
     """Offer 1,000 independent writes on a clock, without waiting for each delta."""
     paths = sorted((watch.root / "state").glob("*.json"))[:1000]
     updates = [(path, json.loads(path.read_bytes())) for path in paths]
@@ -147,6 +154,8 @@ def paced_updates(watch, forward, fixture, child, output, keys, rate, worker_log
                 ping(str(time.monotonic_ns()))
 
     before = barrier("paced-start")
+    processes = {"watch": watch.process, "publisher": worker}
+    started_cpu = {name: cpu_seconds(process) for name, process in processes.items()}
     first = scale.last_counter(worker_log, scale.WORKER_ACCOUNTING)
     deadline = time.monotonic() + len(expected) / rate + 60
     seen, delays, receipts, pings, arrivals = set(), [], [], [], []
@@ -185,6 +194,7 @@ def paced_updates(watch, forward, fixture, child, output, keys, rate, worker_log
         finally:
             stop.set()
     counts = scale.counter_delta(before, barrier("paced-end"))
+    cpu = {name: round(cpu_seconds(process) - started_cpu[name], 3) for name, process in processes.items()}
     # Sample the publisher independently. Watch can deliver a new prompt
     # before its applied cut catches up. Do not wait for a particular cut.
     last = scale.last_counter(worker_log, scale.WORKER_ACCOUNTING)
@@ -216,13 +226,13 @@ def paced_updates(watch, forward, fixture, child, output, keys, rate, worker_log
 
     progress = [min(starts.values()), *arrivals]
     report("paced", rate=rate, received=len(seen), stored_rows=len(found), publisher=publisher,
-           deltas=deltas, largest=largest,
+           deltas=deltas, largest=largest, cpu_seconds=cpu,
            longest_gap_ms=round(max(b - a for a, b in zip(progress, arrivals)) * 1000, 3),
            write_seconds=max(starts.values()) - min(starts.values()), counts=counts, pings=len(pings),
            percentiles=[50, 95, 99, 100], watch_ms=stats(delays), feed_ms=stats(receipts), ping_ms=stats(pings))
 
 
-def desktop_startup(hgs, watch, spool, size, rates, worker_log):
+def desktop_startup(hgs, watch, spool, size, rates, worker, worker_log):
     """Forward live frames, then read the first complete page through desktop IPC."""
     os.environ["HGS_TEST_BIN"] = str(hgs)
     sys.path.insert(0, str(ROOT / "tests"))
@@ -275,7 +285,7 @@ def desktop_startup(hgs, watch, spool, size, rates, worker_log):
         report("desktop_forward", packets=packets, python_encode_seconds=encode_seconds,
                write_through_receipt_seconds=receipt_seconds, longest_receipt_seconds=longest_receipt)
         for rate in rates:
-            paced_updates(watch, forward, fixture, child, output, keys, rate, worker_log)
+            paced_updates(watch, forward, fixture, child, output, keys, rate, worker, worker_log)
     finally:
         tempfile.tempdir = original
         if not fixture.doCleanups():
@@ -461,7 +471,7 @@ def main():
                     if args.preview:
                         preview(hgs, env, watch)
                     if args.desktop_startup:
-                        desktop_startup(hgs, watch, spool, args.rows, args.paced, log)
+                        desktop_startup(hgs, watch, spool, args.rows, args.paced, worker, log)
                         report("startup_worker", **scale.sample(worker))
                         report("scan_cache", entries=sum(1 for _ in (root / "state/scan-cache").glob("*.json")))
                         watch.close()

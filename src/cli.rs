@@ -3126,8 +3126,17 @@ pub(crate) fn local_indexed_listing(
     let mut issues_truncated = false;
     let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
     let profile_started = Instant::now();
+    #[cfg(target_os = "linux")]
+    let mut last_probe = profile_started;
     for _ in 0..MAX_PAGES {
         let page_started = Instant::now();
+        #[cfg(target_os = "linux")]
+        if !initial && page_started.duration_since(last_probe) >= Duration::from_millis(100) {
+            if walk.retired(&root) {
+                return Err(state::WatchCut::retry_listing());
+            }
+            last_probe = page_started;
+        }
         let query = state::ListingQuery {
             paged: true,
             cursor: cursor.clone(),

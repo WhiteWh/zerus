@@ -36,7 +36,7 @@ pub(super) fn retired_through(store: &Store) -> anyhow::Result<i64> {
 }
 
 /// A contiguous interval covers the latest change to every source since
-/// the last full publication, independently of predecessor retention.
+/// the last verified base, independently of predecessor retention.
 fn active_proof(store: &Store, cut: &Cut) -> anyhow::Result<Option<(i64, i64)>> {
     if !published(store, cut)? {
         return Ok(None);
@@ -90,8 +90,43 @@ pub(super) fn verify_active_rows(store: &Store, cut: &Cut) -> anyhow::Result<()>
     Ok(())
 }
 
+/// At the row limit a resident publisher can establish a new base in place.
+/// active_proof already checked each latest revision against the snapshot
+/// in this transaction. Independently match it to the indexed source and
+/// its current file. The caller still has to fence the native feed at commit.
 #[cfg(target_os = "linux")]
-pub(super) fn reserve_proof(store: &Store, cut: &Cut, bytes: i64, count: i64) -> anyhow::Result<bool> {
+fn verify_base(store: &Store, base: i64, cut: &Cut, until: Instant) -> anyhow::Result<bool> {
+    let mut statement = store.db.prepare(
+        "WITH latest AS (
+            SELECT source,max(revision) AS revision FROM source_changes
+            WHERE revision>?1 AND revision<=?2 GROUP BY source
+         )
+         SELECT c.source,c.stamp,c.seed,EXISTS(
+            SELECT 1 FROM sources s WHERE s.source=c.source AND s.revision=c.revision
+              AND s.tombstone=0 AND s.issue IS NULL AND s.seed=c.seed AND s.stamp=c.stamp)
+         FROM latest l JOIN source_changes c ON c.revision=l.revision AND c.source=l.source",
+    )?;
+    let mut query = statement.query(params![base, cut.high_water])?;
+    while let Some(row) = query.next()? {
+        if Instant::now() >= until || !row.get::<_, bool>(3)? {
+            return Ok(false);
+        }
+        let key = Key(row.get(0)?);
+        let stamp: String = row.get(1)?;
+        let seed: String = row.get(2)?;
+        if store.source_stamp(&key)?.as_ref() != Some(&stamp)
+            || !repair::saved_prompt_eligible(&key, &Seed::decode(&key, &seed)?["record"])
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn reserve_proof(
+    store: &Store, cut: &Cut, bytes: i64, count: i64, until: Instant,
+) -> anyhow::Result<bool> {
     let Some((rows, used)) = active_proof(store, cut)? else { return Ok(false) };
     let fits = |rows, used| rows + count <= PROOF_ROWS && used + bytes <= PROOF_BYTES;
     if fits(rows, used) {
@@ -115,10 +150,13 @@ pub(super) fn reserve_proof(store: &Store, cut: &Cut, bytes: i64, count: i64) ->
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let Some(first) = first else { return Ok(false) };
-    let next = first - 1;
-    if next <= base || !fits(cut.high_water - next, retained_bytes) {
+    let next = if fits(cut.high_water - (first - 1), retained_bytes) {
+        first - 1
+    } else if used + bytes <= PROOF_BYTES && count <= PROOF_ROWS && verify_base(store, base, cut, until)? {
+        cut.high_water
+    } else {
         return Ok(false);
-    }
+    };
     let moved = store.db.execute(
         "UPDATE point_frontier SET base_revision=?1 WHERE id=1 AND epoch=?2 AND generation=?3 AND base_revision=?4",
         params![next, cut.epoch, cut.generation, base],

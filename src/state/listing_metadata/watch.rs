@@ -36,6 +36,19 @@ pub(crate) struct WatchWalk {
 }
 
 impl WatchWalk {
+    /// Only short-circuit work that cannot pass verify_finish or its one
+    /// predecessor repair. This probe cannot authorize a row or a cursor.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retired(&self, root: &Path) -> bool {
+        let original = &self.original.cut;
+        let probe = || -> anyhow::Result<bool> {
+            let store = WatchCut::read(root, Some(original.database), #[cfg(test)] None)?;
+            self.original.retired_in(&store)
+        };
+        // A busy or ambiguous probe leaves the normal end checks in charge.
+        probe().unwrap_or(false)
+    }
+
     /// Check new sources on the original cut for provisional display only.
     /// The final check still covers every witness, starting at zero.
     pub(crate) fn verify_prefix(&self, root: &Path, start: usize) -> anyhow::Result<usize> {
@@ -385,6 +398,16 @@ pub(super) fn require_bound_store<T>(result: anyhow::Result<T>) -> anyhow::Resul
 }
 
 impl WatchCut {
+    #[cfg(target_os = "linux")]
+    fn retired_in(&self, store: &Store) -> anyhow::Result<bool> {
+        if point::retired_through(store)? <= self.cut.high_water {
+            return Ok(false);
+        }
+        let current = store.ready_certified_cut(None, Some(&self.cut), None)?;
+        Ok(current.is_some_and(|cut| cut.generation == self.cut.generation
+            && cut.high_water > self.cut.high_water.saturating_add(1)))
+    }
+
     pub(crate) fn retry_listing() -> anyhow::Error {
         pending()
     }
@@ -459,6 +482,12 @@ impl WatchCut {
             #[cfg(test)]
             None,
         )?;
+        // A retired predecessor cannot supply a replacement. Avoid a
+        // foreground membership scan just to discover that it is gone.
+        #[cfg(target_os = "linux")]
+        if self.retired_in(&store)? {
+            return Ok(SavedChange::Rebuild);
+        }
         let cut = Self::admit(&store, None)?;
         if cut.cut == self.cut && cut.writes == self.writes {
             return Ok(SavedChange::Unchanged);

@@ -983,6 +983,29 @@ fn a_replacement_between_the_idle_drain_and_directory_check_uses_its_queued_even
 }
 
 #[test]
+fn cache_creation_during_settling_keeps_the_verified_generation() {
+    let mut fixture = Fixture::new(4);
+    fixture.publish(0);
+    let cut = fixture.reader().active_cut().unwrap().unwrap();
+    fs::create_dir(fixture.state.join("fixture-cache")).unwrap();
+    let cache = fixture.state.join("another-fixture-cache");
+    fixture.work.as_mut().unwrap().during_idle_settle = Some(Box::new(move || {
+        fs::create_dir(cache)?;
+        Ok(())
+    }));
+    let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+    assert!(fixture.state.join("another-fixture-cache").is_dir());
+    assert!(step.done && step.complete && step.published_cut.is_none());
+    assert_eq!(step.cloned_rows, 0);
+    let reader = fixture.reader();
+    assert_eq!(reader.active_cut().unwrap().unwrap(), cut);
+    assert!(reader.covers(&cut));
+    let dirs: String = reader.db.query_row("SELECT dirs FROM generations WHERE generation=?1",
+        [cut.generation], |row| row.get(0)).unwrap();
+    assert_eq!(dirs, repair::directories(&reader).unwrap());
+}
+
+#[test]
 fn probe_worker_leaves_the_control_loop_available() {
     let mut fixture = Fixture::new(1);
     fixture.publish(0);
@@ -997,30 +1020,122 @@ fn probe_worker_leaves_the_control_loop_available() {
 }
 
 #[test]
-fn point_proof_limits_require_a_new_generation_for_distinct_sources() {
-    for (extra_bytes, admitted) in [(0, 32), (64 << 10, 7)] {
-        let mut fixture = Fixture::new(admitted + 1);
-        let names: Vec<_> = fixture.names.iter().cloned().collect();
-        for name in &names {
-            let path = fixture.binding(name);
-            let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            record["recovery_user_text"] = json!("r".repeat(extra_bytes));
-            storage::atomic(&path, &record.to_string()).unwrap();
+fn distinct_source_bursts_renew_the_base_without_cloning_or_losing_the_predecessor() {
+    let mut fixture = Fixture::new(96);
+    fixture.publish(0);
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    let walking = WatchWalk::start(&fixture.state, false).unwrap();
+    let applied = WatchCut::observe(&fixture.state).unwrap();
+    assert!(!walking.retired(&fixture.state));
+    let names: Vec<_> = fixture.names.iter().cloned().collect();
+    let mut cut = original.clone();
+    for (index, chunk) in names.chunks(16).enumerate() {
+        let held = WatchCut::observe(&fixture.state).unwrap();
+        for name in chunk {
+            fixture.replace_prompt(name, "Changed");
         }
-        fixture.publish(0);
-        let mut cut = fixture.reader().active_cut().unwrap().unwrap();
-        for name in &names[..admitted] {
-            fixture.replace_prompt(name, "Replacement");
-            cut = fixture.publish_point(&cut);
+        fixture.stage_next_point();
+        let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+        assert_eq!(step.cloned_rows, 0);
+        let previous = cut;
+        cut = step.published_cut.unwrap();
+        assert_eq!(cut.generation, original.generation);
+        assert_eq!(cut.high_water, previous.high_water + 16);
+        // Even a 16-row successor can repair the walk. Only the next
+        // publication retires the original cut.
+        assert_eq!(walking.retired(&fixture.state), index > 0);
+        if index > 0 {
+            assert!(matches!(applied.saved_change(&fixture.state).unwrap(), watch::SavedChange::Rebuild));
+            let progress = applied.saved_progress(&fixture.state, previous.high_water).unwrap().unwrap();
+            progress.verify(&fixture.state).unwrap();
+            assert_eq!(progress.through, cut.high_water);
+            assert_eq!(progress.rows.len(), 16);
         }
-        fixture.replace_prompt(&names[admitted], "Replacement at the proof bound");
-        let (generation, revision) = fixture.publish(cut.generation);
-        assert!(generation > cut.generation);
-        assert_eq!(revision, cut.high_water + 1);
-        let rebuilt = fixture.reader().active_cut().unwrap().unwrap();
-        fixture.replace_prompt(&names[0], "Replacement after the full publication");
-        fixture.publish_point(&rebuilt);
+        let watch::SavedChange::Replace(batch) = held.saved_change(&fixture.state).unwrap() else { panic!() };
+        assert_eq!(batch.rows.len(), 16);
+        batch.verify(&fixture.state).unwrap();
+        let reader = fixture.reader();
+        let base: i64 = reader.db.query_row("SELECT base_revision FROM point_frontier", [], |row| row.get(0)).unwrap();
+        assert_eq!(base, original.high_water + (index as i64 / 2) * 32);
+        for (cursor, changed) in [(Some(pages::Cursor::after_cut(&previous, "")), index * 16),
+                                 (None, (index + 1) * 16)] {
+            let page = reader.page_limit(cursor.as_ref(), 128).unwrap();
+            assert_eq!(page.rows.len(), names.len());
+            for (_, row) in &page.rows {
+                let name = row["record"]["name"].as_str().unwrap();
+                assert_eq!(row["record"]["prompt"] == "Changed", names[..changed].iter().any(|n| n == name));
+            }
+        }
     }
+}
+
+#[test]
+fn renewing_the_base_needs_intact_sources_and_rolls_back_with_the_batch() {
+    let mut fixture = Fixture::new(33);
+    fixture.publish(0);
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    let names: Vec<_> = fixture.names.iter().cloned().collect();
+    for group in names[..32].chunks(16) {
+        for name in group {
+            fixture.replace_prompt(name, "Committed");
+        }
+        fixture.stage_next_point();
+        let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+        assert_eq!(step.published_cut.unwrap().generation, original.generation);
+    }
+    let cut = fixture.reader().active_cut().unwrap().unwrap();
+    let writer = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
+    let reserve = || point::reserve_proof(&writer, &cut, 256, 1, Instant::now() + Duration::from_secs(2));
+    {
+        let tx = writer.db.unchecked_transaction().unwrap();
+        assert_eq!(tx.execute("UPDATE sources SET revision=1 WHERE revision=?1", [cut.high_water - 30]).unwrap(), 1);
+        assert!(!reserve().unwrap());
+    }
+    {
+        let tx = writer.db.unchecked_transaction().unwrap();
+        tx.execute("DELETE FROM source_changes WHERE revision=?1", [cut.high_water - 30]).unwrap();
+        assert!(reserve().is_err());
+    }
+    {
+        let _tx = writer.db.unchecked_transaction().unwrap();
+        assert!(reserve().unwrap());
+    }
+    let base: i64 = writer.db.query_row("SELECT base_revision FROM point_frontier", [], |row| row.get(0)).unwrap();
+    assert_eq!(base, original.high_water);
+    fixture.replace_prompt(&names[0], "Rewritten outside of the index");
+    {
+        let _tx = writer.db.unchecked_transaction().unwrap();
+        assert!(!reserve().unwrap());
+    }
+    drop(writer);
+    fixture.replace_prompt(&names[32], "Another change");
+    let (_, revision) = fixture.publish(cut.generation);
+    assert_eq!(revision, cut.high_water + 2);
+}
+
+#[test]
+fn the_point_proof_byte_limit_still_requires_a_new_generation() {
+    let mut fixture = Fixture::new(8);
+    let names: Vec<_> = fixture.names.iter().cloned().collect();
+    for name in &names {
+        let path = fixture.binding(name);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["recovery_user_text"] = json!("r".repeat(64 << 10));
+        storage::atomic(&path, &record.to_string()).unwrap();
+    }
+    fixture.publish(0);
+    let mut cut = fixture.reader().active_cut().unwrap().unwrap();
+    for name in &names[..7] {
+        fixture.replace_prompt(name, "Replacement");
+        cut = fixture.publish_point(&cut);
+    }
+    fixture.replace_prompt(&names[7], "Replacement at the proof bound");
+    let (generation, revision) = fixture.publish(cut.generation);
+    assert!(generation > cut.generation);
+    assert_eq!(revision, cut.high_water + 1);
+    let rebuilt = fixture.reader().active_cut().unwrap().unwrap();
+    fixture.replace_prompt(&names[0], "Replacement after the full publication");
+    fixture.publish_point(&rebuilt);
 }
 
 #[test]
@@ -1250,38 +1365,53 @@ fn missing_manifest_or_active_replacement_row_is_a_hard_watch_error() {
 }
 
 #[test]
-fn a_second_source_or_disable_after_staging_prevents_point_commit() {
-    for disable in [false, true] {
+fn a_late_prompt_retries_the_entire_batch_but_structural_changes_and_disable_still_stop_it() {
+    for late in ["prompt", "rewrite", "structural", "disable"] {
         let mut fixture = Fixture::new(2);
         fixture.publish(0);
         let before = fixture.reader().active_cut().unwrap().unwrap();
+        let held = WatchCut::observe(&fixture.state).unwrap();
         let name = fixture.names.iter().next().unwrap().clone();
-        let other = fixture.binding(fixture.names.iter().last().unwrap());
+        let other = fixture.binding(if late == "rewrite" { &name } else { fixture.names.iter().last().unwrap() });
         let marker = fixture.state.join("listing-metadata/disabled");
         fixture.replace_prompt(&name, "First change under test");
         fixture.stage_next_point();
         fixture.work.as_mut().unwrap().before_point_commit = Some(Box::new(move || {
-            if disable {
+            if late == "disable" {
                 checked(storage::atomic(&marker, "1"))?;
             } else {
                 let mut value: Value = serde_json::from_slice(&fs::read(&other)?)?;
                 value["prompt"] = json!("Second source after staging");
+                if late == "structural" {
+                    value["run_id"] = json!(uuid::Uuid::new_v4());
+                }
                 checked(storage::atomic(&other, &value.to_string()))?;
             }
             Ok(())
         }));
         let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
         assert!(fixture.work.as_ref().unwrap().before_point_commit.is_none());
-        assert!(step.published_cut.as_ref().is_none_or(|cut| cut.generation != before.generation));
-        if disable {
+        if late == "disable" {
+            assert!(step.published_cut.is_none());
             assert!(fixture.state.join("listing-metadata/disabled").is_file());
             assert!(WatchCut::observe(&fixture.state).err().unwrap().is::<WatchIndexDisabled>());
-        } else {
+        } else if late == "structural" {
             let cut = step.published_cut.unwrap_or_else(|| {
                 fixture.publish(before.generation);
                 fixture.reader().active_cut().unwrap().unwrap()
             });
+            assert!(cut.generation > before.generation);
             assert_eq!(cut.high_water, before.high_water + 2);
+        } else {
+            let cut = step.published_cut.unwrap();
+            let count = if late == "rewrite" { 1 } else { 2 };
+            assert_eq!(cut.generation, before.generation);
+            assert_eq!(cut.high_water, before.high_water + count);
+            assert_eq!(step.cloned_rows, 0);
+            let watch::SavedChange::Replace(batch) = held.saved_change(&fixture.state).unwrap() else { panic!() };
+            batch.verify(&fixture.state).unwrap();
+            assert_eq!(batch.rows.len(), count as usize);
+            assert!(batch.rows.iter().any(|change| change.row["prompt"] == "Second source after staging"));
         }
     }
 }

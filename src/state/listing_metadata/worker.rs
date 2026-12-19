@@ -242,6 +242,16 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     thread::sleep(Duration::from_millis(if stats.wal_busy {
                         50
                     } else if stats.complete {
+                        // Keep the 200 ms idle cadence without letting a busy
+                        // feed fill the point budget during an entire sleep.
+                        #[cfg(target_os = "linux")]
+                        if let Some(background) = &work {
+                            background.wait_for_activity(140);
+                            60
+                        } else {
+                            200
+                        }
+                        #[cfg(not(target_os = "linux"))]
                         200
                     } else if stats.done {
                         2000

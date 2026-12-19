@@ -17,6 +17,7 @@ fn actual_native_events_are_bounded_hints_and_never_file_watches() {
     }
     let mut keys = BTreeSet::new();
     for _ in 0..128 {
+        feed.wait_for_activity(1);
         let batch = feed.drain(3).unwrap();
         assert!(batch.entries <= 3 && !batch.restart);
         keys.extend(batch.keys.into_iter().map(|key| key.0));
@@ -51,6 +52,7 @@ fn a_native_watch_loss_or_new_namespace_requires_a_new_census() {
         } else {
             fs::create_dir(root.path().join("sessions")).unwrap();
         }
+        feed.wait_for_activity(1);
         let batch = feed.drain(256).unwrap();
         assert!(
             batch.restart && !batch.caught_up,
