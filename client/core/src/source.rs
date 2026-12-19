@@ -663,7 +663,8 @@ impl Endpoint {
     ) -> bool {
         let delta = matches!(&frame.body, zerus_watch_protocol::Body::Delta(d)
             if d.topic == zerus_watch_protocol::topic::CATALOG);
-        let sent = self.sender
+        let sent = self
+            .sender
             .tx
             .send(Item {
                 event: Event::Frame {
