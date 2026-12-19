@@ -669,6 +669,13 @@ impl Reader {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PointCheck {
+    Cut,
+    Live,
+    Journal,
+}
+
 impl Reader {
     /// Only for archive display. The caller still verifies the complete
     /// generation before publishing its listing.
@@ -705,21 +712,21 @@ impl Reader {
         found
             .into_iter()
             .map(|(source, seed, stamp)| {
-                let (_, value) = self.point_row(source, seed, stamp, true)?;
+                let (_, value) = self.point_row(source, seed, stamp, PointCheck::Journal)?;
                 Ok(string(&value["record"], "name").to_owned())
             })
             .collect()
     }
 
     pub(super) fn parent(&self, link: &Value) -> anyhow::Result<Option<(String, Value)>> {
-        self.read_parent(link, true)
+        self.read_parent(link, PointCheck::Live)
     }
 
     pub(super) fn cut_parent(&self, link: &Value) -> anyhow::Result<Option<(String, Value)>> {
-        self.read_parent(link, false)
+        self.read_parent(link, PointCheck::Cut)
     }
 
-    fn read_parent(&self, link: &Value, check_live: bool) -> anyhow::Result<Option<(String, Value)>> {
+    fn read_parent(&self, link: &Value, check: PointCheck) -> anyhow::Result<Option<(String, Value)>> {
         let generation: i64 =
             self.0
                 .db
@@ -755,20 +762,20 @@ impl Reader {
         let Some((source, seed, stamp)) = found.into_iter().next() else {
             return Ok(None);
         };
-        self.point_row(source, seed, stamp, check_live).map(Some)
+        self.point_row(source, seed, stamp, check).map(Some)
     }
 
     /// A label is only a bounded locator. Read the candidate from this exact
     /// immutable generation, never the mutable locator's seed or stamp.
     pub(super) fn terminal_candidates(&self, name: &str) -> anyhow::Result<Vec<(String, Value)>> {
-        self.read_terminal_candidates(name, true)
+        self.read_terminal_candidates(name, PointCheck::Live)
     }
 
     pub(super) fn cut_terminal_candidates(&self, name: &str) -> anyhow::Result<Vec<(String, Value)>> {
-        self.read_terminal_candidates(name, false)
+        self.read_terminal_candidates(name, PointCheck::Cut)
     }
 
-    fn read_terminal_candidates(&self, name: &str, check_live: bool) -> anyhow::Result<Vec<(String, Value)>> {
+    fn read_terminal_candidates(&self, name: &str, check: PointCheck) -> anyhow::Result<Vec<(String, Value)>> {
         anyhow::ensure!(name.len() <= 2048, "Native display label exceeds its bound");
         let generation = self.generation()?;
         let mut query = self.0.db.prepare_cached(TERMINAL_CANDIDATES)?;
@@ -787,7 +794,7 @@ impl Reader {
         );
         found
             .into_iter()
-            .map(|(source, seed, stamp)| self.point_row(source, seed, stamp, check_live))
+            .map(|(source, seed, stamp)| self.point_row(source, seed, stamp, check))
             .collect()
     }
 
@@ -796,7 +803,7 @@ impl Reader {
         source: String,
         seed: String,
         stamp: String,
-        check_live: bool,
+        check: PointCheck,
     ) -> anyhow::Result<(String, Value)> {
         let bytes = source.len() + seed.len() + stamp.len();
         anyhow::ensure!(
@@ -809,10 +816,17 @@ impl Reader {
         );
         self.1.set(self.1.get() - bytes);
         let key = Key(source);
-        anyhow::ensure!(
-            !check_live || self.0.source_stamp(&key)?.as_deref() == Some(stamp.as_str()),
-            "Parent display source changed"
-        );
+        if !matches!(check, PointCheck::Cut) {
+            match self.0.source_stamp(&key)? {
+                Some(current) if current == stamp => {}
+                Some(_) if matches!(check, PointCheck::Journal) => {
+                    // A hook can replace the binding after revisions() verified
+                    // the interval. Never return the old identity in that case.
+                    return Err(PublicationPending::Listing("Journal display source changed").into());
+                }
+                _ => anyhow::bail!("Parent display source changed"),
+            }
+        }
         let mut value = Seed::decode(&key, &seed)?;
         value["native_stamp"] = json!(stamp);
         Ok((key.0, value))

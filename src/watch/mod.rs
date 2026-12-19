@@ -1697,21 +1697,31 @@ impl<'a> Watch<'a> {
                 }
             }
         };
+        // A hook can replace a binding between the revision page and the
+        // journal lookup. Keep the entire revision interval until all names
+        // resolve, including changes with no corresponding journal entry.
+        if whole.is_some() {
+            return whole;
+        }
+        if let Journal::Names(journals) = journal {
+            for journal in journals {
+                match reader.journal_identities(journal) {
+                    Ok(found) => names.extend(found),
+                    Err(error) if crate::state::listing_publication_pending(&error) => {
+                        crate::state::repair_listing_watch(&self.root);
+                        return Some("journal_pending");
+                    }
+                    Err(_) => return Some("journal_lookup_failed"),
+                }
+            }
+        }
         if through > self.source_revision {
             if let Some(counters) = &mut self.listing_counters {
                 counters.revision_batches = counters.revision_batches.saturating_add(1);
             }
         }
         self.source_revision = through;
-        if let Journal::Names(journals) = journal {
-            for journal in journals {
-                match reader.journal_identities(journal) {
-                    Ok(found) => names.extend(found),
-                    Err(_) => { whole.get_or_insert("journal_lookup_failed"); }
-                }
-            }
-        }
-        whole
+        None
     }
 
     // ---- Pulse -------------------------------------------------------------
@@ -1985,7 +1995,7 @@ impl<'a> Watch<'a> {
         }
         self.scan = scan;
         if self.applied_cut.is_some()
-            && matches!(whole, Some("index_pending" | "revision_pending" | "revision_unready" | "revision_stamp"))
+            && matches!(whole, Some("index_pending" | "revision_pending" | "revision_unready" | "revision_stamp" | "journal_pending"))
         {
             // After two ordinary pulses, use the same verified live subset
             // as the terminal probe. A journal name is never a row identity.
@@ -1998,7 +2008,7 @@ impl<'a> Watch<'a> {
             // While the index itself is behind, a walk can wait on that
             // same admission and then block the live worker for seconds.
             // A current page with unmatched stamps gets no extra time.
-            let live_budget = if whole != Some("revision_stamp") && self.small_live_subset().is_some() {
+            let live_budget = if !matches!(whole, Some("revision_stamp" | "journal_pending")) && self.small_live_subset().is_some() {
                 self.listing_pace.cost
             } else {
                 Duration::ZERO

@@ -1820,6 +1820,45 @@ fn revision_history_migrates_without_inventing_old_changes() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_journal_replacement_after_revision_validation_requires_a_fresh_reader() {
+    let root = fixture();
+    let root = root.path();
+    let selected = path(root);
+    let mut value = record();
+    value.as_object_mut().unwrap().remove("shell_jobs");
+    let journal = value["journal_name"].as_str().unwrap().to_owned();
+    let write = |record: &Value| {
+        write_at(root, &selected, record, |publication| {
+            storage::atomic_observed(&selected, &record.to_string(), publication)
+        }).unwrap();
+    };
+    write(&value);
+    assert!(repair_to_end(root).complete);
+    let reader = pages::Reader::open(root).unwrap();
+    let first = reader.revisions(0, None).unwrap();
+    assert!(first.invalidations_fresh);
+    assert_eq!(reader.journal_identities(&journal).unwrap(), ["codex/example/one"]);
+
+    // The pinned snapshot passed the page check before a fresh hook.
+    value["prompt"] = json!("Another hook");
+    write(&value);
+    let error = reader.journal_identities(&journal).unwrap_err();
+    assert!(error.is::<PublicationPending>(), "{error}");
+    assert!(!publication_pending(&reader.parent(&value).unwrap_err()));
+    assert!(reader.cut_parent(&value).unwrap().is_some());
+    assert!(!publication_pending(&reader.journal_identities(&"x".repeat(2049)).unwrap_err()));
+    drop(reader);
+    assert!(repair_to_end(root).complete);
+    let fresh = pages::Reader::open(root).unwrap();
+    let page = fresh.revisions(0, None).unwrap();
+    assert!(page.invalidations_fresh && page.through > first.through);
+    assert_eq!(fresh.journal_identities(&journal).unwrap(), ["codex/example/one"]);
+    fs::remove_file(&selected).unwrap();
+    assert!(!publication_pending(&fresh.journal_identities(&journal).unwrap_err()));
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn a_revision_page_rechecks_each_canonical_source_stamp() {
     let root = fixture();
     let selected = path(root.path());
