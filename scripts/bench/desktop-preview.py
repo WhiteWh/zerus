@@ -202,6 +202,8 @@ def measure(fixture, size, search, progressive, trace_staging=False, variants=Fa
         raise TimeoutError("No complete local catalog")
     first = time.monotonic() - started
     if trace_staging:
+        if last_progress is not None:
+            staging["last_progress_to_regular_seconds"] = round(first - last_progress, 3)
         before_delivery = cpu_seconds(service), cpu_seconds(child), time.process_time()
         # Process totals to the first regular page, including pipe traffic.
         # These are logical bytes. They do not measure physical disk traffic.

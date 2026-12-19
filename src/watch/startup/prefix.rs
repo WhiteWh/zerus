@@ -16,9 +16,38 @@ const CURSOR: i64 = 1;
 // Extend only a full, contiguous prefix. The loading cursor retains its
 // original limits. Subsequent pages can already populate SQLite while the
 // listing thread builds the rest. No second queue or extra row bodies.
-const STAGE_ROWS: usize = 65_536;
-const STAGE_BYTES: usize = 192 << 20;
+const STAGE_ROWS: usize = 131_072;
+const STAGE_BYTES: usize = 384 << 20;
 const STAGE_FRAMES_PER_PAGE: usize = 4;
+
+// Keep the duplicate filter's key payload within 2 MiB. A collision
+// stops early delivery. Confirmation always uses all 32 bytes.
+type Fingerprint = [u8; 16];
+
+fn fingerprint(digest: &Digest32) -> Fingerprint {
+    digest[..16].try_into().unwrap()
+}
+
+enum Proof {
+    Frame(Digest32),
+    Saved(Digest32),
+}
+
+// Each pair has fixed width. The frame boundaries and pair order are
+// preserved. Only saved rows with immutable wire bytes use this proof.
+#[derive(Default)]
+struct SavedProof(Sha256);
+
+impl SavedProof {
+    fn push(&mut self, key: Digest32, body: &Packed, reader: &mut catalog::Reader) {
+        self.0.update(key);
+        self.0.update(body.wire_digest(reader));
+    }
+
+    fn finish(self) -> Digest32 {
+        self.0.finalize().into()
+    }
+}
 
 struct Tail {
     witnesses: usize,
@@ -26,16 +55,14 @@ struct Tail {
 }
 
 pub(crate) struct Prefix {
-    pub(in crate::watch) saved: catalog::Builder,
+    saved: catalog::Builder,
     writer: Writer,
     tail: Option<Tail>,
     reads: usize,
     bytes: usize,
-    // A repeated fingerprint only ends staging. Final frame verification
-    // still compares the full serialized keys and contents.
-    seen: BTreeSet<Digest32>,
+    seen: BTreeSet<Fingerprint>,
     // End offset and fingerprint of each successfully queued frame.
-    frames: Vec<(usize, Digest32)>,
+    frames: Vec<(usize, Proof)>,
 }
 
 impl Prefix {
@@ -53,6 +80,13 @@ impl Prefix {
 
     pub(in crate::watch) fn pages(&self) -> u32 {
         self.frames.len() as u32
+    }
+
+    pub(in crate::watch) fn finish_saved(
+        &mut self,
+    ) -> anyhow::Result<BTreeMap<String, Option<Packed>>> {
+        self.seen.clear();
+        std::mem::take(&mut self.saved).finish()
     }
 
     pub(crate) fn preview(&self, body: String) {
@@ -149,6 +183,7 @@ impl Prefix {
             }
             let mut items = Vec::new();
             let mut bytes = 0;
+            let mut proof = SavedProof::default();
             for row in &checked[index..] {
                 let Some(packed) = row[WATCH_SAVED_SOURCE]
                     .as_str()
@@ -164,14 +199,16 @@ impl Prefix {
                 if bytes + size > PAGE_LIMIT {
                     break;
                 }
-                if !self.seen.insert(Sha256::digest(key.as_bytes()).into()) {
+                let key_hash = Sha256::digest(key.as_bytes()).into();
+                if !self.seen.insert(fingerprint(&key_hash)) {
                     return false;
                 }
+                proof.push(key_hash, packed, &mut reader);
                 bytes += size;
                 items.push(item);
                 index += 1;
             }
-            if items.is_empty() || !self.send(&items, STAGE_BYTES) {
+            if items.is_empty() || !self.send(&items, STAGE_BYTES, Some(proof)) {
                 return false;
             }
         }
@@ -228,7 +265,9 @@ impl Prefix {
             if row["parent"].is_object()
                 || row.get(UNCLAIMED_TERMINAL).is_some()
                 || self.seen.len() == ROWS
-                || !self.seen.insert(Sha256::digest(key.as_bytes()).into())
+                || !self
+                    .seen
+                    .insert(fingerprint(&Sha256::digest(key.as_bytes()).into()))
             {
                 self.reads = 0;
                 break;
@@ -261,7 +300,7 @@ impl Prefix {
                 break;
             }
             if bytes + size > PAGE_LIMIT {
-                if !self.send(&items, BYTES) {
+                if !self.send(&items, BYTES, None) {
                     self.reads = 0;
                     return;
                 }
@@ -271,12 +310,12 @@ impl Prefix {
             bytes += size;
             items.push(item);
         }
-        if !items.is_empty() && !self.send(&items, BYTES) {
+        if !items.is_empty() && !self.send(&items, BYTES, None) {
             self.reads = 0;
         }
     }
 
-    fn send(&mut self, items: &[Box<RawValue>], limit: usize) -> bool {
+    fn send(&mut self, items: &[Box<RawValue>], limit: usize, saved: Option<SavedProof>) -> bool {
         let Ok(body) = protocol::encode_catalog_snapshot(items, self.pages(), false, CURSOR) else {
             return false;
         };
@@ -284,14 +323,18 @@ impl Prefix {
             return false;
         }
         let end = self.frames.last().map_or(0, |f| f.0) + items.len();
-        let proof = Sha256::digest(body.as_bytes()).into();
-        self.bytes += body.len();
+        let proof = match saved {
+            Some(pairs) => Proof::Saved(pairs.finish()),
+            None => Proof::Frame(Sha256::digest(body.as_bytes()).into()),
+        };
+        let bytes = body.len();
         if !self.writer.offer(Item {
             body,
             coalesce: None,
         }) {
             return false;
         }
+        self.bytes += bytes;
         self.frames.push((end, proof));
         true
     }
@@ -306,20 +349,39 @@ impl Prefix {
     ) -> usize {
         let mut start = 0;
         let mut reader = catalog::Reader::default();
-        for (page, &(end, proof)) in self.frames.iter().enumerate() {
-            if end > rows.len() {
+        for (page, &(end, ref proof)) in self.frames.iter().enumerate() {
+            if end > rows.len() || end > packed.len() {
                 return 0;
             }
-            let items = (start..end)
-                .map(|i| reader.item(&rows[i].0, &rows[i].1, packed[i].as_ref()))
-                .collect::<serde_json::Result<Vec<_>>>();
-            let Ok(items) = items else { return 0 };
-            let Ok(body) = protocol::encode_catalog_snapshot(&items, page as u32, false, CURSOR)
-            else {
-                return 0;
-            };
-            if Digest32::from(Sha256::digest(body.as_bytes())) != proof {
-                return 0;
+            match proof {
+                Proof::Saved(expected) => {
+                    let mut pairs = SavedProof::default();
+                    for i in start..end {
+                        let Some(body) = &packed[i] else { return 0 };
+                        pairs.push(
+                            Sha256::digest(rows[i].0.as_bytes()).into(),
+                            body,
+                            &mut reader,
+                        );
+                    }
+                    if pairs.finish() != *expected {
+                        return 0;
+                    }
+                }
+                Proof::Frame(expected) => {
+                    let items = (start..end)
+                        .map(|i| reader.item(&rows[i].0, &rows[i].1, packed[i].as_ref()))
+                        .collect::<serde_json::Result<Vec<_>>>();
+                    let Ok(items) = items else { return 0 };
+                    let Ok(body) =
+                        protocol::encode_catalog_snapshot(&items, page as u32, false, CURSOR)
+                    else {
+                        return 0;
+                    };
+                    if Digest32::from(Sha256::digest(body.as_bytes())) != *expected {
+                        return 0;
+                    }
+                }
             }
             start = end;
         }
@@ -381,10 +443,13 @@ mod tests {
         prefix.page(&rows, &[None], 0);
         let mut final_rows = vec![(catalog::key(&rows[0]), rows[0].clone())];
         for i in 1..=64 {
-            let public = json!({
+            let mut public = json!({
                 "name":format!("codex/example/{i}"), "run_id":format!("run-{i}"),
                 "cwd_source":"saved","state":"stopped","prompt":"z".repeat(4096)
             });
+            if i == 35 {
+                public["process_work"] = json!({"sampled_at": 1});
+            }
             let mut row = public.clone();
             row[WATCH_SAVED_SOURCE] = json!(format!("source-{i}"));
             prefix
@@ -403,13 +468,55 @@ mod tests {
         assert!(!prefix.stage(&rows));
         assert_eq!(prefix.pages(), 2);
         writer.halt();
-        let mut saved = std::mem::take(&mut prefix.saved).finish().unwrap();
+        let mut saved = prefix.finish_saved().unwrap();
+        assert!(prefix.seen.is_empty());
         let mut packed = vec![None];
         packed.extend((1..=64).map(|i| saved.remove(&format!("source-{i}")).unwrap()));
+        assert_eq!(prefix.confirm(&final_rows, &packed), 65);
+        assert_eq!(prefix.confirm(&final_rows[..64], &packed), 0);
+        final_rows[1].0.push('!');
+        assert_eq!(prefix.confirm(&final_rows, &packed), 0);
+        final_rows[1].0.pop();
+        final_rows.swap(2, 3);
+        packed.swap(2, 3);
+        assert_eq!(prefix.confirm(&final_rows, &packed), 0);
+        final_rows.swap(2, 3);
+        packed.swap(2, 3);
+        let original = packed[35].take().unwrap();
+        assert_eq!(prefix.confirm(&final_rows, &packed), 0);
+        let mut later = original.expand();
+        later["process_work"]["sampled_at"] = json!(2);
+        packed[35] = Packed::new(&mut later);
+        assert_eq!(original.digest, packed[35].as_ref().unwrap().digest);
+        assert_eq!(prefix.confirm(&final_rows, &packed), 0);
+        packed[35] = Some(original);
         assert_eq!(prefix.confirm(&final_rows, &packed), 65);
         final_rows[60].1["prompt"] = json!("changed before commit");
         packed[60] = Packed::new(&mut final_rows[60].1);
         assert_eq!(prefix.confirm(&final_rows, &packed), 0);
+    }
+
+    #[test]
+    fn cumulative_budget_stops_before_enqueue_and_keeps_the_last_confirmable_page() {
+        let writer = Writer::spawn(std::io::sink(), protocol::QUEUE_BYTES, PROBE, || {});
+        let mut prefix = Prefix::new(writer.clone(), true);
+        let first = json!({"name":"first"});
+        prefix.page(std::slice::from_ref(&first), &[None], 0);
+        let public = json!({"name":"second","state":"stopped","cwd_source":"saved"});
+        let mut second = public.clone();
+        second[WATCH_SAVED_SOURCE] = json!("source");
+        prefix
+            .save(
+                &mut second,
+                serde_json::value::to_raw_value(&public).unwrap(),
+            )
+            .unwrap();
+        prefix.bytes = STAGE_BYTES - 1;
+        assert!(!prefix.stage(&[first.clone(), second]));
+        assert_eq!(prefix.pages(), 1);
+        assert_eq!(prefix.bytes, STAGE_BYTES - 1);
+        assert_eq!(prefix.confirm(&[(catalog::key(&first), first)], &[None]), 1);
+        writer.halt();
     }
 
     #[test]
@@ -419,6 +526,7 @@ mod tests {
         writer.halt();
         prefix.page(&[json!({"name":"saved"})], &[None], 0);
         assert_eq!(prefix.pages(), 0);
+        assert_eq!(prefix.bytes, 0);
         assert_eq!(prefix.reads, 0);
     }
 }

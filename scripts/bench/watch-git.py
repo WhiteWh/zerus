@@ -150,6 +150,7 @@ def startup(hgs, env, root, size, run, preview, label, paths, expected,
             resolved.update(workspaces.activity(watch))
         watch.close()
         starts = []
+        stage = None
         with watch.stderr.open() as log:
             for line in log:
                 if not line.startswith("ZERUS_WATCH_WALK="):
@@ -161,6 +162,10 @@ def startup(hgs, env, root, size, run, preview, label, paths, expected,
                     break
             else:
                 raise RuntimeError("Missing validation of the first catalog")
+            for line in log:
+                if line.startswith("ZERUS_WATCH_STAGE="):
+                    stage = json.loads(line.partition("=")[2])
+                    break
         if not starts or starts[-1]["outcome"] != "admitted":
             raise RuntimeError("Missing admission of the first catalog")
         admitted = starts[-1]
@@ -175,6 +180,8 @@ def startup(hgs, env, root, size, run, preview, label, paths, expected,
             verification_ms=event["finish_ms"] - event["start_ms"],
             first_page_seconds=catalog["first_page_seconds"], first_page_rows=catalog["first_page_rows"],
             first_2048_seconds=catalog["first_2048_seconds"], catalog_seconds=catalog["seconds"],
+            longest_gap=catalog["longest_gap"],
+            **({"staging": stage} if stage is not None else {}),
             pages=catalog["pages"], compact_pages=catalog["compact_pages"],
             output_bytes=catalog["output_bytes"], watch_peak_bytes=peak,
         )), flush=True)
@@ -375,9 +382,13 @@ def main():
     if not 1 <= args.visible <= 48:
         parser.error("1 to 48 visible checkouts required")
     os.umask(0o077)
+    # Allow a compact startup fixture to cross the 131,072-row staging limit.
+    max_rows = 150_000 if args.startup_runs and args.without_jobs else 100_000
     for size in args.rows:
-        if not args.visible <= size <= 100_000 or shutil.disk_usage(args.scratch_parent).free < size * 350_000 + (256 << 20):
-            parser.error("Invalid catalog size or insufficient scratch space")
+        if not args.visible <= size <= max_rows:
+            parser.error(f"Catalog size must be between {args.visible} and {max_rows} rows")
+        if shutil.disk_usage(args.scratch_parent).free < size * 350_000 + (256 << 20):
+            parser.error("Insufficient scratch space")
         with tempfile.TemporaryDirectory(dir=args.scratch_parent) as tmp:
             scale.compile_darwin_metrics(Path(tmp))
             measure(args.hgs.resolve(strict=True), Path(tmp).resolve(), size, args.visible,

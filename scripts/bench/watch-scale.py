@@ -276,6 +276,8 @@ class Watch:
         sample = {}
         preview_seconds = None
         prefix_seconds = None
+        previous_page = None
+        longest_gap = {}
         compact = False
         blocks = 0
         if preview:
@@ -308,8 +310,12 @@ class Watch:
                 continue
             if frame.get("page") != pages:
                 raise RuntimeError("Non-contiguous initial catalog pages")
+            page_seconds = time.monotonic() - self.started
+            if previous_page is not None and page_seconds - previous_page > longest_gap.get("seconds", 0):
+                longest_gap = dict(after_rows=rows, start_seconds=previous_page, seconds=page_seconds - previous_page)
+            previous_page = page_seconds
             if not pages:
-                first_page_seconds = time.monotonic() - self.started
+                first_page_seconds = page_seconds
                 first_page_rows = len(frame.get("items") or [])
             pages += 1
             cursors.add(frame["cursor"])
@@ -346,6 +352,7 @@ class Watch:
                     "first_page_seconds": first_page_seconds,
                     "first_page_rows": first_page_rows,
                     "first_2048_seconds": prefix_seconds,
+                    "longest_gap": longest_gap,
                     "compact_pages": blocks,
                     "pages": pages,
                     "rows": rows,
