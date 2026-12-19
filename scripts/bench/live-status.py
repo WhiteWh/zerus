@@ -206,7 +206,9 @@ def watch_only(args, fixture, runs, accounting=None):
                     if not frame or frame.get("topic") != "catalog":
                         continue
                     if frame["t"] != "delta" or frame.get("remove"):
-                        raise RuntimeError("Unexpected catalog replacement or removal")
+                        raise RuntimeError(f"Unexpected catalog frame in group {i}: {frame['t']} "
+                                           f"code={frame.get('code')} fatal={frame.get('fatal')} "
+                                           f"removed={len(frame.get('remove', []))}")
                     for row in frame["upsert"]:
                         key = row["key"]
                         if key not in keys:

@@ -112,3 +112,29 @@ renames, deletes, dropped events and recovery after a writer crash. Require
 the same rows as a full listing and measure copies per committed revision.
 Keep the ordinary full repair on uncertain coverage. Further reducing
 the Watch polling interval would leave this copying in place.
+
+## Mac validation and writer contention
+
+At 2,000 saved rows with two concurrent agents and 40 groups, the Watch
+p95 changed from 761 ms on Dev 6047 to 690 ms on Dev 6049. Separate
+20-group runs on both builds copied 40,040 rows each. With 10,000 saved
+rows and two agents, each build copied 70,014 rows in 12 groups. The
+maximum went from 2.19 s to 3.84 s. Grouped reads leave the cost of
+publishing whole generations intact.
+
+The driver's original replacement-or-removal diagnostic covered every
+unexpected catalog frame. On Dev 6049, two strict runs with ten agents
+at 2,000 saved rows caught a nonfatal `listing_failed` in groups 20
+and 24, counting from zero. The latter reported a canonical writer
+timeout. A diagnostic run that kept reading after this specific error
+received all 500 transitions, saw one such timeout and 17 extra walks,
+and measured a p95 of 2.46 s. Keep the strict driver for comparisons.
+It now reports the frame type, error code and removal count.
+
+A deterministic continuation test holds the writer lock across the
+250 ms deadline after a successor generation has been certified. Watch
+now rechecks the original publication on timeout. A superseded walk
+follows the existing paced retry path and never publishes partial rows.
+An unchanged, valid publication with a held writer still reports the
+timeout. The check cannot grant access without acquiring the lock.
+The live error alone does not establish which publication was current.
