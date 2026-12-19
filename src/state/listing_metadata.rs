@@ -223,6 +223,7 @@ fn publish<T>(
 ) -> Result<T> {
     let mut retry_wait = None;
     let mut absorbed_wait = None;
+    let mut sqlite_retry = false;
     let mut prepare = || -> anyhow::Result<(Store, String, bool)> {
         // An unsupported projection is still a canonical change. Reserve a
         // small unknown intent; never publish it as a display row or absence.
@@ -235,7 +236,11 @@ fn publish<T>(
         let mut first_busy = None;
         let opened = loop {
             match Store::open(root) {
-                Err(error) if error.is::<store::PublisherBusy>() => {
+                Err(error) if error.is::<store::PublisherBusy>() || (!sqlite_retry && sqlite_busy(&error)) => {
+                    // Closing the last WAL reader can race the first schema
+                    // read. Allow one reopen within the same gate deadline.
+                    // Never replay reserve, the source write or settlement.
+                    sqlite_retry |= sqlite_busy(&error);
                     let now = Instant::now();
                     first_busy.get_or_insert(now);
                     let remaining = deadline.saturating_duration_since(now);
@@ -301,7 +306,7 @@ fn publish<T>(
         fallback.record(root, retry_wait);
     }
     if let Some(wait) = absorbed_wait {
-        publisher_trace::absorbed(root, wait);
+        publisher_trace::absorbed(root, wait, sqlite_retry);
     }
     result
 }

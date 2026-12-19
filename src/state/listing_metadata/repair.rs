@@ -1303,7 +1303,7 @@ impl Background {
         }
         Ok((batch.caught_up, false))
     }
-    fn step(&mut self, skip_seeds: bool) -> anyhow::Result<Stats> {
+    fn step(&mut self, mode: RepairMode) -> anyhow::Result<Stats> {
         let store = match Store::open_for(
             &self.root, self.storage, false, #[cfg(unix)] self.census_pager.take(),
         ) {
@@ -1316,6 +1316,21 @@ impl Background {
             Err(error) => return Err(error),
         };
         store.verify()?;
+        let skip_seeds = match mode {
+            RepairMode::Reconcile { skip_seeds } => skip_seeds,
+            RepairMode::AbandonedIntents => {
+                // maintain_shared may have seen a live publisher between
+                // reserve and settle. Only an intent that survives acquisition
+                // of that same writer gate warrants a compatibility scan.
+                let pending: bool = store.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM intents)", [], |row| row.get(0),
+                )?;
+                if !pending {
+                    return Ok(Stats::default());
+                }
+                false
+            }
+        };
         // A Watch walk can pin the WAL across many clone slices. Check
         // before consuming any events so a busy reader can finish without
         // invalidating the feed or restarting the census at the hard limit.
@@ -1871,6 +1886,19 @@ impl Background {
         }
     }
 }
+enum RepairMode {
+    Reconcile { skip_seeds: bool },
+    AbandonedIntents,
+}
+
+pub(super) fn settle_abandoned(
+    root: &Path,
+    state: &mut Option<Background>,
+) -> anyhow::Result<Stats> {
+    background(root, store::Index::Shared, state, RepairMode::AbandonedIntents)
+}
+
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 pub(in crate::state) fn background_at(
     root: &Path,
     state: &mut Option<Background>,
@@ -1878,6 +1906,7 @@ pub(in crate::state) fn background_at(
     background_for(root, store::Index::Shared, state)
 }
 
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 pub(super) fn background_for(
     root: &Path,
     storage: store::Index,
@@ -1891,6 +1920,15 @@ pub(super) fn background_with_hint(
     storage: store::Index,
     state: &mut Option<Background>,
     skip_seeds: bool,
+) -> anyhow::Result<Stats> {
+    background(root, storage, state, RepairMode::Reconcile { skip_seeds })
+}
+
+fn background(
+    root: &Path,
+    storage: store::Index,
+    state: &mut Option<Background>,
+    mode: RepairMode,
 ) -> anyhow::Result<Stats> {
     if !enabled(root) {
         *state = None;
@@ -1922,7 +1960,7 @@ pub(super) fn background_with_hint(
             during_idle_settle: None,
         });
     }
-    let mut result = state.as_mut().unwrap().step(skip_seeds);
+    let mut result = state.as_mut().unwrap().step(mode);
     if let Err(error) = &result {
         let selected = state.as_ref().unwrap().root.clone();
         // An unexpected step may already have consumed native events. Discard

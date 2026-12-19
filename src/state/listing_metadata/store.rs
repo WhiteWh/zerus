@@ -324,8 +324,8 @@ impl Store {
         #[cfg(windows)]
         let db = connect()?;
         // Concurrent Darwin WAL recovery can race the first schema read.
-        // Only the background certified store waits. Shared publishers
-        // still fail immediately and never hold up a canonical write.
+        // Only the background certified store waits inside SQLite. Shared
+        // publishers release the gate before any pre-reservation reopen.
         db.busy_timeout(if cfg!(target_os = "macos") && index == Index::Certified && !checkpoint {
             Duration::from_millis(25)
         } else {

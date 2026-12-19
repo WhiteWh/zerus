@@ -21,10 +21,17 @@ mod writers;
 thread_local! {
     static RELEASE_PUBLISHER_GATE_ON_BACKOFF: std::cell::Cell<Option<File>> =
         const { std::cell::Cell::new(None) };
+    #[cfg(target_os = "linux")]
+    static RELEASE_SQLITE_ON_BACKOFF: std::cell::Cell<Option<Connection>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(unix)]
 pub(super) fn publisher_backoff(backoff: Duration) -> Duration {
+    #[cfg(target_os = "linux")]
+    if RELEASE_SQLITE_ON_BACKOFF.take().is_some() {
+        return Duration::ZERO;
+    }
     let Some(gate) = RELEASE_PUBLISHER_GATE_ON_BACKOFF.take() else {
         return backoff;
     };

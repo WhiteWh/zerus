@@ -11811,13 +11811,29 @@ worker keeps a small set of fields for lookups and a lossless serialized
 copy for publication. The 512 MiB input budget charges the original rows.
 Rows with parent links stay expanded so their parent state can change.
 
-While an indexed publication settles, Watch can retry the same revision
+While an indexed publication settles, Watch retries the same revision
 interval for up to 750 ms, retaining at most 128 journal names of at most
-512 bytes each. A newer matching stamp in the same revision page can
+512 bytes each. Known journal activity gets one extra check after 100 ms.
+This check leaves the Activity and Git cursors on the normal pulse.
+If publication is still behind and the verified live subset contains
+1–20 terminals, the retry window can grow to the duration of the last
+walk, capped at five seconds from the first failure. A current page with
+unmatched stamps gets only the original window. After 500 ms and on new
+activity during recovery, Watch can probe that small subset under the
+normal terminal, identity and cost checks. The probe neither advances
+the revision cursor nor cancels a required listing.
+
+A newer matching stamp in the same revision page can
 supersede an earlier mismatch for the purpose of collecting names to
 re-read. Watch reads those rows again from their bindings. An unresolved
 stamp, a retention gap, a tombstone or an unknown journal range requires
 a full listing.
+
+The shared index writer can reopen the database once after transient
+SQLite contention during open, within the same 50 ms gate deadline.
+Reservation, the canonical write and settlement are never replayed.
+The maintenance worker rechecks apparently abandoned reservations under
+the writer gate before starting a compatibility scan.
 
 On Linux, eligible saved-binding updates to only `prompt` and `updated`
 can publish several rows in one index transaction. A separate batch can
