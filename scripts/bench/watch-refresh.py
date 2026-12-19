@@ -106,7 +106,7 @@ def initial(watch, spool, size, forward=None):
     return keys
 
 
-def paced_updates(watch, forward, fixture, child, output, keys, rate):
+def paced_updates(watch, forward, fixture, child, output, keys, rate, worker_log):
     """Offer 1,000 independent writes on a clock, without waiting for each delta."""
     paths = sorted((watch.root / "state").glob("*.json"))[:1000]
     updates = [(path, json.loads(path.read_bytes())) for path in paths]
@@ -147,6 +147,7 @@ def paced_updates(watch, forward, fixture, child, output, keys, rate):
                 ping(str(time.monotonic_ns()))
 
     before = barrier("paced-start")
+    first = scale.last_counter(worker_log, scale.WORKER_ACCOUNTING)
     deadline = time.monotonic() + len(expected) / rate + 60
     seen, delays, receipts, pings, arrivals = set(), [], [], [], []
     cursor, largest, deltas = -1, 0, 0
@@ -167,7 +168,7 @@ def paced_updates(watch, forward, fixture, child, output, keys, rate):
                 if frame.get("topic") != "catalog":
                     continue
                 if frame["t"] != "delta" or frame["cursor"] < cursor:
-                    raise RuntimeError("Unexpected catalog frame or cursor regression")
+                    raise RuntimeError(f"Unexpected catalog {frame['t']} at cursor {frame.get('cursor')} after {cursor}")
                 cursor = frame["cursor"]
                 deltas += 1
                 largest = max(largest, len(frame["upsert"]))
@@ -184,6 +185,15 @@ def paced_updates(watch, forward, fixture, child, output, keys, rate):
         finally:
             stop.set()
     counts = scale.counter_delta(before, barrier("paced-end"))
+    # Sample the publisher independently. Watch can deliver a new prompt
+    # before its applied cut catches up. Do not wait for a particular cut.
+    last = scale.last_counter(worker_log, scale.WORKER_ACCOUNTING)
+    publisher = None
+    if first and last and first.get("cut") and last.get("cut"):
+        start_cut, end_cut = first["cut"], last["cut"]
+        if all(start_cut[k] == end_cut[k] for k in ("epoch", "database")):
+            publisher = dict(revisions=end_cut["high_water"] - start_cut["high_water"],
+                             cloned_rows=last["cloned_rows"] - first["cloned_rows"])
     found, options = set(), {}
     while True:
         page = fixture.read(child, output, **options)
@@ -205,13 +215,14 @@ def paced_updates(watch, forward, fixture, child, output, keys, rate):
         return [round(ordered[math.ceil(q * len(ordered)) - 1], 3) for q in (.5, .95, .99, 1)]
 
     progress = [min(starts.values()), *arrivals]
-    report("paced", rate=rate, received=len(seen), stored_rows=len(found), deltas=deltas, largest=largest,
+    report("paced", rate=rate, received=len(seen), stored_rows=len(found), publisher=publisher,
+           deltas=deltas, largest=largest,
            longest_gap_ms=round(max(b - a for a, b in zip(progress, arrivals)) * 1000, 3),
            write_seconds=max(starts.values()) - min(starts.values()), counts=counts, pings=len(pings),
            percentiles=[50, 95, 99, 100], watch_ms=stats(delays), feed_ms=stats(receipts), ping_ms=stats(pings))
 
 
-def desktop_startup(hgs, watch, spool, size, rates):
+def desktop_startup(hgs, watch, spool, size, rates, worker_log):
     """Forward live frames, then read the first complete page through desktop IPC."""
     os.environ["HGS_TEST_BIN"] = str(hgs)
     sys.path.insert(0, str(ROOT / "tests"))
@@ -264,7 +275,7 @@ def desktop_startup(hgs, watch, spool, size, rates):
         report("desktop_forward", packets=packets, python_encode_seconds=encode_seconds,
                write_through_receipt_seconds=receipt_seconds, longest_receipt_seconds=longest_receipt)
         for rate in rates:
-            paced_updates(watch, forward, fixture, child, output, keys, rate)
+            paced_updates(watch, forward, fixture, child, output, keys, rate, worker_log)
     finally:
         tempfile.tempdir = original
         if not fixture.doCleanups():
@@ -450,7 +461,7 @@ def main():
                     if args.preview:
                         preview(hgs, env, watch)
                     if args.desktop_startup:
-                        desktop_startup(hgs, watch, spool, args.rows, args.paced)
+                        desktop_startup(hgs, watch, spool, args.rows, args.paced, log)
                         report("startup_worker", **scale.sample(worker))
                         report("scan_cache", entries=sum(1 for _ in (root / "state/scan-cache").glob("*.json")))
                         watch.close()

@@ -315,7 +315,7 @@ pub(super) fn reserve(store: &Store, bytes: i64, count: i64) -> anyhow::Result<b
     )?;
     anyhow::ensure!((0..=HISTORY_ROWS).contains(&items) && (0..=HISTORY_BYTES).contains(&charged),
         "Invalid display history accounting");
-    Ok(items + count <= HISTORY_ROWS && charged + bytes <= HISTORY_BYTES && store.point_wal_headroom()?)
+    Ok(items + count <= HISTORY_ROWS && charged + bytes <= HISTORY_BYTES && store.wal_headroom()?)
 }
 
 pub(super) struct Version {

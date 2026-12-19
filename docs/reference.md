@@ -10453,6 +10453,13 @@ database, WAL and shared memory files before reusing cached pages. The
 connection has an 8 MiB page cache target and closes when the census ends.
 Ordinary readers and canonical writers keep their own connections.
 
+On Linux the certified background worker checks for space before
+consuming file events. Above 60 MiB of SQLite WAL it requests a
+nonblocking checkpoint. If a reader still holds its snapshot, the
+worker releases the writer lock and waits 50 ms before trying again.
+The normal 64 MiB admission limit, gap recovery and final source checks
+still apply. See the [sustained write measurements](benchmarks/2026-12-19-watch-pressure.md).
+
 The [initial index build](benchmarks/2026-12-19-index-verification.md)
 can use up to three helpers to read and decode files opened by the
 publisher. It admits up to six pending results, in source order.
