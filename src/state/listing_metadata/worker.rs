@@ -200,6 +200,12 @@ pub(in crate::state) fn entry() -> Result<i32> {
                             && stats.seed_bytes <= 512 << 10,
                         "Metadata worker step exceeded its bound"
                     );
+                    if stats.continuing {
+                        // This was an incomplete native drain. No new
+                        // publication or census has started.
+                        thread::yield_now();
+                        continue;
+                    }
                     if let Some(total) = &mut cloned_rows {
                         *total = total.saturating_add(stats.cloned_rows);
                         // The cut comes back from the same successful commit

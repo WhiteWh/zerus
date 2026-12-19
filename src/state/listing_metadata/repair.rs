@@ -10,16 +10,22 @@ const MEMBERSHIP_ENTRIES: usize = 64 << 10;
 const READ_MEMBERSHIP_BUDGET: Duration = Duration::from_millis(250);
 const WORKER_MEMBERSHIP_BUDGET: Duration = Duration::from_secs(5);
 const CONTROL_DIRS: [&str; 3] = ["renames", "name_routes", "labels"];
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 type PointCommitHook = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
 // Exact file observations from this publisher's active proof interval.
 // The frontier limits the interval to 32 revisions and 512 KiB, even
 // when one prompt burst arrives in multiple native drains.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct LiveProof {
     cut: coverage::Cut,
     rows: BTreeMap<String, (i64, String, String)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Prepared {
+    batch: changes::Batch,
+    continued: bool,
 }
 
 pub(in crate::state) struct Background {
@@ -28,8 +34,10 @@ pub(in crate::state) struct Background {
     index: Option<(String, (u64, u64))>,
     iterator: Option<(i64, i64, fs::ReadDir)>,
     changes: Option<changes::Changes>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    prepared: Option<Prepared>,
     covered_cut: Option<coverage::Cut>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     live_proof: Option<LiveProof>,
     deferred_rename: Option<DeferredRename>,
     decoders: decode::Pool,
@@ -39,9 +47,9 @@ pub(in crate::state) struct Background {
     // short census slice. This connection holds neither a snapshot nor
     // the publisher gate. All work still uses a freshly verified Store.
     census_reader: Option<Store>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) before_point_commit: Option<PointCommitHook>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) next_point_budget: Option<Duration>,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) after_idle_drain: Option<PointCommitHook>,
@@ -57,6 +65,7 @@ pub(in crate::state) struct Stats {
     pub(super) published_cut: Option<coverage::Cut>,
     pub seed_bytes: usize,
     pub wal_busy: bool,
+    pub continuing: bool,
     pub done: bool,
     pub complete: bool,
 }
@@ -908,7 +917,7 @@ fn collect(store: &Store, until: Instant) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn same_point_namespace(old: &str, new: &str, key: &Key) -> anyhow::Result<bool> {
     let old: Vec<Value> = serde_json::from_str(old)?;
     let new: Vec<Value> = serde_json::from_str(new)?;
@@ -932,7 +941,7 @@ pub(super) fn saved_prompt_eligible(key: &Key, record: &Value) -> bool {
         || record["rename_shadow"] == true)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn live_activity_eligible(key: &Key, record: &Value) -> bool {
     !key.0.starts_with("dsh/") && !key.0.starts_with("opencode/")
         && matches!(string(record, "agent"), "codex" | "claude")
@@ -952,7 +961,7 @@ pub(super) fn live_activity_eligible(key: &Key, record: &Value) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PointChange {
     Saved,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Live,
 }
 
@@ -962,9 +971,9 @@ pub(super) fn point_change(key: &Key, old: &str, new: &str) -> anyhow::Result<Op
     let kind = if saved_prompt_eligible(key, &before["record"]) {
         PointChange::Saved
     } else {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         return Ok(None);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if live_activity_eligible(key, &before["record"]) && live_activity_eligible(key, &after["record"]) {
             PointChange::Live
         } else {
@@ -976,7 +985,7 @@ pub(super) fn point_change(key: &Key, old: &str, new: &str) -> anyhow::Result<Op
     for row in [&mut *before, &mut *after] {
         row.remove("prompt");
         row.remove("updated");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if kind == PointChange::Live {
             // Never ignore changes in ownership, launch pins, routing,
             // approvals, reply identity or the public classification.
@@ -1015,7 +1024,7 @@ fn settle_batch(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn extend_batch(batch: &mut changes::Batch, extra: changes::Batch) -> bool {
     batch.entries += extra.entries;
     batch.caught_up = extra.caught_up;
@@ -1056,7 +1065,7 @@ fn burst_drains_stop_on_quiet_loss_or_budget_and_deduplicate_across_samples() {
     assert_eq!(batch.entries, 2);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn try_point(
     store: &Store,
@@ -1179,8 +1188,24 @@ fn try_point(
     if let Some(hook) = before_commit.take() {
         hook()?;
     }
+    #[cfg(target_os = "linux")]
     let extra = changes.drain(STEP_ENTRIES - batch.entries)?;
-    let stable = !extend_batch(batch, extra) && batch.caught_up;
+    #[cfg(target_os = "macos")]
+    let extra = changes.point_barrier(STEP_ENTRIES - batch.entries, until)?;
+    // The Darwin sentinel itself is an event. Every source event, even
+    // a duplicate of a staged key, still invalidates the transaction.
+    #[cfg(target_os = "macos")]
+    let quiet = extra.keys.is_empty();
+    #[cfg(target_os = "linux")]
+    let quiet = extra.entries == 0;
+    extend_batch(batch, extra);
+    // A replacement may have arrived after the sentinel was written.
+    // Require a new delivery barrier for the enlarged set before retrying.
+    #[cfg(target_os = "macos")]
+    if !quiet {
+        batch.caught_up = false;
+    }
+    let stable = quiet && batch.caught_up && !batch.restart;
     // The certificate is staged, but neither cut metadata nor closed
     // versions are visible until the source, fence and namespace recheck.
     store.verify()?;
@@ -1223,6 +1248,15 @@ fn try_point(
 }
 
 impl Background {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn await_point(&mut self) {
+        let until = Instant::now() + Duration::from_secs(3);
+        let batch = self.changes.as_mut().unwrap().point_barrier(STEP_ENTRIES, until).unwrap();
+        assert!(batch.caught_up && !batch.restart && batch.keys.len() == 1);
+        self.prepared = Some(Prepared { batch, continued: false });
+        self.next_point_budget = Some(Duration::from_secs(2));
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn wait_for_activity(&self, millis: i32) {
         if let Some(changes) = &self.changes {
@@ -1253,8 +1287,10 @@ impl Background {
         self.decoders = decode::Pool::default();
         self.iterator = None;
         self.changes = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        { self.prepared = None; }
         self.covered_cut = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         { self.live_proof = None; }
         self.index = None;
         self.deferred_rename = None;
@@ -1278,16 +1314,72 @@ impl Background {
             ..Stats::default()
         })
     }
+    // Collect the burst before opening the writer gate. Canonical
+    // publishers need that same gate to settle each replacement. Keep
+    // the consumed events across a busy open, even if a scan has begun
+    // by the time we acquire it. Feed replacement drops both together.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn prepare_idle(&mut self) -> anyhow::Result<()> {
+        if self.storage != store::Index::Certified || self.covered_cut.is_none()
+            || self.deferred_rename.is_some() || self.census_reader.is_some()
+        {
+            return Ok(());
+        }
+        let Some(changes) = self.changes.as_mut() else { return Ok(()) };
+        if self.prepared.is_some() {
+            #[cfg(target_os = "macos")]
+            if let Some(p) = self.prepared.as_mut().filter(|p| p.continued && p.batch.entries == 0) {
+                let until = Instant::now() + Duration::from_millis(40);
+                extend_batch(&mut p.batch, changes.point_barrier(STEP_ENTRIES, until)?);
+            }
+            return Ok(());
+        }
+        let mut batch = changes.drain(STEP_ENTRIES)?;
+        if batch.entries > 0 || batch.restart {
+            #[cfg(target_os = "linux")]
+            settle_batch(&mut batch, |limit, delay| {
+                #[cfg(test)]
+                if let Some(hook) = self.during_idle_settle.take() {
+                    hook()?;
+                }
+                std::thread::sleep(delay);
+                changes.drain(limit)
+            })?;
+            #[cfg(target_os = "macos")]
+            if !batch.restart && !batch.caught_up && batch.entries < STEP_ENTRIES && !batch.keys.is_empty() {
+                let until = Instant::now() + Duration::from_millis(40);
+                let extra = changes.point_barrier(STEP_ENTRIES - batch.entries, until)?;
+                extend_batch(&mut batch, extra);
+            }
+            self.prepared = Some(Prepared { batch, continued: false });
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, limit: usize) -> anyhow::Result<changes::Batch> {
+        let changes = self.changes.as_mut().expect("active native feed");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(Prepared { mut batch, .. }) = self.prepared.take() {
+            anyhow::ensure!(batch.entries <= limit, "Prepared change batch exceeded the step budget");
+            if batch.entries < limit && !batch.restart {
+                let extra = changes.drain(limit - batch.entries)?;
+                extend_batch(&mut batch, extra);
+            }
+            return Ok(batch);
+        }
+        changes.drain(limit)
+    }
+
     fn hints(
         &mut self,
         store: &Store,
         s: &Scan,
         stats: &mut Stats,
     ) -> anyhow::Result<(bool, bool)> {
-        let Some(changes) = self.changes.as_mut() else {
+        if self.changes.is_none() {
             return Ok((true, false));
-        };
-        let batch = changes.drain(STEP_ENTRIES - stats.entries)?;
+        }
+        let batch = self.drain(STEP_ENTRIES - stats.entries)?;
         stats.entries += batch.entries;
         if batch.restart {
             store.db.execute("UPDATE meta SET ready=0 WHERE id=1", [])?;
@@ -1304,11 +1396,13 @@ impl Background {
         Ok((batch.caught_up, false))
     }
     fn step(&mut self, mode: RepairMode) -> anyhow::Result<Stats> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.prepare_idle()?;
         let store = match Store::open_for(
             &self.root, self.storage, false, #[cfg(unix)] self.census_pager.take(),
         ) {
             Ok(store) => store,
-            // No event has been consumed. Preserve discovery progress while a
+            // Keep any prepared batch and discovery progress while a
             // publisher holds the lease or a status reader recovers the WAL.
             Err(error) if error.is::<store::PublisherBusy>() || sqlite_busy(&error) => {
                 return Ok(Stats::default());
@@ -1332,9 +1426,9 @@ impl Background {
             }
         };
         // A Watch walk can pin the WAL across many clone slices. Check
-        // before consuming any events so a busy reader can finish without
-        // invalidating the feed or restarting the census at the hard limit.
-        #[cfg(target_os = "linux")]
+        // before applying a prepared batch. A busy reader can finish
+        // without dropping events or restarting a census at the hard limit.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.storage == store::Index::Certified && !store.wal_headroom()? && !store.checkpoint()? {
             return Ok(Stats { wal_busy: true, ..Stats::default() });
         }
@@ -1353,7 +1447,7 @@ impl Background {
         // Initialize the separate directory before capturing the root's
         // membership stamp. Subsequent certificates only change that child.
         let coverage = store.coverage_directory()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         point::reclaim(&store)?;
         let mut epoch: String = store
             .db
@@ -1370,7 +1464,6 @@ impl Background {
             )?;
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                #[cfg(target_os = "linux")]
                 point::unbind(&store)?;
                 reset.execute("DELETE FROM source_changes", [])?;
                 reset.execute(
@@ -1383,7 +1476,7 @@ impl Background {
         }
         let index = (epoch, store.object()?);
         if self.index.as_ref() != Some(&index) {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             store.discard_staged(&coverage)?;
             self.reset_feed();
             self.changes = match changes::Changes::new(&store.root.path) {
@@ -1415,9 +1508,20 @@ impl Background {
         #[allow(unused_mut)]
         let mut point_stats = Stats::default();
         let idle = if !pending_scan && self.covered_cut.is_some() {
-            let changes = self.changes.as_mut().unwrap();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let continued = self.prepared.as_ref().is_some_and(|p| p.continued);
             #[allow(unused_mut)]
-            let mut batch = changes.drain(STEP_ENTRIES)?;
+            let mut batch = self.drain(STEP_ENTRIES)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let changes = self.changes.as_mut().unwrap();
+            #[cfg(target_os = "macos")]
+            if continued && !batch.restart && !batch.caught_up
+                && batch.entries < STEP_ENTRIES && !batch.keys.is_empty()
+            {
+                let until = Instant::now() + Duration::from_millis(15);
+                let extra = changes.point_barrier(STEP_ENTRIES - batch.entries, until)?;
+                extend_batch(&mut batch, extra);
+            }
             #[cfg(all(test, target_os = "linux"))]
             if let Some(hook) = self.after_idle_drain.take() {
                 hook()?;
@@ -1442,26 +1546,19 @@ impl Background {
                 *ready && observed.as_ref().is_some_and(|now| now != dirs)
             });
             #[cfg(target_os = "linux")]
-            if (batch.entries > 0 || raced) && store.index == store::Index::Certified {
+            if raced && store.index == store::Index::Certified && batch.entries < STEP_ENTRIES {
                 let before = batch.entries;
-                settle_batch(&mut batch, |limit, delay| {
-                    #[cfg(test)]
-                    if let Some(hook) = self.during_idle_settle.take() {
-                        hook()?;
-                    }
-                    std::thread::sleep(delay);
-                    changes.drain(limit)
-                })?;
-                // Cache directories can appear during the quiet samples.
-                // Verify membership against the final observation, never
-                // against a timestamp that predates the events just read.
+                let extra = changes.drain(STEP_ENTRIES - before)?;
+                extend_batch(&mut batch, extra);
                 if batch.entries != before && batch.keys.is_empty() && batch.caught_up && !batch.restart {
                     observed = current.as_ref().and_then(|_| directories(&store).ok());
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if !batch.keys.is_empty() && store.index == store::Index::Certified {
-                let budget = Duration::from_millis(50);
+                // Leave headroom for canonical publishers on Darwin, where
+                // the post-staging marker itself needs a delivery interval.
+                let budget = Duration::from_millis(if cfg!(target_os = "macos") { 32 } else { 50 });
                 #[cfg(test)]
                 let budget = self.next_point_budget.take().unwrap_or(budget);
                 let until = Instant::now() + budget;
@@ -1491,6 +1588,21 @@ impl Background {
             }
             if batch.restart {
                 return self.control_step(&store, batch);
+            }
+            // One burst can exceed a raw event page even for a handful of
+            // bindings. Carry only the candidate keys across one yield.
+            // Neither the earlier proof nor any staged versions survive.
+            // The next slice must reacquire the gate, drain the same feed
+            // through its barrier and validate the full union from scratch.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if !continued && !batch.caught_up && !batch.keys.is_empty()
+                && batch.keys.len() <= point::PROOF_ROWS as usize && store.index == store::Index::Certified
+            {
+                point_stats.entries = batch.entries;
+                point_stats.continuing = true;
+                batch.entries = 0;
+                self.prepared = Some(Prepared { batch, continued: true });
+                return Ok(point_stats);
             }
             let idle_cut = batch.caught_up
                 && batch.keys.is_empty()
@@ -1869,7 +1981,7 @@ impl Background {
                     .context("Display repair COMMIT failed")?;
                 if stats.done {
                     self.census_reader = None;
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     { self.live_proof = None; }
                     self.covered_cut = stats.published_cut.clone().filter(|_| self.changes.is_some());
                 }
@@ -1942,17 +2054,19 @@ fn background(
             index: None,
             iterator: None,
             changes: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            prepared: None,
             covered_cut: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             live_proof: None,
             deferred_rename: None,
             decoders: decode::Pool::default(),
             #[cfg(unix)]
             census_pager: None,
             census_reader: None,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             before_point_commit: None,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             next_point_budget: None,
             #[cfg(all(test, target_os = "linux"))]
             after_idle_drain: None,
@@ -1965,7 +2079,7 @@ fn background(
         let selected = state.as_ref().unwrap().root.clone();
         // An unexpected step may already have consumed native events. Discard
         // before fallible recovery too: callers other than worker::entry retain
-        // their slot on Err. Only typed pre-consumption contention returned Ok.
+        // their slot on Err. Only typed open contention preserves a prepared batch.
         *state = None;
         if Store::recover(&selected, storage, error)? {
             result = Ok(Stats::default());

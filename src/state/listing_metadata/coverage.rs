@@ -40,14 +40,14 @@ struct Witness {
     canonical: Option<CanonicalWrites>,
     // Optional anchor for proving a burst. Older certificates remain valid
     // for reads and single writes without assuming writes == revision.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_revision: Option<i64>,
 }
 
 pub(super) struct PublicationFence {
     pub state: CanonicalWrites,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     revision: i64,
 }
 
@@ -136,7 +136,7 @@ impl Store {
                     writes: row.get(1)?,
                     pending: row.get(2)?,
                 },
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 revision: row.get(3)?,
             }),
         )?;
@@ -310,7 +310,7 @@ impl Store {
         Ok(covered)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn point_fence(
         &self, cut: &Cut, stamps: &std::collections::BTreeMap<&str, &str>,
     ) -> anyhow::Result<Option<PublicationFence>> {
@@ -390,7 +390,7 @@ impl Store {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn discard_staged(&self, directory: &Directory) -> anyhow::Result<()> {
         if !point::available(self)? {
             return Ok(());
@@ -437,12 +437,12 @@ impl Store {
         } else {
             self.witness_name(&cut)?
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let shared_revision = fence.as_ref().map(|position| position.revision);
         let witness = Witness {
             cut,
             canonical: fence.map(|position| position.state),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             shared_revision,
         };
         checked(directory.replace_file(name, &serde_json::to_vec(&witness)?))?;

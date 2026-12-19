@@ -984,13 +984,84 @@ fn a_replacement_between_the_idle_drain_and_directory_check_uses_its_queued_even
 }
 
 #[test]
+fn busy_gate_preserves_prepared_events_and_includes_later_writes() {
+    let mut fixture = Fixture::new(4);
+    fixture.publish(0);
+    let cut = fixture.reader().active_cut().unwrap().unwrap();
+    let applied = WatchCut::observe(&fixture.state).unwrap();
+    let gate = Store::open(&fixture.state).unwrap();
+    fixture.replace_prompt(fixture.names.first().unwrap(), "Before contention");
+    let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+    assert!(!step.done && step.entries == 0);
+    fixture.replace_prompt(fixture.names.last().unwrap(), "During contention");
+    drop(gate);
+    fixture.stage_next_point();
+    let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+    assert_eq!(step.cloned_rows, 0);
+    let after = step.published_cut.unwrap();
+    assert_eq!(after.generation, cut.generation);
+    assert_eq!(after.high_water, cut.high_water + 2);
+    let watch::SavedChange::Replace(batch) = applied.saved_change(&fixture.state).unwrap() else { panic!() };
+    batch.verify(&fixture.state).unwrap();
+    let mut prompts: Vec<_> = batch.rows.iter().map(|r| r.row["prompt"].as_str().unwrap()).collect();
+    prompts.sort();
+    assert_eq!(prompts, ["Before contention", "During contention"]);
+}
+
+#[test]
+fn a_full_native_page_can_continue_once_and_never_admits_a_partial_burst() {
+    for case in ["last_page", "still_full", "delete"] {
+        let mut fixture = Fixture::new(4);
+        fixture.publish(0);
+        let cut = fixture.reader().active_cut().unwrap().unwrap();
+        let name = fixture.names.first().unwrap().clone();
+        fixture.replace_prompt(&name, "First page");
+        // Each unrelated directory produces IN_CREATE and IN_DELETE.
+        let noise = fixture.state.join("fixture-cache");
+        for _ in 0..if case == "still_full" { 270 } else { 130 } {
+            fs::create_dir(&noise).unwrap();
+            fs::remove_dir(&noise).unwrap();
+        }
+        let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+        assert_eq!((step.entries, step.cloned_rows), (256, 0));
+        assert!(step.continuing && step.published_cut.is_none());
+        assert_eq!(fixture.reader().active_cut().unwrap().unwrap(), cut);
+        if case == "delete" {
+            fs::remove_file(fixture.binding(&name)).unwrap();
+        }
+        fixture.stage_next_point();
+        let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+        assert!(!step.continuing && step.entries <= 256);
+        if case == "last_page" {
+            assert_eq!(step.cloned_rows, 0);
+            let after = step.published_cut.unwrap();
+            assert_eq!(after.generation, cut.generation);
+            assert_eq!(after.high_water, cut.high_water + 1);
+            assert!(fixture.reader().covers(&after));
+        } else {
+            let generation = step.published_cut.map(|c| c.generation)
+                .unwrap_or_else(|| fixture.publish(cut.generation).0);
+            assert!(generation > cut.generation);
+            if case == "delete" {
+                let reader = fixture.reader();
+                let count: i64 = reader.db.query_row("SELECT count(*) FROM snapshots WHERE generation=?1",
+                    [generation], |row| row.get(0)).unwrap();
+                assert_eq!(count, 3);
+            }
+        }
+    }
+}
+
+#[test]
 fn cache_creation_during_settling_keeps_the_verified_generation() {
     let mut fixture = Fixture::new(4);
     fixture.publish(0);
     let cut = fixture.reader().active_cut().unwrap().unwrap();
     fs::create_dir(fixture.state.join("fixture-cache")).unwrap();
     let cache = fixture.state.join("another-fixture-cache");
+    let root = fixture.state.clone();
     fixture.work.as_mut().unwrap().during_idle_settle = Some(Box::new(move || {
+        let _writer = Store::open(&root)?;
         fs::create_dir(cache)?;
         Ok(())
     }));

@@ -406,7 +406,7 @@ pub(super) fn require_bound_store<T>(result: anyhow::Result<T>) -> anyhow::Resul
 }
 
 impl WatchCut {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn retired_in(&self, store: &Store) -> anyhow::Result<bool> {
         if point::retired_through(store)? <= self.cut.high_water {
             return Ok(false);
@@ -512,7 +512,7 @@ impl WatchCut {
         }
         // A retired predecessor cannot supply a replacement. Avoid a
         // foreground membership scan just to discover that it is gone.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.retired_in(&store)? {
             return Ok(SavedChange::Rebuild);
         }
@@ -544,7 +544,7 @@ impl WatchCut {
             match repair::point_change(&key, &old.seed, &seed)? {
                 Some(repair::PointChange::Saved) => (),
                 // Live sessions always need the ordinary terminal and identity checks.
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Some(repair::PointChange::Live) => return Ok(SavedChange::Regular),
                 None => return Ok(SavedChange::Rebuild),
             }
@@ -564,7 +564,7 @@ impl WatchCut {
         Ok(SavedChange::Replace(SavedReplacement { cut, rows }))
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn observe(root: &Path) -> anyhow::Result<Self> {
         Ok(WatchWalk::start(root, false)?.original)
     }

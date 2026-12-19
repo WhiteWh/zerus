@@ -4,7 +4,7 @@ use std::{
     ffi::{c_char, c_void, CStr, CString, OsStr},
     fs, io,
     os::unix::ffi::OsStrExt,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
 };
 
 const QUEUE_EVENTS: usize = 256;
@@ -43,6 +43,7 @@ struct RawEvent {
 struct State {
     root: PathBuf,
     events: VecDeque<RawEvent>,
+    delivered: Arc<Condvar>,
     restart: bool,
 }
 
@@ -136,6 +137,9 @@ extern "C" fn deliver(
     let mut state = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A waiter checks the queue under this same lock, including the
+    // restart bit on every early return below.
+    state.delivered.notify_one();
     if count > 4096 || paths.is_null() || flags.is_null() || ids.is_null() {
         state.restart = true;
         return;
@@ -257,7 +261,7 @@ impl Changes {
                 &mut context,
                 array.0,
                 u64::MAX,
-                0.05,
+                0.005,
                 CREATE_FILE_EVENTS | CREATE_WATCH_ROOT,
             )
         };
@@ -314,6 +318,33 @@ impl Changes {
         self.pending.insert(self.marker.clone());
         self.barrier_started = Some(Instant::now());
         Ok(())
+    }
+
+    /// Deliver through a fresh sentinel before relying on an empty
+    /// queue. Flush alone does not establish a cut. The ordinary drain
+    /// must still observe the matching marker and reject loss or restart.
+    pub fn point_barrier(&mut self, limit: usize, until: Instant) -> anyhow::Result<Batch> {
+        if self.barrier_started.is_none() {
+            self.start_barrier()?;
+        }
+        unsafe { FSEventStreamFlushSync(self.stream) };
+        // Flush can return before the sentinel reaches this stream.
+        // Wait only inside the remaining proof budget. A timeout is
+        // never evidence of delivery. Only drain may set caught_up.
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let delivered = Arc::clone(&state.delivered);
+        let after = self.after;
+        let marker = &self.marker;
+        let remaining = until.saturating_duration_since(Instant::now());
+        drop(delivered.wait_timeout_while(state, remaining, |state| {
+            !state.restart
+                && state.events.len() < limit
+                && !state
+                    .events
+                    .iter()
+                    .any(|e| e.id > after && e.path == *marker)
+        }));
+        self.drain(limit)
     }
 
     pub fn drain(&mut self, limit: usize) -> anyhow::Result<Batch> {
