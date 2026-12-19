@@ -174,10 +174,13 @@ to see its sessions. Focusing one hour keeps the computers and colors of
 the full chart. Narrowing the report to one computer returns the chart to
 **Categories** if it was grouped by computer.
 
-Attribution identifies a recorded local profile ID. It cannot verify a
-billing identity. **Unassigned** includes usage with no recorded profile
-and deltas across a detected profile switch. A default profile shown in
-the session list does not establish which account supplied those tokens.
+Attribution identifies a local profile. It cannot verify a billing identity.
+For tracked agents launched without an explicit profile or home override,
+Zerus uses the native profile recorded implicitly at launch. It never uses
+the current catalog default to infer a profile. This rule excludes model
+servers and gateways. **Unassigned** includes usage without a known profile
+and deltas across a detected profile switch. Historical readings keep their
+original attribution.
 Reusing one profile for another login does not separate those logins. Current
 profile, session and project labels come from the already loaded catalogs.
 Unresolved references keep distinct pseudonyms. Model IDs retain the reported

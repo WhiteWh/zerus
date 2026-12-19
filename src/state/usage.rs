@@ -482,6 +482,35 @@ fn kimi_capacity(config: &str, model: &str) -> Option<u64> {
     (value > 0 && value <= 9_007_199_254_740_991).then_some(value as u64)
 }
 
+/// The supervisor writes both fields as null for an implicit native launch.
+/// Missing fields on a partial record are not evidence of that choice. Never
+/// substitute today's catalog default or change the launch/trust binding.
+pub(crate) fn token_usage_profile(record: &Value) -> Option<&str> {
+    match record.get("account_id")? {
+        Value::String(id) => return Some(id),
+        Value::Null => {}
+        _ => return None,
+    }
+    if record.get("agent_home") != Some(&Value::Null)
+        || record["run_identity_version"] != 1
+        || !record["supervisor"].is_object()
+        || !matches!(string(record, "startup_kind"), "new" | "resume")
+        || record.get("model_server").is_some()
+        || record.get("claude_gateway").is_some()
+    {
+        return None;
+    }
+    match string(record, "agent") {
+        "codex" => Some("native-codex"),
+        "claude" => Some("native-claude"),
+        "kimi" => Some("native-kimi"),
+        "qwen" => Some("native-qwen"),
+        "hermes" => Some("native-hermes"),
+        "agy" => Some("native-agy"),
+        _ => None,
+    }
+}
+
 pub(crate) fn native_usage_path(record: &Value) -> Result<PathBuf> {
     let provider = string(record, "agent");
     let id = string(record, "conversation_id");
@@ -572,6 +601,56 @@ pub(super) fn dsh(projections: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn implicit_usage_requires_a_native_launch_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = |agent| {
+            lifecycle::started_record(lifecycle::Started {
+                name: "codex/example/usage",
+                agent,
+                run: "fixture",
+                pane: "%1",
+                cwd: dir.path(),
+                base: &[],
+                hgs: "hgs".into(),
+                shell: "sh".into(),
+                startup_kind: "resume",
+                launch: None,
+                account: None,
+                home: None,
+                session: None,
+            })
+        };
+        for agent in ["codex", "claude", "kimi", "qwen", "hermes", "agy"] {
+            let record = launch(agent);
+            let id = token_usage_profile(&record).unwrap();
+            assert_eq!(id, account_binding(&record)["id"]);
+            assert!(record["account_id"].is_null());
+        }
+        assert_eq!(token_usage_profile(&launch("unknown")), None);
+        for key in [
+            "agent_home",
+            "account_id",
+            "supervisor",
+            "startup_kind",
+            "run_identity_version",
+        ] {
+            let mut record = launch("codex");
+            record.as_object_mut().unwrap().remove(key);
+            assert_eq!(token_usage_profile(&record), None, "{key}");
+        }
+        for (agent, key, value) in [
+            ("codex", "agent_home", json!("/custom")),
+            ("codex", "account_id", json!(false)),
+            ("codex", "model_server", json!({"model":"example"})),
+            ("claude", "claude_gateway", json!("omniroute")),
+        ] {
+            let mut record = launch(agent);
+            record[key] = value;
+            assert_eq!(token_usage_profile(&record), None, "{key}");
+        }
+    }
+
     #[test]
     fn claude_compaction_replaces_context_and_invalidates_old_cache_evidence() {
         let mut state = json!({"totals":{},"seen":{},"context":{"limit":1000000}});
