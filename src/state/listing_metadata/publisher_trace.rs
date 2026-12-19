@@ -61,12 +61,12 @@ impl Gap {
     }
 }
 
-pub(super) fn absorbed(root: &Path, wait: Duration) {
+pub(super) fn absorbed(root: &Path, wait: Duration, sqlite_retry: bool) {
     send(
         root,
         "retry_absorbed",
         "open",
-        "publisher_busy",
+        if sqlite_retry { "lock_contention" } else { "publisher_busy" },
         Some(wait),
         None,
     );

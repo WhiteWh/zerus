@@ -127,7 +127,7 @@ fn maintain_shared(root: &Path, work: &mut Option<repair::Background>) -> anyhow
             }
         }
         Ok((true, _)) | Err(_) => {
-            repair::background_at(root, work)?;
+            repair::settle_abandoned(root, work)?;
         }
         Ok((false, _)) => (),
     }

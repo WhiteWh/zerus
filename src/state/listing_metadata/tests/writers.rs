@@ -71,6 +71,48 @@ fn assert_trace(socket: &UnixDatagram, root: &Path, expected: [&str; 4]) -> u128
 }
 
 #[test]
+fn shared_maintenance_rechecks_intents_under_the_writer_gate() {
+    let root = fixture();
+    let root = root.path();
+    let path = path(root);
+    let key = Key::at(root, &path).unwrap();
+    let value = record();
+    let seed = Seed::encode(&key, &value).unwrap();
+    let mut writer = Store::open(root).unwrap();
+    let id = writer.reserve(&key, Some(&seed)).unwrap();
+    // The compatibility worker's first read can observe a publisher in flight.
+    let seen = Store::read(root).unwrap();
+    let has_intent = |store: &Store| {
+        store.db.query_row("SELECT EXISTS(SELECT 1 FROM intents)", [], |r| r.get::<_, bool>(0)).unwrap()
+    };
+    assert!(has_intent(&seen));
+    let mut work = None;
+    assert_eq!(repair::settle_abandoned(root, &mut work).unwrap().entries, 0);
+    storage::atomic(&path, &value.to_string()).unwrap();
+    let stamp = writer.source_stamp(&key).unwrap();
+    writer.settle(&id, stamp.as_deref()).unwrap();
+    drop(writer);
+    assert!(has_intent(&seen));
+    // Losing the race to settlement must not even start a directory census.
+    let step = repair::settle_abandoned(root, &mut work).unwrap();
+    assert_eq!((step.entries, step.rows, step.bytes), (0, 0, 0));
+    drop(seen);
+    let mut writer = Store::open(root).unwrap();
+    assert!(!has_intent(&writer));
+    assert_eq!(writer.db.query_row("SELECT serial FROM meta", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    // A genuinely abandoned reservation still needs the ordinary repair.
+    writer.reserve(&key, Some(&seed)).unwrap();
+    drop(writer);
+    for _ in 0..128 {
+        repair::settle_abandoned(root, &mut work).unwrap();
+        if !has_intent(&Store::read(root).unwrap()) {
+            return;
+        }
+    }
+    panic!("abandoned intent did not settle");
+}
+
+#[test]
 fn publisher_busy_clears_without_marking_a_gap() {
     #[cfg(target_os = "linux")]
     let (root, trace) = traced_fixture();
@@ -186,6 +228,33 @@ fn publisher_gap_without_trace_listener_keeps_canonical_result() {
     assert_eq!(calls, 1);
     assert_eq!(entries(), expected);
     assert_eq!(fs::read_to_string(path).unwrap(), value.to_string());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sqlite_open_race_reopens_before_the_single_reservation_and_source_write() {
+    let (root, trace) = traced_fixture();
+    drop(Store::open(root.path()).unwrap());
+    let db = Connection::open(root.path().join("listing-metadata/index.sqlite3")).unwrap();
+    db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE").unwrap();
+    RELEASE_SQLITE_ON_BACKOFF.set(Some(db));
+    let path = path(root.path());
+    let value = record();
+    let mut calls = 0;
+    write_at(root.path(), &path, &value, |publication| {
+        calls += 1;
+        assert!(publication.is_some());
+        storage::atomic_observed(&path, &value.to_string(), publication)
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert!(RELEASE_SQLITE_ON_BACKOFF.take().is_none());
+    assert_trace(&trace, root.path(), ["1", "retry_absorbed", "open", "lock_contention"]);
+    let store = Store::open(root.path()).unwrap();
+    let counters = store.db.query_row("SELECT writes,revision FROM meta", [], |row| {
+        Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
+    }).unwrap();
+    assert_eq!(counters, (1, 1));
 }
 
 #[cfg(target_os = "linux")]

@@ -50,6 +50,8 @@ pub(crate) struct RevisionPage {
     /// Only for collecting names to re-read from canonical bindings.
     /// Historical payloads can be stale even when this flag is true.
     pub invalidations_fresh: bool,
+    /// Separate an incomplete publication from an unmatched source stamp.
+    pub publication_current: bool,
 }
 
 #[derive(Debug)]
@@ -662,6 +664,7 @@ impl Reader {
             bytes,
             fresh: fresh && current,
             invalidations_fresh: unmatched.is_empty() && current,
+            publication_current: current,
         })
     }
 }

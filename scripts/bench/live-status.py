@@ -10,6 +10,7 @@ from pathlib import Path
 import queue
 import runpy
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -67,6 +68,20 @@ def distribution(samples):
             for q in (50, 95, 99, 100)}
 
 
+@contextlib.contextmanager
+def hold_publisher(fixture, milliseconds):
+    """Force one gate collision in the private fixture, outside startup."""
+    import fcntl
+    with (fixture.root / "state/listing-metadata/writer.lock").open("r+b") as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        release = threading.Timer(milliseconds / 1000, fcntl.flock, (gate, fcntl.LOCK_UN))
+        release.start()
+        try:
+            yield
+        finally:
+            release.join()
+
+
 def transitions(args, fixture, names):
     for i in range(args.events):
         activity, status = ("busy", "working") if i % 2 == 0 else ("idle", "ready")
@@ -77,9 +92,11 @@ def transitions(args, fixture, names):
             if command:
                 command.append(";")
             command.extend(["send-keys", "-t", "=" + name + ":", activity, "Enter"])
-        start = now()
-        fixture.t(*command)
-        yield i, activity, status, start
+        stall = i == 2 and args.hold_publisher_ms
+        with hold_publisher(fixture, stall) if stall else contextlib.nullcontext():
+            start = now()
+            fixture.t(*command)
+            yield i, activity, status, start
 
 
 def index_position(fixture, runs, activity):
@@ -105,6 +122,48 @@ def advances(fixture, runs, activity, initial):
     return dict(generations=generation - initial[0], revisions=revision - initial[1])
 
 
+@contextlib.contextmanager
+def publisher_trace(fixture):
+    """Aggregate the private Linux trace without retaining gap identities."""
+    if sys.platform != "linux":
+        yield None
+        return
+    stats = {"counts": {}, "max_wait_us": 0}
+    path = fixture.root / "state/listing-metadata/publisher-trace.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as trace:
+        trace.bind(str(path))
+        trace.settimeout(.1)
+        done = threading.Event()
+
+        def listen():
+            while not done.is_set():
+                try:
+                    fields = trace.recv(128).split()
+                except socket.timeout:
+                    continue
+                if len(fields) != 6 or fields[0] != b"1" or not fields[4].isdigit():
+                    continue
+                event = b"/".join(fields[1:4]).decode("ascii", "replace")
+                counts = stats["counts"]
+                if event in counts or len(counts) < 32:
+                    counts[event] = counts.get(event, 0) + 1
+                stats["max_wait_us"] = max(stats["max_wait_us"], int(fields[4]))
+
+        thread = threading.Thread(target=listen, daemon=True)
+        thread.start()
+        try:
+            yield stats
+        finally:
+            done.set()
+            thread.join()
+            path.unlink(missing_ok=True)
+
+
+def elapsed_ms(report, previous):
+    return {k: round((v - previous["timing_us"][k]) / 1000, 1)
+            for k, v in report.get("timing_us", {}).items()}
+
+
 def watch_only(args, fixture, runs):
     """Isolate catalog rebuilds from the extra stages of a desktop run."""
     watch_type = runpy.run_path(str(Path(__file__).with_name("watch-scale.py")))["Watch"]
@@ -117,7 +176,7 @@ def watch_only(args, fixture, runs):
         # Startup can follow its snapshot with live terminal details. Drain
         # only idle upserts for our agents before sampling the counters.
         keys = {"run:" + binding["run_id"] for binding in runs.values()}
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + 1 + args.idle_before
         while time.monotonic() < deadline:
             frame = watch.next(deadline)
             if frame and frame.get("topic") == "catalog":
@@ -126,31 +185,40 @@ def watch_only(args, fixture, runs):
                     raise RuntimeError("Unexpected change before the first event")
         samples = []
         baseline = index_position(fixture, runs, "idle")
-        before = watch.listing_counters(1)["counts"]
-        for i, activity, status, start in transitions(args, fixture, runs):
-            pending = keys.copy()
-            deadline = time.monotonic() + 30
-            while pending:
-                frame = watch.next(deadline)
-                if not frame or frame.get("topic") != "catalog":
-                    continue
-                if frame["t"] != "delta" or frame.get("remove"):
-                    raise RuntimeError("Unexpected catalog replacement or removal")
-                for row in frame["upsert"]:
-                    key = row["key"]
-                    if key not in keys:
+        before = previous = watch.listing_counters(1)
+        trace = publisher_trace(fixture) if args.trace_publishers else contextlib.nullcontext()
+        with trace as publishers:
+            for i, activity, status, start in transitions(args, fixture, runs):
+                pending = keys.copy()
+                deadline = time.monotonic() + 30
+                while pending:
+                    frame = watch.next(deadline)
+                    if not frame or frame.get("topic") != "catalog":
                         continue
-                    if row["row"]["activity"] == activity:
-                        pending.discard(key)
-                    elif key not in pending:
-                        raise RuntimeError("Activity regressed within a burst")
-            samples.append(now() - start)
-            if args.verbose:
-                print(i, status, round(samples[-1], 1), flush=True)
+                    if frame["t"] != "delta" or frame.get("remove"):
+                        raise RuntimeError("Unexpected catalog replacement or removal")
+                    for row in frame["upsert"]:
+                        key = row["key"]
+                        if key not in keys:
+                            continue
+                        if row["row"]["activity"] == activity:
+                            pending.discard(key)
+                        elif key not in pending:
+                            raise RuntimeError("Activity regressed within a burst")
+                samples.append(now() - start)
+                if args.verbose:
+                    report = watch.listing_counters(200 + i)
+                    print(i, status, round(samples[-1], 1), elapsed_ms(report, previous),
+                          report["counts"]["full_walks"] - previous["counts"]["full_walks"],
+                          flush=True)
+                    previous = report
         index = advances(fixture, runs, activity, baseline)
-        counters = watch.listing_counters(2)["counts"]
+        report = watch.listing_counters(2)
+        counters = report["counts"]
         print(json.dumps(dict(platform=sys.platform, jitter=args.jitter, saved=args.saved, events=len(samples),
-                              live=len(runs), index=index, extra_walks=counters["full_walks"] - before["full_walks"],
+                              live=len(runs), index=index, extra_walks=counters["full_walks"] - before["counts"]["full_walks"],
+                              publishers=publishers, hold_publisher_ms=args.hold_publisher_ms, idle_before=args.idle_before,
+                              cumulative_ms=elapsed_ms(report, before),
                               ms=dict(watch=distribution(samples)), counts=counters)), flush=True)
     finally:
         try:
@@ -243,9 +311,20 @@ def main():
     parser.add_argument("--live", type=int, default=1, help="In Watch mode, switch this many agents together.")
     parser.add_argument("--saved", type=int, default=0)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--trace-publishers", action="store_true", help="Count Linux publisher retries and gaps.")
+    parser.add_argument("--hold-publisher-ms", type=int, default=0,
+                        help="Hold the Linux fixture writer gate once at the third round, up to 1000 ms.")
+    parser.add_argument("--idle-before", type=int, default=0,
+                        help="Additional idle seconds after the initial Watch catalog.")
     args = parser.parse_args()
     if args.events < 1 or args.saved < 0:
         parser.error("Expected positive events and nonnegative saved sessions")
+    if args.trace_publishers and (not args.watch_only or sys.platform != "linux"):
+        parser.error("--trace-publishers requires --watch-only on Linux")
+    if args.hold_publisher_ms and (not args.trace_publishers or args.events < 3 or not 1 <= args.hold_publisher_ms <= 1000):
+        parser.error("--hold-publisher-ms requires --trace-publishers, at least 3 events and 1–1000 ms")
+    if args.idle_before and (not args.watch_only or args.idle_before < 0):
+        parser.error("--idle-before requires --watch-only and positive seconds")
     if not 1 <= args.live <= 32 or (args.live > 1 and not args.watch_only):
         parser.error("Expected 1–32 live sessions. Multiple sessions require --watch-only.")
     args.hgs = args.hgs.resolve(strict=True)

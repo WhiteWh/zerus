@@ -170,7 +170,7 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
             let delay = if watch.out.writer.backlog() > DEFER_BYTES { Duration::from_millis(5) } else { Duration::ZERO };
             Some(now + delay)
         } else {
-            watch.listing_due.into_iter().chain(watch.refresh_due).min()
+            watch.listing_due.into_iter().chain(watch.refresh_due).chain(watch.recheck_due()).min()
         };
         let deadline = [catalog_due, watch.workspace_due(now), Some(watch.replacement_due)]
             .into_iter()
@@ -226,6 +226,13 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
         if now >= next_pulse {
             next_pulse = now + PULSE;
             watch.pulse(now);
+        } else if watch.recheck_due().is_some_and(|due| now >= due) {
+            // Only retry the retained interval. Leave the journal cursor,
+            // subscription invalidations and Git writers for the next pulse.
+            watch.update_mode(now);
+            if watch.revision_retry.is_some() {
+                watch.check_publication(now, Journal::Unchanged);
+            }
         }
         if watch.catalog_idle() && watch.listing_due.is_some_and(|due| now >= due) {
             watch.list(now);
@@ -329,10 +336,18 @@ enum Journal {
 /// while a committed revision is waiting for its publication witness.
 struct RevisionRetry {
     since: Instant,
+    last: Instant,
     journals: BTreeSet<String>,
 }
 
 impl RevisionRetry {
+    fn recheck_due(&self) -> Option<Instant> {
+        // A live hook often races the worker's 60 ms coalescing window.
+        // Try once between pulses, with no change to the overall deadline.
+        (self.since == self.last && !self.journals.is_empty())
+            .then(|| self.since + Duration::from_millis(100))
+    }
+
     fn merge(self, journal: Journal) -> Journal {
         match journal {
             Journal::Unknown => Journal::Unknown,
@@ -345,8 +360,16 @@ impl RevisionRetry {
         }
     }
 
-    fn keep(since: Instant, now: Instant, journal: Journal) -> Option<Self> {
-        if now.duration_since(since) >= Duration::from_millis(750) {
+    fn keep(since: Instant, now: Instant, journal: Journal, live_budget: Duration) -> Option<Self> {
+        // Only a known live invalidation can wait longer than three pulses.
+        // Never spend more than one previous walk or one probe interval on
+        // this recovery. The deadline is anchored to the original failure.
+        let limit = if matches!(&journal, Journal::Names(names) if !names.is_empty()) {
+            live_budget.min(PROBE)
+        } else {
+            Duration::ZERO
+        };
+        if now.saturating_duration_since(since) >= limit.max(PULSE * 3) {
             return None;
         }
         let journals = match journal {
@@ -354,7 +377,7 @@ impl RevisionRetry {
             Journal::Names(names) if names.len() <= 128 && names.iter().all(|n| n.len() <= 512) => names,
             _ => return None,
         };
-        Some(Self { since, journals })
+        Some(Self { since, last: now, journals })
     }
 }
 
@@ -452,6 +475,24 @@ struct ListingCounters {
     point_retries: u64,
     scheduled: BTreeMap<&'static str, u64>,
     coalesced: BTreeMap<&'static str, u64>,
+    #[serde(skip)]
+    timing: ListingTiming,
+}
+
+// Only collected in profile mode. Report cumulative microseconds so a
+// harness can subtract startup and sample individual rounds without
+// retaining a log or including session identities.
+#[derive(Default, serde::Serialize)]
+struct ListingTiming {
+    #[serde(skip)]
+    queued_walk: Option<Instant>,
+    #[serde(skip)]
+    queued_refresh: Option<Instant>,
+    walk_queue: u128,
+    walk_work: u128,
+    refresh_queue: u128,
+    refresh_work: u128,
+    publication_wait: u128,
 }
 
 /// Permit one prompt recovery from a slow indexed walk. Charge it on
@@ -946,6 +987,7 @@ impl<'a> Watch<'a> {
         #[cfg(target_os = "linux")]
         { self.publication_retry_until = None; }
         if let Some(counters) = &mut self.listing_counters {
+            counters.timing.queued_walk.get_or_insert_with(Instant::now);
             let counts = if self.listing_due.is_some() {
                 &mut counters.coalesced
             } else {
@@ -961,6 +1003,9 @@ impl<'a> Watch<'a> {
     }
 
     fn schedule_refresh(&mut self, at: Instant, spacing: Duration) {
+        if let Some(counters) = &mut self.listing_counters {
+            counters.timing.queued_refresh.get_or_insert_with(Instant::now);
+        }
         let gap = spacing.max(self.refresh_cost * 4);
         let due = self.refreshed_at.map_or(at, |started| at.max(started + gap));
         self.refresh_due = Some(self.refresh_due.map_or(due, |current| current.min(due)));
@@ -978,6 +1023,10 @@ impl<'a> Watch<'a> {
         { self.publication_retry_until = None; }
         if let Some(counters) = &mut self.listing_counters {
             counters.full_walks = counters.full_walks.saturating_add(1);
+            if let Some(queued) = counters.timing.queued_walk.take() {
+                counters.timing.walk_queue += now.saturating_duration_since(queued).as_micros();
+            }
+            counters.timing.queued_refresh = None;
         }
         self.revision_retry = None;
         self.listing_due = None;
@@ -1019,6 +1068,9 @@ impl<'a> Watch<'a> {
         self.workspaces.end_listing();
         self.catalog_job = None;
         let now = self.listed_at.expect("listing start");
+        if let Some(counters) = &mut self.listing_counters {
+            counters.timing.walk_work += now.elapsed().as_micros();
+        }
         let mode_changed = self.indexed != crate::state::listing_watch_enabled(&self.root);
         if pages > 0 {
             // Cursor one was reserved by the initial listing worker. Even a
@@ -1121,6 +1173,9 @@ impl<'a> Watch<'a> {
     fn refresh_rows(&mut self, now: Instant) {
         if let Some(counters) = &mut self.listing_counters {
             counters.row_refreshes = counters.row_refreshes.saturating_add(1);
+            if let Some(queued) = counters.timing.queued_refresh.take() {
+                counters.timing.refresh_queue += now.saturating_duration_since(queued).as_micros();
+            }
         }
         self.refresh_due = None;
         self.refreshed_at = Some(now);
@@ -1162,6 +1217,9 @@ impl<'a> Watch<'a> {
             }
         }
         self.refresh_cost = started.elapsed();
+        if let Some(counters) = &mut self.listing_counters {
+            counters.timing.refresh_work += self.refresh_cost.as_micros();
+        }
     }
 
     /// Check every key and name before replacing any row. A rename or
@@ -1622,9 +1680,9 @@ impl<'a> Watch<'a> {
                         break page.through;
                     }
                 }
-                Ok(_) => {
+                Ok(page) => {
                     crate::state::repair_listing_watch(&self.root);
-                    return Some("revision_unready");
+                    return Some(if page.publication_current { "revision_stamp" } else { "revision_unready" });
                 }
                 Err(error) => {
                     if error.is::<crate::state::RevisionGap>() {
@@ -1842,6 +1900,13 @@ impl<'a> Watch<'a> {
         self.finish_catalog_pulse(now, whole, names);
     }
 
+    fn recheck_due(&self) -> Option<Instant> {
+        if !self.catalog_idle() || self.listing_due.is_some() || self.refresh_due.is_some() {
+            return None;
+        }
+        self.revision_retry.as_ref()?.recheck_due()
+    }
+
     fn pulse_catalog(&mut self, now: Instant) {
         self.update_mode(now);
         if !self.indexed {
@@ -1859,8 +1924,22 @@ impl<'a> Watch<'a> {
         if !self.listed && self.listing_due.is_some() {
             return;
         }
+        self.check_publication(now, journal);
+    }
+
+    fn check_publication(&mut self, now: Instant, journal: Journal) {
+        let new_activity = matches!(&journal, Journal::Names(names) if !names.is_empty());
+        let first_overrun = self.revision_retry.as_ref().is_some_and(|retry| {
+            let threshold = retry.since + LISTING_GAP;
+            retry.last < threshold && now >= threshold
+        });
         let (since, journal) = match self.revision_retry.take() {
-            Some(retry) => (retry.since, retry.merge(journal)),
+            Some(retry) => {
+                if let Some(counters) = &mut self.listing_counters {
+                    counters.timing.publication_wait += now.saturating_duration_since(retry.last).as_micros();
+                }
+                (retry.since, retry.merge(journal))
+            }
             None => (now, journal),
         };
         let scan = stamps::global(&self.root, &self.config.dir);
@@ -1905,10 +1984,28 @@ impl<'a> Watch<'a> {
             whole = whole.or_else(|| self.indexed_changes(&journal, &mut names));
         }
         self.scan = scan;
-        if self.applied_cut.is_some() && self.listing_due.is_none()
-            && matches!(whole, Some("index_pending" | "revision_pending" | "revision_unready"))
+        if self.applied_cut.is_some()
+            && matches!(whole, Some("index_pending" | "revision_pending" | "revision_unready" | "revision_stamp"))
         {
-            if let Some(retry) = RevisionRetry::keep(since, now, journal) {
+            // After two ordinary pulses, use the same verified live subset
+            // as the terminal probe. A journal name is never a row identity.
+            // This does not certify the interval or cancel a required walk.
+            if (first_overrun || new_activity && (self.listing_due.is_some() || now >= since + LISTING_GAP))
+                && matches!(&journal, Journal::Names(names) if !names.is_empty())
+            {
+                self.probe_small_live_subset(now);
+            }
+            // While the index itself is behind, a walk can wait on that
+            // same admission and then block the live worker for seconds.
+            // A current page with unmatched stamps gets no extra time.
+            let live_budget = if whole != Some("revision_stamp") && self.small_live_subset().is_some() {
+                self.listing_pace.cost
+            } else {
+                Duration::ZERO
+            };
+            if let Some(retry) = RevisionRetry::keep(since, now, journal, live_budget)
+                .filter(|_| self.listing_due.is_none())
+            {
                 // No cursor has advanced. Discard partial pages, retry the same
                 // interval, and still run the independent 5 s terminal check.
                 self.revision_retry = Some(retry);
@@ -1920,6 +2017,26 @@ impl<'a> Watch<'a> {
             }
         }
         self.finish_catalog_pulse(now, whole, names);
+    }
+
+    fn small_live_subset(&self) -> Option<&[usize]> {
+        self.live_subset.as_deref().filter(|live| (1..=LIVE_REFRESH_LIMIT).contains(&live.len()))
+    }
+
+    fn probe_small_live_subset(&mut self, now: Instant) {
+        let Some(live) = self.small_live_subset() else { return };
+        if self.refresh_due.is_some()
+            || self.stale_native || self.probe_due.is_some() || !self.stale.is_empty()
+            || !self.snapshot_sent || self.catalog_resync || self.pending || self.out.writer.backlog() > DEFER_BYTES
+        {
+            return;
+        }
+        let names = live.iter().filter_map(|&i| self.rows[i].1["name"].as_str().map(str::to_owned))
+            .collect::<BTreeSet<_>>();
+        if names.len() == live.len() && small_live_batch(&names, &self.by_name, &self.rows) {
+            self.stale = names;
+            self.schedule_refresh(now, LISTING_GAP);
+        }
     }
 
     fn finish_catalog_pulse(&mut self, now: Instant, whole: Option<&'static str>, names: BTreeSet<String>) {
@@ -2738,7 +2855,8 @@ impl<'a> Watch<'a> {
             Control::Ping(ping) => {
                 if let Some(counters) = &self.listing_counters {
                     let cut = self.applied_cut.as_ref().map(crate::state::WatchCut::profile);
-                    eprintln!("ZERUS_WATCH_COUNTERS={}", json!({"indexed": self.indexed, "counts": counters, "cut": cut}));
+                    eprintln!("ZERUS_WATCH_COUNTERS={}", json!({"indexed": self.indexed, "counts": counters, "cut": cut,
+                        "timing_us": counters.timing}));
                 }
                 self.out.put(&Body::Pong(protocol::Pong { id: ping.id }));
             }
@@ -3045,17 +3163,70 @@ mod tests {
     fn pending_revisions_keep_intervening_journal_names_until_a_bounded_retry() {
         let start = Instant::now();
         let names = |name: &str| Journal::Names(BTreeSet::from([name.to_owned()]));
-        let first = RevisionRetry::keep(start, start, names("a")).unwrap();
-        let second = RevisionRetry::keep(start, start + PULSE, first.merge(names("b"))).unwrap();
+        let first = RevisionRetry::keep(start, start, names("a"), Duration::ZERO).unwrap();
+        assert_eq!(first.recheck_due(), Some(start + Duration::from_millis(100)));
+        assert!(RevisionRetry::keep(start, start, Journal::Unchanged, Duration::ZERO).unwrap().recheck_due().is_none());
+        let second = RevisionRetry::keep(start, start + PULSE, first.merge(names("b")), Duration::ZERO).unwrap();
+        assert!(second.recheck_due().is_none());
         let Journal::Names(merged) = second.merge(Journal::Unchanged) else { panic!() };
         assert_eq!(merged, BTreeSet::from(["a".into(), "b".into()]));
-        assert!(RevisionRetry::keep(start, start + PULSE * 3, names("a")).is_none());
-        assert!(RevisionRetry::keep(start, start, Journal::Unknown).is_none());
-        assert!(RevisionRetry::keep(start, start, names(&"x".repeat(513))).is_none());
+        assert!(RevisionRetry::keep(start, start + PULSE * 3, names("a"), Duration::ZERO).is_none());
+        assert!(RevisionRetry::keep(start, start, Journal::Unknown, Duration::ZERO).is_none());
+        assert!(RevisionRetry::keep(start, start, names(&"x".repeat(513)), Duration::ZERO).is_none());
         let many = Journal::Names((0..129).map(|i| i.to_string()).collect());
-        assert!(RevisionRetry::keep(start, start, many).is_none());
-        let retry = RevisionRetry::keep(start, start, names("c")).unwrap();
+        assert!(RevisionRetry::keep(start, start, many, Duration::ZERO).is_none());
+        let retry = RevisionRetry::keep(start, start, names("c"), Duration::ZERO).unwrap();
         assert!(matches!(retry.merge(Journal::Unknown), Journal::Unknown));
+    }
+
+    #[test]
+    fn a_slow_walk_only_extends_a_known_live_interval_within_the_probe_bound() {
+        let start = Instant::now();
+        let after = start + PULSE * 3;
+        let cost = Duration::from_secs(3);
+        let names = || Journal::Names(BTreeSet::from(["a".to_owned()]));
+        let retry = RevisionRetry::keep(start, after, names(), cost).unwrap();
+        assert_eq!(retry.since, start);
+        assert!(retry.recheck_due().is_none());
+        assert!(RevisionRetry::keep(start, after, Journal::Unchanged, cost).is_none());
+        assert!(RevisionRetry::keep(start, after, Journal::Unknown, cost).is_none());
+        assert!(RevisionRetry::keep(start, start + cost, names(), cost).is_none());
+        assert!(RevisionRetry::keep(start, start + PROBE, names(), PROBE * 4).is_none());
+    }
+
+    #[test]
+    fn late_publication_probe_reads_only_a_small_unique_live_subset_and_preserves_a_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let writer = Writer::spawn(Sink::default(), protocol::QUEUE_BYTES, Duration::from_secs(3600), || {});
+        let (results, _received) = mpsc::channel();
+        let mut watch = Watch::with_root(&config, writer, results, dir.path().to_owned());
+        let now = Instant::now();
+        watch.snapshot_sent = true;
+        watch.indexed = true;
+        watch.pending = false;
+        watch.listing_due = Some(now + PROBE);
+        watch.refreshed_at = Some(now);
+        watch.source_revision = 42;
+        for i in 0..=LIVE_REFRESH_LIMIT {
+            let name = format!("live-{i}");
+            watch.by_name.insert(name.clone(), vec![i]);
+            Arc::make_mut(&mut watch.rows).push((name.clone(),
+                json!({"tracked":true,"cwd_source":"tmux","name":name})));
+        }
+        watch.live_subset = Some((0..=LIVE_REFRESH_LIMIT).collect());
+        watch.probe_small_live_subset(now);
+        assert!(watch.refresh_due.is_none());
+        watch.live_subset = Some(vec![1, 2]);
+        watch.by_name.insert("live-1".into(), vec![1, 3]);
+        watch.probe_small_live_subset(now);
+        assert!(watch.refresh_due.is_none());
+        watch.by_name.insert("live-1".into(), vec![1]);
+        watch.probe_small_live_subset(now);
+        assert_eq!(watch.refresh_due, Some(now + LISTING_GAP));
+        assert_eq!(watch.stale, BTreeSet::from(["live-1".into(), "live-2".into()]));
+        assert_eq!(watch.source_revision, 42);
+        assert_eq!(watch.listing_due, Some(now + PROBE));
     }
 
     fn read(input: &[u8], pending: usize) -> Vec<String> {
