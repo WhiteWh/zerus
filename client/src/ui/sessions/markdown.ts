@@ -1,6 +1,6 @@
 import { parseActivityReference } from "./activity-reference";
 import { createSignal } from "solid-js";
-import type { Lexer as MarkedLexer, Token, Tokens } from "marked";
+import type { Lexer as MarkedLexer, MarkedOptions, Token, Tokens } from "marked";
 import { fenceUnfencedDiffs } from "./unfenced-diff";
 
 // Agent replies follow CommonMark plus the GFM tables, strikethrough and task
@@ -64,6 +64,38 @@ function pushText(out: Inline[], text: string) {
   else out.push({ kind: "text", text });
 }
 
+// Codex emits a private-use delimiter around JSON. Read it as one inline
+// token before Markdown can unescape Windows paths or format the filename.
+// Code spans and fenced examples are consumed by the ordinary lexer.
+const VISUALIZE = "\ue200visualize\ue202";
+const visualizeExtension: MarkedOptions["extensions"] = {
+  renderers: {}, childTokens: {},
+  startInline: [source => source.indexOf(VISUALIZE)],
+  inline: [source => {
+    const raw = /^\ue200visualize\ue202[^\ue200\ue201\r\n]*\ue201?/.exec(source)?.[0];
+    if (raw) return { type: "visualize", raw };
+  }],
+};
+
+/** A visualization is a session file. Never render its HTML or follow a URL from its payload. */
+function visualizeLink(raw: string): Inline | undefined {
+  if (!raw.endsWith("\ue201")) return;
+  try {
+    const { path, title, mode } = JSON.parse(raw.slice(VISUALIZE.length, -1));
+    if (typeof path !== "string" || (mode !== undefined && mode !== "wide")
+      || (title !== undefined && (typeof title !== "string" || /[\p{Cc}\p{Cs}]/u.test(title)))) return;
+    // Match the native file reference limit. A network share has no session-local target.
+    if (!/^(?:\/|[a-z]:[\\/])(?![\\/])/i.test(path) || !/\.html$/i.test(path)
+      || /[\p{Cc}\p{Cs}]/u.test(path) || new TextEncoder().encode(path).length > 8192) return;
+    const name = path.split(/[\\/]/).at(-1)!;
+    // A literal %, query or fragment belongs to the filename, not the reference syntax.
+    // The native Windows parser escapes backslashes and only decodes all-ASCII references.
+    const href = /[%?#]/.test(path) || (path.includes("\\") && /\P{ASCII}/u.test(path))
+      ? encodeURI(path).replaceAll("%5C", "\\").replaceAll("?", "%3F").replaceAll("#", "%23") : path;
+    return { kind: "file", href, children: [{ kind: "text", text: title?.trim() || name }] };
+  } catch { return; }
+}
+
 /** The lexer of the parse in progress, for an inline code span's address (`codeLink`). */
 let parsing: typeof MarkedLexer | undefined;
 
@@ -82,6 +114,12 @@ function codeLink(text: string): string | undefined {
 function inlines(tokens: Token[] | undefined, out: Inline[] = [], inLink = false): Inline[] {
   for (const token of tokens ?? []) {
     switch (token.type) {
+      case "visualize": {
+        const link = !inLink && visualizeLink(token.raw);
+        if (link) out.push(link);
+        else pushText(out, token.raw);
+        break;
+      }
       case "text":
         if ("tokens" in token && token.tokens?.length) inlines(token.tokens, out, inLink);
         else pushText(out, decodeEntities(token.text));
@@ -168,7 +206,10 @@ export function parseMarkdown(text: string, lexer: typeof MarkedLexer): Markdown
   if (text.length > MAX_SOURCE) return plainBlocks(text);
   parsing = lexer;
   // A pasted unified diff reads as one code block, not bullets and prose (zerus-jj9jp).
-  try { return blocks(lexer.lex(fenceUnfencedDiffs(text), { gfm: true, breaks: false }), 0); } finally { parsing = undefined; }
+  try {
+    const extensions = text.includes(VISUALIZE) ? visualizeExtension : undefined;
+    return blocks(lexer.lex(fenceUnfencedDiffs(text), { gfm: true, breaks: false, extensions }), 0);
+  } finally { parsing = undefined; }
 }
 
 let lexer: typeof MarkedLexer | undefined;
