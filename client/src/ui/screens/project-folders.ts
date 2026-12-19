@@ -17,6 +17,11 @@ export type FolderChange =
 export interface FolderPrompt { project: string; original?: FolderOut; places: Place[]; origin: HTMLElement }
 const CHANGED = trNoop("This project folder changed. Select it again.");
 const refuse = (text: string) => bus.notify("warn", text);
+export function hasOriginal(project: Project | undefined, folder: Folder) {
+  const current = project?.folders.find(f => f.key === folder.key);
+  return !!current && current.machine === folder.machine && current.path === folder.path && current.name === folder.name
+    && current.machine_id === folder.machine_id && current.computer === folder.computer;
+}
 export function createProjectFolders(projects: () => Project[], select: (key: string) => void) {
   const [prompt, setPrompt] = createSignal<FolderPrompt>();
   const [busy, setBusy] = createSignal(false);
@@ -24,8 +29,7 @@ export function createProjectFolders(projects: () => Project[], select: (key: st
   const enabled = (project: string, folder?: Folder) => !busy() && organization.grouping().ready && (!folder || !localWindowsFolder(folder, machineCards[""]) || liveWindowsFolder(folder, machineCards[""])) && !!projects().find((p) => p.id === project && p.accessible);
   const places = (): Place[] => Object.entries(machineCards).filter(([computer, m]) => !!m.host && (computer !== "" || (m.local_sessions !== false && (m.platform !== "windows" || (m.ok && !!m.machine_id))))).map(([computer, m]) => ({ computer, host: m.host!, machine_id: m.machine_id ?? null, label: computer || `${m.host} (this computer)`, style: selectedStyle(m.platform, computer === "", "posix") }));
   const read = async (project: string, folder: Folder) => {
-    const current = projects().find((p) => p.id === project)?.folders.find((f) => f.key === folder.key);
-    if (!current || current.machine !== folder.machine || current.path !== folder.path || current.name !== folder.name || current.machine_id !== folder.machine_id) throw Error(tr(CHANGED));
+    if (!hasOriginal(projects().find(p => p.id === project), folder)) throw Error(tr(CHANGED));
     const raw = (await bridge.projectFolders(project)).filter((f) => f.key === folder.key);
     if (raw.length !== 1 || raw[0].machine !== folder.machine || raw[0].path !== folder.path || raw[0].machine_id !== (folder.machine_id ?? "") || (raw[0].name || raw[0].path.split(/[\/\\]/u).filter(Boolean).at(-1) || raw[0].path) !== folder.name || (raw[0].machine_name || raw[0].machine) !== folder.computer) throw Error(tr(CHANGED));
     return raw[0];
@@ -48,7 +52,7 @@ export function createProjectFolders(projects: () => Project[], select: (key: st
     } finally { if (!left) setBusy(false); }
   }
   async function change(project: string, folder: Folder, destination?: string, copy = false) {
-    if (!enabled(project, folder) || (destination && !enabled(destination))) return;
+    if (!enabled(project, folder) || (destination !== undefined && (!destination || destination === project || !enabled(destination)))) return;
     setBusy(true);
     try {
       const original = await read(project, folder);

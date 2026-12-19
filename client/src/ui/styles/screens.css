@@ -36,6 +36,28 @@
   .proj-list:empty { display: none; }
   .projects .catalog-sidebar > .catalog-empty { flex: 1; }
   .proj-pages { justify-content: space-between; font-size: var(--fs-xs); flex-wrap: wrap; }
+  dialog.folder-transfer { width: 500px; }
+  .folder-transfer .dlg-body { display: flex; flex-direction: column; gap: 10px; }
+  .folder-transfer .dlg-body > :not(.ft-list) { flex: none; }
+  .ft-source { display: grid; min-width: 0; gap: 6px; font-size: var(--fs-sm); }
+  .ft-source .su-plabel { max-width: 40%; }
+  .ft-source .mach-label { flex: none; max-width: 35%; }
+  .ft-source .su-pldefault, .ft-selected .su-pldefault { display: none; }
+  .ft-selected > svg, .folder-transfer .su-plabel > svg { flex: none; }
+  .ft-source .mono, .ft-count { font-size: var(--fs-xs); }
+  .ft-count { text-align: right; white-space: nowrap; }
+  .folder-transfer .catalog-search.grow { flex: 1; min-width: 0; }
+  .folder-transfer .hint { margin: 0; overflow-wrap: anywhere; }
+  .ft-list { min-height: 80px; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; overflow-anchor: none; }
+  .ft-option { position: absolute; width: 100%; padding: 0 8px; display: flex; align-items: center; gap: 10px;
+    border-radius: var(--z-radius-md); text-align: left; font-size: var(--fs-xs); }
+  .ft-option:enabled:hover { background: var(--z-color-hover); }
+  .ft-option:disabled { cursor: default; }
+  .ft-option:disabled .su-plabel { opacity: .55; }
+  .ft-option[aria-selected="true"] { background: var(--z-color-card-selected); }
+  .ft-option > .mono { flex: 1 1 30%; text-align: right; }
+  .ft-option > .muted, .ft-check { flex: none; }
+  .ft-check { width: 16px; color: var(--z-color-accent); }
   .proj-list li { position: relative; margin-bottom: 4px; }
   .proj-list li.drop-before::before { content: ""; position: absolute; left: 4px; right: 4px; top: -3px; height: 2px; border-radius: 1px; background: var(--z-color-accent); }
   .proj-item { display: flex; align-items: center; gap: 6px; width: 100%; padding: 2px; border-radius: calc(var(--z-radius-md) + 2px); border: 1px solid transparent; }
