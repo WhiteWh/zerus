@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import sqlite3
 import sys
@@ -23,8 +24,12 @@ def cpu_seconds(process):
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
-def measure(fixture, size, search, progressive, trace_staging=False, variants=False, loading_search=False):
+def measure(fixture, size, search, progressive, trace_staging=False, variants=False, loading_search=False,
+            profile_ingest=False):
     fixture.setUp()
+    fixture.env.pop("ZERUS_DESKTOP_PROFILE", None)
+    if profile_ingest:
+        fixture.env["ZERUS_DESKTOP_PROFILE"] = "1"
     fixture.env.update(HGS_PEERS="", XDG_RUNTIME_DIR=str(fixture.root), XDG_SESSION_TYPE="wayland",
                        DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(fixture.root / "no-bus"),
                        WAYLAND_DISPLAY="missing-wayland", PATH=str(fixture.root / ".local/bin") + ":/usr/bin:/bin")
@@ -270,6 +275,20 @@ def measure(fixture, size, search, progressive, trace_staging=False, variants=Fa
             **{name: round(end - start, 3) for name, start, end in zip(
                 ("service_cpu", "relay_cpu", "reader_cpu"), before_delivery, after_delivery)}
         )
+    if profile_ingest:
+        # Only one numeric summary, emitted before the first committed read.
+        fixture.assertTrue(select.select([service.stderr], [], [], 1)[0], "No desktop profile")
+        lines = os.read(service.stderr.fileno(), 65536).splitlines()
+        profiles = [json.loads(line.split(b"=", 1)[1]) for line in lines
+                    if line.startswith(b"ZERUS_DESKTOP_STAGE=")]
+        fixture.assertEqual(len(profiles), 1)
+        ingest = profiles[0]
+        fixture.assertEqual(ingest["rows"], size)
+        fixture.assertLess(ingest["read_ahead"], ingest["pages"])
+        fixture.assertLessEqual(ingest["peak_apply_us"], ingest["apply_us"])
+        fixture.assertLessEqual(ingest["bind_us"] + ingest["execute_us"] + ingest["commit_us"],
+                                ingest["apply_us"])
+        staging["ingest"] = ingest
     if variants:
         tag = name.rsplit("/", 1)[-1]
         stats["tag"] = probe_name(name, tag)
@@ -293,6 +312,7 @@ def main():
     parser.add_argument("--search-variants", action="store_true", help="Test tag, partial, missing and common queries on fresh cursors")
     parser.add_argument("--progressive", action="store_true", help="Read the first snapshot while it is being indexed")
     parser.add_argument("--trace-staging", action="store_true", help="Sample staged counts and CPU during delivery")
+    parser.add_argument("--profile-ingest", action="store_true", help="Split local Watch input and SQLite time")
     probe = parser.add_mutually_exclusive_group()
     probe.add_argument("--loading-search", action="store_const", const="name",
                        help="Probe a staged name at one quarter of the walk")
@@ -314,7 +334,8 @@ def main():
     fixture = CatalogRelay()
     try:
         measure(fixture, args.rows, args.search or args.search_variants, args.progressive,
-                args.trace_staging or args.loading_search, args.search_variants, args.loading_search)
+                args.trace_staging or args.loading_search or args.profile_ingest,
+                args.search_variants, args.loading_search, args.profile_ingest)
     finally:
         if not fixture.doCleanups():
             raise RuntimeError("Private service cleanup failed")

@@ -22,6 +22,7 @@ pub(super) fn capacity_error(error: &anyhow::Error) -> bool {
 }
 
 mod io;
+mod profile;
 pub(super) use io::{client, proxy};
 pub const ABI: &str = "desktop-source-feed-v1";
 pub const LINE_BYTES: usize = watch::MAX_FRAME_BYTES + 2048;
@@ -266,6 +267,7 @@ struct Entry {
     valid: bool,
 }
 pub struct Broker {
+    profile: Option<profile::Walk>,
     epoch: String,
     next: u64,
     producer: Option<Arc<Producer>>,
@@ -278,6 +280,7 @@ pub struct Broker {
 impl Broker {
     pub fn new(epoch: &str) -> Self {
         Self {
+            profile: profile::Walk::enabled(),
             epoch: epoch.into(),
             next: 0,
             producer: None,
@@ -502,9 +505,13 @@ impl Broker {
                 Applied::Incomplete
             }
             Packet::Watch { frame, .. } => {
-                let result = catalog::apply_with_rows(&mut store.db, &source, frame, |raw, row| {
-                    store.row_cache.prepare(raw, row)
-                });
+                let result = catalog::apply_measured(
+                    &mut store.db,
+                    &source,
+                    frame,
+                    |raw, row| store.row_cache.prepare(raw, row),
+                    self.profile.as_mut().and_then(profile::Walk::times),
+                );
                 store.row_cache.clear_prepared();
                 result?
             }

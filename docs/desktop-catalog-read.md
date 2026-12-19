@@ -76,11 +76,13 @@ or content of a published one.
 
 The [desktop ingest measurements](benchmarks/2026-12-19-desktop-ingest.md)
 separate provisional reads, SQLite staging and publication. The desktop
-[binds up to 32 snapshot rows at a time](benchmarks/2026-12-19-desktop-delivery.md)
+[binds up to 192 snapshot rows at a time](benchmarks/2026-12-19-desktop-staging.md)
 in source order within the original page transaction. One failed group
 rolls back the entire page. The count and search triggers can reuse a
 prepared Watch projection only when the JSON bytes match exactly. At most
-32 projections wait for their triggers, each with at most 64 KiB of input.
+192 projections wait for their triggers, each with at most 64 KiB of input.
+The original 1 MiB Watch frame limit still applies to their combined input.
+The 128-row display page limit is independent of the SQL group size.
 Unconsumed projections leave the queue at the end of the frame, including
 on error. The two triggers still share the last matched row.
 
