@@ -1,6 +1,9 @@
 //! OpenCode 2's shared per-user background service: discovery through its
 //! registration file, the version and API gate, and authenticated loopback
-//! HTTP. Zerus never stops, restarts or replaces this service.
+//! HTTP. Zerus never stops, restarts or replaces this service, with one
+//! exception (WhiteWh fork, owner 2026-12-19): an idle service that lacks the
+//! person's model servers is restarted so that it offers them (see
+//! `model_server_refresh`).
 use super::super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
@@ -930,6 +933,151 @@ fn person_names_a_model() -> bool {
     })
 }
 
+/// WhiteWh fork (owner, 2026-12-19): the person's model servers reach
+/// OpenCode only through a service start (`launch_configuration`). A service
+/// that started without them (one the person's own `opencode` started, or one
+/// that started before a server was added) never offers their models, and the
+/// model picker silently leaves them out. Such a service is restarted when
+/// nothing would notice: no session's agent runs, no background job runs and
+/// no other OpenCode process (an attached terminal, the person's own CLI)
+/// lives. The provider IDs it lacks, or None when it needs no restart or must
+/// not be restarted now. A service Zerus itself restarted for the same
+/// providers is never restarted again for them: OpenCode refused them.
+fn model_server_refresh(service: &Service) -> Option<Vec<String>> {
+    let config = crate::config::Config::load().ok()?;
+    let limit = Duration::from_secs(5);
+    let offered: Vec<String> = service
+        .call_within("GET", "/api/provider", None, limit)
+        .ok()?["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|provider| provider["id"].as_str().map(str::to_owned))
+        .collect();
+    let missing = crate::state::model_servers::opencode_provider_ids(
+        &config,
+        |id| !offered.iter().any(|seen| seen == id),
+        Duration::from_secs(3),
+    );
+    if missing.is_empty() || already_refreshed(&service.reg.id, &missing) {
+        return None;
+    }
+    let active = service.call_within("GET", "/api/session/active", None, limit).ok()?;
+    if !active["data"].as_object()?.is_empty() {
+        return None;
+    }
+    // Background jobs are an experimental route: an older service without it
+    // has only the active sessions above.
+    match service.raw("GET", "/api/experimental/job?status=running", None) {
+        Ok(response) if response.status == 404 => {}
+        Ok(response) if (200..300).contains(&response.status) => {
+            if !response.body["data"].as_array()?.is_empty() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    if other_clients(service.reg.pid, process_rows()?) {
+        return None;
+    }
+    Some(missing)
+}
+
+/// Whether an OpenCode process other than the service `pid` and its own
+/// descendants runs: a terminal attached to the service or the person's CLI.
+fn other_clients(pid: u32, rows: Vec<(u32, u32, String)>) -> bool {
+    let mut service = std::collections::BTreeSet::from([pid]);
+    loop {
+        let before = service.len();
+        for (child, parent, _) in &rows {
+            if service.contains(parent) {
+                service.insert(*child);
+            }
+        }
+        if service.len() == before {
+            break;
+        }
+    }
+    rows.iter().any(|(id, _, name)| {
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+        !service.contains(id) && (name == "opencode" || name == "opencode.exe")
+    })
+}
+
+#[cfg(windows)]
+fn process_rows() -> Option<Vec<(u32, u32, String)>> {
+    crate::platform::process_rows().ok()
+}
+
+#[cfg(unix)]
+fn process_rows() -> Option<Vec<(u32, u32, String)>> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let pid = parts.next()?.parse().ok()?;
+                let parent = parts.next()?.parse().ok()?;
+                Some((pid, parent, parts.collect::<Vec<_>>().join(" ")))
+            })
+            .collect(),
+    )
+}
+
+fn refresh_path() -> PathBuf {
+    root().join("opencode/model-server-refresh.json")
+}
+
+/// Whether Zerus started `service` for every one of `missing` already.
+fn already_refreshed(service: &str, missing: &[String]) -> bool {
+    refreshed_record(fs::read(refresh_path()).ok().as_deref(), service, missing)
+}
+
+fn refreshed_record(bytes: Option<&[u8]>, service: &str, missing: &[String]) -> bool {
+    let Some(record) = bytes.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()) else {
+        return false;
+    };
+    record["service"] == service
+        && missing
+            .iter()
+            .all(|id| record["providers"].as_array().is_some_and(|ids| ids.iter().any(|seen| seen == id)))
+}
+
+fn note_refresh(service: &str, providers: &[String]) {
+    let path = refresh_path();
+    let _ = fs::write(path, serde_json::json!({"service": service, "providers": providers}).to_string());
+}
+
+/// `opencode service stop`, then a bounded wait for the process to exit.
+fn stop_for_refresh(service: &Service) {
+    let Ok(mut command) = super::opencode_command() else { return };
+    command
+        .args(["service", "stop"])
+        .env_clear()
+        .envs(start_environment(std::env::vars().collect()))
+        .current_dir(home())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else { return };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) && !crate::platform::process_alive(service.reg.pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    reap(child);
+}
+
 /// Collect the child's exit without blocking, so it never stays a zombie.
 fn reap(mut child: std::process::Child) {
     if !matches!(child.try_wait(), Ok(Some(_))) {
@@ -968,13 +1116,27 @@ pub(super) fn ensure_started() -> Result<Service> {
     }
     let lock_path = root().join("opencode/service-start.lock");
     let _guard = lock(Some(&lock_path))?;
+    let mut refreshed: Option<Vec<String>> = None;
     if let Some(service) = may_start(
         connect(),
         read_registration,
         crate::platform::process_alive,
         service_disabled,
     )? {
-        return Ok(service);
+        let Some(missing) = model_server_refresh(&service) else {
+            return Ok(service);
+        };
+        stop_for_refresh(&service);
+        // Not stopped, or started again by someone else: use what runs.
+        if let Some(service) = may_start(
+            connect(),
+            read_registration,
+            crate::platform::process_alive,
+            service_disabled,
+        )? {
+            return Ok(service);
+        }
+        refreshed = Some(missing);
     }
     // Optional launch-only overlay: never edit the user's config or add a
     // plugin to a service already running. Inline caller overrides stay dropped.
@@ -1043,6 +1205,9 @@ pub(super) fn ensure_started() -> Result<Service> {
             if let Some(overlay) = &overlay {
                 super::context_hint::started(&service, overlay);
             }
+            if let Some(missing) = &refreshed {
+                note_refresh(&service.reg.id, missing);
+            }
             reap(child);
             return Ok(service);
         }
@@ -1083,6 +1248,39 @@ mod tests {
             env: vec![("HGS_MODEL_SERVER_KEY_GB10".into(), "secret-token".into())],
             default_model: default_model.map(str::to_owned),
         }
+    }
+
+    /// WhiteWh fork: an attached terminal or the person's own CLI keeps the
+    /// service; the service's own children do not.
+    #[test]
+    fn only_other_opencode_processes_keep_the_service() {
+        let rows = |extra: &[(u32, u32, &str)]| {
+            let mut rows = vec![
+                (10, 1, "opencode.exe".to_owned()),
+                (11, 10, "opencode.exe".to_owned()),
+                (12, 11, "bash".to_owned()),
+                (20, 1, "node.exe".to_owned()),
+            ];
+            rows.extend(extra.iter().map(|(pid, parent, name)| (*pid, *parent, name.to_string())));
+            rows
+        };
+        assert!(!other_clients(10, rows(&[])));
+        assert!(!other_clients(10, rows(&[(13, 12, "opencode")])));
+        assert!(other_clients(10, rows(&[(30, 1, "OpenCode.exe")])));
+        assert!(other_clients(10, rows(&[(31, 20, "/usr/local/bin/opencode")])));
+    }
+
+    /// WhiteWh fork: a service Zerus restarted for these providers is never
+    /// restarted for them again; a new provider or another service is.
+    #[test]
+    fn a_refresh_is_tried_once_per_service_and_providers() {
+        let record = br#"{"service":"svc-1","providers":["hgs-lab","hgs-big"]}"#;
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert!(refreshed_record(Some(record), "svc-1", &ids(&["hgs-lab"])));
+        assert!(!refreshed_record(Some(record), "svc-1", &ids(&["hgs-lab", "hgs-new"])));
+        assert!(!refreshed_record(Some(record), "svc-2", &ids(&["hgs-lab"])));
+        assert!(!refreshed_record(None, "svc-1", &ids(&["hgs-lab"])));
+        assert!(!refreshed_record(Some(b"not json"), "svc-1", &ids(&["hgs-lab"])));
     }
 
     /// Owner, 2026-12-04: the context-hint overlay and the model servers'

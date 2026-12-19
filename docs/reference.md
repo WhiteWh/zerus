@@ -12642,10 +12642,11 @@ command as a detached `hgs run` and says so; OpenCode answers once it is ready.
 Such a session records its OpenCode model, not a model server binding, so
 `sessions SERVER` and Down's confirmation do not name it.
 
-The service knows only the providers it was started with. Zerus never restarts
-a running service: a model server added later appears after the service is
-stopped (`opencode service stop`) and Zerus starts it again, and a launch on an
-`hgs-` model the running service does not offer says exactly that. See
+The service knows only the providers it was started with. The WhiteWh fork
+restarts an idle service that lacks one of the person's model servers (no
+session's agent, background job or other OpenCode process runs), once for the
+same providers; while OpenCode is busy, a launch on an `hgs-` model the running
+service does not offer says exactly that. See
 [OpenCode](opencode.md#model-servers).
 
 <a id="deepseek"></a>

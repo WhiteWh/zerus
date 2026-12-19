@@ -417,9 +417,10 @@ pub(super) fn offered_launch_model(
     }
     if ready {
         // A model server's provider exists only in a service Zerus started after
-        // the server was configured; Zerus never restarts a running service.
+        // the server was configured; Zerus restarts it only while it is idle
+        // (service::model_server_refresh).
         if value.starts_with("hgs-") {
-            return Err(format!("{MODEL_NOT_OFFERED}. Model servers reach OpenCode when Zerus starts its service: stop the running service (opencode service stop) and start the session again"));
+            return Err(format!("{MODEL_NOT_OFFERED}. Model servers reach OpenCode when Zerus starts its service, and Zerus restarts a running one only while no OpenCode session works: let them finish, or stop the service (opencode service stop), and start the session again"));
         }
         Err(MODEL_NOT_OFFERED.into())
     } else {

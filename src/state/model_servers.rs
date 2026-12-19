@@ -1468,6 +1468,34 @@ pub(crate) fn opencode_providers(config: &Config, timeout: Duration) -> OpenCode
     out
 }
 
+/// WhiteWh fork (owner, 2026-12-19): the provider IDs that the person's own
+/// model servers (Settings > Model servers) give an OpenCode service start,
+/// limited to those `wanted` accepts. A catalog server counts when its cached
+/// catalog offers a model; any other server, when its model list answers
+/// within `timeout`. Local servers Zerus finds by itself are not counted.
+pub(crate) fn opencode_provider_ids(config: &Config, wanted: impl Fn(&str) -> bool, timeout: Duration) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for server in load(config).unwrap_or_default() {
+        if !matches!(server.kind.as_str(), "openai" | "anthropic") {
+            continue;
+        }
+        let id = provider_id(&server);
+        if !wanted(&id) || out.contains(&id) {
+            continue;
+        }
+        let offered = if super::model_catalog::is_catalog(&server) {
+            super::model_catalog::cached(config, &server)
+                .is_some_and(|(_, catalog)| !super::model_catalog::opencode_models(&server, &catalog).is_empty())
+        } else {
+            !model_names(config, &server, timeout).is_empty()
+        };
+        if offered {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// One provider: (model, display name, context, the Anthropic base of a model
 /// that speaks Anthropic in an OpenAI provider) for each model.
 fn add_opencode_provider(

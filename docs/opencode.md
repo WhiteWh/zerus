@@ -133,11 +133,15 @@ When the person's global OpenCode configuration (`opencode.json`,
 `model`, the first running service of a configured catalog server becomes the
 service's default model. A model the person named always stands.
 
-The service knows only the providers it was started with. Zerus never restarts
-a running service, so a model server added later, or a local server started
-after the service, appears once the service is stopped (`opencode service
-stop`) and Zerus starts it again. A launch on an `hgs-` model that the running
-service does not offer says exactly that.
+The service knows only the providers it was started with. In the WhiteWh fork
+(owner, 2026-12-19) Zerus restarts a running service that lacks one of the
+person's model servers (one the person's own `opencode` started, or one started
+before the server was added), but only while nothing would notice: no session's
+agent and no background job runs, and no other OpenCode process (an attached
+terminal, the person's CLI) lives. It restarts a service at most once for the
+same providers, and never for the local servers it finds by itself. Until then,
+or while OpenCode is busy, a launch on an `hgs-` model that the running service
+does not offer says exactly that.
 
 ### Configure a local model
 

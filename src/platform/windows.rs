@@ -2500,6 +2500,10 @@ mod process {
         }
         Ok(rows)
     }
+    /// Every process that runs now as (pid, parent, image file name).
+    pub fn process_rows() -> io::Result<Vec<(u32, u32, String)>> {
+        snapshot()
+    }
     /// The image file name (`node.exe`) of every process that runs now, by ID.
     /// Toolhelp names processes of every user and integrity level.
     pub fn process_names() -> io::Result<BTreeMap<u32, String>> {
