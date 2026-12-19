@@ -65,6 +65,8 @@ fn live_versions_survive_a_staging_failure_and_reject_late_changes() {
         ));
 
         row["last_event_at"] = json!(12);
+        row["phase"] = json!("tool");
+        row["active_tools"] = json!({"read":{"name":"Read","detail":"fixture","started":12}});
         write(&row);
         work.as_mut().unwrap().await_point();
         let current = publish(&root, &mut work);
@@ -76,6 +78,7 @@ fn live_versions_survive_a_staging_failure_and_reject_late_changes() {
             watch::SavedChange::Rebuild
         ));
 
+        row["active_tools"] = json!({});
         row["phase"] = json!("idle");
         row["activity"] = json!("idle");
         write(&row);

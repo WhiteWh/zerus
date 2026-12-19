@@ -111,3 +111,49 @@ overflow and namespace replacement. The CLI test terminates its own
 isolated resident worker, edits one record and removes another during
 downtime. It compares both the live update and the recovered inventory
 against the canonical listing.
+
+## Installed Dev 6053
+
+The release installations on Arch and macOS ran the same 150-group
+Linux and 50-group Darwin series as Dev 6051. Both Linux runs requested
+verbose counters and publisher traces. Both Darwin runs used the
+counted worker. The two-agent 10,000-row run repeats the earlier short
+experiment.
+
+| Host | Saved | Live | Groups | p50 | p95 | p99 | Max | Copied rows | Extra walks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Arch | 50,000 | 20 | 150 | 312.4 | 516.5 | 762.1 | 829.9 | 0 | 0 |
+| macOS | 2,000 | 10 | 50 | 797.2 | 1,694.8 | 2,721.1 | 2,721.1 | 90,450 | 11 |
+| macOS | 10,000 | 2 | 12 | 463.0 | 843.2 | 843.2 | 843.2 | 10,002 | 0 |
+
+## Tool activity
+
+A prompt and stop do not exercise changes in the active tool roster.
+The additional Watch fixture sends a synthetic PreToolUse hook for each
+agent, alternating with PostToolUse and Stop. It checks every requested
+Watch activity, then verifies each run identity and tool key directly
+from its binding outside the measured interval. The test only submits
+hook payloads. It never runs the command in the payload.
+
+```sh
+python3 -B scripts/bench/live-status.py --watch-only --jitter --count-clones \
+  --hgs target/release/hgs --tool-events --trace-publishers \
+  --saved 10000 --live 5 --events 40
+```
+
+| Arch, 10,000 saved, 5 live, 40 groups | p50 | p95 | Max | Copied rows | Extra walks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dev 6053 | 575.0 | 732.9 | 777.0 | 390,195 | 0 |
+| Public tool updates in place | 198.2 | 282.0 | 330.1 | 0 | 0 |
+
+Neither run had an exhausted writer retry. The index published 195 and
+201 revisions respectively. Multiple hooks can settle between two
+publications. The checks cover each requested activity, the tool
+roster and the final indexed state. They do not require a separate
+display revision for every intermediate hook.
+
+With 50,000 saved and 20 live sessions, the candidate delivered all
+50 tool groups with no copies, exhausted retries or extra walks. The
+median was 368.5 ms, p95 734.6 ms and maximum 755.2 ms. Tool completion
+includes two hooks per agent. Removing copies does not eliminate the
+latency of the hooks and subsequent live reads.

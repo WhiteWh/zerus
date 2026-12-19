@@ -991,7 +991,9 @@ pub(super) fn point_change(key: &Key, old: &str, new: &str) -> anyhow::Result<Op
             // approvals, reply identity or the public classification.
             for field in [
                 "activity", "phase", "last_event_at", "last_main_progress_at", "turn_started",
-                "main_done", "last_error", "last_message", "recovery_user_text", "recovery_user_at",
+                // Only the bounded display roster (name, detail, start)
+                // is projected. Watch still re-reads the live binding.
+                "active_tools", "main_done", "last_error", "last_message", "recovery_user_text", "recovery_user_at",
                 "recovery_success_at",
             ] {
                 row.remove(field);

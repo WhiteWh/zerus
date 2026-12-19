@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -88,10 +89,13 @@ def transitions(args, fixture, names):
         if args.jitter:
             time.sleep(((i * 137) % 501) / 1000)
         command = []
+        action = activity
+        if args.tool_events:
+            action = "bench-tool-start" if activity == "busy" else "bench-tool-stop"
         for name in names:
             if command:
                 command.append(";")
-            command.extend(["send-keys", "-t", "=" + name + ":", activity, "Enter"])
+            command.extend(["send-keys", "-t", "=" + name + ":", action, "Enter"])
         stall = i == 2 and args.hold_publisher_ms
         with hold_publisher(fixture, stall) if stall else contextlib.nullcontext():
             start = now()
@@ -174,6 +178,15 @@ def elapsed_ms(report, previous):
             for k, v in report.get("timing_us", {}).items()}
 
 
+def binding_file(state, name, binding):
+    """Look up one synthetic binding without enumerating the saved catalog."""
+    leaf = hashlib.sha256(name.encode()).hexdigest() + ".json"
+    for path in (state / "sessions" / (binding["session_id"] + ".json"), state / "bindings" / leaf, state / leaf):
+        if path.is_file() and json.loads(path.read_bytes()).get("run_id") == binding["run_id"]:
+            return path
+    raise RuntimeError("Missing live fixture binding")
+
+
 def watch_only(args, fixture, runs, accounting=None):
     """Isolate catalog rebuilds from the extra stages of a desktop run."""
     watch_type = runpy.run_path(str(Path(__file__).with_name("watch-scale.py")))["Watch"]
@@ -186,6 +199,8 @@ def watch_only(args, fixture, runs, accounting=None):
         # Startup can follow its snapshot with live terminal details. Drain
         # only idle upserts for our agents before sampling the counters.
         keys = {"run:" + binding["run_id"] for binding in runs.values()}
+        tool_paths = [(binding_file(fixture.root / "state", name, row), row["run_id"])
+                      for name, row in runs.items()] if args.tool_events else []
         deadline = time.monotonic() + 1 + args.idle_before
         while time.monotonic() < deadline:
             frame = watch.next(deadline)
@@ -218,6 +233,11 @@ def watch_only(args, fixture, runs, accounting=None):
                         elif key not in pending:
                             raise RuntimeError("Activity regressed within a burst")
                 samples.append(now() - start)
+                for path, run_id in tool_paths:
+                    row = json.loads(path.read_bytes())
+                    tools = row.get("active_tools") or {}
+                    if row["run_id"] != run_id or set(tools) != ({"bench"} if activity == "busy" else set()):
+                        raise RuntimeError(f"Unexpected active tools in group {i}")
                 if args.verbose:
                     report = watch.listing_counters(200 + i)
                     print(i, status, round(samples[-1], 1), elapsed_ms(report, previous),
@@ -227,7 +247,8 @@ def watch_only(args, fixture, runs, accounting=None):
         index = advances(fixture, runs, activity, baseline, accounting)
         report = watch.listing_counters(2)
         counters = report["counts"]
-        print(json.dumps(dict(platform=sys.platform, jitter=args.jitter, saved=args.saved, events=len(samples),
+        print(json.dumps(dict(platform=sys.platform, jitter=args.jitter, tool_events=args.tool_events,
+                              saved=args.saved, events=len(samples),
                               live=len(runs), index=index, extra_walks=counters["full_walks"] - before["counts"]["full_walks"],
                               publishers=publishers, hold_publisher_ms=args.hold_publisher_ms, idle_before=args.idle_before,
                               cumulative_ms=elapsed_ms(report, before),
@@ -269,9 +290,7 @@ def measure(args, fixture, runs, db, service):
 
     wait_for(catalog_ready, [service], timeout=120)
     state = fixture.root / "state"
-    binding_path = next(path for folder in (state / "sessions", state / "bindings", state)
-                        for path in folder.glob("*.json")
-                        if json.loads(path.read_text()).get("run_id") == binding["run_id"])
+    binding_path = binding_file(state, name, binding)
     window = contextlib.nullcontext((None, None))
     if args.gui:
         window = process(fixture, [args.gui], ZERUS_CLIENT_HGS=str(args.hgs), ZERUS_CLIENT_DESKTOP_SERVICE="1",
@@ -339,6 +358,7 @@ def main():
     parser.add_argument("--live", type=int, default=1, help="Switch this many agents together. For GUI timing keep the last agent visible.")
     parser.add_argument("--saved", type=int, default=0)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion in Watch.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count Linux publisher retries and gaps.")
     parser.add_argument("--hold-publisher-ms", type=int, default=0,
@@ -348,6 +368,8 @@ def main():
     args = parser.parse_args()
     if args.events < 1 or args.saved < 0:
         parser.error("Expected positive events and nonnegative saved sessions")
+    if args.tool_events and not args.watch_only:
+        parser.error("--tool-events requires --watch-only")
     if args.count_clones and not args.watch_only:
         parser.error("--count-clones requires --watch-only")
     if args.trace_publishers and (not args.watch_only or sys.platform != "linux"):
