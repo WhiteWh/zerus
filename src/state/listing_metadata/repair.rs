@@ -446,7 +446,7 @@ fn begin(store: &Store, base: i64) -> anyhow::Result<Scan> {
     store
         .db
         .execute("UPDATE meta SET ready=0,serial=serial+1 WHERE id=1", [])?;
-    let generation = if cfg!(target_os = "linux") {
+    let generation = if cfg!(any(target_os = "linux", target_os = "macos")) {
         "INSERT INTO generations(generation,complete,dirs,gap,epoch) SELECT serial,0,?1,?2,epoch FROM meta WHERE id=1"
     } else {
         "INSERT INTO generations(generation,complete,dirs,gap) SELECT serial,0,?1,?2 FROM meta WHERE id=1"
@@ -748,7 +748,7 @@ fn project(
             if s.has_intents {
                 store.db.prepare_cached("DELETE FROM intents WHERE source=?1")?.execute([&key.0])?;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Store::record_change(
                 &store.db, key, seed.as_deref(), stamp.as_deref(), stamp.is_none() || shadow,
             )?;
@@ -855,7 +855,7 @@ fn collect(store: &Store, until: Instant) -> anyhow::Result<()> {
     let failed:Option<i64>=store.db.query_row("SELECT generation FROM generations WHERE complete=0 AND generation!=?1 ORDER BY generation LIMIT 1",[scanning.unwrap_or(-1)],|r|r.get(0)).optional()?;
     let old:Option<i64>=store.db.query_row("SELECT generation FROM generations WHERE complete=1 AND generation<?1 ORDER BY generation LIMIT 1",[previous.unwrap_or(-1)],|r|r.get(0)).optional()?;
     if let Some(generation) = failed.or(old) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         store.db.execute(
             "UPDATE source_change_state SET floor=max(floor,(SELECT high_water FROM generations WHERE generation=?1)) WHERE id=1",
             [generation],
@@ -1259,8 +1259,9 @@ impl Background {
                 "UPDATE meta SET epoch=?1,generation=0,ready=0 WHERE id=1",
                 [&epoch],
             )?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
+                #[cfg(target_os = "linux")]
                 point::unbind(&store)?;
                 reset.execute("DELETE FROM source_changes", [])?;
                 reset.execute(

@@ -115,7 +115,7 @@ impl Runtime {
     }
     /// Called only after lifecycle ownership, configuration lock and epoch.
     /// No standalone/GUI activation route is provided by this module.
-    pub fn start(config: &Config, epoch: &str) -> Result<Self> {
+    pub fn start(config: &Config, epoch: &str, wake: source::CatalogWake) -> Result<Self> {
         let hgs = crate::self_exec::current()?;
         let location = Location::new(config)?;
         let root = location.root;
@@ -127,7 +127,7 @@ impl Runtime {
             }
             Ok(Box::new(file))
         });
-        let mut runtime = Self::start_with(hgs, epoch, factory, Timing::default())?;
+        let mut runtime = Self::start_with(hgs, epoch, factory, Timing::default(), wake)?;
         runtime.configure_retry_delays(config.dir.clone());
         Ok(runtime)
     }
@@ -137,12 +137,14 @@ impl Runtime {
         epoch: &str,
         factory: source::SpoolFactory,
         timing: Timing,
+        wake: source::CatalogWake,
     ) -> Result<Self> {
         ensure!(
             !epoch.is_empty() && epoch.len() <= 128,
             "invalid fleet epoch"
         );
-        let (sender, receiver) = source::channel_with_legacy(spawn, factory);
+        let (mut sender, receiver) = source::channel_with_legacy(spawn, factory);
+        sender.set_catalog_wake(wake);
         let local = sender.spawn(&hgs, &ComputerId::local(), timing.clone())?;
         let mut computers = BTreeMap::new();
         computers.insert(

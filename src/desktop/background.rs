@@ -87,6 +87,7 @@ impl Runtime {
         epoch: &str,
         broker: &mut feed::Broker,
         owner: Arc<platform::FileLock>,
+        wake: zerus_client_core::source::CatalogWake,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))] fences: Arc<
             super::not_admitted::Fences,
         >,
@@ -119,7 +120,7 @@ impl Runtime {
         let task_start = super::task_start_reconcile::Runtime::new(config, epoch, owner.clone())?;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let route = super::question_route::Runtime::new(config, epoch);
-        match fleet::Runtime::start(config, epoch) {
+        match fleet::Runtime::start(config, epoch, wake) {
             Ok(fleet) => Ok(Self {
                 input_acknowledgment: super::input_acknowledgment::Worker::default(),
                 fleet,

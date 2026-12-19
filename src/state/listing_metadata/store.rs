@@ -2,11 +2,11 @@ use super::*;
 use fs2::FileExt;
 const WAL_LIMIT: u64 = 64 << 20;
 const WAL_QUOTA: &str = "Display WAL quota reached; background checkpoint required";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CHANGE_ITEMS: usize = 32_768;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CHANGE_BYTES: usize = 16 << 20;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CHANGE_GC_ROWS: usize = 128;
 
 // SQLite unlinks a WAL when its last connection closes. Opening it and
@@ -189,7 +189,7 @@ impl std::fmt::Display for PublisherBusy {
     }
 }
 impl std::error::Error for PublisherBusy {}
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn migrate_changes(db: &mut Connection) -> anyhow::Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
@@ -313,7 +313,7 @@ impl Store {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         );
         #[cfg(unix)]
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
         let mut db = match pager.filter(|saved| {
             index == Index::Certified && !new && !checkpoint
                 && CensusFiles::observe(&root, &dir).as_ref() == Some(&saved.files)
@@ -374,7 +374,7 @@ impl Store {
             identity == serde_json::to_string(&checked(root.object())?)?,
             "Display root/store identity changed"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if version == 3 {
             migrate_changes(&mut db)?;
         }
@@ -394,10 +394,9 @@ impl Store {
         };
         store.verify()?;
         #[cfg(target_os = "linux")]
-        {
-            point::initialize(&store)?;
-            Self::trim_changes(&store.db, CHANGE_ITEMS, CHANGE_BYTES)?;
-        }
+        point::initialize(&store)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Self::trim_changes(&store.db, CHANGE_ITEMS, CHANGE_BYTES)?;
         Ok(store)
     }
 
@@ -518,7 +517,7 @@ impl Store {
     pub fn object(&self) -> anyhow::Result<(u64, u64)> {
         Ok(self.object)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn record_change(
         db: &Connection,
         key: &Key,
@@ -541,7 +540,7 @@ impl Store {
         Self::trim_changes(db, CHANGE_ITEMS, CHANGE_BYTES)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn trim_changes(db: &Connection, max_items: usize, max_bytes: usize) -> anyhow::Result<()> {
         let (mut items, mut bytes): (i64, i64) = db
             .prepare_cached("SELECT items,bytes FROM source_change_state WHERE id=1")?
@@ -607,7 +606,7 @@ impl Store {
         tx.execute("UPDATE meta SET revision=revision+1 WHERE id=1", [])?;
         tx.execute("INSERT INTO sources(source,seed,stamp,revision,tombstone,issue) VALUES(?1,?2,?3,(SELECT revision FROM meta WHERE id=1),?4,NULL)
           ON CONFLICT(source) DO UPDATE SET seed=excluded.seed,stamp=excluded.stamp,revision=excluded.revision,tombstone=excluded.tombstone,issue=NULL",params![source,seed,stamp,i64::from(stamp.is_none())])?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let shadow = seed
                 .as_deref()
