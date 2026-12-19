@@ -1,6 +1,7 @@
 //! Provider-independent control of verified OS process trees. Native call IDs
 //! are never interpreted as PIDs or matched to a process by command text.
 use super::*;
+use crate::platform::ProcessRow;
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -24,9 +25,10 @@ const SHELLS: &[&str] = if cfg!(windows) {
     &["bash", "zsh", "sh", "dash", "fish", "nu", "pwsh"]
 };
 
+const MAX_ANCESTRY: usize = 128;
 fn descendant(pid: u32, root: u32, rows: &BTreeMap<u32, Process>) -> bool {
     let mut at = pid;
-    for _ in 0..128 {
+    for _ in 0..MAX_ANCESTRY {
         let Some(p) = rows.get(&at) else {
             return false;
         };
@@ -40,26 +42,24 @@ fn descendant(pid: u32, root: u32, rows: &BTreeMap<u32, Process>) -> bool {
     }
     false
 }
+impl From<ProcessRow> for Process {
+    fn from(row: ProcessRow) -> Self {
+        Self {
+            pid: row.pid,
+            parent: row.parent,
+            group: row.group,
+            birth: String::new(),
+            started: 0.,
+            command: String::new(),
+            executable: String::new(),
+            #[cfg(unix)]
+            tracking_hook_shell: false,
+        }
+    }
+}
+
 fn process_table() -> Result<BTreeMap<u32, Process>> {
-    Ok(crate::platform::process_table()?
-        .into_values()
-        .map(|row| {
-            (
-                row.pid,
-                Process {
-                    pid: row.pid,
-                    parent: row.parent,
-                    group: row.group,
-                    birth: String::new(),
-                    started: 0.,
-                    command: String::new(),
-                    executable: String::new(),
-                    #[cfg(unix)]
-                    tracking_hook_shell: false,
-                },
-            )
-        })
-        .collect())
+    Ok(crate::platform::process_table()?.into_iter().map(|(pid, row)| (pid, row.into())).collect())
 }
 
 #[cfg(unix)]
@@ -141,22 +141,82 @@ fn verified_table(
     Ok(rows)
 }
 
+// Index only the topology of one OS sample. Build full process records
+// only for candidates. The ordinary verifier still checks each candidate
+// against the kernel for each owner.
+struct ProcessTree {
+    rows: BTreeMap<u32, ProcessRow>,
+    children: BTreeMap<u32, Vec<u32>>,
+}
+
+impl ProcessTree {
+    fn new(rows: BTreeMap<u32, ProcessRow>) -> Self {
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        for (&pid, process) in &rows {
+            children.entry(process.parent).or_default().push(pid);
+        }
+        Self { rows, children }
+    }
+
+    fn candidates(&self, root: u32) -> BTreeMap<u32, Process> {
+        let mut selected = BTreeMap::new();
+        if let Some(owner) = self.rows.get(&root) {
+            selected.insert(root, (*owner).into());
+        }
+        let mut pending = vec![(root, 0)];
+        while let Some((parent, depth)) = pending.pop() {
+            if depth == MAX_ANCESTRY || (depth > 0 && parent <= 1) {
+                continue;
+            }
+            let Some(children) = self.children.get(&parent) else { continue };
+            for &pid in children {
+                if let std::collections::btree_map::Entry::Vacant(slot) = selected.entry(pid) {
+                    slot.insert(self.rows[&pid].into());
+                    pending.push((pid, depth + 1));
+                }
+            }
+        }
+        selected
+    }
+}
+
 // One lazy OS table per fleet listing, with identities revalidated for each
 // owner. This path never scans native transcripts or treats recorded jobs as
 // current work. Do not retain this sample across separate listing requests.
 #[derive(Default)]
 pub(crate) struct WorkSample {
-    rows: Option<Result<BTreeMap<u32, Process>>>,
+    rows: Option<Result<ProcessTree>>,
+    #[cfg(target_os = "linux")]
+    watch: bool,
 }
 impl WorkSample {
+    pub(crate) fn watch() -> Self {
+        Self {
+            rows: None,
+            #[cfg(target_os = "linux")]
+            watch: true,
+        }
+    }
+
     pub(crate) fn summary(&mut self, record: &Value, live: bool) -> Value {
         let unavailable = || json!({"count":null,"started_at":null,"command":"","sampled_at":now()});
         if !live || !process_alive(record) || string(record, "run_id").is_empty()
             || string(record, "conversation_id").is_empty() {
             return unavailable();
         }
-        let Ok(rows) = self.rows.get_or_insert_with(process_table).clone()
-            .and_then(|rows| verified_table(record, rows, None)) else { return unavailable(); };
+        let Ok(tree) = self.rows.get_or_insert_with(|| {
+            #[cfg(target_os = "linux")]
+            if self.watch {
+                if let Some(rows) = crate::platform::watch_process_table() {
+                    return Ok(ProcessTree::new(rows));
+                }
+            }
+            Ok(ProcessTree::new(crate::platform::process_table()?))
+        }) else {
+            return unavailable();
+        };
+        let root = record["pid"].as_u64().unwrap_or(0) as u32;
+        let Ok(rows) = verified_table(record, tree.candidates(root), None) else { return unavailable(); };
         let current = roots(record, &rows);
         let first = current.iter().map(|pid| &rows[pid])
             .min_by(|a,b| a.started.total_cmp(&b.started));
@@ -296,6 +356,31 @@ pub(super) fn stop(record: &Value, id: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indexed_candidates_match_direct_ancestry_including_orphans_cycles_and_depth_limit() {
+        let mut rows = BTreeMap::new();
+        let mut add = |pid, parent| {
+            rows.insert(pid, ProcessRow { pid, parent, group: None });
+        };
+        for (pid, parent) in [(0, 0), (1, 0), (2, 1), (3, 5), (4, 3), (5, 4), (6, 6), (7, 8), (9, 3)] {
+            add(pid, parent);
+        }
+        for pid in 10..=150 { add(pid, pid - 1); }
+        for pid in 151..=1000 { add(pid, 2); }
+        let full = rows.iter().map(|(&pid, &row)| (pid, Process::from(row))).collect::<BTreeMap<_, _>>();
+        let tree = ProcessTree::new(rows);
+        for root in [0, 1, 2, 3, 6, 8, 9, 10, 87, 1000, 1001] {
+            let expected = tree.rows.keys().copied()
+                .filter(|&pid| pid == root || descendant(pid, root, &full))
+                .collect::<Vec<_>>();
+            let selected = tree.candidates(root);
+            assert_eq!(selected.keys().copied().collect::<Vec<_>>(), expected);
+            for pid in expected {
+                assert_eq!(descendant(pid, root, &selected), descendant(pid, root, &full));
+            }
+        }
+    }
+
     #[test]
     fn roots_keep_shell_trees_and_exclude_helpers_and_foreign_processes() {
         let make = |pid, parent, group, exe: &str| Process {

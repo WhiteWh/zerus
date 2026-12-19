@@ -11785,6 +11785,21 @@ four times the previous cost apart. After an indexed walk of at least one
 second, an invalidated roster or publication race can use one early full
 retry. The next early retry requires a start after two normal intervals.
 Periodic checks and partial refreshes keep their regular spacing.
+
+On tmux a refresh of 2–20 rows can read plain screens for display in a
+single call after releasing the session lock. Each screen must match its
+pane ID, live flag, run marker and exact row count. The group has a 100 ms
+lifetime and a 4 MiB output limit. A malformed group falls back to individual
+observations. Approval reconciliation, Kimi completion and terminal input
+keep their own reads. No screen survives the refresh.
+
+Process summaries index parent links once per sample and verify each owner's
+candidates independently. On Linux, Watch can obtain the topology from
+`/proc` with a 50 ms budget and a 16,384-process limit. An incomplete read
+falls back to the usual `ps` sample. Interactive process inspection and
+stop operations keep their own fresh samples. See the [live row
+measurements](benchmarks/2026-12-20-live-derivation.md).
+
 Every 5 s the stream probes what no file shows: tmux sessions
 that start, end, are renamed, attached or detached, exited agent processes,
 ended background work, sessions that have not reported a hook event yet and the

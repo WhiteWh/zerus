@@ -99,27 +99,37 @@ def transitions(args, fixture, names):
             yield i, activity, status, start
 
 
-def index_position(fixture, runs, activity):
+def index_position(fixture, runs, activity, accounting=None):
     """Wait outside the measured interval for the matching published snapshot."""
     path = fixture.root / "state/listing-metadata/certified/index.sqlite3"
     with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         def published():
             rows = db.execute(f"""SELECT m.generation,m.revision,json_extract(s.seed,'$.record.run_id'),
-                    json_extract(s.seed,'$.record.activity')
-                FROM meta m CROSS JOIN snapshots s INDEXED BY snapshots_session
+                    json_extract(s.seed,'$.record.activity'), m.epoch, g.high_water
+                FROM meta m JOIN generations g ON g.generation=m.generation AND g.complete=1
+                CROSS JOIN snapshots s INDEXED BY snapshots_session
                 WHERE m.id=1 AND m.ready=1 AND s.generation=m.generation
                   AND json_extract(s.seed,'$.record.session_id') IN ({','.join('?' for _ in runs)})""",
                               [binding["session_id"] for binding in runs.values()]).fetchall()
-            if len(rows) == len(runs) and {row[2:] for row in rows} == {
+            if len(rows) == len(runs) and {row[2:4] for row in rows} == {
                     (binding["run_id"], activity) for binding in runs.values()}:
-                return rows[0][:2]
+                generation, revision, _, _, epoch, high_water = rows[0]
+                if accounting is None:
+                    return generation, revision, None
+                file = path.stat()
+                cut = dict(epoch=epoch, generation=generation, high_water=high_water,
+                           database=[file.st_dev, file.st_ino])
+                return generation, revision, accounting(cut)
 
         return wait_for(published, [])
 
 
-def advances(fixture, runs, activity, initial):
-    generation, revision = index_position(fixture, runs, activity)
-    return dict(generations=generation - initial[0], revisions=revision - initial[1])
+def advances(fixture, runs, activity, initial, accounting=None):
+    generation, revision, clones = index_position(fixture, runs, activity, accounting)
+    change = dict(generations=generation - initial[0], revisions=revision - initial[1])
+    if accounting is not None:
+        change["cloned_rows"] = clones - initial[2]
+    return change
 
 
 @contextlib.contextmanager
@@ -164,7 +174,7 @@ def elapsed_ms(report, previous):
             for k, v in report.get("timing_us", {}).items()}
 
 
-def watch_only(args, fixture, runs):
+def watch_only(args, fixture, runs, accounting=None):
     """Isolate catalog rebuilds from the extra stages of a desktop run."""
     watch_type = runpy.run_path(str(Path(__file__).with_name("watch-scale.py")))["Watch"]
     watch = watch_type(args.hgs, dict(fixture.env, ZERUS_WATCH_PROFILE="1"), fixture.root,
@@ -184,7 +194,7 @@ def watch_only(args, fixture, runs):
                         row["key"] not in keys or row["row"]["activity"] != "idle" for row in frame["upsert"]):
                     raise RuntimeError("Unexpected change before the first event")
         samples = []
-        baseline = index_position(fixture, runs, "idle")
+        baseline = index_position(fixture, runs, "idle", accounting)
         before = previous = watch.listing_counters(1)
         trace = publisher_trace(fixture) if args.trace_publishers else contextlib.nullcontext()
         with trace as publishers:
@@ -212,7 +222,7 @@ def watch_only(args, fixture, runs):
                           report["counts"]["full_walks"] - previous["counts"]["full_walks"],
                           flush=True)
                     previous = report
-        index = advances(fixture, runs, activity, baseline)
+        index = advances(fixture, runs, activity, baseline, accounting)
         report = watch.listing_counters(2)
         counters = report["counts"]
         print(json.dumps(dict(platform=sys.platform, jitter=args.jitter, saved=args.saved, events=len(samples),
@@ -227,19 +237,33 @@ def watch_only(args, fixture, runs):
             watch.stop()
 
 
-def measure(args, fixture, name, binding, db, service):
+def measure(args, fixture, runs, db, service):
+    # Keep one fixed badge for frame timing. Check every other live key
+    # independently in the service, even when it is outside the viewport.
+    name = next(reversed(runs))
+    binding = runs[name]
     key = "run:" + binding["run_id"]
+    keys = ["run:" + row["run_id"] for row in runs.values()]
+    expected = args.saved + len(keys)
+
+    def complete(activity):
+        rows = db.execute(f"""SELECT r.key, json_extract(r.json, '$.activity') FROM desktop_catalog_sources s
+            JOIN desktop_catalog_generations g ON g.id=s.visible
+            JOIN desktop_catalog_rows r ON r.generation=g.id
+            WHERE s.computer='' AND s.complete=1 AND g.rows=? AND r.key IN ({','.join('?' for _ in keys)})""",
+                          [expected, *keys])
+        return dict(rows) == dict.fromkeys(keys, activity)
 
     def current():
         row = db.execute("""SELECT r.json, g.rows FROM desktop_catalog_sources s
             JOIN desktop_catalog_generations g ON g.id=s.visible
             JOIN desktop_catalog_rows r ON r.generation=g.id AND r.key=?
             WHERE s.computer='' AND s.complete=1""", (key,)).fetchone()
-        if row and row[1] == args.saved + 1:
+        if row and row[1] == expected:
             return json.loads(row[0])["activity"]
 
     def catalog_ready():
-        return current() == "idle"
+        return complete("idle")
 
     wait_for(catalog_ready, [service], timeout=120)
     state = fixture.root / "state"
@@ -249,7 +273,7 @@ def measure(args, fixture, name, binding, db, service):
     window = contextlib.nullcontext((None, None))
     if args.gui:
         window = process(fixture, [args.gui], ZERUS_CLIENT_HGS=str(args.hgs), ZERUS_CLIENT_DESKTOP_SERVICE="1",
-                         ZERUS_CLIENT_PERF="live-status", ZERUS_CLIENT_PERF_LABEL=f"{name.split('/')[-1]}:{args.saved + 1}")
+                         ZERUS_CLIENT_PERF="live-status", ZERUS_CLIENT_PERF_LABEL=f"{name.split('/')[-1]}:{expected}")
     with window as (gui, messages):
         children = [service, gui] if gui else [service]
 
@@ -263,14 +287,13 @@ def measure(args, fixture, name, binding, db, service):
 
         if gui:
             initial = wait_for(frame, children, timeout=120)
-            if initial["status"] != "ready" or initial["rows"] != args.saved + 1:
+            if initial["status"] != "ready" or initial["rows"] != expected:
                 raise RuntimeError(initial)
             seq = initial["seq"]
         samples = []
-        runs = {name: binding}
         time.sleep(1)
         baseline = index_position(fixture, runs, "idle")
-        for i, activity, status, start in transitions(args, fixture, [name]):
+        for i, activity, status, start in transitions(args, fixture, runs):
             def recorded():
                 record = json.loads(binding_path.read_bytes())
                 return record["run_id"] == binding["run_id"] and record["activity"] == activity
@@ -284,18 +307,21 @@ def measure(args, fixture, name, binding, db, service):
             wait_for(committed, children)
             catalog = now()
             sample = dict(hook=hook - start, catalog=catalog - start)
+            if len(keys) > 1:
+                wait_for(lambda: complete(activity), children)
+                sample["all_catalog"] = now() - start
             if gui:
                 event = wait_for(frame, children)
                 seq += 1
                 if (event["status"] != status or event["seq"] != seq or event["applied"] < start
-                        or event["rows"] != args.saved + 1):
+                        or event["rows"] != expected):
                     raise RuntimeError(f"Unexpected frame for {status}: {event}")
                 sample.update(apply=event["applied"] - catalog, first=event["first"] - event["applied"],
                               frames=event["frame"] - event["applied"], total=event["frame"] - start)
             if args.verbose:
                 print(i, status, {k: round(v, 1) for k, v in sample.items()}, flush=True)
             samples.append(sample)
-        print(json.dumps(dict(platform=sys.platform, gui=bool(gui), jitter=args.jitter, saved=args.saved, events=len(samples),
+        print(json.dumps(dict(platform=sys.platform, gui=bool(gui), jitter=args.jitter, live=len(keys), saved=args.saved, events=len(samples),
                               index=advances(fixture, runs, activity, baseline),
                               ms={k: distribution([s[k] for s in samples]) for k in samples[0]})), flush=True)
 
@@ -308,9 +334,10 @@ def main():
     mode.add_argument("--watch-only", action="store_true", help="Run Watch alone and report its listing counters.")
     parser.add_argument("--jitter", action="store_true", help="Vary the pause between events from 0 to 500 ms.")
     parser.add_argument("--events", type=int, default=40)
-    parser.add_argument("--live", type=int, default=1, help="In Watch mode, switch this many agents together.")
+    parser.add_argument("--live", type=int, default=1, help="Switch this many agents together. For GUI timing keep the last agent visible.")
     parser.add_argument("--saved", type=int, default=0)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count Linux publisher retries and gaps.")
     parser.add_argument("--hold-publisher-ms", type=int, default=0,
                         help="Hold the Linux fixture writer gate once at the third round, up to 1000 ms.")
@@ -319,14 +346,16 @@ def main():
     args = parser.parse_args()
     if args.events < 1 or args.saved < 0:
         parser.error("Expected positive events and nonnegative saved sessions")
+    if args.count_clones and not args.watch_only:
+        parser.error("--count-clones requires --watch-only")
     if args.trace_publishers and (not args.watch_only or sys.platform != "linux"):
         parser.error("--trace-publishers requires --watch-only on Linux")
     if args.hold_publisher_ms and (not args.trace_publishers or args.events < 3 or not 1 <= args.hold_publisher_ms <= 1000):
         parser.error("--hold-publisher-ms requires --trace-publishers, at least 3 events and 1–1000 ms")
     if args.idle_before and (not args.watch_only or args.idle_before < 0):
         parser.error("--idle-before requires --watch-only and positive seconds")
-    if not 1 <= args.live <= 32 or (args.live > 1 and not args.watch_only):
-        parser.error("Expected 1–32 live sessions. Multiple sessions require --watch-only.")
+    if not 1 <= args.live <= 32:
+        parser.error("Expected 1–32 live sessions.")
     args.hgs = args.hgs.resolve(strict=True)
     if args.gui:
         args.gui = args.gui.resolve(strict=True)
@@ -359,6 +388,20 @@ def main():
         if args.saved:
             runpy.run_path(str(Path(__file__).with_name("search-scale.py")))["generate"](
                 root, args.saved, 0, with_jobs=False, distinct_transcripts=True)
+        if args.count_clones:
+            # Switch only this private fixture to the same foreground worker
+            # used by watch-scale. Match counters to exact committed cuts.
+            scale = runpy.run_path(str(Path(__file__).with_name("watch-scale.py")))
+            scale["disable_worker"](args.hgs, fixture.env, root)
+            metadata = root / "state/listing-metadata"
+            (metadata / "enabled").unlink(missing_ok=True)
+            (metadata / "disabled").unlink()
+            env = dict(fixture.env, ZERUS_WATCH_PROFILE="1")
+            with scale["counted_worker"](args.hgs, env, root, 120, prepared=True) as (worker, log):
+                def clones(cut):
+                    return scale["worker_accounting"](worker, log, cut, 10)["cloned_rows"]
+
+                return watch_only(args, fixture, runs, clones)
         fixture.hgs("listing-index", "enable", "--json")
         if args.watch_only:
             return watch_only(args, fixture, runs)
@@ -369,7 +412,7 @@ def main():
             wait_for(ready, [service])
             path = root / "state/desktop/state.sqlite3"
             with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                measure(args, fixture, name, binding, db, service)
+                measure(args, fixture, runs, db, service)
     finally:
         fixture.tearDown()
 

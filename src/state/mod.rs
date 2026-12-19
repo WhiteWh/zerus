@@ -970,9 +970,19 @@ pub(crate) fn count_live_row(session: &mut Value, record: Value) -> Result<()> {
 }
 
 fn live_row(session: &mut Value, record: Value, shared: &Shared, process_work: &mut processes::WorkSample) -> Result<()> {
+    live_row_with_screen(session, record, shared, process_work, None)
+}
+
+fn live_row_with_screen(
+    session: &mut Value,
+    record: Value,
+    shared: &Shared,
+    process_work: &mut processes::WorkSample,
+    screen: Option<Vec<u8>>,
+) -> Result<()> {
     // An approval answered in Terminal sends no hook.
     let record = kimi_completion::reconcile(claude_approval::reconcile(record));
-    live_display_row(session, record, shared, process_work)
+    live_display_row(session, record, shared, process_work, screen)
 }
 
 // Display-only inputs must never enter the canonical reconciliation above.
@@ -981,12 +991,20 @@ fn live_display_row(
     record: Value,
     shared: &Shared,
     process_work: &mut processes::WorkSample,
+    screen: Option<Vec<u8>>,
 ) -> Result<()> {
     session["resumable"] = json!(
         !string(&record, "conversation_id").is_empty()
             && string(&record, "error").is_empty()
     );
-    let mut summary = journal::listing_summary(&record, true, None, shared.replies);
+    let observe = || journal::listing_summary(&record, true, None, shared.replies);
+    let mut summary = match screen {
+        Some(screen) => kimi_tui_choice::observing(|| {
+            kimi_tui_choice::remember_plain(string(&record, "pane"), screen);
+            observe()
+        }),
+        None => observe(),
+    };
     if summary["process_state"] == "exited" && catalog_process_unverified(&record) {
         summary["process_state"] = json!(zerus_client_core::view::PROCESS_UNVERIFIED);
         #[cfg(target_os = "linux")]

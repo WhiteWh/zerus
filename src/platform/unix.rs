@@ -805,6 +805,11 @@ pub fn describe(_: u32) -> Option<ProcessImage> {
     None
 }
 
+#[cfg(target_os = "linux")]
+mod watch_processes;
+#[cfg(target_os = "linux")]
+pub(crate) use watch_processes::watch_process_table;
+
 /// Every process with its parent and process group, as ps lists them.
 pub fn process_table() -> std::result::Result<BTreeMap<u32, ProcessRow>, String> {
     let output = Command::new("ps")
