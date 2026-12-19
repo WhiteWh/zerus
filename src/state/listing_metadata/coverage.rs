@@ -38,6 +38,17 @@ struct Witness {
     cut: Cut,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     canonical: Option<CanonicalWrites>,
+    // Optional anchor for proving a burst. Older certificates remain valid
+    // for reads and single writes without assuming writes == revision.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_revision: Option<i64>,
+}
+
+pub(super) struct PublicationFence {
+    pub state: CanonicalWrites,
+    #[cfg(target_os = "linux")]
+    revision: i64,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -79,9 +90,17 @@ impl Store {
     /// touching a binding. A certified companion must see those reservations
     /// even when its own change feed has yet to observe the binding.
     pub fn canonical_writes(&self) -> anyhow::Result<Option<CanonicalWrites>> {
+        Ok(self.publication_fence()?.map(|position| position.state))
+    }
+
+    pub fn publication_fence(&self) -> anyhow::Result<Option<PublicationFence>> {
+        self.read_fence().map_err(Self::shared_error)
+    }
+
+    fn shared_error(error: anyhow::Error) -> anyhow::Error {
         // A cold or contended shared index can settle within the listing retry.
         // Shared database faults cannot authorize companion recovery.
-        self.read_canonical_writes().map_err(|error| match error.downcast::<PublicationPending>() {
+        match error.downcast::<PublicationPending>() {
             Ok(
                 PublicationPending::Listing(reason)
                 | PublicationPending::ListingDirectoryStamp(reason)
@@ -91,22 +110,38 @@ impl Store {
             ) => PublicationPending::SharedFence(reason).into(),
             Err(error) if sqlite_busy(&error) => PublicationPending::SharedFence("database is locked").into(),
             Err(error) => anyhow::anyhow!("{SHARED_FENCE_UNAVAILABLE}: {error}"),
-        })
+        }
     }
 
     fn read_canonical_writes(&self) -> anyhow::Result<Option<CanonicalWrites>> {
+        Ok(self.read_fence()?.map(|position| position.state))
+    }
+
+    fn read_fence(&self) -> anyhow::Result<Option<PublicationFence>> {
         if self.index == store::Index::Shared {
             return Ok(None);
         }
-        let shared = Self::read(&self.root.path)?;
-        let database = shared.object()?;
-        let (epoch, writes, pending) = shared.db.query_row(
-            "SELECT substr(epoch,1,37),writes,EXISTS(SELECT 1 FROM intents) FROM meta WHERE id=1",
+        Ok(Some(Self::read(&self.root.path)?.write_position()?))
+    }
+
+    fn write_position(&self) -> anyhow::Result<PublicationFence> {
+        let database = self.object()?;
+        let position = self.db.query_row(
+            "SELECT substr(epoch,1,37),writes,EXISTS(SELECT 1 FROM intents),revision FROM meta WHERE id=1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok(PublicationFence {
+                state: CanonicalWrites {
+                    database,
+                    epoch: row.get(0)?,
+                    writes: row.get(1)?,
+                    pending: row.get(2)?,
+                },
+                #[cfg(target_os = "linux")]
+                revision: row.get(3)?,
+            }),
         )?;
-        shared.verify()?;
-        Ok(Some(CanonicalWrites { database, epoch, writes, pending }))
+        self.verify()?;
+        Ok(position)
     }
 
     pub fn active_cut(&self) -> anyhow::Result<Option<Cut>> {
@@ -276,31 +311,73 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn point_fence(&self, cut: &Cut, single: Option<(&Key, &str)>) -> anyhow::Result<Option<CanonicalWrites>> {
-        let Some(old) = self.witness(cut).filter(|w| w.cut == *cut).and_then(|w| w.canonical) else {
+    pub fn point_fence(
+        &self, cut: &Cut, stamps: &std::collections::BTreeMap<&str, &str>,
+    ) -> anyhow::Result<Option<PublicationFence>> {
+        let Some(witness) = self.witness(cut).filter(|w| w.cut == *cut) else {
             return Ok(None);
         };
-        let Some(current) = self.canonical_writes()? else {
+        let Some(old) = witness.canonical else { return Ok(None) };
+        // The metadata, journal and final stamps share one pinned read.
+        let shared = Self::read(&self.root.path).map_err(Self::shared_error)?;
+        let position = shared.write_position().map_err(Self::shared_error)?;
+        let current = &position.state;
+        let revision = position.revision;
+        if old.pending || current.pending || old.database != current.database || old.epoch != current.epoch {
             return Ok(None);
-        };
-        if current == old && !current.pending {
-            return Ok(Some(current));
         }
-        // One canonical write can only be attributed to a single key.
-        let Some((key, stamp)) = single else { return Ok(None) };
-        if old.pending || current.pending || old.database != current.database
-            || old.epoch != current.epoch || old.writes.checked_add(1) != Some(current.writes)
+        if current == &old {
+            return Ok(Some(position));
+        }
+        // A prompt can settle twice before the next drain. Bound the
+        // stamp-only read separately from the 32 distinct display rows.
+        const MAX_SETTLEMENTS: i64 = 2 * point::PROOF_ROWS;
+        let Some(count @ 1..=MAX_SETTLEMENTS) = current.writes.checked_sub(old.writes) else {
+            return Ok(None);
+        };
+        if count == 1 && stamps.len() == 1 {
+            let (key, stamp) = stamps.first_key_value().unwrap();
+            let settled: bool = shared.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources WHERE source=?1 AND stamp=?2 AND tombstone=0 AND issue IS NULL)",
+                params![key, stamp],
+                |row| row.get(0),
+            )?;
+            return Ok(settled.then_some(position));
+        }
+        let Some(mut through) = witness.shared_revision else { return Ok(None) };
+        if through.checked_add(count) != Some(revision)
+            || shared.db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? != 4
+            || shared.db.query_row("SELECT floor FROM source_change_state WHERE id=1", [], |row| row.get::<_, i64>(0))? > through
         {
             return Ok(None);
         }
-        let shared = Self::read(&self.root.path)?;
-        let settled: bool = shared.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sources WHERE source=?1 AND stamp=?2 AND tombstone=0 AND issue IS NULL)",
-            params![key.0, stamp],
-            |row| row.get(0),
+        // A hook may write one key twice. Require every settlement in order
+        // and the latest one for each key to match the observed file.
+        let mut statement = shared.db.prepare(
+            "SELECT c.revision,CASE WHEN length(CAST(c.source AS BLOB))<=256 THEN c.source END,c.tombstone,
+                    CASE WHEN s.revision=c.revision AND s.tombstone=0 AND s.issue IS NULL
+                         AND s.stamp=c.stamp AND length(CAST(c.stamp AS BLOB))<=1024 THEN c.stamp END
+             FROM source_changes c LEFT JOIN sources s ON s.source=c.source
+             WHERE c.revision>?1 AND c.revision<=?2 ORDER BY c.revision,c.source LIMIT ?3",
         )?;
+        let mut rows = statement.query(params![through, revision, count + 1])?;
+        let mut remaining = stamps.clone();
+        while let Some(row) = rows.next()? {
+            let Some(key) = row.get::<_, Option<String>>(1)? else { return Ok(None) };
+            if through.checked_add(1) != Some(row.get(0)?) || row.get::<_, bool>(2)?
+                || !remaining.contains_key(key.as_str())
+            {
+                return Ok(None);
+            }
+            through += 1;
+            if let Some(stamp) = row.get::<_, Option<String>>(3)? {
+                if remaining.remove(key.as_str()) != Some(stamp.as_str()) {
+                    return Ok(None);
+                }
+            }
+        }
         shared.verify()?;
-        Ok((shared.object()? == current.database && settled).then_some(current))
+        Ok((through == revision && remaining.is_empty()).then_some(position))
     }
 
     pub fn coverage_directory(&self) -> anyhow::Result<Directory> {
@@ -348,7 +425,7 @@ impl Store {
     pub fn certify(
         &self,
         directory: &Directory,
-        canonical: Option<CanonicalWrites>,
+        fence: Option<PublicationFence>,
         previous: Option<&Cut>,
         overlay: Option<&Key>,
     ) -> anyhow::Result<Cut> {
@@ -360,7 +437,14 @@ impl Store {
         } else {
             self.witness_name(&cut)?
         };
-        let witness = Witness { cut, canonical };
+        #[cfg(target_os = "linux")]
+        let shared_revision = fence.as_ref().map(|position| position.revision);
+        let witness = Witness {
+            cut,
+            canonical: fence.map(|position| position.state),
+            #[cfg(target_os = "linux")]
+            shared_revision,
+        };
         checked(directory.replace_file(name, &serde_json::to_vec(&witness)?))?;
         Ok(witness.cut)
     }

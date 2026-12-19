@@ -12,6 +12,16 @@ const WORKER_MEMBERSHIP_BUDGET: Duration = Duration::from_secs(5);
 const CONTROL_DIRS: [&str; 3] = ["renames", "name_routes", "labels"];
 #[cfg(all(test, target_os = "linux"))]
 type PointCommitHook = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+
+// Exact file observations from this publisher's active proof interval.
+// The frontier limits the interval to 32 revisions and 512 KiB, even
+// when one prompt burst arrives in multiple native drains.
+#[cfg(target_os = "linux")]
+struct LiveProof {
+    cut: coverage::Cut,
+    rows: BTreeMap<String, (i64, String, String)>,
+}
+
 pub(in crate::state) struct Background {
     root: PathBuf,
     storage: store::Index,
@@ -19,6 +29,8 @@ pub(in crate::state) struct Background {
     iterator: Option<(i64, i64, fs::ReadDir)>,
     changes: Option<changes::Changes>,
     covered_cut: Option<coverage::Cut>,
+    #[cfg(target_os = "linux")]
+    live_proof: Option<LiveProof>,
     deferred_rename: Option<DeferredRename>,
     decoders: decode::Pool,
     #[cfg(unix)]
@@ -920,19 +932,64 @@ pub(super) fn saved_prompt_eligible(key: &Key, record: &Value) -> bool {
         || record["rename_shadow"] == true)
 }
 
-pub(super) fn saved_prompt_change(key: &Key, old: &str, new: &str) -> anyhow::Result<bool> {
+#[cfg(target_os = "linux")]
+pub(super) fn live_activity_eligible(key: &Key, record: &Value) -> bool {
+    !key.0.starts_with("dsh/") && !key.0.starts_with("opencode/")
+        && matches!(string(record, "agent"), "codex" | "claude")
+        && matches!(string(record, "backend"), "" | "tmux")
+        && matches!(string(record, "state"), "" | "running")
+        && matches!((string(record, "phase"), string(record, "activity")),
+            ("idle", "idle") | ("working" | "tool", "busy"))
+        && !string(record, "conversation_id").is_empty()
+        && !string(record, "pane").is_empty()
+        && record["rename_shadow"] != true
+        && record["_listing"]["live_public"] == true
+        && record["_listing"]["requires_canonical"] == false
+        && record["_listing"]["process_pin_checked"] == true
+        && process_index::pins::Pin::display_seed(record).is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PointChange {
+    Saved,
+    #[cfg(target_os = "linux")]
+    Live,
+}
+
+pub(super) fn point_change(key: &Key, old: &str, new: &str) -> anyhow::Result<Option<PointChange>> {
     let mut before = Seed::decode(key, old)?;
     let mut after = Seed::decode(key, new)?;
-    if !saved_prompt_eligible(key, &before["record"]) {
-        return Ok(false);
-    }
+    let kind = if saved_prompt_eligible(key, &before["record"]) {
+        PointChange::Saved
+    } else {
+        #[cfg(not(target_os = "linux"))]
+        return Ok(None);
+        #[cfg(target_os = "linux")]
+        if live_activity_eligible(key, &before["record"]) && live_activity_eligible(key, &after["record"]) {
+            PointChange::Live
+        } else {
+            return Ok(None);
+        }
+    };
     let before = before["record"].as_object_mut().unwrap();
     let after = after["record"].as_object_mut().unwrap();
     for row in [&mut *before, &mut *after] {
         row.remove("prompt");
         row.remove("updated");
+        #[cfg(target_os = "linux")]
+        if kind == PointChange::Live {
+            // Never ignore changes in ownership, launch pins, routing,
+            // approvals, reply identity or the public classification.
+            for field in [
+                "activity", "phase", "last_event_at", "last_main_progress_at", "turn_started",
+                "main_done", "last_error", "last_message", "recovery_user_text", "recovery_user_at",
+                "recovery_success_at",
+            ] {
+                row.remove(field);
+            }
+        }
     }
-    Ok(before == after)
+    Ok((before == after).then_some(kind))
 }
 
 /// A short drain can itself observe the middle of a burst. Continue
@@ -1000,12 +1057,14 @@ fn burst_drains_stop_on_quiet_loss_or_budget_and_deduplicate_across_samples() {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn try_point(
     store: &Store,
     coverage: &Directory,
     changes: &mut changes::Changes,
     batch: &mut changes::Batch,
     stats: &mut Stats,
+    live_proof: &mut Option<LiveProof>,
     #[cfg(test)] before_commit: &mut Option<PointCommitHook>,
     until: Instant,
 ) -> anyhow::Result<bool> {
@@ -1028,6 +1087,7 @@ fn try_point(
     let mut replacement_charge = 0;
     let mut retained_charge = 0;
     let mut seed_bytes = 0;
+    let mut kind = None;
     for key in &batch.keys {
         if Instant::now() >= until || gap != old_gap || !same_point_namespace(&old_dirs, &dirs, key)? {
             return Ok(false);
@@ -1043,7 +1103,8 @@ fn try_point(
         let Ok(Observation::Known { seed: Some(seed), stamp: Some(stamp), .. }) = observe(store, key, stats, None) else {
             return Ok(false);
         };
-        if stamp == old_stamp || !saved_prompt_change(key, &old_seed, &seed).unwrap_or(false) {
+        let Ok(Some(change)) = point_change(key, &old_seed, &seed) else { return Ok(false) };
+        if stamp == old_stamp || kind.replace(change).is_some_and(|previous| previous != change) {
             return Ok(false);
         }
         let charge = (key.0.len() + old_seed.len() + old_stamp.len() + 64) as i64;
@@ -1055,19 +1116,39 @@ fn try_point(
         }
         replacements.push((key.clone(), old_seed, old_stamp, from_revision, seed, stamp, charge));
     }
-    let single = match replacements.as_slice() {
-        [(key, _, _, _, _, stamp, _)] => Some((key, stamp.as_str())),
-        _ => None,
-    };
-    let Some(canonical) = store.point_fence(&cut, single)? else { return Ok(false) };
+    let stamps = replacements.iter().map(|(key, _, _, _, _, stamp, _)| {
+        (key.0.as_str(), stamp.as_str())
+    }).collect();
+    let Some(canonical) = store.point_fence(&cut, &stamps)? else { return Ok(false) };
+    // A second burst can replace a file before the old interval needs
+    // renewal. Only this worker's prior commit proves that old file. The
+    // incoming stamp is checked independently here and again at commit.
+    let mut rewritten = BTreeMap::new();
+    if let Some(prior) = live_proof.as_ref().filter(|proof| proof.cut == cut && kind == Some(PointChange::Live)) {
+        for (key, old_seed, old_stamp, from, _, stamp, _) in &replacements {
+            if prior.rows.get(&key.0).is_some_and(|(revision, seed, version)| {
+                revision == from && seed == old_seed && version == old_stamp
+            }) {
+                rewritten.insert(key.0.as_str(), stamp.as_str());
+            }
+        }
+    }
     // A single commit and certificate cover the entire burst. Each key gets
     // its own contiguous revision so older journal readers can still follow.
     let tx = store.db.unchecked_transaction()?;
     let count = replacements.len() as i64;
-    if !point::reserve_proof(store, &cut, replacement_charge, count, until)?
+    if !point::reserve_proof(store, &cut, replacement_charge, count, &rewritten, until)?
         || !point::reserve(store, retained_charge, count)? {
         return Ok(false);
     }
+    let frontier = if kind == Some(PointChange::Live) {
+        Some(tx.query_row(
+            "SELECT base_revision FROM point_frontier WHERE id=1 AND epoch=?1 AND generation=?2",
+            params![cut.epoch, cut.generation], |row| row.get::<_, i64>(0),
+        )?)
+    } else {
+        None
+    };
     let mut next = revision;
     for (key, old_seed, old_stamp, from_revision, seed, stamp, charge) in &replacements {
         if Instant::now() >= until {
@@ -1123,6 +1204,17 @@ fn try_point(
     tx.commit()?;
     stats.entries = batch.entries;
     stats.rows = replacements.len();
+    // Install witnesses only after the transaction succeeds. A failed
+    // attempt cannot discharge any of the next attempt's obligations.
+    *live_proof = frontier.map(|base| {
+        let mut rows = live_proof.take().filter(|previous| previous.cut == cut)
+            .map(|previous| previous.rows).unwrap_or_default();
+        rows.retain(|_, (at, _, _)| *at > base);
+        for (offset, (key, _, _, _, seed, stamp, _)) in replacements.into_iter().enumerate() {
+            rows.insert(key.0, (revision + offset as i64 + 1, seed, stamp));
+        }
+        LiveProof { cut: published.clone(), rows }
+    });
     stats.seed_bytes = seed_bytes;
     stats.complete = true;
     stats.done = true;
@@ -1162,6 +1254,8 @@ impl Background {
         self.iterator = None;
         self.changes = None;
         self.covered_cut = None;
+        #[cfg(target_os = "linux")]
+        { self.live_proof = None; }
         self.index = None;
         self.deferred_rename = None;
     }
@@ -1362,7 +1456,7 @@ impl Background {
                 for _ in 0..3 {
                     let entries = batch.entries;
                     if try_point(
-                        &store, &coverage, changes, &mut batch, &mut point_stats,
+                        &store, &coverage, changes, &mut batch, &mut point_stats, &mut self.live_proof,
                         #[cfg(test)]
                         &mut self.before_point_commit,
                         until,
@@ -1717,11 +1811,11 @@ impl Background {
                             [],
                             |r| r.get(0),
                         )?;
-                        let canonical = store.canonical_writes()?;
+                        let canonical = store.publication_fence()?;
                         stats.complete = s.problems == 0
                             && !issues
                             && !pending
-                            && canonical.as_ref().is_none_or(|state| !state.pending)
+                            && canonical.as_ref().is_none_or(|position| !position.state.pending)
                             && (native || (writes == s.writes && dirs == s.dirs && gap == s.gap));
                         store.db.execute(
                             "UPDATE generations SET complete=?2,dirs=?3,gap=?4,high_water=(SELECT revision FROM meta WHERE id=1) WHERE generation=?1",
@@ -1760,6 +1854,8 @@ impl Background {
                     .context("Display repair COMMIT failed")?;
                 if stats.done {
                     self.census_reader = None;
+                    #[cfg(target_os = "linux")]
+                    { self.live_proof = None; }
                     self.covered_cut = stats.published_cut.clone().filter(|_| self.changes.is_some());
                 }
                 #[cfg(unix)]
@@ -1809,6 +1905,8 @@ pub(super) fn background_with_hint(
             iterator: None,
             changes: None,
             covered_cut: None,
+            #[cfg(target_os = "linux")]
+            live_proof: None,
             deferred_rename: None,
             decoders: decode::Pool::default(),
             #[cfg(unix)]

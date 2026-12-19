@@ -95,7 +95,9 @@ pub(super) fn verify_active_rows(store: &Store, cut: &Cut) -> anyhow::Result<()>
 /// in this transaction. Independently match it to the indexed source and
 /// its current file. The caller still has to fence the native feed at commit.
 #[cfg(target_os = "linux")]
-fn verify_base(store: &Store, base: i64, cut: &Cut, until: Instant) -> anyhow::Result<bool> {
+fn verify_base(
+    store: &Store, base: i64, cut: &Cut, rewritten: &std::collections::BTreeMap<&str, &str>, until: Instant,
+) -> anyhow::Result<bool> {
     let mut statement = store.db.prepare(
         "WITH latest AS (
             SELECT source,max(revision) AS revision FROM source_changes
@@ -114,8 +116,12 @@ fn verify_base(store: &Store, base: i64, cut: &Cut, until: Instant) -> anyhow::R
         let key = Key(row.get(0)?);
         let stamp: String = row.get(1)?;
         let seed: String = row.get(2)?;
-        if store.source_stamp(&key)?.as_ref() != Some(&stamp)
-            || !repair::saved_prompt_eligible(&key, &Seed::decode(&key, &seed)?["record"])
+        let record = &Seed::decode(&key, &seed)?["record"];
+        // For a repeated live key the prior commit independently witnessed
+        // the exact old source and stamp. Require its observed successor.
+        let expected = rewritten.get(key.0.as_str()).copied().unwrap_or(&stamp);
+        if store.source_stamp(&key)?.as_deref() != Some(expected)
+            || !(repair::saved_prompt_eligible(&key, record) || repair::live_activity_eligible(&key, record))
         {
             return Ok(false);
         }
@@ -125,7 +131,7 @@ fn verify_base(store: &Store, base: i64, cut: &Cut, until: Instant) -> anyhow::R
 
 #[cfg(target_os = "linux")]
 pub(super) fn reserve_proof(
-    store: &Store, cut: &Cut, bytes: i64, count: i64, until: Instant,
+    store: &Store, cut: &Cut, bytes: i64, count: i64, rewritten: &std::collections::BTreeMap<&str, &str>, until: Instant,
 ) -> anyhow::Result<bool> {
     let Some((rows, used)) = active_proof(store, cut)? else { return Ok(false) };
     let fits = |rows, used| rows + count <= PROOF_ROWS && used + bytes <= PROOF_BYTES;
@@ -152,7 +158,7 @@ pub(super) fn reserve_proof(
     let Some(first) = first else { return Ok(false) };
     let next = if fits(cut.high_water - (first - 1), retained_bytes) {
         first - 1
-    } else if used + bytes <= PROOF_BYTES && count <= PROOF_ROWS && verify_base(store, base, cut, until)? {
+    } else if used + bytes <= PROOF_BYTES && count <= PROOF_ROWS && verify_base(store, base, cut, rewritten, until)? {
         cut.high_water
     } else {
         return Ok(false);

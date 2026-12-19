@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+mod live;
 
 const ROWS: usize = 530;
 
@@ -1085,7 +1086,7 @@ fn renewing_the_base_needs_intact_sources_and_rolls_back_with_the_batch() {
     }
     let cut = fixture.reader().active_cut().unwrap().unwrap();
     let writer = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
-    let reserve = || point::reserve_proof(&writer, &cut, 256, 1, Instant::now() + Duration::from_secs(2));
+    let reserve = || point::reserve_proof(&writer, &cut, 256, 1, &BTreeMap::new(), Instant::now() + Duration::from_secs(2));
     {
         let tx = writer.db.unchecked_transaction().unwrap();
         assert_eq!(tx.execute("UPDATE sources SET revision=1 WHERE revision=?1", [cut.high_water - 30]).unwrap(), 1);

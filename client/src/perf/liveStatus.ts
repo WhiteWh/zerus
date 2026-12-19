@@ -6,8 +6,11 @@ import { badgeKind } from "../ui/sessions/SessionCard";
 
 // Only scripts/bench/live-status.py sets this native mode. No row identity
 // leaves the webview. Wall time is shared with the hook driver on this host.
-export function observeLiveStatus(tag: string) {
-  if (!/^latency-[0-9a-f]{12}$/.test(tag)) return;
+export function observeLiveStatus(label: string) {
+  const parsed = /^(latency-[0-9a-f]{12})(?::([1-9][0-9]{0,6}))?$/.exec(label);
+  if (!parsed) return;
+  const tag = parsed[1];
+  const expected = Number(parsed[2] ?? 0);
   setPage("sessions");
   setStateFilter("all");
   setStripMode(false);
@@ -18,6 +21,9 @@ export function observeLiveStatus(tag: string) {
     let last: string | undefined;
     let generation = 0;
     createEffect(() => {
+      // The visible prefix can arrive well before the last startup page.
+      // Only gate initial readiness. Report any later row loss to the driver.
+      if (!key && expected && catalog.order.length !== expected) return;
       key ??= orderedRows().find(s => s.name === "codex/p/" + tag)?.key;
       if (!key) return;
       const session = catalog.rows[key];
