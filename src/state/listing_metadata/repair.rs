@@ -33,6 +33,8 @@ pub(in crate::state) struct Background {
     pub(super) next_point_budget: Option<Duration>,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) after_idle_drain: Option<PointCommitHook>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) during_idle_settle: Option<PointCommitHook>,
 }
 #[derive(Default, Debug)]
 pub(in crate::state) struct Stats {
@@ -949,18 +951,26 @@ fn settle_batch(
         }
         let delay = Duration::from_millis(if round == 0 { 4 } else { 8 });
         let extra = sample(STEP_ENTRIES - batch.entries, delay)?;
-        batch.entries += extra.entries;
-        batch.caught_up = extra.caught_up;
-        batch.restart |= extra.restart;
-        batch.rename |= extra.rename;
-        batch.keys.extend(extra.keys);
-        batch.keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        batch.keys.dedup_by(|a, b| a.0 == b.0);
-        if extra.entries == 0 {
+        if !extend_batch(batch, extra) {
             break;
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn extend_batch(batch: &mut changes::Batch, extra: changes::Batch) -> bool {
+    batch.entries += extra.entries;
+    batch.caught_up = extra.caught_up;
+    batch.restart |= extra.restart;
+    batch.rename |= extra.rename;
+    if extra.entries == 0 {
+        return false;
+    }
+    batch.keys.extend(extra.keys);
+    batch.keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    batch.keys.dedup_by(|a, b| a.0 == b.0);
+    true
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -997,7 +1007,7 @@ fn try_point(
     batch: &mut changes::Batch,
     stats: &mut Stats,
     #[cfg(test)] before_commit: &mut Option<PointCommitHook>,
-    #[cfg(test)] point_budget: Option<Duration>,
+    until: Instant,
 ) -> anyhow::Result<bool> {
     if store.index != store::Index::Certified || !batch.caught_up || batch.restart || batch.keys.is_empty()
         || batch.keys.len() > point::PROOF_ROWS as usize {
@@ -1014,10 +1024,6 @@ fn try_point(
     }
     let dirs = directories(store)?;
     let gap = gap_stamp(store)?;
-    let budget = Duration::from_millis(50);
-    #[cfg(test)]
-    let budget = point_budget.unwrap_or(budget);
-    let until = Instant::now() + budget;
     let mut replacements = Vec::new();
     let mut replacement_charge = 0;
     let mut retained_charge = 0;
@@ -1058,7 +1064,7 @@ fn try_point(
     // its own contiguous revision so older journal readers can still follow.
     let tx = store.db.unchecked_transaction()?;
     let count = replacements.len() as i64;
-    if !point::reserve_proof(store, &cut, replacement_charge, count)?
+    if !point::reserve_proof(store, &cut, replacement_charge, count, until)?
         || !point::reserve(store, retained_charge, count)? {
         return Ok(false);
     }
@@ -1093,18 +1099,20 @@ fn try_point(
         hook()?;
     }
     let extra = changes.drain(STEP_ENTRIES - batch.entries)?;
-    let stable = extra.caught_up && extra.entries == 0;
-    batch.entries += extra.entries;
-    batch.restart |= extra.restart;
-    batch.rename |= extra.rename;
-    batch.keys.extend(extra.keys);
+    let stable = !extend_batch(batch, extra) && batch.caught_up;
     // The certificate is staged, but neither cut metadata nor closed
     // versions are visible until the source, fence and namespace recheck.
     store.verify()?;
-    if !stable || watch::WatchIndexDisabled::observed(&store.root.path)
-        || directories(store)? != dirs || gap_stamp(store)? != gap
-        || !store.covers(&published)
-    {
+    if !stable || watch::WatchIndexDisabled::observed(&store.root.path) {
+        return Ok(false);
+    }
+    if directories(store)? != dirs {
+        // Just as at idle, a replacement can land between the empty drain
+        // and the directory check. Only queued evidence permits a retry.
+        extend_batch(batch, changes.drain(STEP_ENTRIES - batch.entries)?);
+        return Ok(false);
+    }
+    if gap_stamp(store)? != gap || !store.covers(&published) {
         return Ok(false);
     }
     for (key, _, _, _, _, stamp, _) in &replacements {
@@ -1123,6 +1131,13 @@ fn try_point(
 }
 
 impl Background {
+    #[cfg(target_os = "linux")]
+    pub(super) fn wait_for_activity(&self, millis: i32) {
+        if let Some(changes) = &self.changes {
+            changes.wait_for_activity(millis);
+        }
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn census_connection(&self) -> Option<&Connection> {
         self.census_reader.as_ref().map(|reader| &reader.db)
@@ -1300,7 +1315,7 @@ impl Background {
             // An atomic replacement can land after an empty drain, before
             // the directory observation. Check for its queued event before
             // paying for a census or cloning the entire generation. Reuse
-            // this observation below so there is no second such window.
+            // this observation below unless more events arrive.
             let current: Option<(bool, String, String)> = if batch.caught_up && batch.keys.is_empty() && !batch.restart {
                 store.db.query_row(
                     "SELECT m.ready,g.dirs,g.gap FROM meta m JOIN generations g
@@ -1310,28 +1325,56 @@ impl Background {
             } else {
                 None
             };
-            let observed = current.as_ref().and_then(|_| directories(&store).ok());
+            #[allow(unused_mut)]
+            let mut observed = current.as_ref().and_then(|_| directories(&store).ok());
             #[cfg(target_os = "linux")]
             let raced = current.as_ref().is_some_and(|(ready, dirs, _)| {
                 *ready && observed.as_ref().is_some_and(|now| now != dirs)
             });
             #[cfg(target_os = "linux")]
             if (batch.entries > 0 || raced) && store.index == store::Index::Certified {
+                let before = batch.entries;
                 settle_batch(&mut batch, |limit, delay| {
+                    #[cfg(test)]
+                    if let Some(hook) = self.during_idle_settle.take() {
+                        hook()?;
+                    }
                     std::thread::sleep(delay);
                     changes.drain(limit)
                 })?;
+                // Cache directories can appear during the quiet samples.
+                // Verify membership against the final observation, never
+                // against a timestamp that predates the events just read.
+                if batch.entries != before && batch.keys.is_empty() && batch.caught_up && !batch.restart {
+                    observed = current.as_ref().and_then(|_| directories(&store).ok());
+                }
             }
             #[cfg(target_os = "linux")]
-            if try_point(
-                &store, &coverage, changes, &mut batch, &mut point_stats,
+            if !batch.keys.is_empty() && store.index == store::Index::Certified {
+                let budget = Duration::from_millis(50);
                 #[cfg(test)]
-                &mut self.before_point_commit,
-                #[cfg(test)]
-                self.next_point_budget.take(),
-            )? {
-                self.covered_cut = point_stats.published_cut.clone();
-                return Ok(point_stats);
+                let budget = self.next_point_budget.take().unwrap_or(budget);
+                let until = Instant::now() + budget;
+                // A late event invalidates the staged certificate. Roll back
+                // and re-read the entire union, sharing one time, raw input
+                // and native event budget across at most three attempts.
+                for _ in 0..3 {
+                    let entries = batch.entries;
+                    if try_point(
+                        &store, &coverage, changes, &mut batch, &mut point_stats,
+                        #[cfg(test)]
+                        &mut self.before_point_commit,
+                        until,
+                    )? {
+                        self.covered_cut = point_stats.published_cut.clone();
+                        return Ok(point_stats);
+                    }
+                    if batch.entries == entries || batch.restart || !batch.caught_up
+                        || Instant::now() >= until || watch::WatchIndexDisabled::observed(&self.root)
+                    {
+                        break;
+                    }
+                }
             }
             if store.index == store::Index::Certified && watch::WatchIndexDisabled::observed(&self.root) {
                 return Ok(point_stats);
@@ -1776,6 +1819,8 @@ pub(super) fn background_with_hint(
             next_point_budget: None,
             #[cfg(all(test, target_os = "linux"))]
             after_idle_drain: None,
+            #[cfg(all(test, target_os = "linux"))]
+            during_idle_settle: None,
         });
     }
     let mut result = state.as_mut().unwrap().step(skip_seeds);

@@ -111,5 +111,7 @@ These stages overlap in production. The harness excludes native IPC,
 Activity and screen presentation. It cannot prove a frame deadline.
 Keep the current delivery bounds. For sustained writes, investigate
 the cost of cloning the generation when distinct sources fill the
-32-revision proof. For ordinary interactions, correlate a real change
+32-revision proof. The [follow-up measurements](2026-12-19-index-generations.md)
+separate that cost from reading a superseded snapshot. For ordinary
+interactions, correlate a real change
 with its visible status on Linux and macOS before tuning the renderer.

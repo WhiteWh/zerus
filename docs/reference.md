@@ -11810,19 +11810,34 @@ stamp, a retention gap, a tombstone or an unknown journal range requires
 a full listing.
 
 An eligible Linux saved-binding update to only `prompt` and `updated` can
-publish several rows in one index transaction. When the directory changes
-just after a quiet event check, the publisher checks the queue again. It
-collects a burst until the first quiet sample, with at most eight samples,
-60 ms of requested delay and 256 total events. It still checks for changes
-after staging the replacement. The proof covers the latest
-committed version of every source changed since the last full publication
-in a contiguous interval of at most 32 revisions and 512 KiB. When full,
-it can discard a prefix only if every source in that prefix has a later
-committed revision in the retained interval. The incoming batch cannot
-justify dropping any evidence. The frontier advances in the same transaction
-as the replacement. A reader on the retained preceding snapshot must be
-able to recover the entire batch. Gaps, other changes or a proof that still
-cannot fit require reconciliation.
+publish several rows in one index transaction. The idle worker checks every
+200 ms. Native events can wake it earlier, with 60 ms for batching. No
+writer gate is held during that wait. It collects a burst until the first
+quiet sample, with at most eight samples and 60 ms of requested delay.
+Late events invalidate the staged transaction. The publisher can retry
+twice, reading every affected key again. All attempts share the same 256
+events, 16 MiB of source input and 50 ms work budget.
+
+The proof covers every changed source since the last verified base in
+at most 32 contiguous revisions and 512 KiB. The publisher first tries to
+drop a prefix whose sources all have later committed revisions in the
+interval. At the row limit a resident publisher with uninterrupted native
+coverage can also verify the committed base in place. Each latest revision
+must match the snapshot, indexed source and current file version. The
+saved record must pass identity, checksum and eligibility checks. The
+incoming batch cannot justify dropping evidence. The frontier moves in
+the replacement transaction and a reader on the retained predecessor
+must still be able to recover the entire batch. Gaps, other changes or
+an oversized proof require reconciliation.
+
+During a Linux catalog refresh, Watch checks between pages at most every
+100 ms for a certified successor in the same generation that has retired
+the original cut. It can abandon that walk early and retry. Startup, a
+repairable predecessor and the final admission checks are unchanged.
+While a point publication is pending or its predecessor has expired,
+Watch can display verified prompts for existing saved rows before the
+first retry. This does not advance the applied cut, change membership,
+reorder sessions or postpone the first full check.
 
 The desktop stores up to one million raw rows and 1 GiB of charged catalog
 data across sources, including staging and obsolete generations. SQLite has

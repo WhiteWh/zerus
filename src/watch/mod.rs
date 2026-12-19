@@ -966,6 +966,7 @@ impl<'a> Watch<'a> {
             return;
         }
         self.point_clean = false;
+        self.point_pending_since = None;
         #[cfg(target_os = "linux")]
         { self.publication_retry_until = None; }
         if let Some(counters) = &mut self.listing_counters {
@@ -1870,7 +1871,7 @@ impl<'a> Watch<'a> {
         {
             match self.apply_saved_change(&scan, &mut names) {
                 Ok(cause) => {
-                    self.point_pending_since = None;
+                    self.point_pending_since = (cause == Some("point_interval")).then_some(now);
                     whole = cause;
                 }
                 Err(error) if error.is::<crate::state::WatchIndexDisabled>()
@@ -1930,10 +1931,12 @@ impl<'a> Watch<'a> {
         if !self.full_emit_pending && self.full_observed_at.or(self.listed_at).is_none_or(|at| now >= at + interval) {
             self.schedule(now, "safety_interval");
         }
-        // A normal point update or full invalidation gets its usual
-        // attempt first. Only a superseded listing needs display progress.
+        // Individually verified prompts can also bridge the first wait
+        // for a point publication or its replacement walk. Only a failed
+        // publication retry may move the deadline in apply_progress.
         #[cfg(target_os = "linux")]
-        if self.publication_retry_until.is_some() && self.listing_due.is_some_and(|due| due > now)
+        if (self.point_pending_since.is_some() || self.publication_retry_until.is_some())
+            && self.listing_due.is_none_or(|due| due > now) && self.refresh_due.is_none()
             && self.snapshot_sent && !self.pending && !self.catalog_resync
             && self.out.writer.backlog() <= DEFER_BYTES
         {
