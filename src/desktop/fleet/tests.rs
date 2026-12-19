@@ -42,6 +42,7 @@ impl Fake {
                 legacy: zerus_client_core::legacy::Intervals::default(),
                 ..Timing::scaled(0.001)
             },
+            Arc::new(|| {}),
         )
         .unwrap()
     }

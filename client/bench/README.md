@@ -88,6 +88,13 @@ samples the WebKit processes for 10 s. Xvfb has no vsync, so WebKitGTK paces
 frames with its own 60 Hz timer: these numbers check the code path and the
 engine's cost, not a display.
 
+### Live status through the desktop service
+
+[Live status measurements](../../docs/benchmarks/2026-12-19-live-status.md)
+use a private tmux pane and real tracking hooks. Run
+`python3 scripts/bench/live-status.py --help` for the standalone Watch,
+service and visible WebKit row options.
+
 ### Project switches with 100,000 sessions
 
 Build this separate entry with the client dependencies installed. The command

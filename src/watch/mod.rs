@@ -38,11 +38,9 @@ use zerus_watch_protocol::{self as protocol, reason, topic, Body, Control};
 
 /// How often sources are checked.
 const PULSE: Duration = Duration::from_millis(250);
-/// A listing or a row refresh waits this long after a change, so a burst
-/// derives once.
+/// Coalesce listings and bulk changes after a pulse.
 const DEBOUNCE: Duration = Duration::from_millis(150);
-/// Minimum spacing for listing and row refresh starts. Normally both
-/// also wait four times the cost of the previous read.
+/// Minimum spacing for listings and ordinary row refreshes.
 const LISTING_GAP: Duration = Duration::from_millis(500);
 /// What no file shows is probed this often: a session that starts, ends, is
 /// killed, renamed, attached or detached, an exited agent process, ended
@@ -613,6 +611,16 @@ enum Probe {
 
 type RefreshResult = std::result::Result<Option<Vec<Value>>, String>;
 
+fn single_live_row(names: &BTreeSet<String>, by_name: &BTreeMap<String, Vec<usize>>, rows: &[(String, Value)]) -> bool {
+    if names.len() != 1 {
+        return false;
+    }
+    let Some([index]) = names.first().and_then(|name| by_name.get(name)).map(Vec::as_slice) else {
+        return false;
+    };
+    rows.get(*index).is_some_and(|(_, row)| catalog::refreshable(row))
+}
+
 /// Runs on the single catalog worker. The controller retains read access to
 /// the last complete rows for subscriptions until this job returns.
 fn read_refresh(
@@ -953,8 +961,8 @@ impl<'a> Watch<'a> {
         self.listing_due = Some(self.listing_due.map_or(due, |current| current.min(due)));
     }
 
-    fn schedule_refresh(&mut self, at: Instant) {
-        let gap = LISTING_GAP.max(self.refresh_cost * 4);
+    fn schedule_refresh(&mut self, at: Instant, spacing: Duration) {
+        let gap = spacing.max(self.refresh_cost * 4);
         let due = self.refreshed_at.map_or(at, |started| at.max(started + gap));
         self.refresh_due = Some(self.refresh_due.map_or(due, |current| current.min(due)));
     }
@@ -1222,7 +1230,7 @@ impl<'a> Watch<'a> {
             Some(_) => self.probe_due = Some(Probe::Structure),
             None => self.probe_due = Some(Probe::All),
         }
-        self.schedule_refresh(now);
+        self.schedule_refresh(now, LISTING_GAP);
         // `metrics` and `desktop_presence` as the listing reports them now.
         if !self.dashboard.active(now) {
             self.meta["metrics"] = crate::metrics::snapshot(&self.config.state);
@@ -1920,7 +1928,16 @@ impl<'a> Watch<'a> {
             self.schedule(now + DEBOUNCE, cause);
         } else if !names.is_empty() {
             self.stale.extend(names);
-            self.schedule_refresh(now + DEBOUNCE);
+            // The pulse already coalesced one live session's events. Only
+            // accelerate an unambiguous row, never a pending scan or probe.
+            if self.refresh_due.is_none() && self.listing_due.is_none()
+                && !self.stale_native && self.probe_due.is_none()
+                && single_live_row(&self.stale, &self.by_name, &self.rows)
+            {
+                self.schedule_refresh(now, PULSE);
+            } else {
+                self.schedule_refresh(now + DEBOUNCE, LISTING_GAP);
+            }
         }
         if self.probed_at.is_none_or(|at| now >= at + PROBE) {
             self.probe(now);
@@ -3125,6 +3142,41 @@ mod tests {
         match received.recv_timeout(Duration::from_secs(10)) {
             Ok(Input::Inspected(done)) => done,
             _ => panic!("the inspection did not return"),
+        }
+    }
+
+    #[test]
+    fn a_single_live_change_uses_the_pulse_but_keeps_cost_and_bulk_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let writer = Writer::spawn(Sink::default(), protocol::QUEUE_BYTES, Duration::from_secs(3600), || {});
+        let (results, _received) = mpsc::channel();
+        let mut watch = Watch::with_root(&config, writer, results, dir.path().to_owned());
+        let now = Instant::now();
+        watch.probed_at = Some(now);
+        watch.listed_at = Some(now);
+        watch.rows = Arc::new(vec![
+            ("a".into(), json!({"tracked":true,"cwd_source":"tmux"})),
+            ("b".into(), json!({"tracked":true,"state":"paused"})),
+        ]);
+        watch.by_name = BTreeMap::from([
+            ("live".into(), vec![0]), ("saved".into(), vec![1]), ("duplicate".into(), vec![0, 1]),
+        ]);
+        let mut due = |names: &[&str], cost: Duration, previous: Option<Instant>| {
+            watch.stale.clear();
+            watch.refresh_due = None;
+            watch.refreshed_at = previous;
+            watch.refresh_cost = cost;
+            watch.finish_catalog_pulse(now, None, names.iter().map(|s| s.to_string()).collect());
+            watch.refresh_due.unwrap()
+        };
+        assert_eq!(due(&["live"], Duration::ZERO, None), now);
+        assert_eq!(due(&["live"], Duration::ZERO, Some(now)), now + PULSE);
+        let slow = Duration::from_millis(180);
+        assert_eq!(due(&["live"], slow, Some(now)), now + slow * 4);
+        for names in [&["live", "saved"][..], &["saved"], &["duplicate"], &["missing"]] {
+            assert_eq!(due(names, Duration::ZERO, None), now + DEBOUNCE);
+            assert_eq!(due(names, Duration::ZERO, Some(now)), now + LISTING_GAP);
         }
     }
 

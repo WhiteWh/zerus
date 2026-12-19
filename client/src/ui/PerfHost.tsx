@@ -986,6 +986,10 @@ export function PerfHost() {
     if (inTauri()) {
       const native = await invoke<PerfConfig>("perf_config").catch(() => undefined);
       if (native) setConfig({ ...native, mode: native.mode ?? urlMode });
+      if (native?.mode === "live-status" && !native.replay && native.label) {
+        const { observeLiveStatus } = await import("../perf/liveStatus");
+        observeLiveStatus(native.label);
+      }
     }
     const smoke = new URLSearchParams(location.search).get("actions-smoke");
     if (smoke === "1" && inTauri()) void actionsSmoke(!!config().actions_smoke);

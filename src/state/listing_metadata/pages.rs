@@ -551,6 +551,10 @@ impl Reader {
         ])?;
         let (mut items, mut bytes, mut more, mut fresh) = (Vec::new(), 0usize, false, true);
         let mut unmatched = std::collections::BTreeSet::new();
+        // A pre-migration writer can still publish a generation without
+        // recording its changes. Never advance over an unobserved revision,
+        // including one missing at the end or across a page boundary.
+        let mut observed = if cursor.after_source.is_empty() { since } else { cursor.after_revision };
         while let Some(row) = query.next()? {
             let charge: i64 = row.get(5)?;
             anyhow::ensure!(charge > 0 && charge as usize <= BYTES, "Invalid display revision size");
@@ -559,6 +563,10 @@ impl Reader {
                 break;
             }
             let revision: i64 = row.get(0)?;
+            if revision != observed && observed.checked_add(1) != Some(revision) {
+                return Err(RevisionGap.into());
+            }
+            observed = revision;
             let source: String = row.get(1)?;
             let seed: Option<String> = row.get(2)?;
             let stamp: Option<String> = row.get(3)?;
@@ -601,6 +609,9 @@ impl Reader {
                 stamp,
                 tombstone,
             });
+        }
+        if !more && observed != cursor.through {
+            return Err(RevisionGap.into());
         }
         let next = if more {
             let last = items.last().ok_or_else(|| anyhow::anyhow!("Display revision page cannot advance"))?;

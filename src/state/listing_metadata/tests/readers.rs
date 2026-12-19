@@ -1316,7 +1316,7 @@ fn generation_collection_retires_a_cursor_before_the_first_partial_delete() {
     assert!(repair_to_end(root.path()).complete);
     let reader = pages::Reader::open(root.path()).unwrap();
     let token = reader.page_limit(None, 1).unwrap().next.unwrap();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let revision_token = reader.revisions(0, None).unwrap().next.unwrap();
     assert!(repair_to_end(root.path()).complete);
     assert!(repair_to_end(root.path()).complete);
@@ -1343,7 +1343,7 @@ fn generation_collection_retires_a_cursor_before_the_first_partial_delete() {
             .is_err(),
         "a half-collected generation returned a partial page"
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         Store::open(root.path())
             .unwrap()
@@ -1586,7 +1586,7 @@ fn a_resident_incremental_clone_shares_the_whole_step_seed_budget() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn source_revision_journal_retains_upserts_and_tombstones() {
     let root = fixture();
     let selected = path(root.path());
@@ -1622,7 +1622,26 @@ fn source_revision_journal_retains_upserts_and_tombstones() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn revision_pages_reject_a_writer_that_skipped_history() {
+    let root = fixture();
+    let store = Store::open(root.path()).unwrap();
+    let missing = |since| {
+        let reader = pages::Reader::open(root.path()).unwrap();
+        assert!(reader.revisions(since, None).unwrap_err().is::<pages::RevisionGap>());
+    };
+    // Older writers can bump meta without adding a source_changes row.
+    store.db.execute("UPDATE meta SET revision=1 WHERE id=1", []).unwrap();
+    missing(0);
+    store.db.execute("UPDATE meta SET revision=2 WHERE id=1", []).unwrap();
+    Store::record_change(&store.db, &Key(format!("{:064x}.json", 2)), None, None, true).unwrap();
+    missing(0);
+    let reader = pages::Reader::open(root.path()).unwrap();
+    assert_eq!(reader.revisions(1, None).unwrap().through, 2);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_pages_hold_their_high_water_across_reader_reopen() {
     let root = fixture();
     let mut value = record();
@@ -1683,7 +1702,7 @@ fn revision_pages_hold_their_high_water_across_reader_reopen() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_reader_preserves_upserts_removals_and_rename_shadows() {
     let root = fixture();
     let selected = path(root.path());
@@ -1721,7 +1740,7 @@ fn revision_reader_preserves_upserts_removals_and_rename_shadows() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_reader_enforces_retention_bounds_and_indexed_pages() {
     let root = fixture();
     let selected = path(root.path());
@@ -1765,7 +1784,7 @@ fn revision_reader_enforces_retention_bounds_and_indexed_pages() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_history_migrates_without_inventing_old_changes() {
     let root = fixture();
     let selected = path(root.path());
@@ -1800,7 +1819,7 @@ fn revision_history_migrates_without_inventing_old_changes() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn a_revision_page_rechecks_each_canonical_source_stamp() {
     let root = fixture();
     let selected = path(root.path());
@@ -1829,7 +1848,7 @@ fn a_revision_page_rechecks_each_canonical_source_stamp() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn an_epoch_reset_does_not_replay_the_previous_revision_history() {
     let root = fixture();
     let selected = path(root.path());
@@ -1856,7 +1875,7 @@ fn an_epoch_reset_does_not_replay_the_previous_revision_history() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_retention_stays_bounded_with_small_tombstones() {
     let root = fixture();
     let store = Store::open(root.path()).unwrap();
@@ -1881,7 +1900,7 @@ fn revision_retention_stays_bounded_with_small_tombstones() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn repair_retains_bounded_eviction_progress_with_small_tombstones_first() {
     let root = fixture();
     let selected = path(root.path());
@@ -1939,7 +1958,7 @@ fn repair_retains_bounded_eviction_progress_with_small_tombstones_first() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn empty_revision_pages_require_fresh_namespace_gap_and_write_witnesses() {
     let root = fixture();
     let selected = path(root.path());
@@ -1992,7 +2011,7 @@ fn empty_revision_pages_require_fresh_namespace_gap_and_write_witnesses() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_pages_enforce_the_byte_budget() {
     let root = fixture();
     let mut value = record();

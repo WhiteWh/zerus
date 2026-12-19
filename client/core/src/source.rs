@@ -297,7 +297,10 @@ pub struct Sender {
     shared: Arc<Shared>,
     tx: mpsc::Sender<Item>,
     legacy: Option<LegacyConfig>,
+    catalog_wake: Option<CatalogWake>,
 }
+/// Nonblocking hint for hosts that wait on a separate command queue.
+pub type CatalogWake = Arc<dyn Fn() + Send + Sync>;
 /// Runs on the existing supervisor, after reader/spool admission. Supply a
 /// new empty private ephemeral file through the host's platform checks. This
 /// layer opens no paths. Blocked I/O retains its admissions after handle stop.
@@ -343,6 +346,7 @@ fn channel_inner(
             shared: shared.clone(),
             tx,
             legacy,
+            catalog_wake: None,
         },
         Receiver { shared, rx },
     )
@@ -365,6 +369,12 @@ impl Drop for Receiver {
     }
 }
 impl Sender {
+    /// Configure before spawning. Only successfully queued catalog deltas
+    /// wake the host. Payloads and permits stay on the original channel.
+    pub fn set_catalog_wake(&mut self, wake: CatalogWake) {
+        self.catalog_wake = Some(wake);
+    }
+
     pub fn usage(&self) -> Usage {
         let mut usage = self.shared.lock().usage;
         if let Some(legacy) = &self.legacy {
@@ -651,7 +661,9 @@ impl Endpoint {
         received_at: Instant,
         permit: Permit,
     ) -> bool {
-        self.sender
+        let delta = matches!(&frame.body, zerus_watch_protocol::Body::Delta(d)
+            if d.topic == zerus_watch_protocol::topic::CATALOG);
+        let sent = self.sender
             .tx
             .send(Item {
                 event: Event::Frame {
@@ -662,7 +674,13 @@ impl Endpoint {
                 },
                 _permit: permit,
             })
-            .is_ok()
+            .is_ok();
+        if sent && delta {
+            if let Some(wake) = &self.sender.catalog_wake {
+                wake();
+            }
+        }
+        sent
     }
     pub fn status(&self, generation: u64, status: ComputerStatus, stop: &AtomicBool) -> bool {
         let Some(permit) = self
