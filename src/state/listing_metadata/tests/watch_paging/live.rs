@@ -55,6 +55,11 @@ fn live_changes_require_the_same_public_session_and_process() {
             )
         };
         assert!(eligible(&active));
+        active["phase"] = json!("tool");
+        active["active_tools"] = json!({"a":{"name":"Read","detail":"fixture","started":12}});
+        assert!(eligible(&active));
+        // A public tool update never makes a simultaneous approval,
+        // child transition or change of identity eligible.
         for (field, value) in [
             ("pid", json!(53)),
             ("pane", json!("%5")),
@@ -62,6 +67,8 @@ fn live_changes_require_the_same_public_session_and_process() {
             ("run_id", json!("new-run")),
             ("conversation_id", json!("new-conversation")),
             ("pending_approval", json!({"id":"request"})),
+            ("pending_questions", json!({"q":{"id":"question"}})),
+            ("subagents", json!({"other":{"state":"working"}})),
             ("reply_id", json!("reply")),
             ("rename_shadow", json!(true)),
             ("state", json!("paused")),
@@ -109,6 +116,15 @@ fn check_live_batches(count: usize, steps: usize) {
             };
             row["phase"] = json!(phase);
             row["activity"] = json!(activity);
+            if step % 4 == 2 {
+                row["phase"] = json!("tool");
+                row["active_tools"] = json!({
+                    "first":{"name":"Read","detail":"fixture","started":step},
+                    "second":{"name":"Search","started":step}
+                });
+            } else {
+                row["active_tools"] = json!({});
+            }
             write(&fixture, row);
         }
         fixture.stage_next_point();

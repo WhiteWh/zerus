@@ -144,6 +144,11 @@ for line in sys.stdin:
     if line.strip() == "switch":
         sid = str(uuid.uuid4())
         event("SessionStart")
+    elif line.strip() == "bench-tool-start":
+        event("PreToolUse", tool_name="Bash", tool_use_id="bench", tool_input={"command": "echo fixture"})
+    elif line.strip() == "bench-tool-stop":
+        event("PostToolUse", tool_name="Bash", tool_use_id="bench")
+        event("Stop")
     elif line.strip() == "busy":
         event("UserPromptSubmit")
     elif line.strip() == "idle":

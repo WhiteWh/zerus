@@ -11857,7 +11857,10 @@ the writer gate before starting a compatibility scan.
 On Linux and macOS, eligible saved-binding updates to only `prompt` and `updated`
 can publish several rows in one index transaction. A separate batch can
 publish public activity changes for running Codex or Claude tmux sessions
-with the same launch pins, ownership and routing. A changed reply identity,
+with the same launch pins, ownership and routing. This includes changes
+to the displayed active tools. Each tool entry retains only its name,
+detail and start time under its tool ID. The existing limit of 128 tools
+and all seed and proof byte limits apply. A changed reply identity,
 private transition, approval, missing pin or mixed batch requires the normal
 reconciliation path. Watch still re-reads live rows with terminal checks.
 Only saved prompts can use the direct saved-row projection.
