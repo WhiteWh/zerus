@@ -51,6 +51,48 @@ describe("Activity Markdown blocks (CommonMark)", () => {
   });
 });
 
+describe("Codex visualization references in Activity", () => {
+  const marker = (data: unknown) => "\ue200visualize\ue202" + JSON.stringify(data) + "\ue201";
+  const file = (href: string, label: string): Inline => ({ kind: "file", href, children: [t(label)] });
+
+  it("uses the HTML filename for wide and regular references among paragraphs", () => {
+    const path = "/work/example/.local/design-20260101/example-duet.html";
+    const ref = marker({ path, mode: "wide" });
+    expect(parse("Before\n\n" + ref + "\n\nAfter")).toEqual([p(t("Before")), p(file(path, "example-duet.html")), p(t("After"))]);
+    expect(parse("See " + marker({ path }) + " and " + ref + ".")).toEqual([p(
+      t("See "), file(path, "example-duet.html"), t(" and "), file(path, "example-duet.html"), t("."),
+    )]);
+  });
+
+  it("preserves JSON paths and literal titles independently of Markdown", () => {
+    const path = "C:\\work\\files & notes\\[draft]_v2_.html";
+    const title = "Пример **A** &amp; B";
+    expect(parse(marker({ mode: "wide", title, path }))).toEqual([p(file(path, title))]);
+    expect(parse(marker({ path: "C:\\work\\я.html" }))).toEqual([p(file("C:\\work\\%D1%8F.html", "я.html"))]);
+    expect(parse(marker({ path: "/tmp/50%?#.html" }))).toEqual([p(file("/tmp/50%25%3F%23.html", "50%?#.html"))]);
+    expect(parse(marker({ path: "/tmp/схема 1.html" }))).toEqual([p(file("/tmp/схема 1.html", "схема 1.html"))]);
+  });
+
+  it("leaves code, containing links and incomplete output alone", () => {
+    const ref = marker({ path: "/tmp/demo.html" });
+    expect(parse("`" + ref + "`")).toEqual([p({ kind: "code", text: ref })]);
+    expect(parse("```text\n" + ref + "\n```")).toEqual([{ kind: "code", text: ref }]);
+    expect(parse("[" + ref + "](https://example.com)")).toEqual([p({ kind: "external", href: "https://example.com", children: [t(ref)] })]);
+    const partial = ref.slice(0, -1);
+    expect(parse(partial)).toEqual([p(t(partial))]);
+    expect(parse(partial + "\n" + ref)).toEqual([p(t(partial + "\n"), file("/tmp/demo.html", "demo.html"))]);
+  });
+
+  it("keeps malformed, oversized and non-file targets literal, including URLs inside JSON", () => {
+    for (const raw of ["\ue200visualize\ue202{bad json}\ue201", marker(null), marker({ path: 42 }),
+      marker({ path: "/tmp/demo.html", mode: "bad" }), marker({ path: "/tmp/demo.html", title: {} }),
+      marker({ path: "/tmp/demo.html", title: "bad\nlabel" }),
+      ...["/tmp/test.png", "local.html", "file:///tmp/test.html", "https://example.com/demo.html", "x://demo.html", "javascript:test.html",
+        "//server/share/test.html", "\\\\server\\share\\test.html", "/tmp/bad\nline.html", "/" + "я".repeat(4096) + ".html"].map(path => marker({ path })),
+    ]) expect(parse(raw)).toEqual([p(t(raw))]);
+  });
+});
+
 describe("Activity Markdown inlines", () => {
   it("parses emphasis, strong, strikethrough, code spans, escapes and hard breaks", () => {
     expect(parse("*em* **bold** ~~gone~~ `a < b & c` \\*not em\\* line  \nnext")).toEqual([p(
