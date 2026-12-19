@@ -11825,9 +11825,13 @@ the revision cursor nor cancels a required listing.
 
 A newer matching stamp in the same revision page can
 supersede an earlier mismatch for the purpose of collecting names to
-re-read. Watch reads those rows again from their bindings. An unresolved
-stamp, a retention gap, a tombstone or an unknown journal range requires
-a full listing.
+re-read. Watch reads those rows again from their bindings. It advances
+the source revision only after resolving all affected journal identities.
+If a binding is replaced between the page and the identity check, Watch
+reopens the reader and retries the entire interval. This mismatch alone
+cannot extend the original 750 ms window. A missing file at this check,
+an unresolved stamp, a retention gap, a tombstone or an unknown journal
+range requires a full listing.
 
 The shared index writer can reopen the database once after transient
 SQLite contention during open, within the same 50 ms gate deadline.

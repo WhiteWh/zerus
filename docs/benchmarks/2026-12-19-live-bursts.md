@@ -96,3 +96,26 @@ and spent 10.45 s queued in aggregate. Publication rechecks span 14.97 s
 and overlap other stages. Investigate the cost of deriving the terminal
 rows before further changes to scheduling. Keep the four-times-cost
 spacing until measurements cover CPU, interactive input and slow hosts.
+
+## Follow-up on journal identity
+
+A longer run of `measure_watch --events 150` during the local Dev 6045
+build recorded one `journal_lookup_failed` walk. Group 74 took 8.10 s,
+including 7.60 s on the walk worker. The counter identifies the failure
+stage but does not distinguish an obsolete stamp from other read errors.
+
+A deterministic reader test replaces the file after the revision page
+passes validation. The pinned snapshot can no longer identify the
+journal safely. Watch now holds the source cursor until every identity
+resolves. A replacement stamp or transient SQLite contention retries
+the complete interval with a fresh reader. Missing files, oversized
+identities and hard failures still require a walk. Live parent and
+terminal lookups keep their original failure behavior.
+
+Both 150-group runs delivered 3,000 requested transitions. Dev 6045
+measured 414 / 665 / 1,150 / 8,101 ms for median / p95 / p99 / maximum.
+The follow-up measured 423 / 658 / 859 / 1,048 ms with zero extra walks.
+Five publisher gaps occurred in the first run and two in the second.
+Four transient SQLite opens recovered in the second run. Different
+contention and the rarity of the fallback preclude a general latency
+guarantee. The repeat did not show a material change in typical latency.
