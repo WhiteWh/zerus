@@ -611,14 +611,13 @@ enum Probe {
 
 type RefreshResult = std::result::Result<Option<Vec<Value>>, String>;
 
-fn single_live_row(names: &BTreeSet<String>, by_name: &BTreeMap<String, Vec<usize>>, rows: &[(String, Value)]) -> bool {
-    if names.len() != 1 {
-        return false;
-    }
-    let Some([index]) = names.first().and_then(|name| by_name.get(name)).map(Vec::as_slice) else {
-        return false;
-    };
-    rows.get(*index).is_some_and(|(_, row)| catalog::refreshable(row))
+const LIVE_REFRESH_LIMIT: usize = 20;
+
+fn small_live_batch(names: &BTreeSet<String>, by_name: &BTreeMap<String, Vec<usize>>, rows: &[(String, Value)]) -> bool {
+    (1..=LIVE_REFRESH_LIMIT).contains(&names.len()) && names.iter().all(|name| {
+        let Some([index]) = by_name.get(name).map(Vec::as_slice) else { return false };
+        rows.get(*index).is_some_and(|(_, row)| catalog::refreshable(row))
+    })
 }
 
 /// Runs on the single catalog worker. The controller retains read access to
@@ -1662,7 +1661,7 @@ impl<'a> Watch<'a> {
     fn apply_saved_change(&mut self, scan: &stamps::Scan, names: &mut BTreeSet<String>) -> anyhow::Result<Option<&'static str>> {
         use crate::state::WatchSavedChange;
         let applied = self.applied_cut.as_ref().expect("point changes need an applied cut");
-        let (replacement, requests) = source::deferred::capture(|| applied.saved_change(&self.root));
+        let (replacement, requests) = source::deferred::capture(|| applied.saved_change_since(&self.root, self.source_revision));
         let replacement = match replacement? {
             WatchSavedChange::Unchanged => return Ok(None),
             WatchSavedChange::Regular => return Ok(self.indexed_changes(&Journal::Unchanged, names)),
@@ -1928,11 +1927,12 @@ impl<'a> Watch<'a> {
             self.schedule(now + DEBOUNCE, cause);
         } else if !names.is_empty() {
             self.stale.extend(names);
-            // The pulse already coalesced one live session's events. Only
-            // accelerate an unambiguous row, never a pending scan or probe.
+            // A pulse already coalesced these events. Only accelerate a
+            // bounded set of unambiguous live rows, never a scan or probe.
             if self.refresh_due.is_none() && self.listing_due.is_none()
                 && !self.stale_native && self.probe_due.is_none()
-                && single_live_row(&self.stale, &self.by_name, &self.rows)
+                && (self.stale.len() == 1 || self.indexed && self.live_subset.is_some())
+                && small_live_batch(&self.stale, &self.by_name, &self.rows)
             {
                 self.schedule_refresh(now, PULSE);
             } else {
@@ -3146,7 +3146,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_live_change_uses_the_pulse_but_keeps_cost_and_bulk_limits() {
+    fn small_live_batches_use_the_pulse_but_keep_cost_and_bulk_limits() {
         let dir = tempfile::tempdir().unwrap();
         let config = test_config(dir.path());
         let writer = Writer::spawn(Sink::default(), protocol::QUEUE_BYTES, Duration::from_secs(3600), || {});
@@ -3162,6 +3162,14 @@ mod tests {
         watch.by_name = BTreeMap::from([
             ("live".into(), vec![0]), ("saved".into(), vec![1]), ("duplicate".into(), vec![0, 1]),
         ]);
+        let labels = (0..=LIVE_REFRESH_LIMIT).map(|i| format!("session-{i}")).collect::<Vec<_>>();
+        for label in &labels {
+            let rows = Arc::make_mut(&mut watch.rows);
+            watch.by_name.insert(label.clone(), vec![rows.len()]);
+            rows.push((label.clone(), json!({"tracked":true,"cwd_source":"tmux"})));
+        }
+        watch.indexed = true;
+        watch.live_subset = Some(std::iter::once(0).chain(2..watch.rows.len()).collect());
         let mut due = |names: &[&str], cost: Duration, previous: Option<Instant>| {
             watch.stale.clear();
             watch.refresh_due = None;
@@ -3174,6 +3182,10 @@ mod tests {
         assert_eq!(due(&["live"], Duration::ZERO, Some(now)), now + PULSE);
         let slow = Duration::from_millis(180);
         assert_eq!(due(&["live"], slow, Some(now)), now + slow * 4);
+        let batch = labels.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(due(&batch[..2], Duration::ZERO, None), now);
+        assert_eq!(due(&batch[..LIVE_REFRESH_LIMIT], slow, Some(now)), now + slow * 4);
+        assert_eq!(due(&batch, Duration::ZERO, None), now + DEBOUNCE);
         for names in [&["live", "saved"][..], &["saved"], &["duplicate"], &["missing"]] {
             assert_eq!(due(names, Duration::ZERO, None), now + DEBOUNCE);
             assert_eq!(due(names, Duration::ZERO, Some(now)), now + LISTING_GAP);

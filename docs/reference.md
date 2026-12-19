@@ -11775,9 +11775,13 @@ derives only that session's row again, through the steps and under the lock of
 the listing. Where parent links exist, their states are checked against the
 whole roster so a derived child never reads its listed parent as missing and a parent's
 change reaches its children at once (zerus-sa9qn.16). Any other change lists
-all rows again. Watch debounces changes for 150 ms and leaves at least
-500 ms between starts of the same kind. Normally the interval is at least
-four times the previous duration. After an indexed walk of at least one
+all rows again. Watch normally debounces changes for 150 ms and leaves at
+least 500 ms between starts of the same kind. A single uniquely tracked
+live row can refresh on the current pulse. With a verified indexed terminal
+subset, up to 20 such rows can refresh together on that pulse. Pending
+scans, probes, ambiguous identities and mixed batches keep the ordinary
+schedule. Even at the faster 250 ms cadence, row refreshes stay at least
+four times the previous cost apart. After an indexed walk of at least one
 second, an invalidated roster or publication race can use one early full
 retry. The next early retry requires a start after two normal intervals.
 Periodic checks and partial refreshes keep their regular spacing.
@@ -11815,8 +11819,23 @@ re-read. Watch reads those rows again from their bindings. An unresolved
 stamp, a retention gap, a tombstone or an unknown journal range requires
 a full listing.
 
-An eligible Linux saved-binding update to only `prompt` and `updated` can
-publish several rows in one index transaction. The idle worker checks every
+On Linux, eligible saved-binding updates to only `prompt` and `updated`
+can publish several rows in one index transaction. A separate batch can
+publish public activity changes for running Codex or Claude tmux sessions
+with the same launch pins, ownership and routing. A changed reply identity,
+private transition, approval, missing pin or mixed batch requires the normal
+reconciliation path. Watch still re-reads live rows with terminal checks.
+Only saved prompts can use the direct saved-row projection.
+
+The certificate also records the shared index revision alongside its
+canonical write count. For multiple canonical writes the publisher checks
+up to 64 consecutive settlements in a single shared read transaction.
+Every revision must belong to a changed key, with no pending writes or
+tombstones. The final stamp for every key must match both the shared
+source and the observed file. Missing history, extra changes or an
+older certificate without this revision prevent the multi-write shortcut.
+
+The idle worker checks every
 200 ms. Native events can wake it earlier, with 60 ms for batching. No
 writer gate is held during that wait. It collects a burst until the first
 quiet sample, with at most eight samples and 60 ms of requested delay.
@@ -11829,9 +11848,15 @@ at most 32 contiguous revisions and 512 KiB. The publisher first tries to
 drop a prefix whose sources all have later committed revisions in the
 interval. At the row limit a resident publisher with uninterrupted native
 coverage can also verify the committed base in place. Each latest revision
-must match the snapshot, indexed source and current file version. The
-saved record must pass identity, checksum and eligibility checks. The
-incoming batch cannot justify dropping evidence. The frontier moves in
+must match the snapshot and indexed source. Records must pass identity,
+checksum and eligibility checks. Each unchanged file must still have its
+committed version. For consecutive live batches the same resident
+publisher can also prove a replaced file from the exact seed, revision
+and stamp it verified at an earlier commit. It keeps only observations
+from the active interval (32 rows, 512 KiB) for the matching database,
+epoch, generation and revision. It checks the new file version during
+renewal and before commit.
+An incoming batch alone cannot justify dropping evidence. The frontier moves in
 the replacement transaction and a reader on the retained predecessor
 must still be able to recover the entire batch. Gaps, other changes or
 an oversized proof require reconciliation.

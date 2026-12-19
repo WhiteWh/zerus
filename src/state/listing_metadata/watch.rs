@@ -474,6 +474,10 @@ impl WatchCut {
     /// The active proof authenticates the log and the retained predecessor
     /// binds the earlier seed independently of the polling cursor.
     pub(crate) fn saved_change(&self, root: &Path) -> anyhow::Result<SavedChange> {
+        self.saved_change_since(root, self.revision())
+    }
+
+    pub(crate) fn saved_change_since(&self, root: &Path, since: i64) -> anyhow::Result<SavedChange> {
         #[cfg(test)]
         pause("point-open", Some(self.revision()))?;
         let store = Self::read(
@@ -482,6 +486,22 @@ impl WatchCut {
             #[cfg(test)]
             None,
         )?;
+        // A live refresh advances the journal cursor without moving the
+        // saved-row predecessor. Preserve store and epoch checks, but never
+        // replay that predecessor or rebuild solely because it retired.
+        if since > self.revision() {
+            let current = Self::admit(&store, None)?;
+            if current.cut.epoch != self.cut.epoch || current.cut.generation < self.cut.generation
+                || current.revision() < since
+            {
+                return Ok(SavedChange::Rebuild);
+            }
+            return Ok(if current.revision() == since && current.writes == self.writes {
+                SavedChange::Unchanged
+            } else {
+                SavedChange::Regular
+            });
+        }
         // A retired predecessor cannot supply a replacement. Avoid a
         // foreground membership scan just to discover that it is gone.
         #[cfg(target_os = "linux")]
@@ -513,8 +533,12 @@ impl WatchCut {
                 params![self.revision() + index as i64 + 1, key.0],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if !repair::saved_prompt_change(&key, &old.seed, &seed)? {
-                return Ok(SavedChange::Rebuild);
+            match repair::point_change(&key, &old.seed, &seed)? {
+                Some(repair::PointChange::Saved) => (),
+                // Live sessions always need the ordinary terminal and identity checks.
+                #[cfg(target_os = "linux")]
+                Some(repair::PointChange::Live) => return Ok(SavedChange::Regular),
+                None => return Ok(SavedChange::Rebuild),
             }
             if store.source_stamp(&key)?.as_deref() != Some(&stamp) {
                 return Err(pending());
