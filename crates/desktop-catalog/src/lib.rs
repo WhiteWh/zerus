@@ -4,6 +4,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
+use std::time::{Duration, Instant};
 use zerus_watch_protocol::{self as watch, topic, Body, Frame};
 
 pub mod approvals;
@@ -31,8 +32,9 @@ impl std::error::Error for CapacityExceeded {}
 
 pub const MAX_GENERATIONS: i64 = 256;
 pub const PAGE_ROWS: usize = 128;
-/// Maximum validated Watch rows bound together before the SQL triggers run.
-pub const INSERT_ROWS: usize = 32;
+/// A normal Watch page fits one statement. Keep even the largest statement
+/// below 999 variables (one generation plus four fields per row).
+pub const INSERT_ROWS: usize = 192;
 // One legal near-frame-sized row must still be readable without being dropped.
 pub const PAGE_BYTES: usize = watch::MAX_FRAME_BYTES;
 pub const GC_ROWS: usize = 256;
@@ -299,9 +301,28 @@ pub fn apply_with_rows(
     db: &mut Connection,
     source: &Source,
     frame: &Frame,
-    mut prepare: impl FnMut(&str, &Value),
+    prepare: impl FnMut(&str, &Value),
 ) -> Result<Applied> {
-    let result = apply_inner(db, source, frame, &mut prepare);
+    apply_measured(db, source, frame, prepare, None)
+}
+
+/// Optional wall times for the caller's snapshot benchmark. No row data.
+#[derive(Default)]
+pub struct WriteTimes {
+    pub bind: Duration,
+    pub execute: Duration,
+    pub commit: Duration,
+}
+
+/// Same transaction and error handling as [`apply_with_rows`].
+pub fn apply_measured(
+    db: &mut Connection,
+    source: &Source,
+    frame: &Frame,
+    mut prepare: impl FnMut(&str, &Value),
+    times: Option<&mut WriteTimes>,
+) -> Result<Applied> {
+    let result = apply_inner(db, source, frame, &mut prepare, times);
     if result.is_err() {
         // If storage itself fails this can also fail: the actor must pause that
         // component on ANY error, rather than trust a previously complete row.
@@ -387,6 +408,7 @@ fn apply_inner(
     source: &Source,
     frame: &Frame,
     prepare: &mut dyn FnMut(&str, &Value),
+    mut times: Option<&mut WriteTimes>,
 ) -> Result<Applied> {
     check_frame(frame)?;
     let tx = db.transaction()?;
@@ -436,17 +458,23 @@ fn apply_inner(
                 "non-contiguous snapshot"
             );
             let items = snapshot.items.as_deref().context("snapshot has no items")?;
-            insert_snapshot(&tx, stage, items, |stmt, offset, item| {
-                // Borrow ordinary Watch objects and keep sequence input compatible.
-                if let (Some(key), Some(row)) =
-                    (item.get("key").and_then(Value::as_str), item.get("row"))
-                {
-                    bind_row(stmt, offset, key, row, prepare)
-                } else {
-                    let decoded: watch::CatalogItem = serde_json::from_value(item.clone())?;
-                    bind_row(stmt, offset, &decoded.key, &decoded.row, prepare)
-                }
-            })?;
+            insert_snapshot(
+                &tx,
+                stage,
+                items,
+                times.as_deref_mut(),
+                |stmt, offset, item| {
+                    // Borrow ordinary Watch objects and keep sequence input compatible.
+                    if let (Some(key), Some(row)) =
+                        (item.get("key").and_then(Value::as_str), item.get("row"))
+                    {
+                        bind_row(stmt, offset, key, row, prepare)
+                    } else {
+                        let decoded: watch::CatalogItem = serde_json::from_value(item.clone())?;
+                        bind_row(stmt, offset, &decoded.key, &decoded.row, prepare)
+                    }
+                },
+            )?;
             tx.execute("UPDATE desktop_catalog_sources SET staged=?2,next_page=?3,cursor=?4,complete=0 WHERE computer=?1",
                 params![source.computer, stage, old.next_page + 1, snapshot.cursor])?;
             if snapshot.last {
@@ -509,7 +537,11 @@ fn apply_inner(
         "UPDATE desktop_catalog_sources SET seq=?2 WHERE computer=?1",
         params![source.computer, frame.seq as i64],
     )?;
+    let start = times.as_ref().map(|_| Instant::now());
     tx.commit()?;
+    if let (Some(t), Some(start)) = (times, start) {
+        t.commit += start.elapsed();
+    }
     Ok(result)
 }
 
@@ -929,18 +961,19 @@ fn charge(key: &str, json: &str) -> i64 {
     (key.len() + json.len() + 64) as i64
 }
 // SQLite journals changes for each statement as well as the enclosing
-// transaction. Amortize those writes without changing the commit boundary
-// or the order in which row IDs are allocated. Keep only a few SQL shapes.
+// transaction. Bind an ordinary page once, including its tail. Larger
+// pages still use bounded groups. SQLite's statement cache evicts uncommon
+// lengths and drops their bound values when each statement is returned.
 fn insert_snapshot<T>(
     tx: &Transaction<'_>,
     stage: i64,
-    mut items: &[T],
+    items: &[T],
+    mut times: Option<&mut WriteTimes>,
     mut bind: impl FnMut(&mut rusqlite::Statement<'_>, usize, &T) -> Result<()>,
 ) -> Result<()> {
-    while !items.is_empty() {
-        let count = 1 << items.len().min(INSERT_ROWS).ilog2();
-        let (batch, rest) = items.split_at(count);
-        items = rest;
+    for batch in items.chunks(INSERT_ROWS) {
+        let count = batch.len();
+        let start = times.as_ref().map(|_| Instant::now());
         let mut sql = String::from(
             "INSERT INTO desktop_catalog_rows(generation,key,json,bytes,approval) VALUES(?1,?,?,?,?)",
         );
@@ -950,7 +983,14 @@ fn insert_snapshot<T>(
         for (i, item) in batch.iter().enumerate() {
             bind(&mut insert, 2 + i * 4, item)?;
         }
-        insert.raw_execute()?;
+        if let (Some(t), Some(start)) = (times.as_deref_mut(), start) {
+            let ready = Instant::now();
+            t.bind += ready.duration_since(start);
+            insert.raw_execute()?;
+            t.execute += ready.elapsed();
+        } else {
+            insert.raw_execute()?;
+        }
     }
     Ok(())
 }

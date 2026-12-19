@@ -37,6 +37,7 @@ struct Computer {
 /// it releases source ingress. Synthetic retirements hold no payload permits.
 pub struct FleetEvent {
     pub packet: feed::Packet,
+    pub(super) received: Option<Instant>,
     _permit: Option<source::IngressPermit>,
 }
 pub struct Runtime {
@@ -188,6 +189,7 @@ impl Runtime {
         if let Some(packet) = self.pending.pop_front() {
             return Some(FleetEvent {
                 packet,
+                received: None,
                 _permit: None,
             });
         }
@@ -195,9 +197,14 @@ impl Runtime {
         for _ in 0..POLL_ITEMS {
             let item = self.receiver.as_ref()?.recv_timeout(Duration::ZERO).ok()?;
             let (event, permit) = item.into_parts();
+            let received = match &event {
+                source::Event::Frame { received_at, .. } => Some(*received_at),
+                _ => None,
+            };
             if let Some(packet) = self.convert(event) {
                 return Some(FleetEvent {
                     packet,
+                    received,
                     _permit: Some(permit),
                 });
             }

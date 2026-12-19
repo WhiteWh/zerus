@@ -71,7 +71,7 @@ pub fn page(
             "unexpected empty legacy page"
         );
         let stage = old.staged.context("legacy page without staging")?;
-        insert_snapshot(&tx, stage, items, |stmt, offset, item| {
+        insert_snapshot(&tx, stage, items, None, |stmt, offset, item| {
             bind_row(stmt, offset, &item.key, &item.row, &mut |_, _| {})
         })?;
         let rows: i64 = tx.query_row(

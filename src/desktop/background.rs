@@ -203,7 +203,7 @@ impl Runtime {
                 break;
             };
             consumed += 1;
-            match broker.apply(store, &self.producer, &event.packet) {
+            match broker.apply_fleet(store, &self.producer, &event) {
                 Ok(change) => {
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     self.creation.observe(&event);

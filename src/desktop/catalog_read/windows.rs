@@ -95,7 +95,7 @@ pub(in crate::desktop) fn install(db: &Connection) -> Result<Fragments> {
         db.execute_batch(&format!(
             "CREATE TEMP TRIGGER window_{name} AFTER {event} ON main.desktop_catalog_rows BEGIN
                INSERT INTO desktop_window_rows
-               WITH hint(v) AS MATERIALIZED (SELECT desktop_window_hint(new.json))
+               WITH hint(v) AS (SELECT desktop_window_hint(new.json) LIMIT 1)
                SELECT new.id,new.generation,new.key,v->>0,v->>1,v->>2,
                       desktop_record_terms(new.id,v->>3),v->>4,v->>5,v->>6,v->>7,v->>8
                FROM hint WHERE v IS NOT NULL

@@ -11,7 +11,7 @@ import sys
 import time
 
 
-def measure(fixture, rows=10_000):
+def measure(fixture, rows=10_000, vary_pages=False):
     fixture.setUp()
     service, _ = fixture.serve()
     process, _, frames = fixture.feed()
@@ -49,14 +49,21 @@ def measure(fixture, rows=10_000):
     writes = logical_writes()
     pages = rows // 100
     page_ms = []
+    offset = 0
     started = time.monotonic()
     for page in range(pages):
+        # Exercise statement-cache churn and multi-group tails. Each pair
+        # still contains 200 consecutive rows, with the same final revision.
+        spread = page // 2 * 37 % 100 if vary_pages else 0
+        count = 100 + (spread if page % 2 else -spread)
         frame = dict(v=1, t="snapshot", seq=page + 2, topic="catalog", page=page, last=page == pages - 1,
-                     cursor=1, items=[item(n, 0) for n in range(100 * page, 100 * (page + 1))])
+                     cursor=1, items=[item(n, 0) for n in range(offset, offset + count)])
+        offset += count
         before = time.monotonic()
         send(frame)
         page_ms.append((time.monotonic() - before) * 1000)
     elapsed = time.monotonic() - started
+    fixture.assertEqual(offset, rows)
     page_ms.sort()
     snapshot = dict(seconds=round(elapsed, 3), receipt_ms={
         f"p{p}": round(page_ms[pages * p // 100 - 1], 3) for p in (50, 95, 99)})
@@ -96,6 +103,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hgs", type=Path, required=True)
     parser.add_argument("--rows", type=int, choices=(10_000, 100_000), default=10_000)
+    parser.add_argument("--vary-pages", action="store_true", help="Cycle page sizes from 1 to 199 rows")
     args = parser.parse_args()
     os.umask(0o077)
     os.environ["HGS_TEST_BIN"] = str(args.hgs.resolve(strict=True))
@@ -103,7 +111,7 @@ def main():
     from test_desktop_catalog import Catalog
     fixture = Catalog()
     try:
-        measure(fixture, args.rows)
+        measure(fixture, args.rows, args.vary_pages)
     finally:
         if not fixture.doCleanups():
             raise RuntimeError("Private service cleanup failed")

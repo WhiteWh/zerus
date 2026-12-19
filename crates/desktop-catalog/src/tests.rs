@@ -119,7 +119,7 @@ fn grouped_values_preserve_source_order_and_rollback_the_whole_page() {
     let (mut db, source) = setup();
     db.execute_batch("PRAGMA reverse_unordered_selects=ON;")
         .unwrap();
-    // Two full groups and every smaller tail shape. Reuse prepared
+    // Two full groups and a shorter tail. Reuse prepared
     // statements with distinct keys, escaped text and approval flags.
     let rows: Vec<_> = (0..3 * INSERT_ROWS - 1)
         .rev()
@@ -167,10 +167,24 @@ fn grouped_values_preserve_source_order_and_rollback_the_whole_page() {
     assert_eq!(after.stored_rows, before.stored_rows);
     assert_eq!(after.stored_bytes, before.stored_bytes);
     assert!(!after.complete);
-    assert_eq!(
-        visible(&db),
-        rows.into_iter().map(|r| r.row).collect::<Vec<_>>()
-    );
+    // The failed generation must leave every page of the original intact,
+    // including the rows beyond the first display page.
+    let mut expected = rows.iter();
+    let mut cursor = None;
+    loop {
+        let current = page(&db, "peer", cursor.as_ref()).unwrap();
+        assert!(!current.rows.is_empty() && current.rows.len() <= PAGE_ROWS);
+        for row in current.rows {
+            let entry = expected.next().unwrap();
+            assert_eq!(row.key, entry.key);
+            assert_eq!(row.json, entry.row.to_string());
+        }
+        cursor = current.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(expected.next().is_none());
 }
 
 #[test]
