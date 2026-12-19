@@ -36,9 +36,16 @@ export async function projectFolderSmoke(allowed: boolean) {
     const stale = await invoke<{ outcome: string }>("project_folder_change", { project: "p-sample-project", change: { kind: "remove", original } }); require(stale.outcome === "refused", "stale source was removed");
     const wrong = await invoke<{ outcome: string }>("project_folder_change", { project: "p-sample-project", change: { kind: "add", place: { computer: "", host: "workstation", machine_id: "changed-owner" }, path: original.path, name: "" } }); require(wrong.outcome === "refused", "replaced computer accepted");
     await log("SAVED");
-    await menu(); [...document.querySelectorAll<HTMLButtonElement>(".menu button")].filter((b) => b.textContent?.trim() === "aurora")[0].click();
+    const transfer = async (action: string) => {
+      await menu();
+      button(action, document.querySelector(".menu")!).click();
+      await until(() => document.querySelector(".folder-transfer[open] input"));
+      input(".folder-transfer input", "aurora");
+      document.querySelector<HTMLButtonElement>(".folder-transfer .btn.primary")!.click();
+    };
+    await transfer("Copy to project…");
     await until(() => project("p-aurora").folders.length === 1 && !button("Edit folder…").disabled); await log("COPIED");
-    await menu(); [...document.querySelectorAll<HTMLButtonElement>(".menu button")].filter((b) => b.textContent?.trim() === "aurora")[1].click();
+    await transfer("Move to project…");
     await until(() => project().folders.length === 1 && project("p-aurora").folders.length === 1 && !button("Add folder…").disabled); await log("MOVED");
     button("Add folder…").click(); await until(() => dialog()?.open); input("#pf-path", original.path.replace(/folder-a$/u, "folder-c")); input("#pf-name", "New folder"); button("Add folder", dialog()).click();
     await until(() => !dialog() && project().folders.length === 2 && document.querySelector('.proj-table tr[aria-selected="true"]')?.textContent?.includes("New folder")); await log("ADDED"); await sleep(350);

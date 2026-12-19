@@ -13,28 +13,31 @@ vi.mock("../../store/projects", async () => {
   const [projectsPage, setProjectsPage] = createSignal<ProjectsView>({ loaded: true, status: "", status_error: false, conflicts: 0, unconnected: [], notice: null, projects: [], swarm_id: "" });
   return { projectsPage, setProjectsPage };
 });
-vi.mock("../../store/organization", () => ({ grouping: () => ({ ready: true, headers: [] }), projectToShow: () => undefined, setProjectToShow: vi.fn(), setDefaultProject: vi.fn() }));
+vi.mock("../../store/organization", () => ({ grouping: () => ({ ready: true, headers: [] }), projectToShow: () => undefined, setProjectToShow: vi.fn(), setDefaultProject: vi.fn(), changeProjectFolder: vi.fn() }));
 vi.mock("../../store/settings", () => ({ flag: () => false, num: () => 240, setSetting: vi.fn(), settingsLoaded: () => true }));
 vi.mock("../../store/ui", () => ({ setMenu: vi.fn(), sessionsWidth: () => 320 }));
 vi.mock("../../store/machines", () => ({ machineCards: {} }));
 vi.mock("../../store/actions", () => ({ copy: vi.fn() }));
 vi.mock("../../store/notices", () => ({ bus: { notify: vi.fn() } }));
 vi.mock("../../store/legacyProjects", () => ({ legacyProjectStatus: (s: string) => s }));
-vi.mock("../../bridge", () => ({}));
+vi.mock("../../bridge", () => ({ projectFolders: vi.fn() }));
 vi.mock("../sessions/newsession-view", () => ({
   folderExists: state.exists,
   folderLaunch: (folder: { path: string }, exists?: boolean) => ({ problem: exists === false ? "This folder is unavailable on this computer." : "", shown: folder.path, local: true }),
   folderButton: (launch: { problem: string; shown: string }) => ({ disabled: !!launch.problem, tip: launch.problem || `New session in ${launch.shown}` }),
   folderMenuEntry: vi.fn(), newSessionInFolder: vi.fn(),
 }));
+vi.mock("./ProjectWorktrees", () => ({ default: () => null }));
 vi.mock("./ProjectColorDialog", () => ({ default: () => null }));
 vi.mock("./ProjectCatalogDialog", () => ({ default: () => null }));
 vi.mock("../components/ProjectLabel", () => ({ ProjectLabel: () => null }));
 vi.mock("../components/MachineLabel", () => ({ MachineLabel: () => null }));
-vi.mock("../lib/TextField", () => ({ TextInput: () => document.createElement("input") }));
 vi.mock("../lib/icons", () => ({ Icon: () => null }));
 vi.mock("../../i18n", () => ({ tr: (s: string, ...args: unknown[]) => s.replace(/%(\d+)/g, (_, n) => String(args[Number(n) - 1])), trNoop: (s: string) => s }));
 import { ProjectsScreen } from "./Projects";
+import { setMenu } from "../../store/ui";
+import { projectFolders } from "../../bridge";
+import { changeProjectFolder } from "../../store/organization";
 import { setProjectsPage } from "../../store/projects";
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
@@ -117,4 +120,109 @@ it("bounds the mounted list and reaches all 5,000 projects in catalog order", as
   setProjectsPage(view(many.slice(0, 501)));
   await flush();
   expect(options()[0].dataset.id).toBe("catalog-0");
+});
+
+const source = { ...project, folders: [{ ...project.folders[0], computer: "peer", machine: "peer", machine_id: "one" }] };
+const destination = (i: number): Project => ({ ...project, id: "p-" + i, name: "Team " + i, folders: [], is_default: false });
+const search = () => document.querySelector<HTMLInputElement>(".folder-transfer input")!;
+const submit = () => document.querySelector<HTMLButtonElement>(".folder-transfer .btn.primary")!;
+const options = () => [...document.querySelectorAll<HTMLButtonElement>("#folder-targets [role=option]")];
+const key = (key: string) => search().dispatchEvent(new KeyboardEvent("keydown", { key, cancelable: true, bubbles: true }));
+function filter(query: string) {
+  search().value = query;
+  search().dispatchEvent(new InputEvent("input", { bubbles: true }));
+}
+async function folderActions(other: Project[], more = false) {
+  state.exists.mockResolvedValue(true);
+  vi.mocked(projectFolders).mockResolvedValue([{ ...source.folders[0], machine_name: "peer" }]);
+  setProjectsPage(view([source, ...other]));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => createComponent(ProjectsScreen, {}), host);
+  await flush();
+  if (more) host.querySelector<HTMLButtonElement>('[aria-label="More folder actions"]')!.click();
+  else host.querySelector(".proj-table tbody tr")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+  await flush();
+  return vi.mocked(setMenu).mock.calls.at(-1)![0]!.items.filter(item => "label" in item);
+}
+
+it("keeps the folder menu constant and searches every destination without mounting the catalog", async () => {
+  const others = Array.from({ length: 5000 }, (_, i) => destination(i));
+  const actions = await folderActions([...others, { ...destination(5000), accessible: false }]);
+  expect(actions.map(a => a.label)).toEqual(["New session…", "Open folder", "Copy folder path",
+    "Copy to project…", "Move to project…", "Edit folder…", "Remove folder from project", "Add folder…"]);
+  actions.find(a => a.label === "Copy to project…")!.action!();
+  await vi.waitFor(() => expect(search()).toBeTruthy());
+  expect(document.activeElement).toBe(search());
+  expect(options().length).toBeLessThan(20);
+  expect(options()[0].getAttribute("aria-setsize")).toBe("5000");
+  expect(submit().disabled).toBe(true);
+  key("Enter");
+  expect(projectFolders).not.toHaveBeenCalled();
+  key("ArrowUp");
+  expect(document.getElementById(search().getAttribute("aria-activedescendant")!)?.textContent).toContain("p-4999");
+  expect(options().length).toBeLessThan(20);
+  filter("P-5000");
+  expect(options()).toHaveLength(0);
+  expect(submit().disabled).toBe(true);
+  filter("P-4999");
+  expect(options()).toHaveLength(1);
+  key("Enter");
+  await flush();
+  expect(changeProjectFolder).toHaveBeenCalledExactlyOnceWith(source.id, expect.objectContaining({ kind: "transfer", destination: "p-4999", copy: true }));
+  expect(search()).toBeNull();
+  expect(document.activeElement).toBe(document.querySelector(".proj-table tbody tr"));
+});
+
+it("keeps the chosen ID on refresh, blocks lost destinations and stale sources, and moves onto an existing link", async () => {
+  const linked = { ...destination(9), folders: [{ ...source.folders[0], key: "another", machine: "old-name" }] };
+  const similar = destination(90);
+  const actions = await folderActions([similar, linked], true);
+  actions.find(a => a.label === "Move to project…")!.action!();
+  await vi.waitFor(() => expect(search()).toBeTruthy());
+  filter("team 9");
+  expect(options()[0].textContent).toContain("Already linked");
+  expect(options()[0].getAttribute("aria-selected")).toBe("true");
+  key("Escape");
+  expect(search().value).toBe("");
+  expect(submit().disabled).toBe(true);
+  options()[1].click();
+  setProjectsPage(view([source, linked, similar]));
+  expect(options()[0].getAttribute("aria-selected")).toBe("true");
+  setProjectsPage(view([source, similar]));
+  expect(submit().disabled).toBe(true);
+  key("Enter");
+  setProjectsPage(view([{ ...source, folders: [{ ...source.folders[0], path: "/changed" }] }, linked, similar]));
+  options()[0].click();
+  expect(submit().disabled).toBe(true);
+  key("Enter");
+  expect(projectFolders).not.toHaveBeenCalled();
+  setProjectsPage(view([source, linked, similar]));
+  options()[0].click();
+  submit().click();
+  await flush();
+  expect(changeProjectFolder).toHaveBeenCalledExactlyOnceWith(source.id, expect.objectContaining({ kind: "transfer", destination: linked.id, copy: false }));
+});
+
+it("does not copy an existing link or silently choose the next partial match", async () => {
+  const linked = { ...destination(8), folders: [source.folders[0]] };
+  const other = { ...destination(80), folders: [{ ...source.folders[0], machine_id: "two" }] };
+  const actions = await folderActions([other, linked]);
+  actions.find(a => a.label === "Copy to project…")!.action!();
+  await vi.waitFor(() => expect(search()).toBeTruthy());
+  filter("team 8");
+  expect(options().map(p => p.disabled)).toEqual([true, false]);
+  key("Enter");
+  expect(projectFolders).not.toHaveBeenCalled();
+  key("ArrowDown");
+  expect(options()[1].getAttribute("aria-selected")).toBe("true");
+  document.querySelector<HTMLButtonElement>(".folder-transfer .dlg-foot button")!.click();
+  expect(search()).toBeNull();
+  expect(changeProjectFolder).not.toHaveBeenCalled();
+});
+
+it("disables both transfer commands without another accessible project", async () => {
+  const actions = await folderActions([{ ...destination(2), accessible: false }]);
+  for (const label of ["Copy to project…", "Move to project…"]) {
+    expect(actions.find(a => a.label === label)).toMatchObject({ disabled: true, hint: "No other projects available" });
+  }
 });
