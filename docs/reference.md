@@ -12676,9 +12676,15 @@ questions with no time limit can route to the parent session.
 accepts Bash calls without a description. The same question routing and
 input tracking rules apply.
 
-The Accounts installer still selects `0.2.2-rc.5`. To install the same release
-on the agent host, apply its reviewed overrides (docs/installation.md#agents) and
-sign in, run
+In the WhiteWh fork (owner, 2026-12-19) the Accounts installer selects the
+newest reviewed release the computer's Node.js runs: `0.3.0-rc.4` on Node.js
+24.22.3 or newer within 24, or 26.13.1 and newer; `0.2.2-rc.5` otherwise, with a
+note naming the Node.js it found. For 0.3 it also moves
+`@modelcontextprotocol/core` to 2.3.0 with the client. Accounts shows
+**Update DeepSeek Harness to X…** on an installed harness older than that
+release; running DeepSeek sessions keep their release until they restart.
+To install `0.2.2-rc.5` by hand on the agent host, apply its reviewed overrides
+(docs/installation.md#agents) and sign in, run
 
 ```sh
 npm install -g @deepseek-ai/dsh@0.2.2-rc.5

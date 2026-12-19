@@ -180,6 +180,106 @@ fn harness_unreviewed_note(release: &str) -> String {
         REVIEWED_VERSIONS.join(", ")
     )
 }
+/// WhiteWh fork (owner, 2026-12-19): the release the Accounts installer
+/// selects is the newest reviewed one this computer's Node.js runs. 0.3.0-rc.4
+/// declares Node.js `^24.22.3 || >=26.13.1`; 0.2.2-rc.5 declares `>=24.9.0`.
+pub(crate) const NEWEST_RELEASE: &str = "0.3.0-rc.4";
+pub(crate) const FALLBACK_RELEASE: &str = "0.2.2-rc.5";
+const NEWEST_NODE: &str = "24.22.3 (or 26.13.1 and newer)";
+
+fn newest_runs_on(node: (u64, u64, u64)) -> bool {
+    (node.0 == 24 && node >= (24, 22, 3)) || node >= (26, 13, 1)
+}
+
+/// The release Install selects for `node` (None: Node.js was not found).
+pub(crate) fn install_release(node: Option<(u64, u64, u64)>) -> &'static str {
+    if node.is_some_and(newest_runs_on) {
+        NEWEST_RELEASE
+    } else {
+        FALLBACK_RELEASE
+    }
+}
+
+/// Why Install selects the older release on `node`; None when it selects the newest.
+pub(crate) fn node_note(node: Option<(u64, u64, u64)>) -> Option<String> {
+    if node.is_some_and(newest_runs_on) {
+        return None;
+    }
+    let found = node.map_or_else(|| "none was found".to_owned(), |(a, b, c)| format!("this computer has {a}.{b}.{c}"));
+    Some(format!(
+        "DeepSeek Harness {NEWEST_RELEASE} needs Node.js {NEWEST_NODE}; {found}. Install selects {FALLBACK_RELEASE} until Node.js is updated."
+    ))
+}
+
+/// `v24.15.0` as (24, 15, 0).
+fn parse_node_version(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.trim().trim_start_matches('v').splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch: String = parts.next()?.chars().take_while(char::is_ascii_digit).collect();
+    Some((major, minor, patch.parse().ok()?))
+}
+
+/// The Node.js the harness runs on (the one its launcher names, else `node`
+/// from PATH), read within two seconds.
+pub(crate) fn node_version() -> Option<(u64, u64, u64)> {
+    let mut command = Command::new(node_program());
+    command.arg("--version");
+    let (ok, output) = bounded_output(command, None, 256, Duration::from_secs(2)).ok()?;
+    ok.then(|| parse_node_version(&String::from_utf8_lossy(&output))).flatten()
+}
+
+/// Semantic-version precedence of two `X.Y.Z[-pre]` releases: whether `a`
+/// comes before `b`. A release that does not parse never does.
+fn release_before(a: &str, b: &str) -> bool {
+    fn parse(text: &str) -> Option<((u64, u64, u64), Vec<String>)> {
+        let (core, pre) = text.split_once('-').map_or((text, ""), |(core, pre)| (core, pre));
+        let core = parse_node_version(core).filter(|_| core.split('.').count() == 3)?;
+        Some((core, if pre.is_empty() { Vec::new() } else { pre.split('.').map(str::to_owned).collect() }))
+    }
+    let (Some((a_core, a_pre)), Some((b_core, b_pre))) = (parse(a), parse(b)) else { return false };
+    if a_core != b_core {
+        return a_core < b_core;
+    }
+    match (a_pre.is_empty(), b_pre.is_empty()) {
+        (true, _) => return false,
+        (false, true) => return true,
+        _ => {}
+    }
+    for (x, y) in a_pre.iter().zip(&b_pre) {
+        let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            _ => x.cmp(y),
+        };
+        if order != std::cmp::Ordering::Equal {
+            return order.is_lt();
+        }
+    }
+    a_pre.len() < b_pre.len()
+}
+
+/// The installed harness for Accounts: its release, whether Zerus reviewed it,
+/// the release Install would bring when that is newer, and why Install
+/// selects an older release than the newest reviewed one. None when no
+/// harness package is found.
+pub(crate) fn harness_release_info() -> Option<Value> {
+    let version = installed_version()?;
+    let mut info = json!({"version": version, "reviewed": reviewed_harness_version(&version)});
+    if release_before(&version, NEWEST_RELEASE) {
+        let node = node_version();
+        let target = install_release(node);
+        if release_before(&version, target) {
+            info["update"] = json!(target);
+        }
+        if let Some(note) = node_note(node) {
+            info["note"] = json!(note);
+        }
+    }
+    Some(info)
+}
+
 /// A refusal made before any binding, host or session exists; the desktop
 /// reads it as a definite creation failure (the session can be created again).
 pub(crate) const NOTHING_STARTED: &str = "(nothing was started; create the session again after the fix)";
@@ -6495,6 +6595,21 @@ mod harness_refusal_tests {
         }
         // Task #61: 0.2.2-rc.1 is reviewed since 2026-11-05; 0.2.2-rc.2 is not.
         let note = harness_unreviewed_note("0.2.2-rc.2");
+        // WhiteWh fork: the installer's release follows Node.js; releases order by semver.
+        assert_eq!(install_release(Some((24, 15, 0))), FALLBACK_RELEASE);
+        assert_eq!(install_release(None), FALLBACK_RELEASE);
+        assert_eq!(install_release(Some((24, 22, 3))), NEWEST_RELEASE);
+        assert_eq!(install_release(Some((25, 9, 0))), FALLBACK_RELEASE);
+        assert_eq!(install_release(Some((26, 13, 1))), NEWEST_RELEASE);
+        assert!(node_note(Some((24, 15, 0))).unwrap().contains("this computer has 24.15.0"));
+        assert_eq!(node_note(Some((26, 20, 0))), None);
+        assert_eq!(parse_node_version("v24.15.0\n"), Some((24, 15, 0)));
+        assert_eq!(parse_node_version("node"), None);
+        for (a, b) in [("0.2.1-rc.2", "0.2.2-rc.5"), ("0.2.2-rc.5", "0.3.0-rc.4"), ("0.3.0-rc.4", "0.3.0-rc.10"),
+                       ("0.3.0-alpha.1", "0.3.0-rc.1"), ("0.3.0-rc.4", "0.3.0"), ("0.2.9", "0.3.0-rc.1")] {
+            assert!(release_before(a, b) && !release_before(b, a), "{a} < {b}");
+        }
+        assert!(!release_before("0.3.0-rc.4", "0.3.0-rc.4") && !release_before("garbage", "0.3.0"));
         assert!(note.contains("0.2.2-rc.2 is not a release Zerus reviewed") && note.contains("started anyway"), "{note}");
         assert!(reviewed_harness_version("0.2.1-rc.5") && !reviewed_harness_version("0.2.2-rc.2"));
     }

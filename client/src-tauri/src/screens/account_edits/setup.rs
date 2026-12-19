@@ -42,6 +42,15 @@ fn native_only(provider: &str) -> bool {
     matches!(provider, "agy" | "hermes" | "opencode" | "cursor")
 }
 
+/// WhiteWh fork (owner, 2026-12-19): an installed DeepSeek Harness whose
+/// computer reports a newer reviewed release it can run updates through the
+/// same installer.
+fn harness_update(m: &zerus_client_core::views::accounts::Profile) -> bool {
+    m.provider == "dsh"
+        && m.installed
+        && m.harness.as_ref().is_some_and(|harness| harness["update"].as_str().is_some_and(|update| !update.is_empty()))
+}
+
 fn installable(provider: &str, setup: Option<AgentSetup>) -> bool {
     setup.map_or_else(
         || matches!(provider, "codex" | "claude" | "kimi" | "dsh"),
@@ -327,6 +336,7 @@ impl Screens {
                 {
                     return Err("Sign-in is unavailable for this account.".into())
                 }
+                SetupKind::Install if harness_update(m) => {}
                 SetupKind::Install
                     if m.installed
                         || !installable(
@@ -451,7 +461,10 @@ impl Screens {
         {
             return Err(account_actions::CHANGED.into());
         }
+        // An update was admitted from the selected member's reviewed release.
+        let update = plan.kind == SetupKind::Install && provider == "dsh" && plan.selected.is_some();
         if install
+            && !update
             && (!installable(provider, info) || (plan.kind == SetupKind::Add && info.is_none()))
         {
             return Err(account_actions::CHANGED.into());

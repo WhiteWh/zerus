@@ -726,6 +726,8 @@ export interface Profile {
   native: boolean; installed: boolean; is_default: boolean; home: string; auth_revision: string; online: boolean;
   /** The local model server its agent talks to (root URL); empty or absent for a cloud account or an older peer. */
   gateway?: string;
+  /** WhiteWh fork: DeepSeek Harness on that computer; `update` names the reviewed release Install brings. */
+  harness?: { version: string; reviewed: boolean; update?: string; note?: string };
   state: MemberState; detail: Text; signed_in: boolean;
   permission: string; permission_mode?: string; permission_label: Text; permission_hint: Text;
   permission_source?: "provider" | "zerus";

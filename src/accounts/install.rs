@@ -83,6 +83,18 @@ const DSH_OVERRIDES: [&str; 2] = [
     "overrides.@modelcontextprotocol/client=2.3.0",
     "overrides.fflate=0.8.3",
 ];
+/// WhiteWh fork: 0.3 pins `@modelcontextprotocol/core` 2.2.0 beside the
+/// client; MCP client 2.3.0 needs core 2.3.0, so both move together.
+const DSH_03_OVERRIDES: [&str; 1] = ["overrides.@modelcontextprotocol/core=2.3.0"];
+
+/// The overrides the installed `release` takes.
+fn dsh_overrides(release: &str) -> Vec<&'static str> {
+    let mut overrides = DSH_OVERRIDES.to_vec();
+    if !release.starts_with("0.2.") {
+        overrides.extend(DSH_03_OVERRIDES);
+    }
+    overrides
+}
 
 fn parse_npm_root(bytes: &[u8]) -> Result<PathBuf> {
     let text = std::str::from_utf8(bytes)
@@ -111,13 +123,13 @@ fn dsh_root(npm: &OsString) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn dsh_override_arguments(root: &Path) -> [Vec<OsString>; 2] {
+fn dsh_override_arguments(root: &Path, release: &str) -> [Vec<OsString>; 2] {
     [
         ["pkg", "set", "--prefix"]
             .into_iter()
             .map(OsString::from)
             .chain([root.as_os_str().into()])
-            .chain(DSH_OVERRIDES.map(OsString::from))
+            .chain(dsh_overrides(release).into_iter().map(OsString::from))
             .collect(),
         ["install", "--omit=dev", "--prefix"]
             .into_iter()
@@ -127,8 +139,8 @@ fn dsh_override_arguments(root: &Path) -> [Vec<OsString>; 2] {
     ]
 }
 
-fn apply_dsh_overrides(npm: &OsString, root: &Path) -> Result<i32> {
-    for arguments in dsh_override_arguments(root) {
+fn apply_dsh_overrides(npm: &OsString, root: &Path, release: &str) -> Result<i32> {
+    for arguments in dsh_override_arguments(root, release) {
         let code = platform::wait_interactive(Command::new(npm).args(arguments))?;
         if code != 0 {
             return Ok(code);
@@ -174,9 +186,14 @@ pub(super) fn run(provider: &str, dry: bool) -> Result<i32> {
     let installer =
         installer(provider, windows).ok_or_else(|| Error::new(1, "Unknown agent installer."))?;
     let (package, url) = match installer {
-        Installer::Npm(package) => (package, ""),
-        Installer::Script(url) => ("", url),
+        Installer::Npm(package) => (package.to_owned(), ""),
+        Installer::Script(url) => (String::new(), url),
     };
+    // WhiteWh fork (owner, 2026-12-19): DeepSeek Harness installs the newest
+    // reviewed release this computer's Node.js runs.
+    let node = (provider == "dsh").then(crate::state::dsh::node_version).flatten();
+    let release = crate::state::dsh::install_release(node);
+    let package = if provider == "dsh" { format!("@deepseek-ai/dsh@{release}") } else { package };
     if dry {
         println!(
             "{}",
@@ -185,6 +202,12 @@ pub(super) fn run(provider: &str, dry: bool) -> Result<i32> {
         return Ok(0);
     }
     println!("Installing {provider} on this machine. After installation, return to Zerus and refresh Accounts.");
+    if provider == "dsh" {
+        println!("DeepSeek Harness {release}. Running DeepSeek sessions on this computer keep their release until they restart.");
+        if let Some(note) = crate::state::dsh::node_note(node) {
+            println!("{note}");
+        }
+    }
     if !package.is_empty() {
         let npm = npm_program(windows, platform::which("npm")).ok_or_else(|| {
             Error::new(
@@ -192,12 +215,12 @@ pub(super) fn run(provider: &str, dry: bool) -> Result<i32> {
                 "Install Node.js and npm on this machine, then retry Install agent.",
             )
         })?;
-        let code = platform::wait_interactive(Command::new(&npm).args(["install", "-g", package]))?;
+        let code = platform::wait_interactive(Command::new(&npm).args(["install", "-g", package.as_str()]))?;
         if code != 0 || provider != "dsh" {
             return Ok(code);
         }
         let root = dsh_root(&npm)?;
-        return apply_dsh_overrides(&npm, &root);
+        return apply_dsh_overrides(&npm, &root, release);
     }
     #[cfg(windows)]
     let powershell = Some(platform::powershell().map_err(|e| {
@@ -341,7 +364,10 @@ mod tests {
         };
         let root = parse_npm_root(format!("{native_root}\n").as_bytes()).unwrap();
         assert_eq!(root, Path::new(native_root).join("@deepseek-ai/dsh"));
-        let commands = dsh_override_arguments(&root);
+        // WhiteWh fork: 0.3 also moves MCP core with the client.
+        let current = dsh_override_arguments(&root, "0.3.0-rc.4");
+        assert_eq!(current[0][4..].to_vec(), [DSH_OVERRIDES[0], DSH_OVERRIDES[1], DSH_03_OVERRIDES[0]].map(OsString::from));
+        let commands = dsh_override_arguments(&root, "0.2.2-rc.5");
         assert_eq!(
             commands[0],
             [

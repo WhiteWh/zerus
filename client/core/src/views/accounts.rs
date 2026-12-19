@@ -161,6 +161,11 @@ pub struct Profile {
     /// configuration points its agent at; empty for a cloud account or an
     /// older peer.
     pub gateway: String,
+    /// WhiteWh fork: DeepSeek Harness on that computer (`version`, `reviewed`,
+    /// and `update`/`note` when Install brings a newer reviewed release);
+    /// absent for other agents and older peers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<Value>,
     pub online: bool,
     pub state: MemberState,
     /// The status line under the machine tags.
@@ -967,6 +972,7 @@ fn profile(entry: &FleetEntry, raw: &Value, state: &AccountsState) -> Profile {
         installed,
         is_default: flag(raw, "is_default"),
         gateway: text(raw, "gateway"),
+        harness: raw.get("harness").filter(|harness| r.provider == "dsh" && harness["version"].is_string()).cloned(),
         online,
         state: member_state,
         detail,

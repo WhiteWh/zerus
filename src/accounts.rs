@@ -660,9 +660,17 @@ fn listing(config: &Config, only: Option<&str>) -> Result<Value> {
         && (installed("dsh") || catalog.hidden_profiles.contains("native-dsh"))
     {
         let home = native_home(config, "dsh");
-        rows.push(json!({"id":"native-dsh","provider":"dsh","label":catalog.native_labels.get("native-dsh").map(String::as_str).unwrap_or(default_label("dsh")),"home":home,
+        let mut row = json!({"id":"native-dsh","provider":"dsh","label":catalog.native_labels.get("native-dsh").map(String::as_str).unwrap_or(default_label("dsh")),"home":home,
             "account_status":inspection::catalog_snapshot(config,"native-dsh","dsh",&home).0,
-            "native":true,"credential_file":false,"auth_status":"unknown","portable":false,"installed":installed("dsh")}));
+            "native":true,"credential_file":false,"auth_status":"unknown","portable":false,"installed":installed("dsh")});
+        // WhiteWh fork (owner, 2026-12-19): the installed release and the
+        // reviewed one Install would bring, for Accounts' update action.
+        if installed("dsh") {
+            if let Some(harness) = crate::state::dsh::harness_release_info() {
+                row["harness"] = harness;
+            }
+        }
+        rows.push(row);
     }
     if wanted("opencode")
         && (installed("opencode") || catalog.hidden_profiles.contains("native-opencode"))
