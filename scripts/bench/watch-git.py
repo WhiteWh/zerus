@@ -134,6 +134,12 @@ def catalog_decoder():
     return decode
 
 
+def linux_cpu(stat):
+    # /proc/PID/stat aggregates all threads. The name can contain spaces.
+    fields = stat.read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
 def startup(hgs, env, root, size, run, preview, label, paths, expected,
             decode_block=None, probe_activity=False, reader_mib=0):
     """Time one new Watch process against a disposable catalog."""
@@ -146,6 +152,8 @@ def startup(hgs, env, root, size, run, preview, label, paths, expected,
             raise RuntimeError("Incomplete or inconsistent first catalog")
         resolved = workspaces.settle(watch, catalog)
         peak = scale.sample(watch.process)["peak_rss_bytes"]
+        if sys.platform.startswith("linux"):
+            resolved["watch_cpu_seconds"] = linux_cpu(Path(f"/proc/{watch.process.pid}/stat"))
         if probe_activity:
             resolved.update(workspaces.activity(watch))
         watch.close()
@@ -212,9 +220,9 @@ def publisher(hgs, env, root, size, jobs, label):
                 raise RuntimeError("No complete publication")
             time.sleep(0.005)
         elapsed = time.monotonic() - started
-        # /proc/PID/stat aggregates all threads. The name can contain spaces.
-        fields = Path(f"/proc/{worker.pid}/stat").read_text().rsplit(")", 1)[1].split()
-        cpu = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        proc = Path(f"/proc/{worker.pid}")
+        cpu = linux_cpu(proc / "stat")
+        main_cpu = linux_cpu(proc / "task" / str(worker.pid) / "stat")
         counters = scale.sample(worker)
         io = dict(line.split(": ") for line in Path(f"/proc/{worker.pid}/io").read_text().splitlines())
         path = root / "state/listing-metadata/certified/index.sqlite3"
@@ -240,7 +248,7 @@ def publisher(hgs, env, root, size, jobs, label):
             db.close()
         print(json.dumps(dict(**label, rows=count, jobs_per_record=jobs, seconds=elapsed,
                               index_bytes=pages * page_size, logical_write_bytes=int(io["wchar"]),
-                              cpu_seconds=cpu, **counters)), flush=True)
+                              cpu_seconds=cpu, main_cpu_seconds=main_cpu, **counters)), flush=True)
         return digest.digest()
 
 

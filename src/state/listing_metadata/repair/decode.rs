@@ -81,10 +81,12 @@ pub(super) fn prepare(key: &Key, bytes: &[u8]) -> Parsed {
     })
 }
 
-pub(super) const WINDOW: usize = 4;
 const HELPERS: usize = 3;
+// Two rotations at full helper capacity. The publisher
+// reserves bytes and consumes results in the original cursor order.
+pub(super) const WINDOW: usize = HELPERS * 2;
 const MAX_INPUT: usize = 384 << 10;
-const INPUT: std::ops::RangeInclusive<usize> = 64 << 10..=MAX_INPUT;
+const LARGE_INPUT: u64 = 64 << 10;
 
 #[derive(Default)]
 pub(super) struct Pool {
@@ -94,10 +96,10 @@ pub(super) struct Pool {
 }
 
 impl Pool {
-    pub(super) fn submit(&mut self, key: &Key, input: Input) -> Submission {
-        // Keep small rows inline. Avoid retaining multiple expanded
-        // outliers while waiting for earlier results.
-        if !INPUT.contains(&(input.length as usize)) {
+    pub(super) fn submit(&mut self, key: &Key, input: Input, parallel_small: bool) -> Submission {
+        // Full cold pages can overlap even a small decode with SQLite.
+        // Keep outliers inline to bound the number of expanded bodies.
+        if input.length > MAX_INPUT as u64 || (!parallel_small && input.length < LARGE_INPUT) {
             return Submission::Inline(input);
         }
         if !self.started {
@@ -146,6 +148,49 @@ impl Drop for Pool {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn compact_rows_only_use_helpers_on_full_cold_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let name = "codex/example/small";
+        let key = Key(format!("{}.json", crate::state::storage::label_key(name)));
+        let path = root.join(&key.0);
+        let record = serde_json::json!({"version":1,"name":name,"agent":"codex","phase":"idle"});
+        fs::write(&path, record.to_string()).unwrap();
+        let input = || {
+            let file = File::open(&path).unwrap();
+            let (stamp, length) = store::version_and_length(&file).unwrap();
+            Input {
+                parent: Directory::open_listing(&root).unwrap().into(),
+                path: path.clone(),
+                file,
+                length,
+                stamp,
+            }
+        };
+        let mut pool = Pool::default();
+        assert!(matches!(
+            pool.submit(&key, input(), false),
+            Submission::Inline(_)
+        ));
+        assert!(!pool.started);
+        let expected = Seed::encode(&key, &record).unwrap();
+        match pool.submit(&key, input(), true) {
+            Submission::Queued(slot) => {
+                let (stamp, result) = slot.receive().unwrap().unwrap();
+                assert_eq!(stamp, input().stamp);
+                assert_eq!(result.unwrap().seed.unwrap(), expected);
+            }
+            Submission::Inline(_) => assert!(pool.workers.is_empty()),
+        }
+        assert!(pool.started);
+        fs::write(&path, vec![b'x'; MAX_INPUT + 1]).unwrap();
+        assert!(matches!(
+            pool.submit(&key, input(), true),
+            Submission::Inline(_)
+        ));
+    }
 
     #[test]
     fn queued_reads_recheck_the_open_file_its_route_and_its_parent() {

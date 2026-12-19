@@ -10453,6 +10453,15 @@ database, WAL and shared memory files before reusing cached pages. The
 connection has an 8 MiB page cache target and closes when the census ends.
 Ordinary readers and canonical writers keep their own connections.
 
+The [initial index build](benchmarks/2026-12-19-index-verification.md)
+can use up to three helpers to read and decode files opened by the
+publisher. It admits up to six pending results, in source order.
+Small records below 64 KiB qualify only on full cold queue pages with
+no remaining local source above the cursor. Files above 384 KiB stay
+on the publisher. Only the publisher chooses routes, spends the slice
+budget and commits rows. The cursor stops before the first uncommitted
+source, even if a later read has already finished.
+
 The legacy JSON body
 is complete or refused (64 MiB/10-second cooperative response bound).
 
@@ -11411,6 +11420,12 @@ measures cumulative traffic. The writer queue and the desktop loading
 cursor keep their own smaller limits. If the writer falls behind or a
 body cannot be reused, the verified snapshot can resume at the last
 queued position.
+
+The [final Watch check](benchmarks/2026-12-19-index-verification.md)
+still reopens every source. For at least 8,192 saved sources with no
+canonical overlays or damaged rows, up to two helpers can check
+disjoint ranges alongside the listing thread under one deadline.
+Mixed walks keep a single canonical read budget and namespace check.
 
 Watch compares every staged frame with the final verified and ordered
 catalog before continuing the snapshot. For the saved rows after the

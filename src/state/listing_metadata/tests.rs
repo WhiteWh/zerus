@@ -61,6 +61,29 @@ fn fixture() -> tempfile::TempDir {
 }
 
 #[test]
+fn index_keys_require_exact_binding_folders_and_leaf_spelling() {
+    let label = format!("{}.json", storage::label_key("codex/example/key"));
+    let id = String::from("22222222-aaaa-4111-8111-111111111111.json");
+    for folder in storage::BINDING_DIRS {
+        let leaf = if folder.ends_with("sessions") { &id } else { &label };
+        let path = Path::new(folder).join(leaf);
+        let source = Key::at(Path::new(""), &path).unwrap();
+        assert_eq!(Key::parts(&source.0).unwrap(), (folder, leaf.as_str()));
+    }
+    for invalid in [
+        format!("/{label}"), format!("./{label}"), format!("../{label}"),
+        format!("bindings//{label}"), format!("dsh\\bindings\\{label}"),
+        format!("bindings/../{label}"), format!("unknown/{label}"),
+        format!("sessions/{label}"), format!("bindings/{id}"),
+        format!("opencode/sessions/{}", id.to_uppercase()),
+        format!("{}.json", "A".repeat(64)), format!("{label}.json"),
+        format!("{label}/"), format!("{label}\0"),
+    ] {
+        assert!(Key(invalid.clone()).validate().is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
 fn publication_removal_and_repair_require_explicit_opt_in() {
     for operation in ["write", "remove", "repair"] {
         let root = tempfile::tempdir().unwrap();

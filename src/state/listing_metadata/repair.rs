@@ -555,6 +555,7 @@ struct QueuePage<'a> {
     pool: &'a mut decode::Pool,
     parent: Option<Arc<Directory>>,
     has_sources: bool,
+    parallel_small: bool,
 }
 
 #[cfg(all(test, unix))]
@@ -567,7 +568,7 @@ fn queue_page_rechecks_each_leaf_and_rejects_a_replaced_parent() {
     let store = Store::open(&root).unwrap();
     let mut pool = decode::Pool::default();
     let writers = WriterSeeds::default();
-    let mut page = QueuePage { writers: &writers, pool: &mut pool, parent: None, has_sources: false };
+    let mut page = QueuePage { writers: &writers, pool: &mut pool, parent: None, has_sources: false, parallel_small: false };
     let mut stats = Stats::default();
     let name = "codex/example/pinned";
     let leaf = format!("{}.json", storage::label_key(name));
@@ -619,9 +620,8 @@ fn observe(
     stats: &mut Stats,
     mut census: Option<&mut QueuePage<'_>>,
 ) -> anyhow::Result<Observation> {
-    key.validate()?;
-    let relative = Path::new(&key.0);
-    let folder = relative.parent().unwrap();
+    let (folder, name) = Key::parts(&key.0)?;
+    let folder = Path::new(folder);
     let pinned = census.as_ref().and_then(|page| page.parent.as_ref())
         .filter(|dir| dir.path.strip_prefix(&store.root.path).ok() == Some(folder));
     let parent = if let Some(parent) = pinned {
@@ -635,7 +635,6 @@ fn observe(
         }
         parent
     };
-    let name = relative.file_name().unwrap().to_str().unwrap();
     let Some(file) = checked(parent.open_existing_optional(name))? else {
         checked(parent.verify_listing())?;
         return Ok(Observation::Known { seed: None, stamp: None, shadow: false });
@@ -677,7 +676,7 @@ fn observe(
     }
     let input = decode::Input { parent, path, file, length, stamp };
     let input = if let Some(page) = census {
-        match page.pool.submit(key, input) {
+        match page.pool.submit(key, input, page.parallel_small) {
             decode::Submission::Queued(slot) => {
                 // Charge the entire reservation before scheduling the next
                 // source, even if this read fails or its result is discarded.
@@ -769,7 +768,7 @@ fn project(
     stats.rows += 1;
     Ok(true)
 }
-// Read at most four records ahead, only in the initial queue phase.
+// Read ahead only in the initial queue phase.
 // Charge each read immediately. A later byte or seed limit leaves the
 // cursor before the first uncommitted key, including any prefetched rows.
 fn project_queue(
@@ -784,15 +783,18 @@ fn project_queue(
     // Queue keys increase strictly. If no local source remains above the
     // cursor, inserts of earlier keys cannot turn a later miss into a hit.
     // Probe again on every page, still checking the independent writer cache.
-    let has_sources = store.db.query_row(
+    let has_sources: bool = store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sources WHERE source>?1)",
         [&s.after], |row| row.get(0),
     )?;
-    let mut page = QueuePage { writers, pool, parent: None, has_sources };
+    let parallel_small = !has_sources && names.len() == STEP_ROWS;
+    let mut page = QueuePage { writers, pool, parent: None, has_sources, parallel_small };
     let mut pending = std::collections::VecDeque::new();
     let mut names = names.into_iter();
+    let mut exhausted = false;
     loop {
         while pending.len() < decode::WINDOW
+            && !exhausted
             && stats.entries + pending.len() < STEP_ENTRIES
             && stats.rows + pending.len() < STEP_ROWS
             && Instant::now() < until
@@ -800,6 +802,9 @@ fn project_queue(
             let Some(name) = names.next() else { break };
             let key = Key(name);
             let item = observe(store, &key, stats, Some(&mut page));
+            // A reservation that cannot fit will stop this page when its
+            // turn comes. Do not speculatively open any later source.
+            exhausted = matches!(item, Ok(Observation::Later));
             let scheduled = matches!(item, Ok(Observation::Pending(..)));
             pending.push_back((key, item));
             if !scheduled {
