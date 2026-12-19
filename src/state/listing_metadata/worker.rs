@@ -239,7 +239,9 @@ pub(in crate::state) fn entry() -> Result<i32> {
                         thread::yield_now();
                         continue;
                     }
-                    thread::sleep(Duration::from_millis(if stats.complete {
+                    thread::sleep(Duration::from_millis(if stats.wal_busy {
+                        50
+                    } else if stats.complete {
                         200
                     } else if stats.done {
                         2000

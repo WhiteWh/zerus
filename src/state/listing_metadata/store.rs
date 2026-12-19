@@ -402,7 +402,7 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn point_wal_headroom(&self) -> anyhow::Result<bool> {
+    pub(super) fn wal_headroom(&self) -> anyhow::Result<bool> {
         // Reserve room for the snapshot, closed interval, locator, revision
         // row and its bounded log reclamation before touching any of them.
         Ok(wal_bytes(&self.dir)? <= WAL_LIMIT - (4 << 20))
@@ -699,6 +699,14 @@ fn stamp(id: &crate::platform::FileIdentity, m: &std::fs::Metadata) -> anyhow::R
 }
 
 impl Store {
+    // The background writer owns the gate and has no open transaction.
+    // A busy reader keeps its snapshot. Never force it out.
+    pub(super) fn checkpoint(&self) -> anyhow::Result<bool> {
+        let busy: i64 = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        self.verify()?;
+        Ok(busy == 0)
+    }
+
     /// Recover only this component's disposable cache, never canonical files.
     /// One retained cache set bounds quarantine storage across repeated faults.
     pub fn recover(path: &Path, index: Index, error: &anyhow::Error) -> anyhow::Result<bool> {
@@ -714,14 +722,7 @@ impl Store {
                 }
                 Err(error) => return Err(error),
             };
-            let (busy, _, _): (i64, i64, i64) =
-                store
-                    .db
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })?;
-            store.verify()?;
-            return Ok(busy == 0);
+            return store.checkpoint();
         }
         let eligible = match error.downcast_ref::<rusqlite::Error>() {
             Some(rusqlite::Error::SqliteFailure(code, message)) => {

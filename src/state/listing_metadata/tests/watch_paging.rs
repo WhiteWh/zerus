@@ -1729,6 +1729,48 @@ fn cold_queue_reconciles_changes_on_both_sides_of_the_cursor() {
 }
 
 #[test]
+fn wal_pressure_preserves_a_partial_clone_and_queued_events() {
+    let mut fixture = Fixture::new(ROWS);
+    let (generation, revision) = fixture.publish(0);
+    fixture.add(ROWS);
+    let index = store::Index::Certified;
+    await_writer_release(&fixture.state);
+    let first = repair::background_for(&fixture.state, index, &mut fixture.work).unwrap();
+    assert!(!first.done && first.cloned_rows > 0, "{first:?}");
+    let reader = fixture.reader();
+    let original = reader.active_cut().unwrap().unwrap();
+    let cursor = |store: &Store| {
+        store.db.query_row("SELECT after_key FROM scan", [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    let held = cursor(&reader);
+    assert!(!held.is_empty());
+    await_writer_release(&fixture.state);
+    let writer = Store::open_index(&fixture.state, index).unwrap();
+    writer.db.execute_batch("CREATE TABLE pressure(body BLOB);
+        INSERT INTO pressure VALUES(zeroblob(61 << 20))").unwrap();
+    assert!(!writer.wal_headroom().unwrap());
+    drop(writer);
+
+    fixture.add(ROWS + 1);
+    for _ in 0..2 {
+        await_writer_release(&fixture.state);
+        let step = repair::background_for(&fixture.state, index, &mut fixture.work).unwrap();
+        assert!(step.wal_busy && !step.done && step.entries == 0 && step.rows == 0, "{step:?}");
+        let current = fixture.reader();
+        assert_eq!(current.active_cut().unwrap().unwrap(), original);
+        assert_eq!(cursor(&current), held);
+    }
+    assert_eq!(reader.active_cut().unwrap().unwrap(), original);
+    drop(reader);
+    let (next, through) = fixture.publish(generation);
+    assert_eq!((next, through), (generation + 1, revision + 2));
+    let current = fixture.reader();
+    let count: usize = current.db.query_row("SELECT count(*) FROM snapshots WHERE generation=?1",
+        [next], |r| r.get(0)).unwrap();
+    assert_eq!(count, ROWS + 2);
+}
+
+#[test]
 fn census_releases_its_snapshot_and_publisher_gate_between_slices() {
     let mut fixture = Fixture::new(ROWS);
     for _ in 0..64 {

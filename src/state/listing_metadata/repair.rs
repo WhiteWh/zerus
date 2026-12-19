@@ -42,6 +42,7 @@ pub(in crate::state) struct Stats {
     pub cloned_rows: usize,
     pub(super) published_cut: Option<coverage::Cut>,
     pub seed_bytes: usize,
+    pub wal_busy: bool,
     pub done: bool,
     pub complete: bool,
 }
@@ -1206,6 +1207,13 @@ impl Background {
             Err(error) => return Err(error),
         };
         store.verify()?;
+        // A Watch walk can pin the WAL across many clone slices. Check
+        // before consuming any events so a busy reader can finish without
+        // invalidating the feed or restarting the census at the hard limit.
+        #[cfg(target_os = "linux")]
+        if self.storage == store::Index::Certified && !store.wal_headroom()? && !store.checkpoint()? {
+            return Ok(Stats { wal_busy: true, ..Stats::default() });
+        }
         checked(store.root.ensure_listing_metadata_child("renames"))?;
         let active = store.active_cut()?;
         // A retained cut can still have a valid certificate after an in-place
