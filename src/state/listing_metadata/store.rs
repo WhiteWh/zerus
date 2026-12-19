@@ -393,14 +393,14 @@ impl Store {
             _gate: Some(gate),
         };
         store.verify()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         point::initialize(&store)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Self::trim_changes(&store.db, CHANGE_ITEMS, CHANGE_BYTES)?;
         Ok(store)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn wal_headroom(&self) -> anyhow::Result<bool> {
         // Reserve room for the snapshot, closed interval, locator, revision
         // row and its bounded log reclamation before touching any of them.

@@ -10459,8 +10459,8 @@ database, WAL and shared memory files before reusing cached pages. The
 connection has an 8 MiB page cache target and closes when the census ends.
 Ordinary readers and canonical writers keep their own connections.
 
-On Linux the certified background worker checks for space before
-consuming file events. Above 60 MiB of SQLite WAL it requests a
+On Linux and macOS the certified background worker checks for space before
+applying file events. Above 60 MiB of SQLite WAL it requests a
 nonblocking checkpoint. If a reader still holds its snapshot, the
 worker releases the writer lock and waits 50 ms before trying again.
 The normal 64 MiB admission limit, gap recovery and final source checks
@@ -11854,7 +11854,7 @@ Reservation, the canonical write and settlement are never replayed.
 The maintenance worker rechecks apparently abandoned reservations under
 the writer gate before starting a compatibility scan.
 
-On Linux, eligible saved-binding updates to only `prompt` and `updated`
+On Linux and macOS, eligible saved-binding updates to only `prompt` and `updated`
 can publish several rows in one index transaction. A separate batch can
 publish public activity changes for running Codex or Claude tmux sessions
 with the same launch pins, ownership and routing. A changed reply identity,
@@ -11870,13 +11870,29 @@ tombstones. The final stamp for every key must match both the shared
 source and the observed file. Missing history, extra changes or an
 older certificate without this revision prevent the multi-write shortcut.
 
-The idle worker checks every
-200 ms. Native events can wake it earlier, with 60 ms for batching. No
-writer gate is held during that wait. It collects a burst until the first
-quiet sample, with at most eight samples and 60 ms of requested delay.
-Late events invalidate the staged transaction. The publisher can retry
-twice, reading every affected key again. All attempts share the same 256
-events, 16 MiB of source input and 50 ms work budget.
+The idle worker checks every 200 ms. On Linux native events can wake it
+earlier, with 60 ms for batching. It collects the burst outside the writer
+gate until the first quiet sample, with at most eight samples and 60 ms
+of requested delay. A busy open or a pinned WAL keeps the collected
+events. The worker drains again after acquiring the gate. Resetting the
+feed discards the batch and requires a fresh census.
+
+On macOS the worker waits for delivery of a private FSEvents marker
+before trusting the candidate set. It requires another marker after
+staging the certificate. Flushing the stream alone cannot establish
+delivery. A newer event for the marker must arrive and the queue must
+be empty. Another source event invalidates staging even if the same
+source is already in the batch. Loss, overflow and namespace changes
+always retain the ordinary restart path.
+
+Each slice handles at most 256 native events and 16 MiB of source input.
+Up to three attempts share one cooperative point publication budget of
+50 ms on Linux and 32 ms on macOS. An incomplete drain with 1–32
+candidate keys can continue once after releasing the gate. Only the keys
+carry over. The next slice reopens the store, drains the same native feed
+and checks every source again before publishing the union. A second
+incomplete drain falls back to ordinary reconciliation. See the
+[burst and delivery measurements](benchmarks/2026-12-20-mac-publication.md).
 
 The proof covers every changed source since the last verified base in
 at most 32 contiguous revisions and 512 KiB. The publisher first tries to

@@ -1720,7 +1720,8 @@ class ListingIndex(unittest.TestCase):
             )
 
     def test_worker_coalesces_releases_native_fds_and_resumes_after_crash(self):
-        self.saved(1)
+        record, path = self.saved(1)
+        _, removed = self.saved(2)
         directory=self.state/'listing-metadata';directory.mkdir(mode=0o700)
         marker=directory/'enabled';marker.write_text('1\n');marker.chmod(0o600)
         workers=[subprocess.Popen([str(HGS),'__state','listing-metadata-worker'],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) for _ in range(8)]
@@ -1733,20 +1734,35 @@ class ListingIndex(unittest.TestCase):
                 time.sleep(.05)
             else:self.fail('worker lease did not coalesce eight contenders to one ready worker')
             worker=active[0]
-            descriptors=list(Path(f'/proc/{worker.pid}/fd').iterdir())
-            self.assertLessEqual(len(descriptors),32)
-            feeds=[p for p in descriptors if os.readlink(p)=='anon_inode:inotify']
-            self.assertEqual(len(feeds),1)
-            info=Path(f'/proc/{worker.pid}/fdinfo/{feeds[0].name}').read_text()
-            self.assertLessEqual(sum(line.startswith('inotify wd:') for line in info.splitlines()),16)
+            if sys.platform.startswith("linux"):
+                descriptors=list(Path(f'/proc/{worker.pid}/fd').iterdir())
+                self.assertLessEqual(len(descriptors),32)
+                feeds=[p for p in descriptors if os.readlink(p)=='anon_inode:inotify']
+                self.assertEqual(len(feeds),1)
+                info=Path(f'/proc/{worker.pid}/fdinfo/{feeds[0].name}').read_text()
+                self.assertLessEqual(sum(line.startswith('inotify wd:') for line in info.splitlines()),16)
+            record["prompt"] = "Resident update"
+            staged = path.with_suffix(".staged")
+            staged.write_text(json.dumps(record))
+            staged.replace(path)
+            self.assert_rows(self.canonical(), self.complete()["sessions"])
             # Only this private worker, owned as a subprocess, is interrupted.
             worker.terminate();worker.wait(timeout=4)
+            # A new feed must discover both changes in the uncovered interval.
+            removed.unlink()
+            record["prompt"] = "Updated during downtime"
+            staged.write_text(json.dumps(record))
+            staged.replace(path)
             replacement=subprocess.Popen([str(HGS),'__state','listing-metadata-worker'],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             workers.append(replacement)
-            self.assertEqual(len(self.complete()['sessions']),1)
+            sessions = self.complete()["sessions"]
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["prompt"], record["prompt"])
+            self.assert_rows(self.canonical(), sessions)
             (directory/'disabled').write_text('1\n')
             replacement.wait(timeout=4)
-            self.assertFalse(Path(f'/proc/{replacement.pid}/fd').exists())
+            if sys.platform.startswith("linux"):
+                self.assertFalse(Path(f'/proc/{replacement.pid}/fd').exists())
         finally:
             (directory/'disabled').write_text('1\n')
             for worker in workers:
@@ -1777,6 +1793,7 @@ class MacListingIndex(ListingIndex):
     __unittest_skip__ = sys.platform != "darwin" or not shutil.which("tmux")
     for _case in dir(ListingIndex):
         if _case.startswith("test_") and _case not in {
+            "test_worker_coalesces_releases_native_fds_and_resumes_after_crash",
             "test_watch_updates_only_workspace_fields_and_retires_a_removed_checkout",
             "test_indexed_watch_retains_bounded_damage_across_pages",
             "test_explicit_disable_before_first_listing_persists_on_qualified_linux",

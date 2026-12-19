@@ -398,7 +398,7 @@ impl Seed {
                 version: SEED_VERSION,
             })?)
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if public["_listing"]["live_public"] == true {
             use process_index::pins::{FIELD, Pin};
             if let Some(pin) = Pin::display_seed(record) {

@@ -4,6 +4,8 @@ mod bench;
 mod child_detail;
 #[cfg(unix)]
 mod damaged;
+#[cfg(target_os = "macos")]
+mod mac_points;
 mod mobile;
 mod parity;
 // These positive-store contracts require Unix reopening/durability semantics.

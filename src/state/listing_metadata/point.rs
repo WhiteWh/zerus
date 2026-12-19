@@ -2,11 +2,11 @@
 use super::*;
 use coverage::Cut;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const HISTORY_ROWS: i64 = 4096;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const HISTORY_BYTES: i64 = 16 << 20;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RECLAIM_BYTES: i64 = 512 << 10;
 pub(super) const PROOF_ROWS: i64 = 32;
 pub(super) const PROOF_BYTES: i64 = 512 << 10;
@@ -94,7 +94,7 @@ pub(super) fn verify_active_rows(store: &Store, cut: &Cut) -> anyhow::Result<()>
 /// active_proof already checked each latest revision against the snapshot
 /// in this transaction. Independently match it to the indexed source and
 /// its current file. The caller still has to fence the native feed at commit.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_base(
     store: &Store, base: i64, cut: &Cut, rewritten: &std::collections::BTreeMap<&str, &str>, until: Instant,
 ) -> anyhow::Result<bool> {
@@ -129,7 +129,7 @@ fn verify_base(
     Ok(true)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn reserve_proof(
     store: &Store, cut: &Cut, bytes: i64, count: i64, rewritten: &std::collections::BTreeMap<&str, &str>, until: Instant,
 ) -> anyhow::Result<bool> {
@@ -171,7 +171,7 @@ pub(super) fn reserve_proof(
     Ok(true)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn initialize(store: &Store) -> anyhow::Result<()> {
     if store.index != store::Index::Certified {
         return Ok(());
@@ -239,7 +239,7 @@ pub(super) fn certificate_slot(store: &Store, cut: &Cut) -> anyhow::Result<usize
     Ok(0)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn unbind(store: &Store) -> anyhow::Result<()> {
     if available(store)? {
         store.db.execute("DELETE FROM point_cuts", [])?;
@@ -253,7 +253,7 @@ pub(super) fn unbind(store: &Store) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn committed_slots(store: &Store, active: &Cut) -> anyhow::Result<[bool; 3]> {
     let mut retained = [false; 3];
     retained[certificate_slot(store, active)?] = true;
@@ -321,7 +321,7 @@ pub(super) fn retain(
     Ok(slot)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn reclaim(store: &Store) -> anyhow::Result<()> {
     if !available(store)? {
         return Ok(());
@@ -350,7 +350,7 @@ pub(super) fn reclaim(store: &Store) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn reserve(store: &Store, bytes: i64, count: i64) -> anyhow::Result<bool> {
     let (items, charged): (i64, i64) = store.db.query_row(
         "SELECT items,bytes FROM point_history WHERE id=1",
