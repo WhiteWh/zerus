@@ -2482,6 +2482,9 @@ Enter and Shift+Enter in the message field, Escape, Tab and Shift+Tab, Tab to ta
 a suggestion, list navigation keys, Menu and Shift+F10, Ctrl/Command-click,
 Space and Escape during voice capture, Ctrl+Shift+C/V (⌘C/⌘V on macOS) and
 Shift+PgUp/PgDn in Terminal, and Alt+↑/↓ in the project list on the Projects page.
+Press Escape anywhere in the panel to close it and return focus to the previous
+control. Clicking outside, moving focus out of the panel or switching windows
+also closes it and leaves focus at the new destination.
 
 <a id="activity"></a>
 
