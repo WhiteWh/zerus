@@ -174,12 +174,19 @@ pub(crate) struct Reader(
 #[must_use]
 pub(super) struct SourceChecks<'a> {
     pub reader: &'a Reader,
-    watch: bool,
+    watch: Option<WatchChecks<'a>>,
+}
+
+// Only the selected root path can cross into a verification helper.
+// Each range owns its directory pin and never receives a SQLite reader.
+#[must_use]
+pub(super) struct WatchChecks<'a> {
+    root: &'a Path,
     parent: Option<(String, Directory)>,
     remaining: usize,
 }
 
-impl SourceChecks<'_> {
+impl WatchChecks<'_> {
     fn close_parent(&mut self) -> anyhow::Result<()> {
         if let Some((_, parent)) = self.parent.take() {
             checked(parent.verify_listing()).map_err(|_| PublicationPending::ListingDirectoryStamp(
@@ -194,15 +201,10 @@ impl SourceChecks<'_> {
     }
 
     pub fn matches(&mut self, source: &str, stamp: &str) -> anyhow::Result<bool> {
-        if !self.watch {
-            return self.reader.source_matches(source, stamp);
-        }
-        let key = Key(source.to_owned());
-        key.validate()?;
-        let (folder, name) = source.rsplit_once('/').unwrap_or(("", source));
+        let (folder, name) = Key::parts(source)?;
         if self.remaining == 0 || self.parent.as_ref().is_none_or(|(path, _)| path != folder) {
             self.close_parent()?;
-            let (parent, _) = self.reader.0.source_parent(&key)?;
+            let parent = store::binding_parent(self.root, folder)?;
             self.parent = Some((folder.to_owned(), parent));
             self.remaining = WATCH_ROWS;
         }
@@ -212,6 +214,19 @@ impl SourceChecks<'_> {
             return Ok(false);
         };
         Ok(stamp.len() <= 1024 && store::version(&file)? == stamp)
+    }
+}
+
+impl SourceChecks<'_> {
+    pub fn finish(self) -> anyhow::Result<()> {
+        self.watch.map_or(Ok(()), WatchChecks::finish)
+    }
+
+    pub fn matches(&mut self, source: &str, stamp: &str) -> anyhow::Result<bool> {
+        match &mut self.watch {
+            Some(checks) => checks.matches(source, stamp),
+            None => self.reader.source_matches(source, stamp),
+        }
     }
 
     pub fn verify(&mut self, source: &str, stamp: &str) -> anyhow::Result<()> {
@@ -250,8 +265,12 @@ fn pause_reader(root: &Path, point: &str) {
 }
 
 impl Reader {
+    pub(super) fn watch_checks(&self) -> WatchChecks<'_> {
+        WatchChecks { root: &self.0.root.path, parent: None, remaining: 0 }
+    }
+
     pub(super) fn source_checks(&self, watch: bool) -> SourceChecks<'_> {
-        SourceChecks { reader: self, watch, parent: None, remaining: 0 }
+        SourceChecks { reader: self, watch: watch.then(|| self.watch_checks()) }
     }
     pub(super) fn verify_source(&self, source: &str, stamp: &str) -> anyhow::Result<()> {
         self.source_checks(false).verify(source, stamp)

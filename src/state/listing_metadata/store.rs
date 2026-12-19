@@ -627,19 +627,8 @@ impl Store {
         self.verify()
     }
     pub fn source_parent(&self, key: &Key) -> anyhow::Result<(Directory, String)> {
-        key.validate()?;
-        let mut parent = checked(Directory::open_listing(&self.root.path))?;
-        let path = Path::new(&key.0);
-        for part in path.parent().unwrap().components() {
-            parent = checked(
-                parent.child(
-                    part.as_os_str()
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("Invalid display source"))?,
-                ),
-            )?;
-        }
-        Ok((parent, path.file_name().unwrap().to_str().unwrap().into()))
+        let (folder, leaf) = Key::parts(&key.0)?;
+        Ok((binding_parent(&self.root.path, folder)?, leaf.into()))
     }
     pub fn source_stamp(&self, key: &Key) -> anyhow::Result<Option<String>> {
         let (parent, name) = self.source_parent(key)?;
@@ -654,6 +643,16 @@ impl Store {
         Ok(stamp)
     }
 }
+pub(super) fn binding_parent(root: &Path, folder: &str) -> anyhow::Result<Directory> {
+    let mut parent = checked(Directory::open_listing(root))?;
+    if !folder.is_empty() {
+        for component in folder.split('/') {
+            parent = checked(parent.child(component))?;
+        }
+    }
+    Ok(parent)
+}
+
 pub(super) fn version(file: &File) -> anyhow::Result<String> {
     Ok(version_and_length(file)?.0)
 }

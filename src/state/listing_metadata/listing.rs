@@ -4,6 +4,7 @@ use zerus_client_core::source;
 
 mod compact;
 mod saved;
+mod verify;
 
 const COMPAT_ENTRIES: usize = 256;
 const COMPAT_BYTES: u64 = 16 << 20;

@@ -251,7 +251,7 @@ impl WatchWalk {
         check_disable_marker(root)?;
         let until = Instant::now() + Duration::from_secs(10);
         let observation = storage::listing_scope::Scope::enter(until);
-        self.witnesses.borrow().verify(root, self.reader.source_checks(true), until, true)?;
+        self.witnesses.borrow().verify_watch(root, &self.reader, until)?;
         observation.verify().map_err(anyhow::Error::msg)?;
         let original = &self.original.cut;
         let store = WatchCut::read(
