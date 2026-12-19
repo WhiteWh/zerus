@@ -12,6 +12,7 @@ import { range, revisit } from "./time";
 
 const loads = vi.fn();
 let withForecast = false;
+let withMachines = false;
 vi.mock("./data", () => ({
   loader: (callback: (result: Result, q: Query) => void) => ({
     load: async (times: number[]) => {
@@ -43,7 +44,10 @@ vi.mock("./data", () => ({
     query: (q: Query) =>
       callback(
         project(
-          (withForecast ? q.time.slice(0, -1) : [q.time[0]]).map((t) => [
+          withMachines ? [
+            [q.time[0], "codex", "s", "", "", 100, 50, null, null, null, null, null, "alpha"],
+            [q.time[1], "codex", "t", "a", "", 50, 25, null, null, null, null, null, "beta"],
+          ] : (withForecast ? q.time.slice(0, -1) : [q.time[0]]).map((t) => [
             t,
             "codex",
             "s",
@@ -60,6 +64,7 @@ vi.mock("./data", () => ({
             session: new Map(),
             project: new Map(),
             machine: "Example",
+            machines: new Map([["alpha", "Studio"], ["beta", "Laptop"]]),
             account: withForecast ? new Map([["a", { id: "a", name: "Studio", slot: 0 }]]) : new Map(),
           },
           q,
@@ -69,6 +74,33 @@ vi.mock("./data", () => ({
     stop: () => {},
   }),
 }));
+it("groups the chart by computer, drills into one and restores the grouping on Back", async () => {
+  withMachines = true;
+  const root = document.createElement("div");
+  document.body.append(root);
+  const stop = render(() => createComponent(TokenUsage, {}), root);
+  const modes = () => [...root.querySelectorAll<HTMLButtonElement>(".tu-chart-head > .tu-segment button")];
+  const selected = () => modes().find((button) => button.getAttribute("aria-pressed") === "true")?.textContent;
+  try {
+    await vi.waitFor(() => expect(modes().map((button) => button.textContent)).toContain("Machines"));
+    expect(root.querySelector<HTMLElement>(".tu-name[title*=profile]")?.textContent).toContain("Unassigned");
+    modes().find((button) => button.textContent === "Machines")!.click();
+    await vi.waitFor(() => expect(selected()).toBe("Machines"));
+    const machines = () => [...root.querySelectorAll(".tu-keys .mach-label")].map((el) => el.textContent);
+    expect(machines()).toEqual(["Studio", "Laptop"]);
+    root.querySelector<HTMLButtonElement>(".tu-keys button")!.click();
+    await vi.waitFor(() => expect(selected()).toBe("Categories"));
+    expect(modes().map((button) => button.textContent)).not.toContain("Machines");
+    expect(root.querySelector(".tu-legend h3")?.textContent).toBe("Token breakdown");
+    root.querySelector<HTMLButtonElement>(".tu-back")!.click();
+    await vi.waitFor(() => expect(selected()).toBe("Machines"));
+    expect(machines()).toEqual(["Studio", "Laptop"]);
+  } finally {
+    stop();
+    root.remove();
+    withMachines = false;
+  }
+});
 it("keeps projections out of totals, toggles locally and drills into a historical week", async () => {
   const inspect = vi.spyOn(bridge, "accountsView").mockResolvedValue(emptyAccounts());
   withForecast = true;

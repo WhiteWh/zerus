@@ -67,7 +67,7 @@ export interface Query {
   interval: import("./time").Interval;
   focus: number;
   group: Dimension;
-  color: "component" | "session" | "account";
+  color: "component" | "session" | "account" | "machine";
   filters: Filters;
   page: number;
   search: string;
@@ -91,6 +91,8 @@ export interface Entry extends Sum {
   label: Label;
 }
 export interface Result {
+  color: Query["color"];
+  machineCount: number;
   limitSlots: number[];
   total: Sum;
   full: Sum;
@@ -242,6 +244,7 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
   const matches = new Map<string, Sum>(),
     sessions = new Map<string, Sum>(),
     series = new Map<string, Sum>();
+  const machines = new Set<string>();
   const seriesBins = bins.map(() => new Map<string, Sum>());
   const models = new Map<string, string>();
   const label = (k: Group, id: string): Label => identity(names, q, k, id, models.get(id));
@@ -286,7 +289,9 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
     const slot = names.account.get(f[3])?.slot;
     if (slot !== undefined) limitSlots.add(slot);
     merge(bins[lo], sum);
-    if (q.color !== "component") {
+    // Focus narrows the totals and legend, but the chart still shows the entire range.
+    if (sum.total > 0) machines.add(key(f, "machine", names));
+    if (q.color !== "component" && (q.color !== "machine" || sum.total > 0)) {
       const id = key(f, q.color, names);
       tally(series, id, sum);
       tally(seriesBins[lo], id, sum);
@@ -300,7 +305,7 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
   const bySize = (a: [string, Sum], b: [string, Sum]) => b[1].total - a[1].total || a[0].localeCompare(b[0]);
   let top: [string, Sum] | undefined;
   for (const entry of sessions) if (!top || bySize(entry, top) < 0) top = entry;
-  const colors = q.color;
+  const colors = q.color === "machine" && machines.size < 2 ? "component" : q.color;
   const keys = [...series]
     .sort(bySize)
     .slice(0, 4)
@@ -330,6 +335,8 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
         a.label.id.localeCompare(b.label.id),
     );
   return {
+    color: colors,
+    machineCount: machines.size,
     limitSlots: [...limitSlots],
     total,
     full,
