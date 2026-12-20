@@ -564,7 +564,7 @@ fn display_feed_cannot_admit_delivery_or_retire_a_read() {
     seen["read"] = json!({"conversation_id":"conversation","reply_id":"reply","attention_signature":"attention"});
     f.source(seen, false);
     assert!(f.runtime.sources.eligible(&f.store).unwrap().is_empty());
-    assert!(f.runtime.sources.page(&mut f.store).unwrap().is_empty());
+    assert!(f.runtime.sources.page(&f.store).unwrap().candidates.is_empty());
     assert_eq!(reads::status(&f.store.db).unwrap()["pending"], 1);
     f.runtime.sources.native_fixture(&f.store, "");
     f.runtime.sources.observe_reads(&mut f.store).unwrap();
@@ -637,7 +637,7 @@ fn cancelled_answer_finish_with_due_scan(stopping: bool) {
     f.active();
     f.enabled(true);
     f.source(row(), true);
-    let candidate = f.runtime.sources.page(&mut f.store).unwrap().remove(0);
+    let candidate = f.runtime.sources.page(&f.store).unwrap().candidates.remove(0);
     let mut journal = approval_log::open(&f.runtime.approval_root).unwrap();
     let r = approval_log::begin(
         &mut journal,
@@ -920,6 +920,167 @@ fn retained_native_resources_hold_slots_and_prevent_a_false_drained_status() {
     assert!(!f.runtime.drained());
     drop(resources);
     assert!(f.runtime.drained());
+}
+
+fn child(state: &str) -> Value {
+    let mut child = row();
+    child["state"] = json!(state);
+    child["process_state"] = json!(if state == "running" {
+        "running"
+    } else {
+        "exited"
+    });
+    child["phase"] = json!("idle");
+    child["activity"] = json!("idle");
+    child["human_request"] = json!(false);
+    child["parent"] = json!({
+        "machine":"11111111-1111-4111-8111-111111111111",
+        "session_id":"22222222-2222-4222-8222-222222222222",
+        "name":"claude/example/lead","state":"live"
+    });
+    child
+}
+
+fn pending(f: &Fixture) -> Vec<reads::Pending> {
+    let db = &f.store.db;
+    reads::page(db, 0, reads::watermark(db).unwrap(), 16).unwrap()
+}
+
+#[test]
+fn supervised_child_auto_reads_only_the_finished_reply_until_the_host_confirms() {
+    for state in ["paused", "stopped", "running"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut f = Fixture::new(Arc::new(move |inv, _, _, _| {
+            assert!(inv.args.iter().any(|a| a == "read"));
+            let input: Value = serde_json::from_slice(inv.stdin.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                input,
+                json!({"run_id":"run","conversation_id":"conversation",
+                "reply_id":"reply","attention_signature":null})
+            );
+            count.fetch_add(1, Ordering::SeqCst);
+            Exit::Code {
+                code: 0,
+                stderr: String::new(),
+                stdout: serde_json::to_vec(
+                    &json!({"ok":true,"applied":{"reply_id":true,"attention_signature":false}}),
+                )
+                .unwrap(),
+            }
+        }));
+        f.active();
+        let mut row = child(state);
+        f.source(row.clone(), true);
+        f.scan();
+        let queued = pending(&f);
+        assert_eq!(queued.len(), 1, "{state}");
+        assert_eq!(
+            queued[0].mark,
+            reads::ReadMark {
+                attention_signature: None,
+                ..mark()
+            }
+        );
+        f.runtime.scan_page(&mut f.store);
+        assert_eq!(pending(&f), queued);
+        f.runtime.poll(&mut f.store);
+        f.tick_until(|r| r.jobs.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pending(&f), queued);
+        row["read"] = json!({"conversation_id":"conversation","reply_id":"reply"});
+        f.source(row.clone(), true);
+        f.scan();
+        assert!(pending(&f).is_empty());
+        row["reply_id"] = json!("next");
+        f.source(row, true);
+        f.scan();
+        assert_eq!(pending(&f)[0].mark.reply_id.as_deref(), Some("next"));
+    }
+}
+
+#[test]
+fn supervised_child_requires_a_fresh_unambiguous_native_row_and_an_idle_queue() {
+    let mut f = Fixture::new(quiet());
+    let row = child("paused");
+    f.source(row.clone(), true);
+    f.runtime.scan_page(&mut f.store);
+    assert!(pending(&f).is_empty());
+    f.source(row.clone(), false);
+    f.active();
+    f.runtime.scan_page(&mut f.store);
+    assert!(pending(&f).is_empty());
+    f.source(row.clone(), true);
+    f.runtime.sources.age_fixture(Duration::from_secs(16));
+    f.runtime.scan_page(&mut f.store);
+    assert!(pending(&f).is_empty());
+    let mut other = child("running");
+    other["run_id"] = json!("other");
+    f.source_rows(vec![
+        CatalogItem {
+            key: "run:run".into(),
+            row: row.clone(),
+        },
+        CatalogItem {
+            key: "run:other".into(),
+            row: other,
+        },
+    ]);
+    f.runtime.scan_page(&mut f.store);
+    assert!(pending(&f).is_empty());
+    let manual = reads::ReadMark {
+        reply_id: None,
+        ..mark()
+    };
+    reads::enqueue(&mut f.store.db, &id(), &manual, now()).unwrap();
+    let before = pending(&f);
+    f.source(row, true);
+    f.runtime.scan_page(&mut f.store);
+    assert_eq!(pending(&f), before);
+}
+
+#[test]
+fn supervised_child_keeps_person_requests_unknown_and_unfinished_replies_unread() {
+    let mut f = Fixture::new(quiet());
+    f.active();
+    let mut ineligible = |row: Value| {
+        f.source_rows(vec![CatalogItem {
+            key: zerus_watch_protocol::catalog_key(&row).unwrap(),
+            row,
+        }]);
+        f.runtime.scan_page(&mut f.store);
+        pending(&f).is_empty()
+    };
+    for change in [
+        json!({"parent":null}),
+        json!({"human_request":true}),
+        json!({"human_request":null}),
+        json!({"phase":"approval"}),
+        json!({"subagents":{"x":{"state":"approval"}}}),
+        json!({"activity_summary":"Sign in required"}),
+        json!({"activity":"busy"}),
+        json!({"process_work":{"count":1}}),
+        json!({"state":"archived"}),
+        json!({"run_id":null}),
+        json!({"reply_id":"a".repeat(257)}),
+        json!({"tracked":false}),
+    ] {
+        let mut row = child("running");
+        row.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        assert!(ineligible(row), "{change}");
+    }
+    for state in ["saved", "missing", "archived"] {
+        let mut row = child("paused");
+        row["parent"]["state"] = json!(state);
+        assert!(ineligible(row));
+    }
+    for field in ["human_request", "attention_signature"] {
+        let mut row = child("paused");
+        row.as_object_mut().unwrap().remove(field);
+        assert!(ineligible(row));
+    }
 }
 
 #[test]

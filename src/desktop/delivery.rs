@@ -786,9 +786,14 @@ impl Runtime {
 
     fn scan_page(&mut self, store: &mut Store) {
         match self.sources.page(store) {
-            Ok(candidates) => {
+            Ok(found) => {
+                if self.reads_ready()
+                    && reads::enqueue_replies(&mut store.db, &found.replies, now()).is_err()
+                {
+                    self.read_error = Some("read_admission_unavailable");
+                }
                 if self.approving() {
-                    for candidate in candidates {
+                    for candidate in found.candidates {
                         self.inspect(store, candidate);
                     }
                 }
