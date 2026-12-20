@@ -144,6 +144,10 @@ class HookJournal:
         self.times["journal_first"].append(first - start)
         self.times["journal_last"].append(last - start)
         self.times["journal_span"].append(last - first)
+        if self.tools and activity == "idle":
+            post = max(t for _, _, kind, t in rows if kind == "PostToolUse") * 1000
+            self.times.setdefault("last_post_tool", []).append(post - start)
+            self.times.setdefault("last_stop", []).append(last - start)
 
 
 def transitions(args, fixture, names, times, after_group=None, before_group=None):
@@ -208,6 +212,19 @@ def advances(fixture, runs, activity, initial, accounting=None):
     if accounting is not None:
         change["cloned_rows"] = clones - initial[2]
     return change
+
+
+def raise_revision_floor(fixture, runs, baseline):
+    """Model history retention while Watch still holds the pre-burst cursor."""
+    _, through, _ = index_position(fixture, runs, "busy")
+    if through <= baseline[1]:
+        raise RuntimeError("The first group did not advance the fixture index")
+    path = fixture.root / "state/listing-metadata/certified/index.sqlite3"
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+        # Simulate the read floor only. Keep the actual records, including
+        # any predecessor evidence still needed by the active point proof.
+        with db:
+            db.execute("UPDATE source_change_state SET floor=max(floor,?) WHERE id=1", (through,))
 
 
 @contextlib.contextmanager
@@ -343,7 +360,7 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
         before = previous = watch.listing_counters(1)
         if args.stages and "last_refresh" not in before:
             raise RuntimeError("This Watch build does not report refresh stages")
-        if args.during_walk and "walk" not in before:
+        if (args.during_walk or args.start_during_walk) and "walk" not in before:
             raise RuntimeError("This Watch build does not report walk dispatch")
         if args.idle_before or args.idle_after:
             active = process_cpu(watch.process)
@@ -359,12 +376,15 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
 
         stages = []
         walks = []
+        deliveries = {}
         during = 0
 
         def wait_for_walk(i):
             # Change a global input in the private fixture, leaving all rows
             # intact. Wait outside the sample for an actual dispatch.
             nonlocal previous
+            if args.start_during_walk and i:
+                return
             (fixture.root / "state/favorites.json").write_text("{}" + " " * (i % 2))
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
@@ -379,6 +399,10 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
 
         def after_group(i, status, start, journal):
             nonlocal previous, during
+            deliveries.setdefault(status, []).append(samples[-1])
+            if journal:
+                deliveries.setdefault("last_event_to_" + status, []).append(
+                    samples[-1] - journal.times["journal_last"][-1])
             report = watch.listing_counters(200 + i, check_catalog=count_late if journal else None)
             if args.stages:
                 current = report.get("walk")
@@ -398,6 +422,8 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
             if args.verbose:
                 print(i, status, round(samples[-1], 1), elapsed_ms(report, previous),
                       report["counts"]["full_walks"] - previous["counts"]["full_walks"], flush=True)
+            if args.revision_gap and not i:
+                raise_revision_floor(fixture, runs, baseline)
             if args.during_walk:
                 # The early delta is useful only if a successful replacement
                 # cannot roll it back. Keep checking late frames through the
@@ -414,7 +440,7 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
         with trace as publishers:
             times = {}
             callback = after_group if args.verbose or args.stages else None
-            gate = wait_for_walk if args.during_walk else None
+            gate = wait_for_walk if args.during_walk or args.start_during_walk else None
             for i, activity, status, start in transitions(args, fixture, runs, times, callback, gate):
                 pending = keys.copy()
                 deadline = time.monotonic() + 30
@@ -442,6 +468,7 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                         raise RuntimeError(f"Unexpected active tools in group {i}")
         if stages:
             times.update({k: distribution([sample[k] for sample in stages]) for k in stages[0]})
+        times.update({k: distribution(values) for k, values in deliveries.items()})
         if args.idle_before or args.idle_after:
             cpu["active_wall_seconds"] = round(time.monotonic() - active_start, 3)
             cpu["active_seconds"] = round(process_cpu(watch.process) - active, 3)
@@ -453,8 +480,17 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
             # final settling time. Reject stale deltas during both waits.
             drain(1, activity)
             idle_interval(args.idle_after, activity, "after_seconds")
-            final = watch.listing_counters(3, check_catalog=count_late)["counts"]
+            settled = watch.listing_counters(3, check_catalog=count_late)
+            final = settled["counts"]
             cpu["after_walks"] = final["full_walks"] - counters["full_walks"]
+            if "walk" in settled:
+                cpu["last_walk_accepted"] = settled["walk"]["accepted"]
+                cpu["after_retries"] = final["publication_retries"] - counters["publication_retries"]
+                if args.start_during_walk and not cpu["last_walk_accepted"]:
+                    raise RuntimeError("No accepted replacement by the end of the quiet interval")
+                if args.revision_gap and not any(final[k].get("revision_gap", 0) > before["counts"][k].get("revision_gap", 0)
+                                                     for k in ("scheduled", "coalesced")):
+                    raise RuntimeError("Watch did not observe the requested retention gap")
             if "quiet_polls" in final:
                 cpu["after_quiet_polls"] = final["quiet_polls"] - counters["quiet_polls"]
         print(json.dumps(dict(platform=sys.platform, jitter=args.jitter, tool_events=args.tool_events,
@@ -466,6 +502,8 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                               idle_after=args.idle_after,
                               stage_samples=len(stages) if args.stages else None,
                               forced_walk=args.during_walk,
+                              start_during_walk=args.start_during_walk,
+                              revision_gap=args.revision_gap,
                               delivered_during_walk=during if args.stages and "walk" in before else None,
                               walk_samples=len(walks) if args.stages else None,
                               walk_overlap_ms=distribution(walks) if walks else None,
@@ -632,7 +670,12 @@ def main():
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--journal", action="store_true", help="Check hook order and measure first to last event in each group.")
     parser.add_argument("--stages", action="store_true", help="Time desktop delivery or Watch refresh stages with --watch-only --journal.")
-    parser.add_argument("--during-walk", action="store_true", help="Start each group during an indexed replacement walk.")
+    walks = parser.add_mutually_exclusive_group()
+    walks.add_argument("--during-walk", action="store_true", help="Start each group during an indexed replacement walk.")
+    walks.add_argument("--start-during-walk", action="store_true",
+                       help="Start a burst during one replacement and check recovery after idle.")
+    parser.add_argument("--revision-gap", action="store_true",
+                        help="Raise the private revision floor after the first group during a replacement.")
     parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion in Watch.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count publisher retries and gaps.")
@@ -653,6 +696,10 @@ def main():
         parser.error("--stages with --watch-only requires --journal")
     if args.during_walk and not (args.watch_only and args.stages and args.journal):
         parser.error("--during-walk requires --watch-only --stages --journal")
+    if args.start_during_walk and not (args.watch_only and args.stages and args.journal and args.idle_after):
+        parser.error("--start-during-walk requires --watch-only --stages --journal --idle-after")
+    if args.revision_gap and not (args.start_during_walk and args.events >= 2):
+        parser.error("--revision-gap requires --start-during-walk and at least two groups")
     if args.count_clones and not args.watch_only:
         parser.error("--count-clones requires --watch-only")
     if args.trace_publishers and (not args.watch_only or sys.platform not in ("linux", "darwin")):

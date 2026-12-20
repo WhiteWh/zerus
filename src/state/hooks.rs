@@ -2186,17 +2186,24 @@ fn format_agent(record: &str, environment: Option<String>) -> String {
     }
 }
 
-/// Only task tracking, terminal prompt attribution and advisor context
-/// consume this proof. Avoid a process ancestry walk for unrelated events
-/// under the writer lock. Session admission and clear checks are separate.
-fn needs_main_codex_caller(record: &Value, event: &Value) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CodexProof {
+    Skip,
+    Immediate,
+    AdvisorOnly,
+}
+
+/// Session admission and clear checks are separate. An ordinary completed
+/// tool only needs a caller proof if there is advisor context to deliver.
+fn codex_proof(record: &Value, event: &Value) -> CodexProof {
     if record["agent"] != "codex" || !string(event, "agent_id").is_empty() {
-        return false;
+        return CodexProof::Skip;
     }
     match string(event, "hook_event_name") {
-        "PreToolUse" => codex_tasks::task_tool(event),
-        "PostToolUse" | "SessionStart" | "UserPromptSubmit" | "PostCompact" => true,
-        _ => false,
+        "PreToolUse" | "PostToolUse" if codex_tasks::task_tool(event) => CodexProof::Immediate,
+        "SessionStart" | "UserPromptSubmit" | "PostCompact" => CodexProof::Immediate,
+        "PostToolUse" => CodexProof::AdvisorOnly,
+        _ => CodexProof::Skip,
     }
 }
 
@@ -2670,8 +2677,8 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
     processes::observe(&mut record, &event);
     keep_warm::observe(&mut record, &mut event, now());
     // macOS launches ps for each ancestor. Keep the existing lookup on other platforms.
-    let main_codex = (!cfg!(target_os = "macos") || needs_main_codex_caller(&record, &event))
-        && external_agents::main_codex_hook(&record);
+    let proof = if cfg!(target_os = "macos") { codex_proof(&record, &event) } else { CodexProof::Immediate };
+    let main_codex = proof == CodexProof::Immediate && external_agents::main_codex_hook(&record);
     if main_codex && codex_tasks::observe(&mut record, &event) {
         // A newly created task can emit its own SessionStart immediately.
         // Do not let a busy activity journal lose the main/task distinction.
@@ -2751,7 +2758,7 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
     };
     let task_text = tasks.as_ref().and_then(|value| value["hookSpecificOutput"]["additionalContext"].as_str());
     let advisor_agent = match string(&record, "agent") {
-        "codex" if main_codex => "codex",
+        "codex" if main_codex || proof == CodexProof::AdvisorOnly => "codex",
         "claude" if caller.foreground_claude() => "claude",
         "kimi" => "kimi",
         _ => "",
@@ -2761,13 +2768,18 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
         let child = string(&event, "agent_id");
         let reset_context = kind == "PostCompact"
             || kind == "SessionStart" && matches!(string(&event, "source"), "compact" | "clear");
-        if reset_context && (child.is_empty() || advisor_agent == "kimi" && child == "main")
+        if reset_context && proof != CodexProof::AdvisorOnly
+            && (child.is_empty() || advisor_agent == "kimi" && child == "main")
             && event["keep_warm"].is_null() {
             record.as_object_mut().unwrap().remove("advisor_context");
         }
         advisor_context_event(advisor_agent, &event, acceptance_allowed)
     } else { None };
-    let advisor = advisor_event.and_then(|_| crate::tasks::advisor::turn_context(&root(), &record));
+    // An ordinary Codex PostToolUse cannot reset the advisor marker. Read
+    // the indexed setting first and require the original caller before any
+    // output, generated-context bookkeeping or marker change.
+    let advisor = advisor_event.and_then(|_| crate::tasks::advisor::turn_context(&root(), &record))
+        .filter(|_| proof != CodexProof::AdvisorOnly || external_agents::main_codex_hook(&record));
     let chunks: Vec<_> = hint.into_iter().chain(task_text).chain(advisor.as_ref().map(|value| value.text.as_str())).collect();
     output.context = chunks.join("\n\n");
     if !output.context.is_empty() {
@@ -2813,16 +2825,19 @@ mod tests {
         let record = json!({"agent":"codex"});
         for kind in ["SessionStart", "PostCompact", "UserPromptSubmit", "PostToolUse"] {
             let event = json!({"hook_event_name":kind});
-            assert!(needs_main_codex_caller(&record, &event));
-            assert!(!needs_main_codex_caller(&json!({"agent":"claude"}), &event));
-            assert!(!needs_main_codex_caller(&record, &json!({"hook_event_name":kind,"agent_id":"child"})));
+            let expected = if kind == "PostToolUse" { CodexProof::AdvisorOnly } else { CodexProof::Immediate };
+            assert_eq!(codex_proof(&record, &event), expected);
+            assert_eq!(codex_proof(&json!({"agent":"claude"}), &event), CodexProof::Skip);
+            assert_eq!(codex_proof(&record, &json!({"hook_event_name":kind,"agent_id":"child"})), CodexProof::Skip);
         }
         for verb in ["create_thread", "fork_thread", "send_message_to_thread", "read_thread"] {
-            let event = json!({"hook_event_name":"PreToolUse","tool_name":format!("mcp__codex_tui__{verb}")});
-            assert!(needs_main_codex_caller(&record, &event));
+            for kind in ["PreToolUse", "PostToolUse"] {
+                let event = json!({"hook_event_name":kind,"tool_name":format!("mcp__codex_tui__{verb}")});
+                assert_eq!(codex_proof(&record, &event), CodexProof::Immediate);
+            }
         }
         for kind in ["PreToolUse", "Stop", "PermissionRequest", "SessionEnd"] {
-            assert!(!needs_main_codex_caller(&record, &json!({"hook_event_name":kind,"tool_name":"Bash"})));
+            assert_eq!(codex_proof(&record, &json!({"hook_event_name":kind,"tool_name":"Bash"})), CodexProof::Skip);
         }
     }
 
