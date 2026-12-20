@@ -91,6 +91,26 @@ def hold_publisher(fixture, milliseconds):
             release.join()
 
 
+def seed_history(path, count):
+    """Fill the private fixture before starting Watch, using the existing journal schema."""
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("""WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+            INSERT INTO events(name,conversation,payload)
+            SELECT 'codex/bench/history-' || (i%100), 'past-' || (i%2000), ? FROM n""",
+                   (count, json.dumps(dict(type="PreToolUse", tool="Read", text="x" * 256))))
+        db.commit()
+
+
+def watch_cpu(process):
+    """Process CPU in seconds, excluding external tools and the index worker."""
+    if sys.platform == "darwin":
+        value = subprocess.check_output(["ps", "-p", str(process.pid), "-o", "time="],
+                                        env=dict(os.environ, LC_ALL="C"), text=True)
+        return sum(float(part) * 60**i for i, part in enumerate(reversed(value.strip().split(":"))))
+    fields = Path(f"/proc/{process.pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
 class HookJournal:
     """Check only the fixture's new events after timing each complete group."""
 
@@ -126,7 +146,8 @@ class HookJournal:
         self.times["journal_span"].append(last - first)
 
 
-def transitions(args, fixture, names, times):
+def transitions(args, fixture, names, times, after_group=None):
+    journal = None
     if args.journal:
         journal = HookJournal(fixture.root / "state/events.sqlite3", names, args.tool_events)
     for i in range(args.events):
@@ -148,6 +169,8 @@ def transitions(args, fixture, names, times):
             yield i, activity, status, start
         if args.journal:
             journal.check(activity, start)
+        if after_group:
+            after_group(i, status, start, journal)
     if args.journal:
         times.update({key: distribution(values) for key, values in journal.times.items()})
 
@@ -244,6 +267,19 @@ def check_late_delta(frame, keys, activity):
             raise RuntimeError("Late catalog row has an unexpected key or activity")
 
 
+def refresh_times(before, after, seq, journal_ms, delivery_ms):
+    """Only attribute a delivery with a single matching observation and row read."""
+    prev, last = before["last_refresh"], after["last_refresh"]
+    seen, start, finish = (last[key] / 1000 for key in ("seen_us", "start_us", "finish_us"))
+    if (last["observations"] != prev["observations"] + 1 or last["journal_seq"] != seq
+            or after["counts"]["row_refreshes"] != before["counts"]["row_refreshes"] + 1
+            or after["counts"]["full_walks"] != before["counts"]["full_walks"]
+            or not journal_ms <= seen <= start <= finish <= delivery_ms):
+        return None
+    return dict(journal_to_watch_poll=seen - journal_ms, poll_to_read=start - seen,
+                read_to_apply=finish - start, apply_to_delivery=delivery_ms - finish)
+
+
 def watch_only(args, fixture, runs, accounting=None):
     """Isolate catalog rebuilds from the extra stages of a desktop run."""
     watch_type = runpy.run_path(str(Path(__file__).with_name("watch-scale.py")))["Watch"]
@@ -258,16 +294,28 @@ def watch_only(args, fixture, runs, accounting=None):
         keys = {"run:" + binding["run_id"] for binding in runs.values()}
         tool_paths = [(binding_file(fixture.root / "state", name, row), row["run_id"])
                       for name, row in runs.items()] if args.tool_events else []
-        deadline = time.monotonic() + 1 + args.idle_before
-        while time.monotonic() < deadline:
-            frame = watch.next(deadline)
-            if frame and frame.get("topic") == "catalog":
-                if frame["t"] != "delta" or frame.get("remove") or any(
-                        row["key"] not in keys or row["row"]["activity"] != "idle" for row in frame["upsert"]):
-                    raise RuntimeError("Unexpected change before the first event")
+
+        def drain(seconds):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                frame = watch.next(deadline)
+                if frame and frame.get("topic") == "catalog":
+                    check_late_delta(frame, keys, "idle")
+
+        drain(1)
+        cpu = {}
+        if args.idle_before:
+            idle = watch_cpu(watch.process)
+            drain(args.idle_before)
+            cpu["idle_seconds"] = round(watch_cpu(watch.process) - idle, 3)
         samples = []
         baseline = index_position(fixture, runs, "idle", accounting)
         before = previous = watch.listing_counters(1)
+        if args.stages and "last_refresh" not in before:
+            raise RuntimeError("This Watch build does not report refresh stages")
+        if args.idle_before:
+            active = watch_cpu(watch.process)
+            active_start = time.monotonic()
         late_rows = 0
 
         def count_late(frame):
@@ -277,10 +325,26 @@ def watch_only(args, fixture, runs, accounting=None):
             check_late_delta(frame, keys, activity)
             late_rows += len(frame["upsert"])
 
+        stages = []
+
+        def after_group(i, status, start, journal):
+            nonlocal previous
+            report = watch.listing_counters(200 + i, check_catalog=count_late if journal else None)
+            if args.stages:
+                sample = refresh_times(previous, report, journal.cursor, start + journal.times["journal_last"][-1],
+                                       start + samples[-1])
+                if sample is not None:
+                    stages.append(sample)
+            if args.verbose:
+                print(i, status, round(samples[-1], 1), elapsed_ms(report, previous),
+                      report["counts"]["full_walks"] - previous["counts"]["full_walks"], flush=True)
+            previous = report
+
         trace = publisher_trace(fixture) if args.trace_publishers else contextlib.nullcontext()
         with trace as publishers:
             times = {}
-            for i, activity, status, start in transitions(args, fixture, runs, times):
+            callback = after_group if args.verbose or args.stages else None
+            for i, activity, status, start in transitions(args, fixture, runs, times, callback):
                 pending = keys.copy()
                 deadline = time.monotonic() + 30
                 while pending:
@@ -305,12 +369,11 @@ def watch_only(args, fixture, runs, accounting=None):
                     tools = row.get("active_tools") or {}
                     if row["run_id"] != run_id or set(tools) != ({"bench"} if activity == "busy" else set()):
                         raise RuntimeError(f"Unexpected active tools in group {i}")
-                if args.verbose:
-                    report = watch.listing_counters(200 + i, check_catalog=count_late if args.journal else None)
-                    print(i, status, round(samples[-1], 1), elapsed_ms(report, previous),
-                          report["counts"]["full_walks"] - previous["counts"]["full_walks"],
-                          flush=True)
-                    previous = report
+        if stages:
+            times.update({k: distribution([sample[k] for sample in stages]) for k in stages[0]})
+        if args.idle_before:
+            cpu["active_wall_seconds"] = round(time.monotonic() - active_start, 3)
+            cpu["active_seconds"] = round(watch_cpu(watch.process) - active, 3)
         index = advances(fixture, runs, activity, baseline, accounting)
         report = watch.listing_counters(2, check_catalog=count_late if args.journal else None)
         counters = report["counts"]
@@ -319,6 +382,9 @@ def watch_only(args, fixture, runs, accounting=None):
                               live=len(runs), index=index, extra_walks=counters["full_walks"] - before["counts"]["full_walks"],
                               publishers=publishers, hold_publisher_ms=args.hold_publisher_ms, idle_before=args.idle_before,
                               cumulative_ms=elapsed_ms(report, before), late_rows=late_rows,
+                              history_events=args.history_events, watch_cpu=cpu,
+                              stage_samples=len(stages) if args.stages else None,
+                              refreshes=counters["row_refreshes"] - before["counts"]["row_refreshes"],
                               ms=dict(watch=distribution(samples), **times), counts=counters)), flush=True)
     finally:
         try:
@@ -462,6 +528,7 @@ def measure(args, fixture, runs, db, service, reports):
         times.update({k: distribution([s[k] for s in samples if k in s]) for k in fields})
         observed = sum("hook_to_index" in sample for sample in samples) if args.stages else None
         print(json.dumps(dict(platform=sys.platform, gui=bool(gui), jitter=args.jitter, live=len(keys), saved=args.saved, events=len(samples),
+                              history_events=args.history_events,
                               index=advances(fixture, runs, activity, baseline), index_samples=observed,
                               ms=times)), flush=True)
 
@@ -476,23 +543,26 @@ def main():
     parser.add_argument("--events", type=int, default=40)
     parser.add_argument("--live", type=int, default=1, help="Switch this many agents together. For GUI timing keep the last agent visible.")
     parser.add_argument("--saved", type=int, default=0)
+    parser.add_argument("--history-events", type=int, default=0, help="Preload up to 50,000 synthetic Activity events.")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--journal", action="store_true", help="Check hook order and measure first to last event in each group.")
-    parser.add_argument("--stages", action="store_true", help="Time the selected binding, certified row, Watch receipt and service write.")
+    parser.add_argument("--stages", action="store_true", help="Time desktop delivery or Watch refresh stages with --watch-only --journal.")
     parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion in Watch.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count publisher retries and gaps.")
     parser.add_argument("--hold-publisher-ms", type=int, default=0,
                         help="Hold the fixture writer gate once at the third round, up to 1000 ms.")
     parser.add_argument("--idle-before", type=int, default=0,
-                        help="Additional idle seconds after the initial Watch catalog.")
+                        help="Measure idle and active Watch CPU after startup. Supply the idle interval in seconds.")
     args = parser.parse_args()
     if args.events < 1 or args.saved < 0:
         parser.error("Expected positive events and nonnegative saved sessions")
+    if not 0 <= args.history_events <= 50000:
+        parser.error("Expected 0–50,000 history events.")
     if args.tool_events and not args.watch_only:
         parser.error("--tool-events requires --watch-only")
-    if args.stages and args.watch_only:
-        parser.error("--stages requires the desktop service")
+    if args.stages and args.watch_only and not args.journal:
+        parser.error("--stages with --watch-only requires --journal")
     if args.count_clones and not args.watch_only:
         parser.error("--count-clones requires --watch-only")
     if args.trace_publishers and (not args.watch_only or sys.platform not in ("linux", "darwin")):
@@ -532,6 +602,8 @@ def main():
         for _ in range(1, args.live):
             other = fixture.start("codex", "latency-" + secrets.token_hex(6))
             runs[other] = fixture.binding(other)
+        if args.history_events:
+            seed_history(root / "state/events.sqlite3", args.history_events)
         if args.saved:
             runpy.run_path(str(Path(__file__).with_name("search-scale.py")))["generate"](
                 root, args.saved, 0, with_jobs=False, distinct_transcripts=True)

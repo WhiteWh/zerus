@@ -11784,7 +11784,10 @@ notification preferences, waits, launches, renames, name routes, the archive
 folder and the DeepSeek and OpenCode bindings, and holds a read-only connection
 to the Activity journal. A changed binding, or new journal rows of its session,
 derives only that session's row again, through the steps and under the lock of
-the listing. Where parent links exist, their states are checked against the
+the listing. Watch finds the first and last retained Activity sequence numbers
+with two primary-key seeks in the same SQLite snapshot, including on resume.
+See the [journal and refresh measurements](benchmarks/2026-12-20-watch-journal.md).
+Where parent links exist, their states are checked against the
 whole roster so a derived child never reads its listed parent as missing and a parent's
 change reaches its children at once (zerus-sa9qn.16). Any other change lists
 all rows again. Watch normally debounces changes for 150 ms and leaves at
