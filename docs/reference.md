@@ -1211,15 +1211,19 @@ carry it as well; their tool and permission approvals, listed as pending
 questions, count as approvals. A supervised child is quiet
 only when its host reports `human_request: false` and the row itself shows no
 such approval or sign-in; a host that does not report it keeps every request
-visible. A quiet child behaves like a muted session: no system notification or
-attention contribution to the rail, tray, menu bar or project header counts,
-and gray badges and edge, while its status, Activity, unread reply,
-questions and approvals stay as they are. Nothing is marked read. Unlike a
-muted session, it leaves the **Needs attention** filter, and **Active** unless
-it is working, in Background, Scheduled or has a draft: its unread reply, retry
-or provider limit waits for the parent (zerus-sa9qn.18), on desktop, Android
-and iOS alike (zerus-sa9qn.19). Review later, the person's own mark, still
+visible. A quiet child has gray badges and edge, sends no system notification
+and adds nothing to the rail, tray, menu bar or project header attention counts.
+It leaves **Needs attention** and only stays in **Active** for work, Background,
+a wait, a schedule or a draft. **Review later**, the person's own mark, still
 counts and lists it. A person-only request notifies as for any session.
+
+The desktop service automatically marks a quiet child's completed reply read,
+including when the child is paused or stopped and the parent is still live.
+It uses a fresh host listing and the exact run, conversation and reply IDs.
+The host shares the mark with desktops and phones. While confirmation is
+pending the reply can still show a gray envelope. This never acknowledges an
+attention signature, answers a question or changes **Review later**. Muting a
+session alone does not mark its replies read.
 When the parent is paused, stopped, exited, archived, not listed on the
 child's computer (including a parent on another computer) or gone, the child
 is ordinary again: a pending request that waited quietly is announced once,

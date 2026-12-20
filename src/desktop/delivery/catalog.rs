@@ -56,6 +56,36 @@ fn bounded_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
     Ok(text.to_owned())
 }
 
+#[derive(Default)]
+pub(super) struct Discovery {
+    pub candidates: Vec<Candidate>,
+    pub replies: Vec<reads::ReadMark>,
+}
+
+/// Use the same explicit live-parent and person-only checks as the UI.
+/// Unread excludes unfinished turns, background work and observed replies.
+fn supervised_reply(computer: &str, row: &view::ViewRow) -> Option<reads::ReadMark> {
+    if !row.quiet
+        || !row.tracked
+        || !row.shared_read
+        || !row.unread
+        || !matches!(row.state.as_str(), "running" | "paused" | "stopped")
+    {
+        return None;
+    }
+    // The host's read command has narrower identity bounds than the ledger.
+    let identity = |value: &Option<String>| value.clone().filter(|id| id.len() <= 256);
+    let mark = reads::ReadMark {
+        computer: computer.to_owned(),
+        name: row.name.clone(),
+        run_id: identity(&row.run_id)?,
+        conversation_id: identity(&row.conversation_id)?,
+        reply_id: Some(identity(&row.reply_id)?),
+        attention_signature: None,
+    };
+    zerus_client_core::desktop::pending_reads::valid_mark(&mark).then_some(mark)
+}
+
 pub(super) struct Sources {
     epoch: String,
     native: BTreeMap<String, (Stamp, Instant)>,
@@ -341,11 +371,11 @@ impl Sources {
         };
     }
 
-    /// One bounded discovery page, never an all-session map. Every candidate
+    /// One bounded discovery page, never an all-session map. Every approval
     /// still needs a fresh native question inspection and durable reservation.
-    pub fn page(&mut self, store: &mut Store) -> Result<Vec<Candidate>> {
+    pub fn page(&mut self, store: &Store) -> Result<Discovery> {
         if self.native.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Discovery::default());
         }
         self.computer %= self.native.len();
         let (computer, (stamp, at)) = self
@@ -357,7 +387,7 @@ impl Sources {
         if at.elapsed() > FRESH || !self.current(&store.db, &stamp)? {
             self.cursor = None;
             self.computer += 1;
-            return Ok(Vec::new());
+            return Ok(Discovery::default());
         }
         let cursor = self
             .cursor
@@ -370,7 +400,7 @@ impl Sources {
                 // A replaced generation invalidates an existing page cursor.
                 // A failed first page is an actual catalog failure, not EOF.
                 if cursor.is_some() {
-                    return Ok(Vec::new());
+                    return Ok(Discovery::default());
                 }
                 return Err(error);
             }
@@ -380,20 +410,34 @@ impl Sources {
             self.computer += 1;
         }
         if !page.complete {
-            return Ok(Vec::new());
+            return Ok(Discovery::default());
         }
-        let mut candidates = Vec::new();
+        let mut found = Discovery::default();
         for item in page.rows {
             let row = view::row(&serde_json::from_str(&item.json)?);
+            if let Some(mark) = supervised_reply(&computer, &row) {
+                // A name-only selector must identify exactly one row, just
+                // as it must for observation of the host acknowledgement.
+                let duplicate: bool = store.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM desktop_catalog_rows
+                     WHERE generation=?1 AND CASE WHEN json_valid(json) THEN json_extract(json,'$.name') END=?2
+                     ORDER BY id LIMIT 1 OFFSET 1)",
+                    params![stamp.visible, mark.name],
+                    |r| r.get(0),
+                )?;
+                if !duplicate {
+                    found.replies.push(mark);
+                }
+            }
             if let Some(target) = policy::candidate(&computer, &row) {
-                candidates.push(Candidate {
+                found.candidates.push(Candidate {
                     target,
                     source: stamp.clone(),
                     key: item.key,
                 });
             }
         }
-        Ok(candidates)
+        Ok(found)
     }
 }
 

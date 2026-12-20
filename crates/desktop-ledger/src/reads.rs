@@ -136,6 +136,36 @@ fn refresh(tx: &Transaction<'_>, computer: &str) -> Result<()> {
     Ok(())
 }
 
+/// Admit one native catalog page of background reply acknowledgements.
+/// These have no frontend command to receipt. Never merge with or reschedule
+/// an existing intent (including an in-flight or backed-off manual read).
+pub fn enqueue_replies(db: &mut Connection, marks: &[ReadMark], now: i64) -> Result<()> {
+    let Some(first) = marks.first() else {
+        return Ok(());
+    };
+    ensure!(marks.len() <= PAGE_ROWS, "too many automatic reads");
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut added = false;
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO desktop_reads(key,computer,revision,mark,due_at,failures,unapplied,attempt,settled)
+             SELECT ?1,?2,1,?3,?4,0,0,NULL,0 WHERE NOT EXISTS (SELECT 1 FROM desktop_reads WHERE key=?1)",
+        )?;
+        for mark in marks {
+            ensure!(
+                mark.computer == first.computer && mark.attention_signature.is_none(),
+                "invalid automatic reply page"
+            );
+            added |= insert.execute(params![key(mark)?, mark.computer, encode(mark)?, now])? > 0;
+        }
+    }
+    if added {
+        refresh(&tx, &first.computer)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Safe while passive: records intent, never dispatches it. The service must
 /// commit this under FULL durability before reporting a frontend command queued.
 /// Exact request replay returns its original receipt, even after retirement.
