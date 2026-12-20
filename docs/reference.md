@@ -11788,6 +11788,14 @@ derives only that session's row again, through the steps and under the lock of
 the listing. Watch finds the first and last retained Activity sequence numbers
 with two primary-key seeks in the same SQLite snapshot, including on resume.
 See the [journal and refresh measurements](benchmarks/2026-12-20-watch-journal.md).
+On macOS, after a second without journal activity or a publication
+retry, an indexed Watch can check a fixed set of publication files
+and directories every 250 ms. After a successful empty read it can defer
+reopening the two listing databases until the first pulse at or after
+two seconds from that read. Activity, global inputs and the index switch
+retain their usual checks. A changed input, an uncertain observation or
+pending catalog work bypasses the shortcut. Watch still verifies the cut
+before applying changes. See the [idle measurements](benchmarks/2026-12-20-watch-idle.md).
 Where parent links exist, their states are checked against the
 whole roster so a derived child never reads its listed parent as missing and a parent's
 change reaches its children at once (zerus-sa9qn.16). Any other change lists
@@ -11913,6 +11921,13 @@ feed discards the batch and requires a fresh census.
 On macOS a native binding event starts a 70 ms quiet period outside the
 writer gate. Further binding events can extend the wait to 320 ms from
 the first observation. Loss or a half-full queue ends it immediately.
+After a second without a publication, incomplete step or busy WAL and
+a complete empty step, the worker can skip opening the certified
+writer while the [publication inputs](benchmarks/2026-12-20-watch-idle.md)
+stay unchanged and the native queue is empty. The two-second deadline
+is fixed. Shared index checks, reconciliation and native waits continue.
+Any queued event, pending barrier, prepared batch, ongoing census or
+deferred rename requires the normal path.
 Before taking the gate the worker can spend up to 60 ms collecting
 further keys through FSEvents markers. The stream requests immediate
 delivery of the first event after a quiet interval.

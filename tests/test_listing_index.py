@@ -1791,6 +1791,44 @@ import test_pause
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("tmux"), "Darwin FSEvents listing")
 class MacListingIndex(ListingIndex):
     __unittest_skip__ = sys.platform != "darwin" or not shutil.which("tmux")
+
+    def test_quiet_watch_still_observes_a_saved_edit_and_disable(self):
+        from test_watch import Stream
+
+        record, path = self.saved(1)
+        self.ready()
+        self.env['ZERUS_WATCH_PROFILE'] = '1'
+        stream = Stream(self, executable=HGS)
+        _, rows = self.watch_snapshot(stream)
+        self.assertEqual([item['key'] for item in rows], ['run:run-1'])
+
+        def ping(label):
+            stream.send(op='ping', id=label)
+            stream.next(lambda frame: frame['t'] == 'pong' and frame['id'] == label)
+
+        # A saved-only catalog has no live terminal probe to rescue a missed
+        # edit. The private worker publishes this change without a hook event.
+        stream.quiet(lambda f: f['t'] == 'delta' and f['topic'] == 'catalog', 2)
+        ping('quiet')
+        path.write_text(json.dumps(dict(record, prompt='Edited during idle')))
+        delta = stream.next(lambda f: f['t'] == 'delta' and any(
+            item['key'] == 'run:run-1' and item['row'].get('prompt') == 'Edited during idle'
+            for item in f['upsert']))
+        self.assertEqual(delta['remove'], [])
+        stream.quiet(lambda f: f['t'] == 'delta' and f['topic'] == 'catalog', 2)
+        self.assertEqual(self.call('listing-index', 'disable', '--json').returncode, 0)
+        path.unlink()
+        stream.next(lambda f: f['t'] == 'delta' and any(
+            item['key'] == 'run:run-1' for item in f['remove']))
+        ping('disabled')
+        self.assertEqual(stream.close(), 0)
+        prefix = 'ZERUS_WATCH_COUNTERS='
+        quiet, disabled = [json.loads(line[len(prefix):]) for line in stream.process.stderr
+                           if line.startswith(prefix)]
+        self.assertTrue(quiet['indexed'])
+        self.assertGreater(quiet['counts']['quiet_polls'], 0)
+        self.assertFalse(disabled['indexed'])
+
     for _case in dir(ListingIndex):
         if _case.startswith("test_") and _case not in {
             "test_worker_coalesces_releases_native_fds_and_resumes_after_crash",

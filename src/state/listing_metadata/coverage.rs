@@ -3,7 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
-const DIRECTORY: &str = "listing-coverage-v1";
+pub(super) const DIRECTORY: &str = "listing-coverage-v1";
 const MAX_BYTES: u64 = 1024;
 
 pub(super) fn directory(root: &Directory, create: bool) -> anyhow::Result<Directory> {

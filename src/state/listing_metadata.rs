@@ -10,6 +10,10 @@ use std::{
 mod changes;
 pub(super) mod control;
 mod coverage;
+#[cfg(all(unix, any(test, target_os = "macos")))]
+mod idle;
+#[cfg(target_os = "macos")]
+pub(crate) use idle::IdlePublication;
 mod damage;
 pub(in crate::state) use damage::Capture as DisplayIssueCapture;
 pub(crate) use damage::LIMIT as DISPLAY_ISSUE_LIMIT;
@@ -134,11 +138,7 @@ fn enabled(root: &Path) -> bool {
 }
 
 pub(crate) fn watch_enabled(root: &Path) -> bool {
-    if !changes::qualified() {
-        return false;
-    }
-    control::automatic(root);
-    enabled(root)
+    control::automatic(root)
 }
 
 pub(crate) fn repair_watch(root: &Path) {

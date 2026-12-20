@@ -4,11 +4,14 @@ use std::io::Read;
 
 pub(crate) const MARKER: &str = "session-listing-metadata-v1";
 
-/// Ordinary supported Linux use initializes its internal cache. Existing
+/// Ordinary use on supported hosts initializes its internal cache. Existing
 /// policy, including malformed or unreadable policy, is never overwritten.
-pub(super) fn automatic(root: &Path) {
-    if !changes::qualified() || enabled(root) {
-        return;
+pub(super) fn automatic(root: &Path) -> bool {
+    if !changes::qualified() {
+        return false;
+    }
+    if enabled(root) {
+        return true;
     }
     let initialize = || -> anyhow::Result<()> {
         let parent = checked(Directory::open(&crate::platform::canonical(root)?))?;
@@ -28,6 +31,7 @@ pub(super) fn automatic(root: &Path) {
         checked(parent.verify())
     };
     let _ = initialize(); // Advisory failure never changes canonical state.
+    enabled(root)
 }
 
 fn directory(root: &Path) -> anyhow::Result<Directory> {
