@@ -2923,12 +2923,21 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         catch(e:Exception) { error=e.message ?: "Could not resume encrypted phone enrollment." }
         finally { busy=false }
     }
-    fun disconnect(connection: Connection) = viewModelScope.launch {
+    /** WhiteWh fork: legacy connections whose gateway did not answer the revoke. */
+    var revokeUnreachable by mutableStateOf(setOf<String>()); private set
+    fun disconnect(connection: Connection, localOnly: Boolean = false) = viewModelScope.launch {
         if (busy) return@launch
         busy = true
         try {
-            try { if(connection.protocolVersion==1) api.revoke(connection) }
+            if (!localOnly) try { if(connection.protocolVersion==1) api.revoke(connection) }
             catch (e: RelayException) { if (e.status != 401) throw e }
+            catch (e: java.io.IOException) {
+                // WhiteWh fork: an address that no longer answers (a moved relay) may be forgotten on this phone only.
+                revokeUnreachable = revokeUnreachable + connection.id
+                error = "The gateway did not answer, so this phone is still allowed there. Try again, or forget the connection on this phone only and revoke the phone from a computer of this workspace."
+                return@launch
+            }
+            revokeUnreachable = revokeUnreachable - connection.id
             val current=connections
             val next=withContext(Dispatchers.IO) {
                 ConnectionRemoval.forget(connection,current,{ store.workspaceJournal.forget(it) },store::saveConnections)

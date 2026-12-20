@@ -28,7 +28,7 @@ private val Surface = Color(0xFF1C2229)
 private val Muted = Color(0xFFABB9CA)
 
 @Composable internal fun MachinesScreen(model: ZerusViewModel, live: Boolean, onPair: () -> Unit, onDisconnect: (Connection) -> Unit,
-    onNotifications: (Boolean) -> Unit, onLive: (Boolean) -> Unit) {
+    onNotifications: (Boolean) -> Unit, onLive: (Boolean) -> Unit, onForgetLocally: (Connection) -> Unit = {}) {
     var naming by remember { mutableStateOf<Machine?>(null) }
     var coloring by remember { mutableStateOf<Machine?>(null) }
     val trees = remember(model.machines) { MachineCatalog.groupsByConnection(model.machines) }
@@ -48,6 +48,8 @@ private val Muted = Color(0xFFABB9CA)
             Text(if (!BuildConfig.FIREBASE_ENABLED) "Push is unavailable in this build. Use the live connection."
                 else model.pushStatuses[connection.id].orEmpty().ifBlank { "Setting up Firebase push…" }, color = Muted, style = MaterialTheme.typography.bodySmall)
             TextButton(onClick = { onDisconnect(connection) }) { Text(if(connection.protocolVersion==2) "Forget encrypted connection" else "Disconnect workspace") }
+            if (connection.protocolVersion == 1 && connection.id in model.revokeUnreachable)
+                TextButton(onClick = { onForgetLocally(connection) }, enabled = !model.busy) { Text("Forget on this phone only") }
         } }
         OutlinedButton(onClick = onPair, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("Pair another workspace") }
         MobileSectionTitle("Notifications")

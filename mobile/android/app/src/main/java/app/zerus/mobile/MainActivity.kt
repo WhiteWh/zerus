@@ -223,13 +223,14 @@ class MainActivity : ComponentActivity() {
     var server by rememberSaveable { mutableStateOf("https://relay.zerus.dev") }
     var code by remember { mutableStateOf("") }
     var disconnect by remember { mutableStateOf<Connection?>(null) }
+    var forgetLocally by remember { mutableStateOf<Connection?>(null) }
     var review by remember { mutableStateOf<Draft?>(null) }
     var reviewOutgoing by remember { mutableStateOf<OutgoingMessage?>(null) }
     var discard by remember { mutableStateOf<Draft?>(null) }
     var stopRequest by remember { mutableStateOf<Pair<Session, Double>?>(null) }
     val readingPositions = model.readingPositions
     var messageJump by remember { mutableStateOf<ConversationMessageJump?>(null) }
-    if(pairing || disconnect != null || review != null || reviewOutgoing != null || discard != null || stopRequest != null) ObscureConversation()
+    if(pairing || disconnect != null || forgetLocally != null || review != null || reviewOutgoing != null || discard != null || stopRequest != null) ObscureConversation()
     val live = LiveConnectionService.running
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(model, lifecycle, updater) {
@@ -392,7 +393,7 @@ class MainActivity : ComponentActivity() {
                 3 -> MachinesScreen(model, live, onPair = { pairing = true }, onDisconnect = { disconnect = it },
                     onNotifications = { model.updateNotifications(it); if (it) onNotifications() }, onLive = {
                         if (it) onNotifications(); onLive(it)
-                    })
+                    }, onForgetLocally = { forgetLocally = it })
                 else -> AccountsScreen(model,onMachines = { tab=3 })
             } }
             }
@@ -413,6 +414,10 @@ class MainActivity : ComponentActivity() {
         text = { Text(if(connection.protocolVersion==2) "This erases this phone's connection keys. Saved drafts remain available. To revoke this phone across the workspace, remove it from an enrolled computer." else "This removes the gateway credential from this phone. Saved drafts remain available.") },
         confirmButton = { TextButton(onClick = { model.disconnect(connection); disconnect = null }) { Text(if(connection.protocolVersion==2) "Forget connection" else "Disconnect") } },
         dismissButton = { TextButton(onClick = { disconnect = null }) { Text("Cancel") } }) }
+    forgetLocally?.let { connection -> ZerusAlertDialog(onDismissRequest = { forgetLocally = null }, title = { Text("Forget ${connection.displayName} on this phone only?") },
+        text = { Text("The gateway did not answer. This removes the connection from this phone, but the phone stays allowed on the gateway until you revoke it from a computer of this workspace (Settings > Mobile). Saved drafts remain available.") },
+        confirmButton = { TextButton(onClick = { model.disconnect(connection, localOnly = true); forgetLocally = null }) { Text("Forget on this phone") } },
+        dismissButton = { TextButton(onClick = { forgetLocally = null }) { Text("Cancel") } }) }
     review?.let { draft -> ZerusAlertDialog(onDismissRequest = { review = null }, title = { Text("Review unconfirmed delivery") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Your message may already have reached ${draft.target.session}. Check its conversation and receipt before preparing another send.")
