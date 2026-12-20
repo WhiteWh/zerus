@@ -35,6 +35,26 @@ fn codex_loading(screen: &str) -> bool {
     border.starts_with("────") && !rows.any(|s| s.starts_with("permissions: "))
 }
 
+/// A copied .git file can point at somebody else's checkout. Require the
+/// selected worktree and the main checkout to name one another. Only read
+/// small regular files here so this proof can also run under the answer lock.
+fn linked_to(folder: &str, root: &str) -> Option<()> {
+    fn line(path: &Path) -> Option<String> {
+        let bytes = super::labels::read_file(path, 16384).ok()??;
+        let text = std::str::from_utf8(&bytes).ok()?.trim_end_matches('\n');
+        (!text.is_empty() && !text.chars().any(char::is_control)).then(|| text.to_owned())
+    }
+    let folder = Path::new(folder);
+    let dot_git = folder.join(".git");
+    let pointer = line(&dot_git)?;
+    let entry = folder.join(pointer.strip_prefix("gitdir: ")?).canonicalize().ok()?;
+    if entry.parent()? != Path::new(root).join(".git/worktrees") {
+        return None;
+    }
+    let back = entry.join(line(&entry.join("gitdir"))?).canonicalize().ok()?;
+    (back == dot_git).then_some(())
+}
+
 pub(crate) struct Launch<'a> {
     pub config: &'a Config,
     pub agent: &'a str,
@@ -203,6 +223,7 @@ impl Startup<'_> {
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut ready_samples = 0;
+        let mut claude_panel = None;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(140));
             if !path.exists() {
@@ -230,7 +251,7 @@ impl Startup<'_> {
                 return;
             };
             let [q] = cards.as_slice() else {
-                if !cards.is_empty() {
+                if !cards.is_empty() || claude_panel.is_some() {
                     return;
                 }
                 // Codex can paint an empty composer before Folder access.
@@ -246,12 +267,29 @@ impl Startup<'_> {
                 }
                 continue;
             };
+            let linked = |root: &str| {
+                l.agent != "claude" || root == l.folder || linked_to(l.folder, root).is_some()
+            };
             let scope = || {
                 confirm::child_folder(q, l.agent, l.folder, run, self.policy.mode == Mode::All)
                     .ok()
+                    .filter(|root| linked(root))
                     .and_then(|path| Folder::pick(Path::new(&path)))
             };
             let Some(grant) = scope() else { return };
+            // Claude can ignore the very first arrow after painting trust.
+            // Observe the same disclosure and directory through its input
+            // guard before reserving. Never repeat a key or a delivery.
+            if l.agent == "claude" {
+                let (card, folder, first) = claude_panel
+                    .get_or_insert_with(|| (q.clone(), grant.clone(), Instant::now()));
+                if card != q || *folder != grant {
+                    return;
+                }
+                if first.elapsed() < super::kimi_tui_choice::CLAUDE_CONFIRMATION_GUARD {
+                    continue;
+                }
+            }
             if Instant::now() >= deadline {
                 return;
             }
@@ -267,6 +305,7 @@ impl Startup<'_> {
                     if !self.matches(record)
                         || cards != std::slice::from_ref(q)
                         || !grant.matches()
+                        || !linked(&grant.path)
                         || !self.current()
                         || Instant::now() >= deadline
                     {

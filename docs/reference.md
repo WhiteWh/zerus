@@ -2907,7 +2907,7 @@ mode before starting a child in an unfamiliar project.
 | Manual | Nothing under this setting. |
 | Trusted folders | One recognized startup folder prompt for the exact selected directory in Claude Code, Codex or Kimi. |
 | Trusted startup | The same folder prompt plus the exact installed Zerus hooks reported by Codex for its account before launch. |
-| Trust everything (dangerous) | A working folder without a list, including a verified Git root disclosed by Codex. Also covers new and changed account and project command hooks in the Codex inventory for this launch. |
+| Trust everything (dangerous) | A working folder without a list, including a verified Git root disclosed by Codex or a linked worktree’s main checkout disclosed by Claude Code. Also covers new and changed account and project command hooks in the Codex inventory for this launch. |
 
 In either selected-folder mode, use **Add folder** to pick each working
 directory. The native picker records the canonical path, device and inode
@@ -2930,8 +2930,14 @@ environment-only peer list grants nothing. If verification fails the child
 can still start and the native prompt stays manual.
 
 Only the original launcher checks for the folder prompt during the first
-five seconds after launch. Codex can show an empty composer before its
-folder prompt. Zerus waits through the loading screen and checks twice
+five seconds after launch. Claude Code can ask to trust both the selected
+worktree and its repository. Only **Trust everything** covers that wider
+request. Zerus checks both displayed paths, the main checkout reported by Git
+and the worktree metadata in both directions. It observes the same Claude
+prompt through startup before sending the first key. A permission mode
+confirmation that follows remains a separate decision.
+
+Codex can show an empty composer before its folder prompt. Zerus waits through the loading screen and checks twice
 more at 140 ms intervals before treating a composer as ready. A different
 question, replaced directory, unverified Git root, missing journal, changed
 policy or uncertain identity stops automatic confirmation. The launcher binds even an unlisted folder to
