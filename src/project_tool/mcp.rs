@@ -232,7 +232,42 @@ pub(crate) fn team_request(
         .map_err(|failure| refusal(failure.reason))
 }
 
+/// WhiteWh fork (docs/fork-project-panel.md): the desktop grants a session its
+/// project's agent pool started once the session's exact run is listed, moments
+/// after the agent starts. A call refused as not granted in this server's first
+/// minutes waits for that grant for a bounded time instead of failing the agent's
+/// first look at the project. A refused call never ran, so asking again is safe.
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+const GRANT_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);
+const GRANT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const GRANT_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn invoke(
+    config: &Config,
+    project: &str,
+    operation: Operation,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let started = *STARTED.get_or_init(std::time::Instant::now);
+    let give_up = std::time::Instant::now() + GRANT_WAIT;
+    loop {
+        let result = invoke_once(config, project, operation, tool, arguments);
+        match &result {
+            Err(failure) if waits_for_grant(failure, started.elapsed(), give_up) => std::thread::sleep(GRANT_POLL),
+            _ => return result,
+        }
+    }
+}
+
+fn waits_for_grant(failure: &ToolFailure, running: std::time::Duration, give_up: std::time::Instant) -> bool {
+    failure.reason == Refusal::ToolNotGranted
+        && failure.request_id.is_none()
+        && running < GRANT_WINDOW
+        && std::time::Instant::now() + GRANT_POLL < give_up
+}
+
+fn invoke_once(
     config: &Config,
     project: &str,
     operation: Operation,
@@ -658,6 +693,7 @@ fn catalog_notifications(
 }
 
 pub(super) fn serve(config: Config, project: &str) -> cli::Result<i32> {
+    STARTED.get_or_init(std::time::Instant::now);
     use std::sync::mpsc::RecvTimeoutError;
     if !valid_project(project) {
         return Err(refusal(Refusal::InvalidRequest));
@@ -960,5 +996,25 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("fixture-project"));
+    }
+}
+
+#[cfg(test)]
+mod grant_wait_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_an_early_unexecuted_not_granted_refusal_waits_for_the_rule_grant() {
+        let later = Instant::now() + Duration::from_secs(20);
+        let refused = ToolFailure::from(Refusal::ToolNotGranted);
+        assert!(waits_for_grant(&refused, Duration::from_secs(5), later));
+        // Past the server's first minutes, or past the call's own wait, it fails at once.
+        assert!(!waits_for_grant(&refused, GRANT_WINDOW, later));
+        assert!(!waits_for_grant(&refused, Duration::from_secs(5), Instant::now()));
+        // Other refusals and calls with an unknown outcome never repeat.
+        assert!(!waits_for_grant(&ToolFailure::from(Refusal::StaleSession), Duration::from_secs(5), later));
+        let unknown = ToolFailure { reason: Refusal::ToolNotGranted, request_id: Some(Uuid::new_v4()) };
+        assert!(!waits_for_grant(&unknown, Duration::from_secs(5), later));
     }
 }

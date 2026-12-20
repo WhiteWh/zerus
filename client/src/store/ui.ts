@@ -48,11 +48,22 @@ export function showProfileUsage({ id, provider, label, machine, host }: UsagePr
 createEffect(() => { if (page() !== "analytics") setAnalyticsProfile(undefined); });
 const [selectedKey, setSelectedKeyRaw] = createSignal<string | undefined>();
 export { selectedKey };
+/** WhiteWh fork: the project whose panel the detail area shows while no session is selected. */
+const [selectedProject, setSelectedProjectRaw] = createSignal<string | undefined>();
+export { selectedProject };
+/** Selects a project (its panel) in place of the selected session. */
+export function selectProject(project: string | undefined) {
+  batch(() => {
+    if (project !== undefined) setSelectedKey(undefined);
+    setSelectedProjectRaw(project);
+  });
+}
 /** Task View belongs to an explicit task navigation, not the next session. */
 export function setSelectedKey(value?: string | ((previous: string | undefined) => string | undefined)) {
   return batch(() => {
     const previous = untrack(selectedKey);
     const next = setSelectedKeyRaw((current) => typeof value === "function" ? value(current) : value);
+    if (next !== undefined) setSelectedProjectRaw(undefined);
     if (next !== previous) forgetListReveal();
     if (next !== previous && untrack(detailTab) === "taskview") setDetailTab("activity");
     if (previous && next !== previous && untrack(detailTab) === "terminal" &&

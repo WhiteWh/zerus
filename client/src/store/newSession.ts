@@ -11,6 +11,9 @@ import {
   type AccountChoice, type AccountRow, type ComputerRow, type Fleet, type FolderRow, type ProjectRow,
 } from "../ui/sessions/newsession-ui";
 import { createFolderLaunch, type FolderLaunchState, type LaunchFolder } from "../ui/sessions/folder-launch";
+import { poolComputers, toolsWorkspace, type AgentRules } from "../ui/sessions/project-agents";
+import { savedAgentRules } from "./projectAgents";
+import { creationForProject } from "./projectAccess";
 import { folderLaunches, onlineOf } from "../ui/sessions/newsession-view";
 import { markFavorite } from "../ui/sessions/opencode-models";
 import { array, object, string, type Json } from "../ui/lib/json";
@@ -55,6 +58,8 @@ export interface NewSessionOptions {
   recipe?: Record<string, unknown>;
   /** The session's name, as a cold card's + New gives it (`<name>-2`). */
   name?: string;
+  /** WhiteWh fork: the project's default model, preselected once the accounts answer. */
+  model?: string;
 }
 
 /** The commands the store sends (bridge.ts); tests record their own. */
@@ -90,6 +95,8 @@ export interface NewSessionDeps {
   every(ms: number, run: () => void): () => void;
   /** Unix seconds. */
   now(): number;
+  /** WhiteWh fork: the project's saved agent rules (its pool of computers), undefined without any. */
+  agentRules?(project: string): AgentRules | undefined;
 }
 
 export type { EffortOption, OpenCodeView } from "./newSessionOpencode";
@@ -496,7 +503,7 @@ function createDialog(deps: NewSessionDeps, context: NewSessionContext, init: { 
   function loadMachines() {
     const previous = machineIndex < 0 ? init.host : host();
     // Fleet polls refresh labels in place; the choice stays.
-    machines = computerRows(fleet(), previous, group(projectId()));
+    machines = poolComputers(deps.agentRules?.(projectId()), computerRows(fleet(), previous, group(projectId())));
     machineIndex = computerChoice(machines, previous);
   }
 
@@ -506,7 +513,8 @@ function createDialog(deps: NewSessionDeps, context: NewSessionContext, init: { 
     const previous = contextKey === folderContext ? path() : "";
     folderContext = contextKey;
     const st = style(host());
-    const custom = selectedPath || previous || browsed.get(host()) || "";
+    // WhiteWh fork: a Project tools computer starts in the agent's own working folder.
+    const custom = selectedPath || previous || browsed.get(host()) || toolsWorkspace(deps.agentRules?.(projectId()), host());
     const built = folderRows(group(projectId()), host(), localHostName(), st, custom);
     const same = built.rows.length === folders.length && folderHost === host()
       && built.rows.every((row, i) => row.key === folders[i].key && row.path === folders[i].path && row.name === folders[i].name);
@@ -1098,6 +1106,8 @@ function createDialog(deps: NewSessionDeps, context: NewSessionContext, init: { 
 
   return {
     actions, state, start, dispose, fleetChanged, setGroups, selectFolder, prefillSessionFolder, selectAccount, restoreCreationChoices,
+    /** WhiteWh fork: a project's default model, kept until the accounts offer it. */
+    restoreModel: (model: string) => { oc.restore(model, ""); updateForm(); },
     selectPath: (target: string, automaticWorktree?: boolean) => selectPath(target, automaticWorktree),
     setProjectExplicit: (explicit: boolean) => { projectExplicit = explicit; },
     setSwarm: (id: string) => { swarm = id; },
@@ -1184,6 +1194,7 @@ export function createNewSessionStore(deps: NewSessionDeps, launches: FolderLaun
       if (options.account != null) open.selectAccount(options.account);
       if (options.recipe) open.restoreCreationChoices(options.recipe);
       if (options.name) open.actions.setName(options.name);
+      if (options.model) open.restoreModel(options.model);
       dialog = open;
       emit();
     } catch (failure) {
@@ -1292,10 +1303,13 @@ const app = createNewSessionStore({
   openMachines: () => { setPage("machines"); requestMachine(""); },
   every: (ms, run) => { const timer = setInterval(run, ms); return () => clearInterval(timer); },
   now: () => Date.now() / 1000,
+  agentRules: savedAgentRules,
 }, folderLaunches);
 
 // Each admitted creation's card is selected and revealed (SessionsWindow 2914-2919).
 app.onCreationAdmitted(creationAdmitted);
+// WhiteWh fork: a project's agent pool remembers the computer and grants Project tools access by its rule.
+app.onCreationAdmitted((_id, plan) => creationForProject(plan));
 
 // Fleet updates reach the open dialog (SessionsWindow 2692).
 createRoot(() => {

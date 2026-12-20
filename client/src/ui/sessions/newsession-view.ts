@@ -9,6 +9,8 @@ import { composing } from "../lib/keys";
 import { createFolderLaunch, type LaunchFolder } from "./folder-launch";
 import type { AccountRow, ComputerRow, FolderRow, ProjectRow } from "./newsession-ui";
 import { trNoop, tr } from "../../i18n";
+import { savedAgentRules } from "../../store/projectAgents";
+import { launchComputer } from "./project-agents";
 
 // The New session dialog's entry points and the logic its view keeps
 // (NewSessionDialog.tsx renders it): every place Qt opens the dialog, the
@@ -54,7 +56,17 @@ export const newSessionFromRail = () => open((loaded) => ({ computer: loaded.sel
 /** The Sessions header's New session button (377-378). */
 export const newSessionFromPanel = () => open((loaded) => ({ computer: loaded.selectedHostTarget() }));
 /** A project header's "New session…" (showGroupMenu 2572-2573); `project` is its id or name. */
-export const newSessionForProject = (project: string) => open((loaded) => ({ project, computer: loaded.selectedHostTarget() }));
+export const newSessionForProject = (project: string) => open((loaded) => {
+  // WhiteWh fork: the project's agent rules choose the computer and the defaults (docs/fork-project-panel.md).
+  const rules = savedAgentRules(project);
+  if (!rules) return { project, computer: loaded.selectedHostTarget() };
+  const computers = Object.keys(machineCards).sort((a, b) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b)))
+    .map((target) => ({ target, online: onlineOf(target) }));
+  return {
+    project, computer: launchComputer(rules, computers) ?? loaded.selectedHostTarget(),
+    ...(rules.agent ? { agent: rules.agent } : {}), ...(rules.account ? { account: rules.account } : {}), ...(rules.model ? { model: rules.model } : {}),
+  };
+});
 /** A cold card's "+ New" (SessionsWindow.cpp:1749): the same agent, project, machine and folder, named `<name>-2`. */
 export const newSessionFromCold = (agent: string, project: string, computer: string, path: string, name: string) => open(() => ({ agent, project, computer, path, name }));
 /** The Worktrees tab's selected checkout, without creating it by inspection. */

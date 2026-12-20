@@ -505,12 +505,24 @@ fn account_family(name: &str) -> Option<Key> {
     })
 }
 
+/// WhiteWh fork: a project's agent rules on this desktop (the computers its
+/// agents run on, how each reaches the project, and the defaults for new
+/// sessions), one JSON text per project. See docs/fork-project-panel.md.
+pub const PROJECT_AGENTS: &str = "projects/agents/";
+/// The largest agent rules text a project keeps.
+pub const PROJECT_AGENTS_LIMIT: usize = 16 * 1024;
+
 // Project IDs are flat JSON keys, never filesystem paths or machine aliases.
 fn project_family(name: &str) -> Option<Key> {
-    let id = name.strip_prefix("projects/vivid/")?;
+    let (prefix, kind) = if name.starts_with(PROJECT_AGENTS) {
+        (PROJECT_AGENTS, Kind::Text(""))
+    } else {
+        ("projects/vivid/", Kind::Flag(false))
+    };
+    let id = name.strip_prefix(prefix)?;
     (!id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)).then_some(Key {
-        name: "projects/vivid/",
-        kind: Kind::Flag(false),
+        name: prefix,
+        kind,
     })
 }
 
@@ -797,6 +809,7 @@ impl Settings {
                     || name.starts_with("updates/")
                     || name.starts_with("machines/")
                     || name.starts_with("accounts/")
+                    || name.starts_with("projects/")
             }) {
                 all.insert(name.clone(), effective(key.kind, Some(value)));
             }
@@ -817,9 +830,16 @@ impl Settings {
         let stored = match (&key.kind, &value) {
             (Kind::Chords, Value::Null) => None,
             (Kind::Text(""), Value::Null)
-                if name.starts_with("machines/colors/") || name.starts_with("accounts/") =>
+                if name.starts_with("machines/colors/")
+                    || name.starts_with("accounts/")
+                    || name.starts_with(PROJECT_AGENTS) =>
             {
                 None
+            }
+            (Kind::Text(""), Value::String(text))
+                if name.starts_with(PROJECT_AGENTS) && text.len() > PROJECT_AGENTS_LIMIT =>
+            {
+                return Err("The project's agent rules are too large.".into());
             }
             (Kind::Flag(_), Value::Null) if name.starts_with(ACCOUNT_HIDDEN) => None,
             (Kind::AutoFlag, Value::String(s)) if s == "auto" => Some(Value::from("auto")),

@@ -428,3 +428,27 @@ fn project_vivid_is_exact_local_boolean_state_and_never_an_old_switch_seed() {
     assert!(!store.flag("projects/vivid/alpha"));
     assert!(!store.contains("projects/vivid/other"));
 }
+
+/// WhiteWh fork: a project's agent rules are local JSON text, removable,
+/// listed with every setting and bounded (docs/fork-project-panel.md).
+#[test]
+fn project_agent_rules_are_bounded_local_text_listed_and_removable() {
+    let scratch = Scratch::new("project-agents");
+    let path = scratch.0.join("settings.json");
+    let store = Settings::open(path.clone());
+    let key = "projects/agents/alpha";
+    assert!(find(key).is_some());
+    assert!(find("projects/agents/").is_none());
+    assert!(find("projects/agents/bad\nidentity").is_none());
+    let rules = r#"{"pool":{"peer":{"enabled":true,"mode":"tools","workspace":"/w"}},"autoGrant":true}"#;
+    assert_eq!(store.set(key, json!(rules)).unwrap(), json!(rules));
+    assert_eq!(store.all().get(key), Some(&json!(rules)));
+    assert!(store.set(key, json!("x".repeat(16 * 1024 + 1))).is_err());
+    assert_eq!(store.text(key), rules);
+    assert!(store.flush_within(FLUSH));
+    drop(store);
+    let store = Settings::open(path);
+    assert_eq!(store.text(key), rules);
+    store.set(key, serde_json::Value::Null).unwrap();
+    assert!(!store.contains(key));
+}

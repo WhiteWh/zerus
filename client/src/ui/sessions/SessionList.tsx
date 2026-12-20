@@ -50,12 +50,13 @@ import { backgroundEntries } from "./background-menu";
 import { chipColor, headerEntries, projectColor, type FilterChip } from "./organization-ui";
 import { headerFrames } from "./folder-frames";
 import { newSessionForProject, newSessionFromCold, newSessionFromPanel } from "./newsession-view";
+import { poolMenuEntries } from "./project-pool";
 import { openChip } from "./row-actions";
 import { CreationCard, CreationTile } from "./CreationCard";
 import { accessibleText as creationText } from "./creations-ui";
 import { creationCount, creationFooter, creationStatusMenu } from "../../store/creations";
 import {
-  now, selectedKey, setSelectedKey, setExpandedChildren, expandedChildren,
+  now, selectedKey, setSelectedKey, setExpandedChildren, expandedChildren, selectedProject, selectProject,
   setCompactRows, compactRows, expandCompactRows, stateFilter, setStateFilter, search, setSearch, stripMode, setStripMode, STRIP_WIDTH,
   setMenu, visibleMenu, machineFilter, setMachineFilter, projectFilter, setProjectFilter, accountFilterSet, setAccountFilter, folderFilter, setFolderFilter, setPage,
   multi, peek, setPeek, setSubagentOpen, sessionsWidth, menu, subagentOpen, teamsCollapsed, setTeamCollapsed as setTeamsCollapsed,
@@ -364,7 +365,7 @@ function coldAction(s: Session, action: "new" | "resume") {
 
 /** The project header's menu (SessionsWindow.cpp:2568-2616); its rules are organization-ui.ts's. */
 function headerMenu(project: string): MenuEntry[] {
-  return headerEntries(grouping(), project, {
+  return [...headerEntries(grouping(), project, {
     newSession: () => newSessionForProject(project),
     filter: () => setProjectFilter([project]),
     markRead: () => markProjectEntry(project, membersByGroup().get(project) ?? []),
@@ -374,7 +375,7 @@ function headerMenu(project: string): MenuEntry[] {
     move: (before) => { void moveProject(project, before); },
     sort: () => { void sortProject(project); },
     remove: () => openDeleteProjectDialog(project),
-  });
+  }), ...poolMenuEntries(project)];
 }
 
 function batchMenu(): MenuEntry[] {
@@ -397,9 +398,15 @@ function Header(props: { row: Extract<Row, { type: "header" }>; list?: RowSource
     <>
     <button onDragOver={(e) => taskDragOver(e, props.row.project)} onDrop={(e) => taskDrop(e, props.row.project)} class="group-band entity" style={{ "--entity": projectColor(props.row) }} draggable={POINTER_DRAG ? undefined : "true"} onDragStart={(e) => startDrag(e, { kind: "group", id: props.row.project })}
       onPointerDown={(e) => { if (props.list) pointerOrganize(e, { kind: "group", id: props.row.project }, props.list); }}
-      aria-expanded={open()} onClick={() => setProjectCollapsed(props.row.project, !props.row.collapsed)}
+      aria-expanded={open()} aria-current={selectedProject() === props.row.project ? "true" : undefined}
+      classList={{ selected: selectedProject() === props.row.project }}
+      onClick={(e) => {
+        // WhiteWh fork: the chevron collapses, the rest of the band selects the project (its panel).
+        if ((e.target as Element).closest(".gb-chev")) setProjectCollapsed(props.row.project, !props.row.collapsed);
+        else selectProject(props.row.project);
+      }}
       onContextMenu={(e) => openMenu(e, headerMenu(props.row.project))}
-      title={tr("%1: %2 shown, %3 need a response, %4 working, %5 unread replies. Click to collapse or expand; drag to reorder.", name(), props.row.total, props.row.attention, props.row.working, props.row.unread)}>
+      title={tr("%1: %2 shown, %3 need a response, %4 working, %5 unread replies. Click to open the project; click the arrow to collapse or expand; drag to reorder.", name(), props.row.total, props.row.attention, props.row.working, props.row.unread)}>
       <svg class="gb-chev" width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d={open() ? "M1 3L5 7L9 3" : "M3 1L7 5L3 9"} />
       </svg>

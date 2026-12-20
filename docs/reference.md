@@ -11153,6 +11153,13 @@ explicitly assigned managed project with an outbound grant. An explicit
 native `--mcp-config` takes precedence. Discovery verifies the exact native
 run and project over the authenticated peer connection. A call also
 requires the current conversation. Qwen continues to support Phase 1 grants.
+
+WhiteWh fork: a project's agent pool (`docs/fork-project-panel.md`) can start
+sessions on a paired computer in Project tools mode. Its working folder is the
+project's folder on that computer, so the session is assigned as it starts.
+With the project's rule on, the desktop grants that exact run without a review
+once it is listed; `hgs` verifies it as a reviewed grant. A call refused as not
+granted in the MCP server's first 90 seconds waits up to 30 seconds for it.
 [Qwen MCP configuration](https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/)
 [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
 

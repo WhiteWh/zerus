@@ -20,7 +20,10 @@ import { KeepWarmChip } from "./KeepWarmChip";
 import { ShowInListButton } from "./ShowInList";
 import { AgentBadge, MachineBadge, StatusBadge, captionText, headerState, openCodeAvailabilityCaption, statusOf, folderOf } from "./SessionCard";
 import { useFeedReturn } from "../screens/overview-return";
-import { detailTab, page, setPage, selected, setDetailTab, setMenu, subagentOpen, type MenuEntry } from "../../store/ui";
+import { detailTab, page, setPage, selected, selectedProject, setDetailTab, setMenu, subagentOpen, type MenuEntry } from "../../store/ui";
+import { projectAccess, retryProjectAccess, type Access } from "../../store/projectAccess";
+// WhiteWh fork: a selected project shows its panel while no session is selected.
+const ProjectPanel = lazy(() => import("./ProjectPanel").then((m) => ({ default: m.ProjectPanel })));
 import { fallbackTab } from "./fallbackTab";
 import { activity, subagentActivity } from "../../store/session";
 import { activityReadOnly, type ActivitySource } from "../../store/activitySource";
@@ -83,6 +86,18 @@ function headerCaption(): string {
   const s = selected();
   if (!s) return "";
   return statusOf(s) === "offline" ? tr("Offline") : openCodeAvailabilityCaption(s) ?? captionText(s.caption);
+}
+
+/** WhiteWh fork: the Project tools access its project's rule gives this session (store/projectAccess.ts). */
+function ProjectAccessChip(props: { sessionKey: string; access: Access }) {
+  const text = () => props.access.state === "granted" ? tr("Project access: granted")
+    : props.access.state === "failed" ? tr("Project access: not granted") : tr("Project access: granting…");
+  return <span class="dh-chip" classList={{ warn: props.access.state === "failed" }} title={props.access.detail ?? text()}>
+    <Icon name={props.access.state === "failed" ? "triangle-alert" : "wrench"} size={13} />{text()}
+    <Show when={props.access.state === "failed"}>
+      <button class="btn small ghost" onClick={() => retryProjectAccess(props.sessionKey)}>{tr("Retry")}</button>
+    </Show>
+  </span>;
 }
 
 function EmptyDetail() {
@@ -195,6 +210,7 @@ function Header() {
           <span class="dh-chip ell" title={s().cwd}><Icon name="folder" size={13} />{folderOf(s())}</span>
         </Show>
         <Show when={s().worktree}><span class="dh-chip ell" title={tr("Linked worktree %1", s().worktree!)}><Icon name="folder-git-2" size={13} />{tr("worktree %1", s().worktree!)}</span></Show>
+        <Show when={projectAccess(s().key)}>{(access) => <ProjectAccessChip sessionKey={s().key} access={access()} />}</Show>
         <span class="grow" />
         <KeepWarmChip session={s()} />
       </div>
@@ -435,7 +451,9 @@ export function SessionDetail() {
     <section class="detail" aria-label={tr("Session")}>
       {/* Qt's drop overlay (SessionFileDrop): what a drop on this panel does. */}
       <Show when={drops.hint()}>{(text) => <div class="drop-overlay" aria-hidden="true"><span>{text()}</span></div>}</Show>
-      <Show when={shown()} fallback={<div class="work"><div class="work-main"><EmptyDetail /></div></div>}>
+      <Show when={shown()} fallback={<div class="work"><div class="work-main">
+        <Show when={selectedProject()} keyed fallback={<EmptyDetail />}>{(project) => <Suspense><ProjectPanel project={project} /></Suspense>}</Show>
+      </div></div>}>
         <div class="detail-frame" ref={frame}>
           <Header />
           <div class="work" ref={measure}>

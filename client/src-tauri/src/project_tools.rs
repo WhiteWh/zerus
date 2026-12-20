@@ -68,7 +68,7 @@ fn payload_limit(operation: &str, field: &str) -> Value {
 
 fn operation(value: &Value) -> &str {
     ["show", "create", "edit_application", "set", "remove", "pair", "cancel_pair", "review_import", "import", "review_grant",
-        "worktrees", "grant", "revoke"].into_iter()
+        "worktrees", "grant", "revoke", "rule_grant"].into_iter()
         .find(|action| value["action"]["operation"] == *action)
         .unwrap_or("request")
 }
@@ -216,8 +216,41 @@ pub async fn project_tools_request(
             preview["origin"] = json!(origin);
             Ok(review(json!({"binding":binding,"action":approved}), preview)?)
         }
+        Some("rule_grant") => {
+            // WhiteWh fork (docs/fork-project-panel.md): the person's saved project rule
+            // stands in for the review dialog. Only a session on a pool computer in
+            // Project tools mode, with automatic access on, is granted; the exact run
+            // is still resolved here and verified by hgs as a reviewed grant is.
+            let selection = action["selection"].as_object()
+                .ok_or_else(|| diagnostic("rule_grant", "invalid_request", "session"))?;
+            let field = |name: &str| selection.get(name).and_then(Value::as_str);
+            let alias = field("alias").ok_or_else(|| diagnostic("rule_grant", "invalid_request", "peer"))?;
+            let project = binding["project_id"].as_str().unwrap_or_default();
+            let store = tauri::Manager::state::<crate::settings::Store>(&window);
+            let rules = store.0.get(&format!("{}{project}", zerus_client_core::settings::PROJECT_AGENTS));
+            if !rule_allows(rules.as_str().unwrap_or_default(), alias) {
+                return Err(diagnostic("rule_grant", "tool_not_granted", "session"));
+            }
+            let exact = organization
+                .project_tool_run(alias, field("key").ok_or_else(|| diagnostic("rule_grant", "invalid_request", "session"))?,
+                    field("run").ok_or_else(|| diagnostic("rule_grant", "invalid_request", "session"))?)
+                .ok_or_else(|| diagnostic("rule_grant", "stale_session", "session"))?;
+            let revision = action["revision"].clone();
+            run(json!({"binding":binding,"action":{"operation":"grant","revision":revision,"session":exact}})).await
+        }
         _ => Err("Invalid Project tools action.".into()),
     }
+}
+
+/// Whether the project's saved agent rules grant Project tools access to a
+/// session on `alias` without a review: that computer is in the pool, in
+/// Project tools mode, and automatic access is on.
+fn rule_allows(rules: &str, alias: &str) -> bool {
+    let Ok(rules) = serde_json::from_str::<Value>(rules) else {
+        return false;
+    };
+    let entry = &rules["pool"][alias];
+    !alias.is_empty() && rules["autoGrant"] == true && entry["enabled"] == true && entry["mode"] == "tools"
 }
 
 #[tauri::command]
@@ -308,6 +341,20 @@ pub fn project_tools_cancel(window: tauri::Webview, token: Uuid) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_grants_only_an_enabled_project_tools_computer_with_automatic_access() {
+        let rules = r#"{"pool":{"peer":{"enabled":true,"mode":"tools","workspace":""},"off":{"enabled":false,"mode":"tools"},
+            "own":{"enabled":true,"mode":"folder"}},"autoGrant":true}"#;
+        assert!(super::rule_allows(rules, "peer"));
+        assert!(!super::rule_allows(rules, "off"));
+        assert!(!super::rule_allows(rules, "own"));
+        assert!(!super::rule_allows(rules, "unknown"));
+        assert!(!super::rule_allows(rules, ""));
+        assert!(!super::rule_allows(&rules.replace(r#""autoGrant":true"#, r#""autoGrant":false"#), "peer"));
+        assert!(!super::rule_allows("", "peer"));
+        assert!(!super::rule_allows("not json", "peer"));
+    }
 
     #[test]
     fn project_tools_application_edit_only_projects_the_launcher_argument_list() {

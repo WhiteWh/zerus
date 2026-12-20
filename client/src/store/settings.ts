@@ -88,11 +88,15 @@ function machinePreference(key: string, value: unknown): SettingValue | undefine
   return typeof value === "string" && /^#(?:[\da-f]{3}|[\da-f]{6})$/iu.test(value) ? value : undefined;
 }
 
-function projectPreference(key: string, value: unknown): boolean | undefined {
-  const prefix = "projects/vivid/";
+function projectPreference(key: string, value: unknown): boolean | string | undefined {
+  // WhiteWh fork: projects/agents/<id> is the project's agent rules as JSON text (store/projectAgents.ts).
+  const agents = key.startsWith("projects/agents/");
+  const prefix = agents ? "projects/agents/" : "projects/vivid/";
   if (!key.startsWith(prefix)) return undefined;
   const id = key.slice(prefix.length);
-  return id && new TextEncoder().encode(id).length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/u.test(id) && typeof value === "boolean" ? value : undefined;
+  if (!id || new TextEncoder().encode(id).length > 256 || /[\u0000-\u001f\u007f-\u009f]/u.test(id)) return undefined;
+  if (agents) return typeof value === "string" && value.length <= 16 * 1024 ? value : undefined;
+  return typeof value === "boolean" ? value : undefined;
 }
 /** Account marks (zerus-sa9qn.1, .13): a color, emoji or hidden flag per URI-encoded profile token, as the core accepts them. */
 function accountPreference(key: string, value: unknown): string | boolean | undefined {
