@@ -230,6 +230,10 @@ MESSAGE_ATTACHMENTS_SHA = "d7cbe93cb283274bbae7d32741a5dab0b375e01f545c23d98f7c8
 # and verification remain subject to the same exact source comparison.
 RECEIPT_REVIEW = ROOT / "tests/fixtures/question-availability-receipt-review.patch"
 RECEIPT_REVIEW_SHA = "660bde0eec0ad3ade5f4cd7ce991da5046f3c2a6265adb95f2913a6c5a010c20"
+# First layout, read presentation, and review of ordinary saved sends only.
+# Keep the verified question boundaries intact when reversing the exact hunks.
+CHAT_OPENING = ROOT / "tests/fixtures/question-availability-chat-opening.patch"
+CHAT_OPENING_SHA = "f6df9d215e826581ca862a24983bcf5bde30798f0dd9526c1f026112b3fdee73"
 WORKSPACE_BASE_SHA = {
     "ZerusViewModel.kt": "5932d92ca74ccf37da9595a580bcb1457c93c83951976606c8defa8d1ee83326",
     "MainActivity.kt": "f68902349d1e0ac939582e9e139548663f5763c430a3c566f8823d9f045645f0",
@@ -238,6 +242,7 @@ BOTH_FILES = ("ZerusViewModel.kt", "MainActivity.kt")
 # Every reviewed update, newest first: reverse_reviewed_updates reverses them in
 # this order, and each fixture's duplicated-hunk check reverses the newer ones.
 REVIEWED_CHAIN = (
+    (CHAT_OPENING, CHAT_OPENING_SHA, BOTH_FILES),
     (RECEIPT_REVIEW, RECEIPT_REVIEW_SHA, BOTH_FILES),
     (MESSAGE_ATTACHMENTS, MESSAGE_ATTACHMENTS_SHA, BOTH_FILES),
     (ATTACHMENT_LIMIT, ATTACHMENT_LIMIT_SHA, ("ZerusViewModel.kt",)),
@@ -717,6 +722,18 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
                 with self.subTest(source=name, replacement=replacement[:40]):
                     self.assertFalse(original_source(name, source.replace(addition, replacement, 1), REVIEWED_CHAIN[at:]))
             self.assert_refuses_duplicated_hunk(name, SYNC_STATUS_UPDATES, addition.splitlines(keepends=True)[-1])
+
+    def test_chat_opening_preserves_question_controls_and_verification(self):
+        for name, line in (
+            ("MainActivity.kt", "    val listState = key(target.key, ready) {\n"),
+            ("ZerusViewModel.kt", "            if (selected == null && destination != null) open(destination)\n"),
+        ):
+            source = (MAIN / name).read_text()
+            self.assertTrue(original_source(name, source))
+            self.assertEqual(source.count(line), 1)
+            for replacement in ("", line + line, line.replace("ready", "false").replace("selected == null", "selected != null")):
+                self.assertFalse(original_source(name, source.replace(line, replacement, 1)))
+            self.assert_refuses_duplicated_hunk(name, CHAT_OPENING, line)
 
     def test_receipt_review_preserves_question_controls_and_verification(self):
         for name, line in (

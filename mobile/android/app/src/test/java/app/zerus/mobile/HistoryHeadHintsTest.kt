@@ -23,6 +23,23 @@ class HistoryHeadHintsTest {
         assertEquals(HistoryHeadHints.readFingerprint(target,native,record),HistoryHeadHints.readFingerprint(target,cloned,record))
         assertNotEquals(HistoryHeadHints.readFingerprint(target,native,record),HistoryHeadHints.readFingerprint(target,cloned,record.copy(headIncoming=603)))
     }
+    @Test fun firstOpenAndOlderInspectionRowsDoNotCreateAPhantomBacklog() {
+        val rows = (1..200).map { Event("row-$it", "Assistant", "Reply", "", nativeType = "AgentMessage") }
+        val fresh = ConversationReadState().head(target, "epoch", 200, 200, true)
+        assertTrue(OpeningUnreadBoundary.newerReplies(fresh.record(target), rows).isEmpty())
+        val visible = fresh.visible(target, rows.takeLast(2))
+        val seen = visible.record(target)!!
+        assertTrue(OpeningUnreadBoundary.newerReplies(seen, rows).isEmpty())
+        assertEquals(0L, seen.readThrough)
+        assertEquals(listOf("row-199", "row-200"), seen.seen)
+        val later = rows.last().copy(id = "later")
+        val extended = rows + later
+        assertEquals(listOf(later), OpeningUnreadBoundary.newerReplies(seen, extended))
+        assertEquals("later", OpeningUnreadBoundary.decide(true, seen, extended).eventId)
+        assertTrue(OpeningUnreadBoundary.newerReplies(seen, listOf(later)).isEmpty())
+        assertEquals(listOf("row-199", "row-200"), visible.record(target)!!.seen)
+    }
+
     @Test fun cachedReadWindowWaitsForActualFirstUnreadRowWithoutBlockingPosition() {
         val record=ConversationReadRecord(target,epoch="epoch",readThrough=600,headIncoming=602,headComplete=true,established=true)
         fun row(sequence:Long)=Event("history:$sequence","AgentMessage","reply","",nativeType="AgentMessage",historyId="$sequence",historyEpoch="epoch",incomingSeq=sequence)

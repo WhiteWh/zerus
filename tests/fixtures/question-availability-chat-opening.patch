@@ -1,0 +1,174 @@
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+index 63ee3be975aa..2555a5b12b17 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+@@ -441,3 +441,3 @@ class MainActivity : ComponentActivity() {
+             if (model.canCopyUnconfirmed(message)) {
+-                Text("Edit a copy opens the message and files without sending. Your current draft stays in Saved drafts.",
++                Text("Make an editable copy with the original files. Your current draft is kept separately. Nothing is sent.",
+                     color = Muted, style = MaterialTheme.typography.bodySmall)
+@@ -894,4 +894,4 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+     // The opening inspection and canonical history can finish in either order.
+-    // Keep their first refresh visible until the owned window is ready; later
+-    // automatic polls retain the ordinary five-second progress threshold.
++    // Keep the first refresh visible until the owned window is ready. Subsequent
++    // quiet checks leave the loaded conversation and toolbar in place.
+     LaunchedEffect(target.key, model.detailBusy, model.olderLoading, model.readPositionReady, model.activityVerified) {
+@@ -911,3 +911,4 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+     return ConversationLoadPresentation.status(hasContent, model.detailBusy, model.detailProgress,
+-        model.olderLoading, historyProgress, model.demo, resolved = model.activity != null, opening = opening)
++        model.olderLoading, historyProgress && model.conversationSync.phase == ConversationSyncPhase.Paging, model.demo,
++        resolved = model.activity != null, opening = opening)
+ }
+@@ -938,3 +939,5 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+     val archived = target.archiveId.isNotBlank()
+-    val events = if (model.demo) model.conversationEvents else VoiceHistory.merge(target, model.conversationEvents, model.speech.outgoing)
++    val events = remember(target, model.demo, model.conversationEvents, model.speech.outgoing) {
++        if (model.demo) model.conversationEvents else VoiceHistory.merge(target, model.conversationEvents, model.speech.outgoing)
++    }
+     LaunchedEffect(target, model.speech.ready) { if (!model.demo && model.speech.ready) model.speech.refreshProfiles() }
+@@ -967,3 +970,3 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+     val readReady = model.readPositionReady || model.demo
+-    val unread = UnreadPresentation.conversationBadge(model.unreadCount(target), model.loadedUnreadCount(target))
++    val unread = remember(model, target) { derivedStateOf { model.chatUnread(target) } }.value
+     var unavailableSaved by remember(target.key) { mutableStateOf(false) }
+@@ -992,10 +995,10 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+     // The bounded-window notice is a status detail now (zerus-a4mub.10), not a list item.
+-    val keys = ConversationViewport.keys(events, unreadBoundary, warning.isNotBlank(), hasBoundedNotice = false,
+-        conversationLoading = conversationLoading, queueVisible = queueVisible, questionsVisible = questions.isNotEmpty(), eventKey = { rowKeys.key(it.id) })
+-    val rowKeysHolder = remember(target.key) { mutableStateOf(rowKeys) }
+-    val eventIdsHolder = remember(target.key) { mutableStateOf(events.mapTo(mutableSetOf()) { it.id }) }
+-    SideEffect {
+-        rowKeysHolder.value = rowKeys
+-        eventIdsHolder.value = events.mapTo(mutableSetOf()) { it.id }
++    val keys = remember(events, rowKeys, unreadBoundary, warning.isNotBlank(), conversationLoading, queueVisible, questions.isNotEmpty()) {
++        ConversationViewport.keys(events, unreadBoundary, warning.isNotBlank(), hasBoundedNotice = false,
++            conversationLoading = conversationLoading, queueVisible = queueVisible, questionsVisible = questions.isNotEmpty(), eventKey = { rowKeys.key(it.id) })
+     }
++    val rowKeysHolder = remember(target.key) { mutableStateOf(rowKeys) }
++    val eventIds = remember(events) { events.mapTo(mutableSetOf()) { it.id } }
++    val eventIdsHolder = rememberUpdatedState(eventIds)
++    SideEffect { rowKeysHolder.value = rowKeys }
+     val currentRowKeys by rowKeysHolder
+@@ -1009,13 +1012,19 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+     val initialAnchor = remember(target.key) { positions[target.key] }
+-    val initialPosition = remember(target.key) {
+-        if (events.isEmpty() || !readReady) null
+-        else UnreadPresentation.opening(initialAnchor, savedViewport, unreadBoundary, keys, rowKeys::key)
+-    }
+-    val listState = rememberLazyListState(
+-        initialFirstVisibleItemIndex = when {
+-            initialPosition == null -> 0
+-            initialPosition.anchor == null -> keys.lastIndex
+-            else -> keys.indexOf(initialPosition.anchor.itemKey).coerceAtLeast(0)
+-        },
+-        initialFirstVisibleItemScrollOffset = initialPosition?.anchor?.offset ?: 0)
++    // A cold open first composes the placeholder. Seed the real list when its
++    // rows arrive so it never measures the oldest batch before jumping to the tail.
++    var positioned by remember(target.key) { mutableStateOf(false) }
++    val ready = positioned || readReady && (events.isNotEmpty() || questions.isNotEmpty())
++    val initialPosition = remember(target.key, ready) {
++        if (!ready) null else UnreadPresentation.opening(initialAnchor, savedViewport, unreadBoundary, keys, rowKeys::key)
++    }
++    if (ready && !positioned) SideEffect { positioned = true }
++    val listState = key(target.key, ready) {
++        rememberLazyListState(
++            initialFirstVisibleItemIndex = when {
++                initialPosition == null -> 0
++                initialPosition.anchor == null -> keys.lastIndex
++                else -> keys.indexOf(initialPosition.anchor.itemKey).coerceAtLeast(0)
++            },
++            initialFirstVisibleItemScrollOffset = initialPosition?.anchor?.offset ?: 0)
++    }
+     val cardVisible by remember(listState) { derivedStateOf {
+@@ -1439,2 +1448,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
++                if (raw == null && session.preview.isNotBlank() && !short && !imeVisible) {
++                    Text("Session preview", color = Muted, style = MaterialTheme.typography.labelSmall)
++                    Text(session.preview.take(512), color = MaterialTheme.colorScheme.onSurface,
++                        maxLines = 4, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
++                }
+                 Text(loadStatus.text, Modifier.semantics { if (!obscured) liveRegion = LiveRegionMode.Polite }, color = Muted, style = MaterialTheme.typography.bodyMedium)
+@@ -1630,2 +1644,4 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
+         blockReason.isNotBlank() -> blockReason
++        !online && model.conversationReadOffline(target) -> "Offline. Your draft will stay here until you send it."
++        !online && model.detailBusy -> "Checking the session before you can send."
+         !online || target.run.isBlank() -> "Refresh to verify the session before sending."
+@@ -1647,10 +1663,5 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
+         }
+-        if (!online && !model.demo && draft.status == "editing" && editor.text.isNotBlank()) {
+-            val notice = when {
+-                model.conversationReadOffline(target) -> "Offline. Your draft will stay here until you send it."
+-                model.detailBusy -> "Checking the session before you can send."
+-                else -> "Refresh the session to send your draft."
+-            }
+-            Text(notice, Modifier.padding(horizontal = 12.dp), color = Muted, style = MaterialTheme.typography.labelMedium)
+-        } else if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) ContextFooter(model, session) {
++        // Connection state is in the pinned strip and the disabled-send explanation.
++        // Replacing this footer during a poll changes the transcript height.
++        if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) ContextFooter(model, session) {
+             model.edit(target, editor.text.toString())
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+index 5351858e6508..ea760ff335e1 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+@@ -379,2 +379,17 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+     }
++    private fun alreadyReadInChat(target: Target) =
++        SharedReadPolicies.alreadyReadInChat(indexedSession(target), target, currentRead(target))
++
++    /** Chat presentation only. Exact read counts, visibility and mark_read retain their own evidence. */
++    fun chatUnread(target: Target): UnreadBadge? {
++        if (!readTrackingReady || selected?.target != target || alreadyReadInChat(target)) return null
++        val record = indexedReadRecord(target) ?: return null
++        if (!record.established || record.incomplete) return null
++        // A verified canonical head can know the exact count even when the visible
++        // page contains only an own row. Never derive that count from the page size.
++        val total = unreadCount(target)
++        return UnreadPresentation.conversationBadge(total,
++            if (total == null) OpeningUnreadBoundary.newerReplies(record, conversationEvents).size else null)
++    }
++
+     private fun captureUnreadBoundary(target:Target,events:List<Event>) {
+@@ -383,3 +398,3 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         if(!decision.captured) return
+-        firstUnreadEventId=decision.eventId
++        firstUnreadEventId = if (alreadyReadInChat(target)) "" else decision.eventId
+         unreadBoundaryCaptured=true
+@@ -3582,3 +3597,6 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         val start = detailGate.begin("$navigation:${original.target.key}", explicit)
+-        detailProgress = detailGate.visible()
++        // An ordinary poll of a readable chat belongs in the status details.
++        // Explicit refresh also promotes an existing read without starting a second one.
++        fun showProgress() = detailGate.visible() && (detailGate.current?.explicit == true || !activityVerified)
++        detailProgress = showProgress()
+         if (!start.newRequest) return
+@@ -3590,3 +3608,3 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+             delay(detailGate.remaining(operation.id))
+-            if (detailGate.owns(operation.id) && navigationId == navigation) detailProgress = detailGate.visible()
++            if (detailGate.owns(operation.id) && navigationId == navigation) detailProgress = showProgress()
+         }
+@@ -4010,4 +4028,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+ 
++    private fun copyDestination(message: OutgoingMessage): Session? =
++        selected ?: sessions.singleOrNull { message.belongsTo(it.target) }
++
+     fun canCopyUnconfirmed(message: OutgoingMessage): Boolean {
+-        val target = selected?.target ?: return false
++        val target = copyDestination(message)?.target ?: message.target
+         return storageReady && !demo && !terminalVisible && !updateInstallPreparing && target.archiveId.isBlank() &&
+@@ -4021,3 +4042,4 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+     fun copyUnconfirmed(message: OutgoingMessage) {
+-        val target = selected?.target ?: return
++        val destination = copyDestination(message)
++        val target = destination?.target ?: message.target
+         if (!canCopyUnconfirmed(message)) {
+@@ -4030,3 +4052,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+             editState { MessageChanges.copyUnconfirmed(it, message, copy, parkedId, recoverInterruptedSending = true) }
++            if (draft(target).generation != copy.generation) {
++                error = "Delivery or the editor changed. Review the message again."
++                return
++            }
+             flushDrafts()
++            if (selected == null && destination != null) open(destination)
+         } catch (_: Exception) { error = "Could not prepare a copy. Check Saved drafts." }

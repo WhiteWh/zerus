@@ -915,6 +915,13 @@ viewport records whether it followed the latest messages; legacy positions
 remain older reading positions. An incomplete earlier read preserves the
 recent transcript and exposes an explicit retry. Displaying recent messages
 never establishes a complete historical incoming watermark.
+On Android, the initial loading placeholder and the first populated list use
+separate layout state. A catalog preview never enters the event list. The open
+chat uses established read evidence to place its divider and count later replies.
+An older inspection row missing from the phone's seen set cannot establish a
+new reply by itself. A matching shared reply acknowledgement suppresses the
+chat badge without advancing a canonical watermark. Explicit full-history counts
+remain available to the existing read actions.
 Latest navigation supersedes the previous reading intent before awaiting I/O.
 Shared native reads keep their original identities, while cache, history and
 inspection publications must still belong to the selected reading intent.

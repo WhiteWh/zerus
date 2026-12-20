@@ -106,6 +106,13 @@ class ConversationFeedbackSmokeInstrumentation : Instrumentation() {
             val request = chain.request()
             check(request.url.host == "relay.example.test")
             if (request.method == "GET") {
+                if (request.url.encodedPath == "/v1/requests/00000000-0000-4000-8000-000000000017")
+                    return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(404).message("Missing fixture receipt")
+                        .body("{}".toResponseBody("application/json".toMediaType())).build()
+                if (request.url.encodedPath == "/v1/capabilities")
+                    return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(JSONObject().put("protocol_version", 1).put("operations", JSONArray(listOf("history")))
+                            .toString().toResponseBody("application/json".toMediaType())).build()
                 check(request.url.encodedPath == "/v1/computers")
                 val snapshot = JSONObject().put("sessions", JSONArray(listOf(raw))).put("mobile_capabilities",
                     JSONObject().put("protocol_version", 1).put("operations", JSONArray(listOf("history"))))
@@ -167,7 +174,7 @@ class ConversationFeedbackSmokeInstrumentation : Instrumentation() {
                     main { "busy=${model.detailBusy}, history=${model.olderLoading}, verified=${model.activityVerified}, events=${model.conversationEvents.size}" }, error)
             }
             check(text("Loading conversation…") == null)
-            check(text("Showing saved messages.") != null)
+            check(main { model.conversationSync.cached && !model.activityVerified } && text("Refreshing…") != null)
             val before = android.graphics.Rect().also { checkNotNull(text(saved)).getBoundsInScreen(it) }
             screenshot("e7et-opening.png")
             inspection.get().countDown()

@@ -25,10 +25,26 @@ object ReadAttentionPolicies {
 /** Opening may know unread exists before its canonical page is loaded. */
 object OpeningUnreadBoundary {
     data class Decision(val captured:Boolean,val eventId:String="")
+    /** The phone may have no record of old inspection rows. Missing IDs alone do
+     * not make the entire retained history new. Never write a read mark here. */
+    fun newerReplies(record: ConversationReadRecord?, rows: List<Event>): List<Event> {
+        if (record?.established != true || record.incomplete) return emptyList()
+        val seen = record.seen.toHashSet()
+        fun canonical(row: Event) = record.epoch.isNotBlank() && row.historyEpoch == record.epoch && row.incomingSeq != null
+        val lastSeen = rows.indexOfLast { row ->
+            ConversationReadPolicies.incoming(row) && (row.id in seen || canonical(row) && row.incomingSeq!! <= record.readThrough)
+        }
+        return rows.filterIndexed { index, row ->
+            index > lastSeen && ConversationReadPolicies.incoming(row) && row.id !in seen &&
+                if (canonical(row)) row.incomingSeq!! > record.readThrough
+                else lastSeen >= 0
+        }
+    }
+
     fun decide(ready:Boolean,record:ConversationReadRecord?,rows:List<Event>):Decision {
         if(!ready) return Decision(false)
         if(record?.established!=true || record.incomplete) return Decision(true)
-        val candidate=rows.firstOrNull { ConversationReadPolicies.unread(record,it) }
+        val candidate = newerReplies(record, rows).firstOrNull()
         if(candidate!=null) return Decision(true,candidate.id)
         if(record.epoch.isNotBlank() && (record.headIncoming ?: 0)>record.readThrough) return Decision(false)
         return Decision(true)
