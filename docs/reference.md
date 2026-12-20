@@ -2933,7 +2933,9 @@ Only the original launcher checks for the folder prompt during the first
 five seconds after launch. Claude Code can ask to trust both the selected
 worktree and its repository. Only **Trust everything** covers that wider
 request. Zerus checks both displayed paths, the main checkout reported by Git
-and the worktree metadata in both directions. It observes the same Claude
+and the worktree metadata in both directions. For a long path in Claude's
+framed display, every row must match the verified path in order. A shortened
+path or a missing row cannot grant trust. Zerus observes the same Claude
 prompt through startup before sending the first key. A permission mode
 confirmation that follows remains a separate decision.
 

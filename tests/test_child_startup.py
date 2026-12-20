@@ -96,8 +96,8 @@ if sys.argv[1:] == ['--version']:
         self.assertEqual(saved['categories'], ['child_folder_trust'])
         self.assertEqual(saved['scope'], str(self.project.resolve()))
 
-    def claude_worktree(self, version, *, wrong_root=False, selected=False, stale=False):
-        main = self.root / 'main'
+    def claude_worktree(self, version, *, wrong_root=False, selected=False, stale=False, long=False):
+        main = self.root / ('main-' + 'm' * 64 + ' with spaces' if long else 'main')
         for command in [
             ['git', 'init', '-q', str(main)],
             ['git', '-C', str(main), '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
@@ -114,7 +114,23 @@ if sys.argv[1:] == ['--version']:
         root = str((self.root if wrong_root else main).resolve())
         screen = Path(__file__).parent / 'fixtures' / f'claude-repository-trust-2.1.{version}.txt'
         fixture = self.root / 'screen'
-        fixture.write_text(screen.read_text().replace('/work/main', root))
+        # Claude frames long paths, including those under macOS's default
+        # temporary directory. Reproduce its 80-column layout in the pane.
+        folder = str(self.project.resolve())
+        opened = 'Opened from ' + folder
+
+        def framed(path):
+            return '\n'.join(' │ ' + path[i:i + 76] for i in range(0, len(path), 76))
+
+        text = screen.read_text()
+        if len(root) > 78 or (version == 353 and len(opened) > 78):
+            text = text.replace(' /work/main', framed(root))
+            text = text.replace(' Opened from /work/example', framed(opened))
+            if version == 346:
+                # The older compact layout omits blank lines above the choices.
+                body, choices = text.split(' ❯ No, exit')
+                text = body.replace('\n\n', '\n') + ' ❯ No, exit' + choices
+        fixture.write_text(text.replace('/work/main', root))
         self.env['CLAUDE_TRUST_FIXTURE'] = str(fixture)
         label = 'Yes, I trust this ' + ('repository' if version == 353 else 'folder and its repository')
         agent = test_claude_trust.FAKE.replace('Yes, I trust this folder', label)
@@ -123,7 +139,7 @@ if sys.argv[1:] == ['--version']:
             "buf+=value", "if time.monotonic() - drawn < 0.15:continue\n  buf+=value"
         ).replace("signal.signal(signal.SIGUSR1,render);render();", "signal.signal(signal.SIGUSR1,render);render();drawn=time.monotonic();")
         self.script('claude', '#!/usr/bin/env python3\n' + agent)
-        self.hgs('claude', str(self.project), '--account', 'work', *self.args[2:])
+        self.hgs('claude', folder, '--account', 'work', *self.args[2:])
         if wrong_root or selected or stale:
             child = f'claude/{self.project.name}/kid'
             view = json.loads(self.hgs('inspect', child, '--skip-processes'))
@@ -146,6 +162,12 @@ if sys.argv[1:] == ['--version']:
 
     def test_claude_worktree_binds_opened_from_repository(self):
         self.claude_worktree(353)
+
+    def test_claude_worktree_binds_framed_repository(self):
+        self.claude_worktree(353, long=True)
+
+    def test_claude_worktree_binds_framed_repository_after_security_guide(self):
+        self.claude_worktree(346, long=True)
 
     def test_claude_worktree_refuses_an_unrelated_root(self):
         self.claude_worktree(346, wrong_root=True)

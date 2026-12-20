@@ -148,11 +148,7 @@ fn folder_answers(payload: &Value, child: bool) -> Option<Value> {
         && source == "claude_folder_trust"
         && items.first()?["question"] == "Trust this Git repository?";
     let label = if claude_repository {
-        let (root, affirmative) = crate::state::claude_repository_choice(&items[0])?;
-        if payload["scope"] != root {
-            return None;
-        }
-        affirmative
+        crate::state::claude_repository_choice(&items[0], payload["scope"].as_str()?)?
     } else {
         label
     };
