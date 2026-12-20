@@ -777,8 +777,8 @@ pub(in crate::state) fn merge(
     let run = || -> anyhow::Result<Value> {
         let root = root();
         let observation = storage::listing_scope::Scope::enter(until);
-        control::automatic(&root);
-        let indexed = query.watch.is_some() || (changes::qualified() && enabled(&root));
+        let automatic = control::automatic(&root);
+        let indexed = query.watch.is_some() || automatic;
         anyhow::ensure!(
             indexed || !query.paged,
             "Paged session listing needs an enabled qualified index on this computer"

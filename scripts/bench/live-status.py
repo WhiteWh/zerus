@@ -101,8 +101,8 @@ def seed_history(path, count):
         db.commit()
 
 
-def watch_cpu(process):
-    """Process CPU in seconds, excluding external tools and the index worker."""
+def process_cpu(process):
+    """CPU in seconds for one process, excluding children."""
     if sys.platform == "darwin":
         value = subprocess.check_output(["ps", "-p", str(process.pid), "-o", "time="],
                                         env=dict(os.environ, LC_ALL="C"), text=True)
@@ -280,7 +280,7 @@ def refresh_times(before, after, seq, journal_ms, delivery_ms):
                 read_to_apply=finish - start, apply_to_delivery=delivery_ms - finish)
 
 
-def watch_only(args, fixture, runs, accounting=None):
+def watch_only(args, fixture, runs, accounting=None, worker=None):
     """Isolate catalog rebuilds from the extra stages of a desktop run."""
     watch_type = runpy.run_path(str(Path(__file__).with_name("watch-scale.py")))["Watch"]
     watch = watch_type(args.hgs, dict(fixture.env, ZERUS_WATCH_PROFILE="1"), fixture.root,
@@ -295,26 +295,35 @@ def watch_only(args, fixture, runs, accounting=None):
         tool_paths = [(binding_file(fixture.root / "state", name, row), row["run_id"])
                       for name, row in runs.items()] if args.tool_events else []
 
-        def drain(seconds):
+        def drain(seconds, expected="idle"):
             deadline = time.monotonic() + seconds
             while time.monotonic() < deadline:
                 frame = watch.next(deadline)
                 if frame and frame.get("topic") == "catalog":
-                    check_late_delta(frame, keys, "idle")
+                    check_late_delta(frame, keys, expected)
+
+        cpu = {}
+        worker_cpu = {}
+
+        def idle_interval(seconds, expected, field):
+            start = process_cpu(watch.process)
+            if worker:
+                worker_start = process_cpu(worker)
+            drain(seconds, expected)
+            cpu[field] = round(process_cpu(watch.process) - start, 3)
+            if worker:
+                worker_cpu[field] = round(process_cpu(worker) - worker_start, 3)
 
         drain(1)
-        cpu = {}
         if args.idle_before:
-            idle = watch_cpu(watch.process)
-            drain(args.idle_before)
-            cpu["idle_seconds"] = round(watch_cpu(watch.process) - idle, 3)
+            idle_interval(args.idle_before, "idle", "idle_seconds")
         samples = []
         baseline = index_position(fixture, runs, "idle", accounting)
         before = previous = watch.listing_counters(1)
         if args.stages and "last_refresh" not in before:
             raise RuntimeError("This Watch build does not report refresh stages")
-        if args.idle_before:
-            active = watch_cpu(watch.process)
+        if args.idle_before or args.idle_after:
+            active = process_cpu(watch.process)
             active_start = time.monotonic()
         late_rows = 0
 
@@ -371,18 +380,28 @@ def watch_only(args, fixture, runs, accounting=None):
                         raise RuntimeError(f"Unexpected active tools in group {i}")
         if stages:
             times.update({k: distribution([sample[k] for sample in stages]) for k in stages[0]})
-        if args.idle_before:
+        if args.idle_before or args.idle_after:
             cpu["active_wall_seconds"] = round(time.monotonic() - active_start, 3)
-            cpu["active_seconds"] = round(watch_cpu(watch.process) - active, 3)
+            cpu["active_seconds"] = round(process_cpu(watch.process) - active, 3)
         index = advances(fixture, runs, activity, baseline, accounting)
         report = watch.listing_counters(2, check_catalog=count_late if args.journal else None)
         counters = report["counts"]
+        if args.idle_after:
+            # Keep the active interval and its counters independent of the
+            # final settling time. Reject stale deltas during both waits.
+            drain(1, activity)
+            idle_interval(args.idle_after, activity, "after_seconds")
+            final = watch.listing_counters(3, check_catalog=count_late)["counts"]
+            cpu["after_walks"] = final["full_walks"] - counters["full_walks"]
+            if "quiet_polls" in final:
+                cpu["after_quiet_polls"] = final["quiet_polls"] - counters["quiet_polls"]
         print(json.dumps(dict(platform=sys.platform, jitter=args.jitter, tool_events=args.tool_events,
                               saved=args.saved, events=len(samples),
                               live=len(runs), index=index, extra_walks=counters["full_walks"] - before["counts"]["full_walks"],
                               publishers=publishers, hold_publisher_ms=args.hold_publisher_ms, idle_before=args.idle_before,
                               cumulative_ms=elapsed_ms(report, before), late_rows=late_rows,
-                              history_events=args.history_events, watch_cpu=cpu,
+                              history_events=args.history_events, watch_cpu=cpu, worker_cpu=worker_cpu,
+                              idle_after=args.idle_after,
                               stage_samples=len(stages) if args.stages else None,
                               refreshes=counters["row_refreshes"] - before["counts"]["row_refreshes"],
                               ms=dict(watch=distribution(samples), **times), counts=counters)), flush=True)
@@ -554,6 +573,8 @@ def main():
                         help="Hold the fixture writer gate once at the third round, up to 1000 ms.")
     parser.add_argument("--idle-before", type=int, default=0,
                         help="Measure idle and active Watch CPU after startup. Supply the idle interval in seconds.")
+    parser.add_argument("--idle-after", type=int, default=0,
+                        help="Measure Watch CPU after the last group settles, in seconds.")
     args = parser.parse_args()
     if args.events < 1 or args.saved < 0:
         parser.error("Expected positive events and nonnegative saved sessions")
@@ -571,6 +592,8 @@ def main():
         parser.error("--hold-publisher-ms requires --trace-publishers, at least 3 events and 1–1000 ms")
     if args.idle_before and (not args.watch_only or args.idle_before < 0):
         parser.error("--idle-before requires --watch-only and positive seconds")
+    if args.idle_after and (not args.watch_only or args.idle_after < 0):
+        parser.error("--idle-after requires --watch-only and positive seconds")
     if not 1 <= args.live <= 32:
         parser.error("Expected 1–32 live sessions.")
     args.hgs = args.hgs.resolve(strict=True)
@@ -620,7 +643,7 @@ def main():
                 def clones(cut):
                     return scale["worker_accounting"](worker, log, cut, 10)["cloned_rows"]
 
-                return watch_only(args, fixture, runs, clones)
+                return watch_only(args, fixture, runs, clones, worker)
         fixture.hgs("listing-index", "enable", "--json")
         if args.watch_only:
             return watch_only(args, fixture, runs)

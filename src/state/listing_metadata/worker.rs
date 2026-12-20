@@ -142,6 +142,13 @@ fn status(root: &Path, index: store::Index, state: &str, reason: &str) {
     let _ = write();
 }
 
+fn reconcile_ready(root: &Path, reconciliation: &mut reconcile::Reconcile) {
+    if let Ok(Some(_legacy)) = directory(root).and_then(|dir| take(&dir, LEGACY_LEASE)) {
+        // This optional work owns no display transaction or gate.
+        let _ = reconciliation.step(root);
+    }
+}
+
 pub(in crate::state) fn entry() -> Result<i32> {
     let run = || -> anyhow::Result<i32> {
         anyhow::ensure!(
@@ -163,7 +170,11 @@ pub(in crate::state) fn entry() -> Result<i32> {
             return Ok(0);
         }
         let index = store::Index::Certified;
-        let mut work = None;
+        let mut work: Option<repair::Background> = None;
+        #[cfg(target_os = "macos")]
+        let mut idle = None;
+        #[cfg(target_os = "macos")]
+        let mut active = Instant::now();
         let mut compatibility = None;
         let mut reconciliation = reconcile::Reconcile::default();
         let mut census_pause = Instant::now();
@@ -188,11 +199,38 @@ pub(in crate::state) fn entry() -> Result<i32> {
             // Reuse a negative hint only between productive slices of the
             // same short burst. A new writer then costs a raw binding read.
             // Publication still checks the current canonical mutation fence.
-            let skip_seeds = (empty_cache && census_pause.elapsed() < CENSUS_BURST)
-                || maintain_shared(&root.path, &mut compatibility).unwrap_or(false);
+            let shared = if empty_cache && census_pause.elapsed() < CENSUS_BURST {
+                Ok(true)
+            } else {
+                maintain_shared(&root.path, &mut compatibility)
+            };
+            #[cfg(target_os = "macos")]
+            let observation = {
+                let previous = idle.take();
+                let quiet = work.as_ref().filter(|w| !empty_cache && shared.is_ok()
+                    && compatibility.is_none() && w.quiet());
+                let sample = quiet.and_then(|_| IdlePublication::after_activity(&root.path, active, Instant::now()));
+                if let Some((background, old)) = quiet.zip(previous)
+                    .filter(|(_, old)| sample.as_ref().is_some_and(|new| new.quiet_since(old)))
+                {
+                    // Skip only the certified writer. No event was consumed.
+                    // Continue compatibility, reconciliation and native waits.
+                    idle = Some(old);
+                    reconcile_ready(&root.path, &mut reconciliation);
+                    background.wait_for_activity();
+                    census_pause = Instant::now();
+                    continue;
+                }
+                sample
+            };
+            let skip_seeds = shared.unwrap_or(false);
             empty_cache = false;
             match repair::background_with_hint(&root.path, index, &mut work, skip_seeds) {
                 Ok(stats) => {
+                    #[cfg(target_os = "macos")]
+                    if !stats.complete || stats.published_cut.is_some() || stats.wal_busy {
+                        active = Instant::now();
+                    }
                     anyhow::ensure!(
                         stats.entries <= 256
                             && stats.rows <= 128
@@ -226,12 +264,13 @@ pub(in crate::state) fn entry() -> Result<i32> {
                         last_state = state.into();
                     }
                     if stats.complete {
-                        if let Ok(Some(_legacy)) =
-                            directory(&root.path).and_then(|dir| take(&dir, LEGACY_LEASE))
+                        #[cfg(target_os = "macos")]
+                        if stats.done && !stats.wal_busy && stats.published_cut.is_none()
+                            && stats.entries == 0 && work.as_ref().is_some_and(repair::Background::quiet)
                         {
-                            // This optional work owns no display transaction or gate.
-                            let _ = reconciliation.step(&root.path);
+                            idle = observation;
                         }
+                        reconcile_ready(&root.path, &mut reconciliation);
                     }
                     // A resident stream closes its gap before each new cut.
                     // Idle polling is fixed-size native metadata, never a census.

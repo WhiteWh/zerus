@@ -297,6 +297,13 @@ impl Changes {
         Ok(Some(changes))
     }
 
+    // A scheduling hint only. Even a single queued event must reach drain,
+    // including controls and loss flags that have no binding key.
+    pub fn quiet(&self) -> bool {
+        !self.dirty && self.barrier_started.is_none() && self.pending.is_empty()
+            && self.state.lock().is_ok_and(|state| !state.restart && state.events.is_empty())
+    }
+
     /// Let consecutive hooks settle without contending for their writer
     /// gate. This is only a wakeup hint. Leave every event for drain.
     pub fn wait_for_activity(&self) {

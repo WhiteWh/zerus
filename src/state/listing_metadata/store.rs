@@ -83,7 +83,7 @@ pub(super) enum Index {
 }
 
 impl Index {
-    const CERTIFIED: &str = "certified";
+    pub(super) const CERTIFIED: &str = "certified";
 
     pub fn directory(self, directory: Directory) -> anyhow::Result<Directory> {
         match self {

@@ -118,6 +118,8 @@ pub(crate) use task_binding_index::rows as task_binding_rows;
 mod process_index;
 // Advisory display data only; canonical authority is unchanged.
 mod listing_metadata;
+#[cfg(target_os = "macos")]
+pub(crate) use listing_metadata::IdlePublication;
 pub(crate) use journal::ListingReplies;
 pub(crate) use listing_metadata::control::MARKER as LISTING_METADATA_MARKER;
 pub(crate) use listing_metadata::{

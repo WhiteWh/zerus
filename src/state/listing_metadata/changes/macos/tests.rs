@@ -50,6 +50,25 @@ fn actual_directory_events_are_bounded_candidates_through_the_delivery_barrier()
 }
 
 #[test]
+fn quiet_checks_never_consume_controls_or_bypass_a_barrier() {
+    let root = scratch();
+    let mut feed = Changes::new(root.path()).unwrap().unwrap();
+    assert!(!feed.quiet());
+    collect(&mut feed, 256, 0);
+    assert!(feed.quiet());
+    feed.barrier_started = Some(Instant::now());
+    assert!(!feed.quiet());
+    feed.barrier_started = None;
+    feed.inject_at(&root.path().join("renames/change"), 0);
+    assert!(!feed.quiet());
+    let batch = feed.drain(256).unwrap();
+    assert!(batch.rename && batch.restart);
+    feed.state.lock().unwrap().restart = true;
+    assert!(!feed.quiet());
+    assert!(feed.drain(256).unwrap().restart);
+}
+
+#[test]
 fn a_stale_sentinel_cannot_complete_a_later_barrier() {
     let root = scratch();
     let mut feed = Changes::new(root.path()).unwrap().unwrap();
@@ -80,6 +99,7 @@ fn every_native_loss_or_queue_overflow_requires_a_new_census() {
         let mut feed = Changes::new(root.path()).unwrap().unwrap();
         feed.inject(flags);
         feed.wait_for_activity();
+        assert!(!feed.quiet());
         let batch = feed.drain(256).unwrap();
         assert!(
             batch.restart && !batch.caught_up,

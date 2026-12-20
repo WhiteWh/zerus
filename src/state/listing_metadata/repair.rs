@@ -9,7 +9,7 @@ const STEP_ROWS: usize = 128;
 const MEMBERSHIP_ENTRIES: usize = 64 << 10;
 const READ_MEMBERSHIP_BUDGET: Duration = Duration::from_millis(250);
 const WORKER_MEMBERSHIP_BUDGET: Duration = Duration::from_secs(5);
-const CONTROL_DIRS: [&str; 3] = ["renames", "name_routes", "labels"];
+pub(super) const CONTROL_DIRS: [&str; 3] = ["renames", "name_routes", "labels"];
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 type PointCommitHook = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
@@ -1274,6 +1274,14 @@ impl Background {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn deliver_key(&self, key: &Key) {
         self.changes.as_ref().unwrap().inject_at(&self.root.join(&key.0), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn quiet(&self) -> bool {
+        self.storage == store::Index::Certified && self.covered_cut.is_some()
+            && self.prepared.is_none() && self.deferred_rename.is_none()
+            && self.iterator.is_none() && self.census_reader.is_none() && self.census_pager.is_none()
+            && self.changes.as_ref().is_some_and(changes::Changes::quiet)
     }
 
     pub(super) fn wait_for_activity(&self) {

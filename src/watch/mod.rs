@@ -481,6 +481,8 @@ struct ListingCounters {
     point_upserts: u64,
     saved_progress: u64,
     point_retries: u64,
+    #[cfg(target_os = "macos")]
+    quiet_polls: u64,
     scheduled: BTreeMap<&'static str, u64>,
     coalesced: BTreeMap<&'static str, u64>,
     #[serde(skip)]
@@ -815,6 +817,10 @@ struct Watch<'a> {
     applied_cut: Option<crate::state::WatchCut>,
     point_clean: bool,
     point_pending_since: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    idle_publication: Option<crate::state::IdlePublication>,
+    #[cfg(target_os = "macos")]
+    publication_activity: Instant,
     #[cfg(target_os = "linux")]
     progress_revision: i64,
     #[cfg(target_os = "linux")]
@@ -915,6 +921,10 @@ impl<'a> Watch<'a> {
             applied_cut: None,
             point_clean: false,
             point_pending_since: None,
+            #[cfg(target_os = "macos")]
+            idle_publication: None,
+            #[cfg(target_os = "macos")]
+            publication_activity: Instant::now(),
             #[cfg(target_os = "linux")]
             progress_revision: 0,
             #[cfg(target_os = "linux")]
@@ -1010,6 +1020,8 @@ impl<'a> Watch<'a> {
 
     fn schedule(&mut self, at: Instant, cause: &'static str) {
         self.point_clean = false;
+        #[cfg(target_os = "macos")]
+        { self.idle_publication = None; }
         #[cfg(target_os = "linux")]
         { self.publication_retry_until = None; }
         if let Some(counters) = &mut self.listing_counters {
@@ -1989,6 +2001,13 @@ impl<'a> Watch<'a> {
     }
 
     fn check_publication(&mut self, now: Instant, journal: Journal) {
+        #[cfg(target_os = "macos")]
+        let previous = {
+            if self.revision_retry.is_some() || !matches!(journal, Journal::Unchanged) {
+                self.publication_activity = now;
+            }
+            self.idle_publication.take()
+        };
         let new_activity = matches!(&journal, Journal::Names(names) if !names.is_empty());
         let first_overrun = self.revision_retry.as_ref().is_some_and(|retry| retry.first_live_probe(now));
         let (since, journal) = match self.revision_retry.take() {
@@ -2013,8 +2032,30 @@ impl<'a> Watch<'a> {
             && self.point_clean && self.listing_due.is_none() && self.refresh_due.is_none()
             && !self.pending && !self.catalog_resync
         {
+            #[cfg(target_os = "macos")]
+            let observation = crate::state::IdlePublication::after_activity(&self.root, self.publication_activity, now);
+            #[cfg(target_os = "macos")]
+            if observation.as_ref().zip(previous.as_ref()).is_some_and(|(current, old)| current.quiet_since(old)) {
+                // Preserve the original deadline. Terminal probes and the
+                // periodic whole-catalog check still run on this pulse.
+                self.idle_publication = previous;
+                if let Some(counters) = &mut self.listing_counters {
+                    counters.quiet_polls = counters.quiet_polls.saturating_add(1);
+                }
+                self.scan = scan;
+                self.finish_catalog_pulse(now, None, names);
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            let revision = self.source_revision;
             match self.apply_saved_change(&scan, &mut names) {
                 Ok(cause) => {
+                    #[cfg(target_os = "macos")]
+                    if cause.is_none() && names.is_empty() && revision == self.source_revision && !self.pending {
+                        self.idle_publication = observation;
+                    } else {
+                        self.publication_activity = now;
+                    }
                     self.point_pending_since = (cause == Some("point_interval")).then_some(now);
                     whole = cause;
                 }
