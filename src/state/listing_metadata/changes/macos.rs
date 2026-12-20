@@ -307,10 +307,23 @@ impl Changes {
     /// Let consecutive hooks settle without contending for their writer
     /// gate. This is only a wakeup hint. Leave every event for drain.
     pub fn wait_for_activity(&self) {
+        self.wait_for_bindings(Duration::from_millis(200), None);
+    }
+
+    pub fn finish_burst(&self) {
+        // The worker has already seen several distinct bindings.
+        // Use the ordinary quiet interval immediately and stop within
+        // one idle poll even if more writes keep arriving.
+        self.wait_for_bindings(Duration::from_millis(70), Some(Instant::now() + Duration::from_millis(200)));
+    }
+
+    fn wait_for_bindings(&self, first: Duration, mut stop: Option<Instant>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let delivered = Arc::clone(&state.delivered);
-        let mut until = Instant::now() + Duration::from_millis(200);
-        let mut stop = None;
+        let mut until = Instant::now() + first;
+        if let Some(deadline) = stop {
+            until = until.min(deadline);
+        }
         let mut checked = 0;
         loop {
             if state.restart || state.events.len() >= QUEUE_EVENTS / 2 {

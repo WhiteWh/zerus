@@ -28,6 +28,36 @@ struct Prepared {
     continued: bool,
 }
 
+// On Darwin an unrelated cache write can change the root timestamp
+// immediately before a hook tries to reserve its binding. Checking all
+// the files while holding its gate can exhaust the hook's entire retry
+// budget. Carry just the result of one pinned check to the next slice.
+#[cfg(target_os = "macos")]
+enum MembershipCheck {
+    Unverified,
+    Verified { cut: coverage::Cut, recorded: String, observed: String },
+}
+
+#[cfg(target_os = "macos")]
+impl MembershipCheck {
+    fn read(root: &Path, cut: &coverage::Cut, recorded: &str, observed: &str) -> anyhow::Result<Self> {
+        let reader = Store::read_watch_index(root, Some(cut.database))?;
+        if reader.active_cut()?.as_ref() != Some(cut) || !reader.covers(cut)
+            || !recorded_membership_matches(&reader, recorded, observed, false, false, WORKER_MEMBERSHIP_BUDGET)?
+        {
+            return Ok(Self::Unverified);
+        }
+        Ok(Self::Verified {
+            cut: cut.clone(), recorded: recorded.to_owned(), observed: observed.to_owned(),
+        })
+    }
+
+    fn matches(&self, active: Option<&coverage::Cut>, before: &str, now: &str) -> bool {
+        matches!(self, Self::Verified { cut, recorded, observed }
+            if active == Some(cut) && recorded == before && observed == now)
+    }
+}
+
 pub(in crate::state) struct Background {
     root: PathBuf,
     storage: store::Index,
@@ -36,6 +66,8 @@ pub(in crate::state) struct Background {
     changes: Option<changes::Changes>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     prepared: Option<Prepared>,
+    #[cfg(target_os = "macos")]
+    membership: Option<MembershipCheck>,
     covered_cut: Option<coverage::Cut>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     live_proof: Option<LiveProof>,
@@ -55,6 +87,8 @@ pub(in crate::state) struct Background {
     pub(super) after_idle_drain: Option<PointCommitHook>,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) during_idle_settle: Option<PointCommitHook>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) before_membership: Option<PointCommitHook>,
 }
 #[derive(Default, Debug)]
 pub(in crate::state) struct Stats {
@@ -1279,7 +1313,7 @@ impl Background {
     #[cfg(target_os = "macos")]
     pub(super) fn quiet(&self) -> bool {
         self.storage == store::Index::Certified && self.covered_cut.is_some()
-            && self.prepared.is_none() && self.deferred_rename.is_none()
+            && self.prepared.is_none() && self.membership.is_none() && self.deferred_rename.is_none()
             && self.iterator.is_none() && self.census_reader.is_none() && self.census_pager.is_none()
             && self.changes.as_ref().is_some_and(changes::Changes::quiet)
     }
@@ -1318,6 +1352,8 @@ impl Background {
     }
 
     fn reset_feed(&mut self) {
+        #[cfg(target_os = "macos")]
+        { self.membership = None; }
         self.census_reader = None;
         self.decoders = decode::Pool::default();
         self.iterator = None;
@@ -1363,7 +1399,9 @@ impl Background {
         let Some(changes) = self.changes.as_mut() else { return Ok(()) };
         if self.prepared.is_some() {
             #[cfg(target_os = "macos")]
-            if let Some(p) = self.prepared.as_mut().filter(|p| p.continued && p.batch.entries == 0) {
+            if let Some(p) = self.prepared.as_mut().filter(|p| {
+                (p.continued || self.membership.is_some()) && p.batch.entries == 0
+            }) {
                 let until = Instant::now() + Duration::from_millis(40);
                 extend_batch(&mut p.batch, changes.point_barrier(STEP_ENTRIES, until)?);
             }
@@ -1553,6 +1591,8 @@ impl Background {
         let pending_scan = scan(&store.db)?.is_some();
         #[allow(unused_mut)]
         let mut point_stats = Stats::default();
+        #[cfg(target_os = "macos")]
+        let membership = self.membership.take();
         let idle = if !pending_scan && self.covered_cut.is_some() {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let continued = self.prepared.as_ref().is_some_and(|p| p.continued);
@@ -1664,14 +1704,47 @@ impl Background {
                 point_stats.entries = batch.entries;
                 point_stats.continuing = true;
                 batch.entries = 0;
+                #[cfg(target_os = "macos")]
+                if batch.keys.len() > 1 {
+                    // A second wave of hooks can still be writing. Let
+                    // them reserve their bindings before the final drain.
+                    // Wait only on this yield, never on a busy reopen.
+                    drop(store);
+                    changes.finish_burst();
+                }
                 self.prepared = Some(Prepared { batch, continued: true });
                 return Ok(point_stats);
             }
             if let (true, Some((true, dirs, gap))) = (idle_cut, current.as_ref()) {
+                #[cfg(target_os = "macos")]
+                if let Some(new) = observed.as_ref().filter(|new| {
+                    *new != dirs && store.index == store::Index::Certified && membership.is_none()
+                }) {
+                    drop(store);
+                    #[cfg(test)]
+                    if let Some(hook) = self.before_membership.take() {
+                        hook()?;
+                    }
+                    let cut = self.covered_cut.as_ref().expect("idle publication");
+                    self.membership = Some(MembershipCheck::read(&self.root, cut, dirs, new)
+                        .unwrap_or(MembershipCheck::Unverified));
+                    // Reacquire through the normal admission path. A new
+                    // binding, control or lost event wins over this result.
+                    point_stats.entries = batch.entries;
+                    point_stats.continuing = true;
+                    batch.entries = 0;
+                    batch.caught_up = false;
+                    self.prepared = Some(Prepared { batch, continued });
+                    return Ok(point_stats);
+                }
                 if let Some(observed) = observed.filter(|observed| {
                     // The resident publisher can finish a bounded large roster
                     // while foreground readers retain their shorter deadline.
-                    recorded_membership_matches(
+                    #[cfg(target_os = "macos")]
+                    let matches = observed == dirs || membership.as_ref()
+                        .is_some_and(|check| check.matches(self.covered_cut.as_ref(), dirs, observed));
+                    #[cfg(not(target_os = "macos"))]
+                    let matches = recorded_membership_matches(
                         &store,
                         dirs,
                         observed,
@@ -1679,8 +1752,8 @@ impl Background {
                         false,
                         WORKER_MEMBERSHIP_BUDGET,
                     )
-                    .unwrap_or(false)
-                        && gap_stamp(&store).ok().as_ref() == Some(gap)
+                    .unwrap_or(false);
+                    matches && gap_stamp(&store).ok().as_ref() == Some(gap)
                         && (observed == dirs
                             || self
                                 .covered_cut
@@ -2115,6 +2188,8 @@ fn background(
             changes: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             prepared: None,
+            #[cfg(target_os = "macos")]
+            membership: None,
             covered_cut: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             live_proof: None,
@@ -2131,6 +2206,8 @@ fn background(
             after_idle_drain: None,
             #[cfg(all(test, target_os = "linux"))]
             during_idle_settle: None,
+            #[cfg(all(test, target_os = "macos"))]
+            before_membership: None,
         });
     }
     let mut result = state.as_mut().unwrap().step(mode);

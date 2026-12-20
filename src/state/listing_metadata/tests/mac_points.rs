@@ -127,6 +127,53 @@ fn live_versions_survive_a_staging_failure_and_reject_late_changes() {
 }
 
 #[test]
+fn idle_membership_releases_the_writer_and_rechecks_late_bindings() {
+    for replace in [false, true] {
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let file = path(&root);
+        let mut row = live_record();
+        let write = |row: &Value| {
+            write_at(&root, &file, row, |publication| {
+                storage::atomic_observed(&file, &row.to_string(), publication)
+            }).unwrap();
+        };
+        write(&row);
+        let mut work = None;
+        let original = publish(&root, &mut work);
+        fs::write(root.join("unrelated-cache"), b"cache").unwrap();
+        let writer_root = root.clone();
+        work.as_mut().unwrap().before_membership = Some(Box::new(move || {
+            // A hook must be able to reserve the shared writer here.
+            drop(Store::open(&writer_root)?);
+            Ok(())
+        }));
+        let check = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
+        assert!(check.continuing && !check.complete && check.published_cut.is_none());
+        assert_eq!(check.cloned_rows, 0);
+        let background = work.as_mut().unwrap();
+        assert!(background.before_membership.is_none());
+        assert!(!background.quiet());
+        if replace {
+            row["phase"] = json!("working");
+            row["activity"] = json!("busy");
+            write(&row);
+        }
+        // Wait for the real marker before counting the next slice.
+        background.await_points(usize::from(replace));
+        let step = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
+        assert!(step.complete);
+        assert_eq!(step.cloned_rows, 0);
+        let reader = Store::read_listing(&root, store::Index::Certified).unwrap();
+        let after = reader.active_cut().unwrap().unwrap();
+        assert_eq!(after.generation, original.generation);
+        assert_eq!(after.high_water, original.high_water + i64::from(replace));
+        assert!(reader.covers(&after));
+        assert_eq!(step.published_cut.is_some(), replace);
+    }
+}
+
+#[test]
 fn late_native_keys_get_one_more_delivery_cut_without_publishing_a_subset() {
     for (count, deliver) in [(1, true), (2, true), (1, false), (2, false)] {
         let dir = fixture();
