@@ -3187,6 +3187,39 @@ exit $status
         self.hook({"hook_event_name": "SessionStart", "session_id": "foreign"}, self.env)
         self.assertEqual(self.binding(name), before)
 
+    @unittest.skipIf(LEGACY_STATE, "Advisor context requires the Rust session store")
+    def test_codex_post_tool_delivers_pending_advisor_context_only_to_the_main_caller(self):
+        name = self.start("codex")
+        record = self.binding(name)
+        # A removal leaves a version but no binding. Use a private fixture
+        # without an advisor process or any managed task.
+        path = self.root / "state/advisor-sessions.sqlite3"
+        path.touch(mode=0o600)
+        db = sqlite3.connect(path)
+        try:
+            db.executescript("""
+                CREATE TABLE advisor_sessions(session_id TEXT PRIMARY KEY, binding TEXT);
+                CREATE TABLE advisor_settings_events(seq INTEGER PRIMARY KEY, requester TEXT);
+            """)
+            db.execute("INSERT INTO advisor_settings_events VALUES (7, ?)", (record["session_id"],))
+            db.commit()
+        finally:
+            db.close()
+        fields = dict(tool_name="Bash", tool_use_id="fixture")
+        # This process is outside the scripted agent's tree.
+        event = dict(fields, hook_event_name="PostToolUse", session_id=record["conversation_id"])
+        unrelated = subprocess.run([str(HGS), "__state", "hook"], input=json.dumps(event), text=True,
+            env=dict(self.env, HGS_SESSION=name, HGS_RUN_ID=record["run_id"]), capture_output=True, timeout=15)
+        self.assertNotIn("Zerus Advisor", unrelated.stdout)
+        self.assertNotIn("advisor_context", self.binding(name))
+        child = self.send_event(name, "PostToolUse", agent_id="child", **fields)
+        self.assertNotIn("Zerus Advisor", child.stdout)
+        self.assertNotIn("advisor_context", self.binding(name))
+        main = self.send_event(name, "PostToolUse", **fields)
+        self.assertIn("Zerus Advisor setting, version 7", main.stdout)
+        self.assertEqual(self.binding(name)["advisor_context"]["version"], 7)
+        self.assertNotIn("Zerus Advisor", self.send_event(name, "PostToolUse", **fields).stdout)
+
     def test_nested_codex_exec_keeps_parent_activity_and_transcript(self):
         name = self.start("codex")
         before = self.binding(name)

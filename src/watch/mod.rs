@@ -347,6 +347,10 @@ struct RevisionRetry {
 }
 
 impl RevisionRetry {
+    fn transient(cause: &str) -> bool {
+        matches!(cause, "index_pending" | "revision_pending" | "revision_unready" | "revision_stamp" | "journal_pending")
+    }
+
     fn first_live_probe(&self, now: Instant) -> bool {
         let threshold = self.since + LIVE_PROBE_DELAY;
         self.last < threshold && now >= threshold
@@ -373,8 +377,8 @@ impl RevisionRetry {
 
     fn keep(since: Instant, now: Instant, journal: Journal, live_budget: Duration) -> Option<Self> {
         // Only a known live invalidation can wait longer than three pulses.
-        // Never spend more than one previous walk or one probe interval on
-        // this recovery. The deadline is anchored to the original failure.
+        // Never spend more than one probe interval on this recovery.
+        // The deadline is anchored to the original failure.
         let limit = if matches!(&journal, Journal::Names(names) if !names.is_empty()) {
             live_budget.min(PROBE)
         } else {
@@ -847,7 +851,7 @@ struct Watch<'a> {
     publication_activity: Instant,
     #[cfg(target_os = "linux")]
     progress_revision: i64,
-    #[cfg(target_os = "linux")]
+    // Only a failed publication on its own can yield to active writers.
     publication_retry_until: Option<Instant>,
     // Row refreshes between listings.
     stale: BTreeSet<String>,
@@ -952,7 +956,6 @@ impl<'a> Watch<'a> {
             publication_activity: Instant::now(),
             #[cfg(target_os = "linux")]
             progress_revision: 0,
-            #[cfg(target_os = "linux")]
             publication_retry_until: None,
             stale: BTreeSet::new(),
             stale_native: false,
@@ -1047,8 +1050,6 @@ impl<'a> Watch<'a> {
         self.point_clean = false;
         #[cfg(target_os = "macos")]
         { self.idle_publication = None; }
-        #[cfg(target_os = "linux")]
-        { self.publication_retry_until = None; }
         if let Some(counters) = &mut self.listing_counters {
             counters.timing.queued_walk.get_or_insert_with(Instant::now);
             counters.queued.get_or_insert_with(|| WalkProfile {
@@ -1066,6 +1067,14 @@ impl<'a> Watch<'a> {
             let count = counts.entry(cause).or_default();
             *count = count.saturating_add(1);
         }
+        if self.publication_retry_until.is_some() && self.listing_due.is_some()
+            && self.small_live_subset().is_some() && (RevisionRetry::transient(cause) || cause == "revision_gap")
+        {
+            // A gap cannot heal until this replacement succeeds. Repeating
+            // that observation on each pulse must not restart the retry.
+            return;
+        }
+        self.publication_retry_until = None;
         let due = self.listed_at.map_or(at, |started| {
             self.listing_pace.due(started, at, self.indexed, cause)
         });
@@ -1094,8 +1103,7 @@ impl<'a> Watch<'a> {
         }
         self.point_clean = false;
         self.point_pending_since = None;
-        #[cfg(target_os = "linux")]
-        { self.publication_retry_until = None; }
+        self.publication_retry_until = None;
         if let Some(counters) = &mut self.listing_counters {
             counters.full_walks = counters.full_walks.saturating_add(1);
             counters.walk = counters.queued.take().unwrap_or_default();
@@ -1230,10 +1238,8 @@ impl<'a> Watch<'a> {
                 // should multiply the delay before the next admission.
                 let idle = crate::state::WatchWalk::admission_sleep(&error);
                 self.listing_pace.cost = now.elapsed().saturating_sub(idle);
-                #[cfg(target_os = "linux")]
                 let retry_only = self.listing_due.is_none() && self.indexed;
                 self.schedule(now + DEBOUNCE, "publication_pending");
-                #[cfg(target_os = "linux")]
                 if retry_only {
                     self.publication_retry_until = Some(now + FULL);
                 }
@@ -2135,9 +2141,13 @@ impl<'a> Watch<'a> {
             whole = whole.or_else(|| self.indexed_changes(&journal, &mut names));
         }
         self.scan = scan;
-        if self.applied_cut.is_some()
-            && matches!(whole, Some("index_pending" | "revision_pending" | "revision_unready" | "revision_stamp" | "journal_pending"))
-        {
+        // A retention gap still requires the whole listing. Until then the
+        // missing interval cannot resolve even a new journal event. Derive
+        // the verified live roster independently, leaving the cursor pinned.
+        if whole == Some("revision_gap") && new_activity && self.applied_cut.is_some() {
+            self.probe_small_live_subset(now);
+        }
+        if self.applied_cut.is_some() && whole.is_some_and(RevisionRetry::transient) {
             // After the grace period, use the same verified live subset
             // as the terminal probe. A journal name is never a row identity.
             // This does not certify the interval or cancel a required walk.
@@ -2150,7 +2160,10 @@ impl<'a> Watch<'a> {
             // same admission and then block the live worker for seconds.
             // A current page with unmatched stamps gets no extra time.
             let live_budget = if !matches!(whole, Some("revision_stamp" | "journal_pending")) && self.small_live_subset().is_some() {
-                self.listing_pace.cost
+                // A burst of serialized hooks can span several publications
+                // on Mac. A short failed admission is a poor estimate of the
+                // next full walk. Keep the original probe deadline fixed.
+                if cfg!(target_os = "macos") { PROBE } else { self.listing_pace.cost }
             } else {
                 Duration::ZERO
             };
@@ -2168,6 +2181,19 @@ impl<'a> Watch<'a> {
             }
         }
         self.finish_catalog_pulse(now, whole, names);
+        if new_activity {
+            self.defer_live_retry(now);
+        }
+    }
+
+    fn defer_live_retry(&mut self, now: Instant) {
+        if self.small_live_subset().is_some() && self.snapshot_sent && !self.catalog_resync {
+            if let (Some(until), Some(due)) = (self.publication_retry_until, &mut self.listing_due) {
+                // Leave up to three quiet pulses for the index to catch up.
+                // Never shorten cost pacing or move the five-second ceiling.
+                *due = (*due).max(until.min(now + 3 * PULSE));
+            }
+        }
     }
 
     fn small_live_subset(&self) -> Option<&[usize]> {
@@ -2186,7 +2212,7 @@ impl<'a> Watch<'a> {
             .collect::<BTreeSet<_>>();
         if names.len() == live.len() && small_live_batch(&names, &self.by_name, &self.rows) {
             self.stale = names;
-            self.schedule_refresh(now, LISTING_GAP);
+            self.schedule_refresh(now, PULSE);
         }
     }
 
@@ -2197,7 +2223,7 @@ impl<'a> Watch<'a> {
             self.stale.extend(names);
             // A pulse already coalesced these events. Only accelerate a
             // bounded set of unambiguous live rows, never a scan or probe.
-            if self.refresh_due.is_none() && self.listing_due.is_none()
+            if self.refresh_due.is_none() && (self.listing_due.is_none() || self.publication_retry_until.is_some())
                 && !self.stale_native && self.probe_due.is_none()
                 && (self.stale.len() == 1 || self.indexed && self.live_subset.is_some())
                 && small_live_batch(&self.stale, &self.by_name, &self.rows)
@@ -3359,6 +3385,51 @@ mod tests {
     }
 
     #[test]
+    fn active_writers_can_only_defer_a_lone_publication_retry_up_to_its_original_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let writer = Writer::spawn(Sink::default(), protocol::QUEUE_BYTES, Duration::from_secs(3600), || {});
+        let (results, _received) = mpsc::channel();
+        let mut watch = Watch::with_root(&config, writer, results, dir.path().to_owned());
+        let now = Instant::now();
+        watch.indexed = true;
+        watch.snapshot_sent = true;
+        watch.listing_due = Some(now);
+        watch.publication_retry_until = Some(now + FULL);
+        for live in [None, Some(vec![]), Some((0..=LIVE_REFRESH_LIMIT).collect())] {
+            watch.live_subset = live;
+            watch.defer_live_retry(now);
+            assert_eq!(watch.listing_due, Some(now));
+        }
+        watch.live_subset = Some(vec![0]);
+        watch.catalog_resync = true;
+        watch.defer_live_retry(now);
+        assert_eq!(watch.listing_due, Some(now));
+        watch.catalog_resync = false;
+        watch.defer_live_retry(now);
+        assert_eq!(watch.listing_due, Some(now + 3 * PULSE));
+        for i in 1..=24 {
+            let at = now + i * PULSE;
+            watch.schedule(at, if i % 2 == 0 { "revision_unready" } else { "revision_gap" });
+            watch.defer_live_retry(at);
+            assert_eq!(watch.listing_due, Some((at + 3 * PULSE).min(now + FULL)));
+        }
+        // A slower cost-based interval always wins.
+        watch.listing_due = Some(now + 2 * FULL);
+        watch.defer_live_retry(now);
+        assert_eq!(watch.listing_due, Some(now + 2 * FULL));
+        for cause in ["revision_tombstone", "journal_unknown", "global_inputs",
+                      "row_refresh_unavailable", "index_mode_changed", "safety_interval"] {
+            watch.listing_due = Some(now + FULL);
+            watch.publication_retry_until = Some(now + FULL);
+            watch.schedule(now, cause);
+            watch.defer_live_retry(now);
+            assert_eq!(watch.listing_due, Some(now), "{cause}");
+            assert_eq!(watch.publication_retry_until, None);
+        }
+    }
+
+    #[test]
     fn late_publication_probe_reads_only_a_small_unique_live_subset_and_preserves_a_walk() {
         let dir = tempfile::tempdir().unwrap();
         let config = test_config(dir.path());
@@ -3387,7 +3458,7 @@ mod tests {
         assert!(watch.refresh_due.is_none());
         watch.by_name.insert("live-1".into(), vec![1]);
         watch.probe_small_live_subset(now);
-        assert_eq!(watch.refresh_due, Some(now + LISTING_GAP));
+        assert_eq!(watch.refresh_due, Some(now + PULSE));
         assert_eq!(watch.stale, BTreeSet::from(["live-1".into(), "live-2".into()]));
         assert_eq!(watch.source_revision, 42);
         assert_eq!(watch.listing_due, Some(now + PROBE));

@@ -11803,8 +11803,9 @@ all rows again. Watch normally debounces changes for 150 ms and leaves at
 least 500 ms between starts of the same kind. A single uniquely tracked
 live row can refresh on the current pulse. With a verified indexed terminal
 subset, up to 20 such rows can refresh together on that pulse. Pending
-scans, probes, ambiguous identities and mixed batches keep the ordinary
-schedule. Even at the faster 250 ms cadence, row refreshes stay at least
+scans, terminal probes, ambiguous identities and mixed batches keep the
+ordinary schedule. A pending publication retry can still refresh a small
+verified live batch. Even at the faster 250 ms cadence, row refreshes stay at least
 four times the previous cost apart. On macOS, if a successful live refresh
 blocked on another state writer, Watch shifts the pacing origin by that
 wait and multiplies only the remaining work. The minimum spacing still
@@ -11817,6 +11818,10 @@ directory verifies the original parent and child without syncing the
 unchanged parent. Creation still requires an exclusive publish and a
 parent sync. Session file and directory syncs remain mandatory. See the
 [concurrent hook measurements](benchmarks/2026-12-20-hook-writers.md).
+An ordinary Codex PostToolUse hook on macOS checks the indexed Advisor
+setting before walking the process tree. A pending context still requires
+the original caller before output or acknowledgement. Task tools retain
+the caller check before tracking, including at the end of the tool call.
 
 After an indexed walk of at least one second, an invalidated roster or
 publication race can use one early full
@@ -11887,8 +11892,9 @@ interval for up to 750 ms, retaining at most 128 journal names of at most
 512 bytes each. Known journal activity gets one extra check after 100 ms.
 This check leaves the Activity and Git cursors on the normal pulse.
 If publication is still behind and the verified live subset contains
-1–20 terminals, the retry window can grow to the duration of the last
-walk, capped at five seconds from the first failure. A current page with
+1–20 terminals, known journal activity can extend this window to five
+seconds from the first failure on macOS. Elsewhere the extension is
+limited to the previous walk duration, capped at five seconds. A current page with
 unmatched stamps gets only the original window. Watch can probe that
 small subset after 250 ms on macOS or 500 ms elsewhere, and again on new
 activity during recovery. The normal terminal, identity and cost checks
@@ -11904,6 +11910,17 @@ reopens the reader and retries the entire interval. This mismatch alone
 cannot extend the original 750 ms window. A missing file at this check,
 an unresolved stamp, a retention gap, a tombstone or an unknown journal
 range requires a full listing.
+
+After a retention gap, new journal activity can still trigger a verified
+read of the small live subset. Only a full listing can recover the missing
+interval. When an indexed replacement fails publication and no other
+request is queued, new activity in a catalog with 1–20 live terminals
+can leave three quiet pulses before the next attempt. This delay stops
+at five seconds from the failed attempt's start. Normal cost pacing
+can require a later start. Repeated observations of the same gap or
+pending publication keep that deadline. Global inputs, unknown journal
+ranges, deletions and failed row checks retain their own scheduling.
+See the [retention and tool completion measurements](benchmarks/2026-12-21-watch-completion.md).
 
 While checking saved rows, Watch allows one second for a pending
 publication. A successful revision check through the journal also
