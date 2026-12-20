@@ -17,13 +17,53 @@ const GUIDE: &str = "Security guide";
 const LINKED_GUIDE: &str = "Security guide: https://code.claude.com/docs/en/security";
 const LABELS: [&str; 2] = ["No, exit", "Yes, I trust this folder"];
 
+const REPO_TITLE: &str = "Trust this repository?";
+const REPO_NOTE: &str = "This folder is part of the repository at:";
+const REPO_WARNING: &str = "Saying yes trusts that whole repository, including anything added there later, and its settings can run commands.";
+const REPO_LABELS: [&str; 2] = ["No, exit", "Yes, I trust this repository"];
+const WORKTREE_LABELS: [&str; 2] = ["No, exit", "Yes, I trust this folder and its repository"];
+
 struct Panel {
+    repository: Option<String>,
     /// The rows between the title and the guide, verbatim: the folder and the
     /// disclosure. Claude drops the blank rows between them in a short terminal.
     rows: Vec<String>,
     selected: usize,
     // When the guide fixes the entire warning, rows must name only the folder.
     fixed_warning: Option<&'static str>,
+}
+
+// Keep the scope as an exact, single absolute path. A wrapped or
+// abbreviated root cannot grant repository trust.
+fn root_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() > 1 && path.trim() == path
+        && !path.chars().any(char::is_control) && !path.contains('…')
+}
+
+impl Panel {
+    fn labels(&self) -> [&'static str; 2] {
+        match (&self.repository, self.fixed_warning) {
+            (None, _) => LABELS,
+            (Some(_), None) => WORKTREE_LABELS,
+            (Some(_), Some(_)) => REPO_LABELS,
+        }
+    }
+}
+
+/// Read the exact scope and affirmative label from the two native worktree
+/// disclosures. The launch policy independently verifies the root with Git.
+pub(crate) fn repository_choice(item: &Value) -> Option<(&str, &'static str)> {
+    if item["question"] != "Trust this Git repository?" { return None; }
+    let (_, body) = item["body"].as_str()?.split_once("\n\n")?;
+    let (warning, scope) = body.rsplit_once("\n\n")?;
+    if warning.is_empty() || warning.contains(REPO_NOTE) { return None; }
+    let scope = scope.strip_prefix(REPO_NOTE)?.strip_prefix('\n')?;
+    let (root, label) = match scope.split_once('\n') {
+        Some((root, REPO_WARNING)) => (root, WORKTREE_LABELS[1]),
+        None if warning == FOLDER_WARNING => (scope, REPO_LABELS[1]),
+        _ => return None,
+    };
+    root_path(root).then_some((root, label))
 }
 
 fn normalized(text: &str) -> String {
@@ -49,7 +89,7 @@ fn parse(screen: &str) -> Option<Panel> {
     }
     let rows = all.get(divider..)?;
     // Rule, title, folder, guide, two options and the hint.
-    if rows.len() < 7 || rows[0].chars().count() < 40 || !rows[0].chars().all(|c| c == '─') || !matches!(rows[1], TITLE | FOLDER_TITLE) {
+    if rows.len() < 7 || rows[0].chars().count() < 40 || !rows[0].chars().all(|c| c == '─') || !matches!(rows[1], TITLE | FOLDER_TITLE | REPO_TITLE) {
         return None;
     }
     // From the end: the hint, the two options and the guide. Claude Code 2.1.341
@@ -60,7 +100,12 @@ fn parse(screen: &str) -> Option<Panel> {
     let first = second - 1;
     // Reject clipped panels, quoted dialogs and unknown native option variants.
     let mut selected = None;
-    for (i, expected) in LABELS.iter().enumerate() {
+    let labels = match rows[1] {
+        REPO_TITLE => REPO_LABELS,
+        TITLE if rows[second].strip_prefix("❯ ").unwrap_or(rows[second]) == WORKTREE_LABELS[1] => WORKTREE_LABELS,
+        _ => LABELS,
+    };
+    for (i, expected) in labels.iter().enumerate() {
         let row = rows[first + i];
         let label = if let Some(label) = row.strip_prefix("❯ ") {
             if selected.replace(i).is_some() { return None; }
@@ -69,7 +114,7 @@ fn parse(screen: &str) -> Option<Panel> {
         if label != *expected { return None; }
     }
     let guide = previous(rows, first).filter(|&i| i > 1)?;
-    if rows[1] == FOLDER_TITLE {
+    if matches!(rows[1], FOLDER_TITLE | REPO_TITLE) {
         // Claude Code 2.1.353 shows the same warning with an inline link
         // or a separate permissions URL. Never combine this title with the
         // older guide. Keep the warning in the disclosure and its identity.
@@ -79,9 +124,32 @@ fn parse(screen: &str) -> Option<Panel> {
             _ => return None,
         };
         if warning <= 2 || rows[2..warning].iter().all(|row| row.is_empty()) { return None; }
-        let path = rows[2..warning].iter().map(|row| row.to_string()).collect();
-        return Some(Panel { rows: path, selected: selected?, fixed_warning: Some(FOLDER_WARNING) });
+        let mut path: Vec<String> = rows[2..warning].iter().map(|row| row.to_string()).collect();
+        let mut repository = None;
+        if rows[1] == REPO_TITLE {
+            let start = path.iter().position(|row| !row.is_empty())?;
+            if !root_path(&path[start]) { return None; }
+            repository = Some(path[start].clone());
+            let opened = path.get(start + 1)?.strip_prefix("Opened from ")?;
+            if opened.is_empty() { return None; }
+            path[start + 1] = opened.to_owned();
+            path.drain(..=start);
+        }
+        return Some(Panel { rows: path, repository, selected: selected?, fixed_warning: Some(FOLDER_WARNING) });
     }
+    // Older Claude shows the Git scope AFTER the security guide.
+    let mut repository = None;
+    let guide = if labels == WORKTREE_LABELS {
+        let note = rows[2..first].iter().position(|row| *row == REPO_NOTE)? + 2;
+        let root = *rows.get(note + 1)?;
+        if !root_path(root) || note + 2 >= first
+            || normalized(&rows[note + 2..first].join(" ")) != REPO_WARNING { return None; }
+        repository = Some(root.to_owned());
+        previous(rows, note).filter(|&i| i > 1)?
+    } else {
+        guide
+    };
+    if rows[2..guide].contains(&REPO_NOTE) { return None; }
     // The folder and at least one row of disclosure stand under the title.
     if rows[2..guide].iter().filter(|row| !row.is_empty()).count() < 2 { return None; }
     let mut disclosure: Vec<_> = rows[2..guide].iter().map(|row| row.to_string()).collect();
@@ -93,7 +161,7 @@ fn parse(screen: &str) -> Option<Panel> {
         if warning != "Files here can run code and change settings without asking." { return None; }
         disclosure.push(warning.to_owned());
     }
-    Some(Panel { rows: disclosure, selected: selected?, fixed_warning: None })
+    Some(Panel { rows: disclosure, repository, selected: selected?, fixed_warning: None })
 }
 
 /// The disclosure, once the launch directory names the folder. The folder starts
@@ -141,21 +209,36 @@ fn eligible(record: &Value) -> bool {
 
 fn card(record: &Value, panel: &Panel) -> Option<Value> {
     let folder = string(record, "launch_dir");
-    let disclosure = disclosure(panel, folder)?;
+    let mut disclosure = disclosure(panel, folder)?;
     if !eligible(record) { return None; }
+    let labels = panel.labels();
+    let mut title = FOLDER_TITLE;
+    if let Some(root) = &panel.repository {
+        title = "Trust this Git repository?";
+        disclosure.push_str(&format!("\n\n{REPO_NOTE}\n{root}"));
+        if panel.fixed_warning.is_none() {
+            disclosure.push('\n');
+            disclosure.push_str(REPO_WARNING);
+        }
+    }
     // The same text is one request in a roomy and in a compact terminal: the
     // identity holds the disclosure with its whitespace collapsed.
-    let hash = format!("{:x}", Sha256::digest(json!([
+    let mut identity = json!([
         record["run_id"], record["pane"], record["pid"], record["process_start"],
-        record["expected_id"], folder, normalized(&disclosure), LABELS
-    ]).to_string()));
+        record["expected_id"], folder, normalized(&disclosure), labels
+    ]);
+    if let Some(root) = &panel.repository {
+        // Preserve spaces in paths even when disclosure wrapping is normalized.
+        identity.as_array_mut()?.push(json!(root));
+    }
+    let hash = format!("{:x}", Sha256::digest(identity.to_string()));
     Some(json!({"question_id":format!("claude-trust:{hash}"),"question_hash":hash,
         "tool_call_id":"claude_folder_trust","agent_id":"main","run_id":record["run_id"],
         "conversation_id":record["conversation_id"],"created_at":0,"source":"claude_folder_trust",
         "can_answer":true,"answer_transport":"claude_tui","answer_unavailable_reason":"",
-        "questions":[{"id":"trust","header":"Folder trust","question":"Trust this folder?",
+        "questions":[{"id":"trust","header":"Folder trust","question":title,
             "body":format!("{}\n\n{}",folder,disclosure),"multi_select":false,"allow_other":false,
-            "options":LABELS.iter().enumerate().map(|(i,label)|json!({"id":format!("trust_{i}"),"label":label})).collect::<Vec<_>>()}]}))
+            "options":labels.iter().enumerate().map(|(i,label)|json!({"id":format!("trust_{i}"),"label":label})).collect::<Vec<_>>()}]}))
 }
 
 /// The card this producer writes for `record` at `screen`, its startup panel:
@@ -210,6 +293,7 @@ fn acknowledged(screen: &str) -> bool {
     !screen.trim().is_empty()
         && !screen.contains(TITLE)
         && !screen.contains(FOLDER_TITLE)
+        && !screen.contains(REPO_TITLE)
         && !key_hint::shows(screen, "Enter to confirm")
 }
 
@@ -219,6 +303,39 @@ mod tests {
     const SCREEN: &str = include_str!("../../tests/fixtures/claude-folder-trust.txt");
     fn record() -> Value { json!({"agent":"claude","run_id":"run","run_identity_version":1,
         "supervisor":{},"launch_dir":"/work/example"}) }
+    #[test]
+    fn worktree_trust_binds_both_paths_warning_and_distinct_choice() {
+        let old = include_str!("../../tests/fixtures/claude-repository-trust-2.1.346.txt");
+        let new = include_str!("../../tests/fixtures/claude-repository-trust-2.1.353.txt");
+        let linked = new.replace(" Learn more", &format!("\n {PERMISSIONS_LINK}"));
+        for (screen, labels) in [(old, WORKTREE_LABELS), (new, REPO_LABELS), (linked.as_str(), REPO_LABELS)] {
+            let question = produced(&record(), screen).unwrap();
+            let item = &question["questions"][0];
+            assert_eq!(repository_choice(item), Some(("/work/main", labels[1])));
+            assert_eq!(item["options"][1]["label"], labels[1]);
+            assert_eq!(item["options"][1]["id"], "trust_1");
+            assert!(!acknowledged(screen));
+            let changed = screen.replace("/work/main", "/work/other");
+            assert_ne!(question["question_hash"], produced(&record(), &changed).unwrap()["question_hash"]);
+            let selected = screen.replace("❯ No, exit", "  No, exit").replace("  Yes, I trust", "❯ Yes, I trust");
+            assert_eq!(snapshot(&record(), &selected), Some((question["question_hash"].clone(), 1)));
+            for invalid in [
+                screen.replace("/work/example", "/work/another"),
+                screen.replace("/work/main", "relative"),
+                screen.replace("/work/main", "/work/m…"),
+                screen.replace("/work/main", "/work/main\n /second"),
+                screen.replace(labels[1], LABELS[1]),
+                screen.replace("No, exit", "Always trust"),
+                screen.replace("enter to confirm", "enter to exit"),
+            ] {
+                assert!(produced(&record(), &invalid).is_none(), "{invalid}");
+            }
+        }
+        assert!(produced(&record(), &old.replace("whole repository", "folder")).is_none());
+        assert!(produced(&record(), &new.replace("Files here", "Scripts here")).is_none());
+        assert!(produced(&record(), &new.replace("Opened from ", "")).is_none());
+    }
+
     // Claude Code 2.1.341 at 80 columns, in 24 rows and in 16 rows where Claude
     // drops the blank rows, with its lowercase key hint.
     const SCREEN_2_1_341: &str = include_str!("../../tests/fixtures/claude-folder-trust-2.1.341.txt");

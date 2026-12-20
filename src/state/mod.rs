@@ -18,6 +18,7 @@ mod record_source;
 pub(crate) mod archive_catalog;
 mod archive_references;
 mod claude_trust;
+pub(crate) use claude_trust::repository_choice as claude_repository_choice;
 mod claude_permission;
 mod claude_resume;
 mod claude_usage_limit;
