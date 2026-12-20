@@ -48,7 +48,7 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
         val result = Bundle()
         try {
             check(BuildConfig.DEBUG && Build.HARDWARE in setOf("ranchu", "goldfish"))
-            check(scenario in setOf("recovery", "restart", "timeout", "drafts", "copy", "late"))
+            check(scenario in setOf("recovery", "restart", "timeout", "drafts", "copy", "late", "save", "restore"))
             smoke()
             result.putString("recovery_scenario", scenario)
             result.putString("recovery_checks", observations.joinToString(","))
@@ -244,9 +244,9 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
     private fun smoke() {
         val store = PrivateStore(targetContext)
         check(store.connections().isEmpty()) { "Use isolated app data without a connected workspace" }
-        if (scenario != "restart") {
+        if (scenario !in setOf("restart", "restore")) {
             check(store.messageState() == MessageState()) { "Use fresh isolated app data for recovery/timeout" }
-            val files = if (scenario == "copy") runBlocking {
+            val files = if (scenario == "copy" || scenario == "save") runBlocking {
                 val store = AttachmentStore(targetContext)
                 listOf(3_200, 6_400).map { store.importRecording(VoiceProtocol.wav(ByteArray(it))) }
             } else emptyList()
@@ -265,7 +265,7 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
             check(disk.drafts.single().let { it.target == target && it.text == nextText && it.detachedId.isBlank() })
         }
         val network = Network()
-        if (scenario == "copy") network.raw.put("pending_questions", JSONArray())
+        if (scenario in setOf("copy", "save", "restore")) network.raw.put("pending_questions", JSONArray())
         val client = OkHttpClient.Builder().retryOnConnectionFailure(false).addInterceptor(network).build()
         val activity = startActivitySync(Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
         val model = main { activity.javaClass.getDeclaredMethod("getModel").apply { isAccessible = true }.invoke(activity) as ZerusViewModel }
@@ -278,7 +278,7 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
                 set(model, "setRelayOperations", mapOf(target.connectionId to setOf("inspect", "send")))
                 set(model, "setMachineOperations", mapOf(MachineKey(target.connectionId, target.computerId) to setOf("inspect", "send")))
                 val session = Session(target, "Delivery recovery fixture", "codex", "idle", "", "", 0, network.raw)
-                if (scenario == "drafts") {
+                if (scenario == "drafts" || scenario == "restore") {
                     set(model, "setSessions", listOf(session))
                     val operations = setOf("inspect", "send", MobileDelivery.OPERATION)
                     set(model, "setRelayOperations", mapOf(target.connectionId to operations))
@@ -287,8 +287,19 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
                         route = MachineRoute.Direct, mobileDelivery = "away_5")))
                 } else model.open(session)
             }
-            if (scenario != "drafts") await("verified fixture") { main { model.activityVerified && !model.detailBusy } }
+            if (scenario !in setOf("drafts", "restore")) await("verified fixture") { main { model.activityVerified && !model.detailBusy } }
             when (scenario) {
+                "save" -> {
+                    await("unconfirmed attachments ready") { main { model.outgoing.single().attachments.size == 2 } }
+                    dismiss(model, originalId)
+                    observations += "dismissed_with_files=true"
+                }
+                "restore" -> {
+                    tap("Drafts")
+                    await("retained outbox row") { visible("Outgoing messages") != null && visible("Review") != null }
+                    tap("Review")
+                    copyAndConfirm(model, network)
+                }
                 "copy" -> editorCopy(model, network)
                 "late" -> late(model, network)
                 "recovery" -> recovery(model, network)
@@ -374,7 +385,7 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
         tap("Review previous message")
         await("exact delivery review") { visible("Review delivery") != null }
         check(visible("Question unavailable") == null && visible("Prepare again") == null)
-        check(visible("Dismiss the warning on this phone to send other messages. Delivery may still be confirmed later.") != null)
+        check(visible("Dismiss to send other messages. The original stays in Drafts under Outgoing messages and can still be confirmed.") != null)
         tap("Dismiss warning")
         await("durable local dismissal") { main { model.outgoing.single { it.requestId == id }.deliveryDismissed && !model.sendingBlocked(target) } && visible("Previous message not confirmed") == null }
         val disk = PrivateStore(targetContext).messageState()
@@ -400,12 +411,16 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
 
     private fun editorCopy(model: ZerusViewModel, network: Network) {
         await("initial unknown") { network.receiptReads.get() > 0 && main { model.receiptFlights.isEmpty() && model.sendingBlocked(target) } }
-        val original = main { model.outgoing.single() }
         tap("Check previous message delivery")
         await("manual check feedback") { main { model.error.contains("Review") } }
         uiAutomation.waitForIdle(250, 1500)
         screenshot("unknown")
         tap("Review previous message")
+        copyAndConfirm(model, network)
+    }
+
+    private fun copyAndConfirm(model: ZerusViewModel, network: Network) {
+        val original = main { model.outgoing.single() }
         await("local copy action") { visible("Edit a copy") != null }
         uiAutomation.waitForIdle(250, 1500)
         screenshot("review")

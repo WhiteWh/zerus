@@ -114,13 +114,32 @@ import java.util.Locale
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         item("heading") {
             Column {
-                MobileSectionTitle("Saved drafts", unsent.size.takeIf { it > 0 }, page = true)
+                MobileSectionTitle("Saved drafts", (unsent.size + unresolved.size).takeIf { it > 0 }, page = true)
                 Text("Private to this phone", style = MaterialTheme.typography.bodySmall, color = muted)
             }
         }
         if (voice) item("voice") { VoiceSavedMessages(model) }
         if (model.actionResultNotice.isNotBlank()) item("notice") {
             Text(model.actionResultNotice, color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodySmall)
+        }
+        if (unresolved.isNotEmpty()) item("outbox") { MobileSectionTitle("Outgoing messages", unresolved.size) }
+        items(unresolved, key = { "outgoing:" + it.requestId }) { message ->
+            val busy = "outgoing:" + message.requestId in model.receiptFlights || "dismiss:" + message.requestId in model.receiptFlights
+            SavedMessageRow(model, message.target, MessageDeliveryPresentation.label(message.status), true,
+                (message.createdAt * 1000).toLong(), message.text, message.attachments, model.sessions.find { message.belongsTo(it.target) },
+                error = if (message.deliveryDismissed) "" else message.error,
+                removeLabel = when (message.status) {
+                    "failed" -> "Delete local message"
+                    "uncertain" -> "Remove from Drafts"
+                    else -> null
+                }, canRemove = model.canRemoveOutgoing(message), onRemove = { removing = message }) {
+                if (message.status == "uncertain") CompactAction("Check delivery", !busy) { model.checkOutgoing(message) }
+                if (message.status == "failed" || message.status == "uncertain")
+                    CompactAction("Review", "dismiss:${message.requestId}" !in model.receiptFlights) { onReviewOutgoing(message) }
+            }
+        }
+        if (unsent.isNotEmpty() && unresolved.isNotEmpty()) item("drafts-title") {
+            MobileSectionTitle("Unsent drafts", unsent.size)
         }
         items(unsent, key = { "draft:" + it.key }) { draft ->
             val session = model.sessions.find { it.target == draft.target }
@@ -139,22 +158,6 @@ import java.util.Locale
             }
         }
         if (model.pickerDraft != null) item("picker") { PendingAttachmentSelection(model) }
-        if (unresolved.isNotEmpty()) item("outbox") { MobileSectionTitle("Outgoing messages", unresolved.size) }
-        items(unresolved, key = { "outgoing:" + it.requestId }) { message ->
-            val busy = "outgoing:" + message.requestId in model.receiptFlights || "dismiss:" + message.requestId in model.receiptFlights
-            SavedMessageRow(model, message.target, MessageDeliveryPresentation.label(message.status), true,
-                (message.createdAt * 1000).toLong(), message.text, message.attachments, model.sessions.find { message.belongsTo(it.target) },
-                error = if (message.deliveryDismissed) "" else message.error,
-                removeLabel = when (message.status) {
-                    "failed" -> "Delete local message"
-                    "uncertain" -> "Remove from Drafts"
-                    else -> null
-                }, canRemove = model.canRemoveOutgoing(message), onRemove = { removing = message }) {
-                if (message.status == "uncertain") CompactAction("Check delivery", !busy) { model.checkOutgoing(message) }
-                if (message.status == "failed" || message.status == "uncertain" && !message.deliveryDismissed)
-                    CompactAction("Review", !busy) { onReviewOutgoing(message) }
-            }
-        }
         if (commands.isNotEmpty()) item("commands") { MobileSectionTitle("Context commands", commands.size) }
         items(commands, key = { "context:" + it.requestId }) { op ->
             val available = "context:" + op.requestId !in model.receiptFlights

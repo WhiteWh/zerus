@@ -29,6 +29,14 @@ object SharedReadPolicies {
             row.raw.string("run_id")==target.run && row.raw.string("conversation_id")==target.conversation
         return !shared || row.raw.string("reply_id").isNotBlank() || mark(row)?.string("reply_id").isNullOrBlank()
     }
+    /** A catalog acknowledgement may silence a stale phone badge, never a newer verified reply. */
+    fun alreadyReadInChat(row: Session?, target: Target, current: CurrentRead?): Boolean {
+        if (row == null || !row.target.sameDurableIdentity(target)) return false
+        val reply = current?.reply
+        if (reply != null) return mark(row)?.string("reply_id") == reply
+        return !canShowReplyBadge(row)
+    }
+
     /** Fleet hints alone cannot bind a nonselected reply mark to a canonical prefix. */
     fun canAdoptReply(row:Session,selectedTarget:Target?,selectedRaw:JSONObject?,selectedVerified:Boolean):Boolean {
         if(!replyRead(row)) return false

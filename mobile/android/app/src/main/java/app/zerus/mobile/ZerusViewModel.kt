@@ -377,11 +377,26 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         if(!readTrackingReady || !record.headComplete || ConversationReadPolicies.key(target) !in currentHistoryHeads) return null
         return record.headIncoming?.let { (it-record.readThrough).coerceIn(0,Int.MAX_VALUE.toLong()).toInt() }
     }
+    private fun alreadyReadInChat(target: Target) =
+        SharedReadPolicies.alreadyReadInChat(indexedSession(target), target, currentRead(target))
+
+    /** Chat presentation only. Exact read counts, visibility and mark_read retain their own evidence. */
+    fun chatUnread(target: Target): UnreadBadge? {
+        if (!readTrackingReady || selected?.target != target || alreadyReadInChat(target)) return null
+        val record = indexedReadRecord(target) ?: return null
+        if (!record.established || record.incomplete) return null
+        // A verified canonical head can know the exact count even when the visible
+        // page contains only an own row. Never derive that count from the page size.
+        val total = unreadCount(target)
+        return UnreadPresentation.conversationBadge(total,
+            if (total == null) OpeningUnreadBoundary.newerReplies(record, conversationEvents).size else null)
+    }
+
     private fun captureUnreadBoundary(target:Target,events:List<Event>) {
         if(unreadBoundaryCaptured || !readPositionReady) return
         val decision=OpeningUnreadBoundary.decide(readTrackingReady,readState.record(target),events)
         if(!decision.captured) return
-        firstUnreadEventId=decision.eventId
+        firstUnreadEventId = if (alreadyReadInChat(target)) "" else decision.eventId
         unreadBoundaryCaptured=true
     }
     var olderLoading by mutableStateOf(false);private set
@@ -3580,7 +3595,10 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         val navigation = navigationId
         val historyIntent=historyViewIntent
         val start = detailGate.begin("$navigation:${original.target.key}", explicit)
-        detailProgress = detailGate.visible()
+        // An ordinary poll of a readable chat belongs in the status details.
+        // Explicit refresh also promotes an existing read without starting a second one.
+        fun showProgress() = detailGate.visible() && (detailGate.current?.explicit == true || !activityVerified)
+        detailProgress = showProgress()
         if (!start.newRequest) return
         val operation = start.operation
         openingInspection = opening
@@ -3588,7 +3606,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         detailJob?.cancel(); detailTimer?.cancel()
         detailTimer = viewModelScope.launch {
             delay(detailGate.remaining(operation.id))
-            if (detailGate.owns(operation.id) && navigationId == navigation) detailProgress = detailGate.visible()
+            if (detailGate.owns(operation.id) && navigationId == navigation) detailProgress = showProgress()
         }
         detailJob = viewModelScope.launch {
         var preparingIncoming = false
@@ -4008,8 +4026,11 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         finally { receiptFlights -= flight; retainOutbox() }
     }
 
+    private fun copyDestination(message: OutgoingMessage): Session? =
+        selected ?: sessions.singleOrNull { message.belongsTo(it.target) }
+
     fun canCopyUnconfirmed(message: OutgoingMessage): Boolean {
-        val target = selected?.target ?: return false
+        val target = copyDestination(message)?.target ?: message.target
         return storageReady && !demo && !terminalVisible && !updateInstallPreparing && target.archiveId.isBlank() &&
             message.status == "uncertain" && message.inDrafts && message.belongsTo(target) &&
             message.requestId !in deliveryFlights && "dismiss:${message.requestId}" !in receiptFlights &&
@@ -4019,7 +4040,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun copyUnconfirmed(message: OutgoingMessage) {
-        val target = selected?.target ?: return
+        val destination = copyDestination(message)
+        val target = destination?.target ?: message.target
         if (!canCopyUnconfirmed(message)) {
             error = "Delivery or the editor changed. Review the message again."
             return
@@ -4028,7 +4050,12 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         val parkedId = UUID.randomUUID().toString()
         try {
             editState { MessageChanges.copyUnconfirmed(it, message, copy, parkedId, recoverInterruptedSending = true) }
+            if (draft(target).generation != copy.generation) {
+                error = "Delivery or the editor changed. Review the message again."
+                return
+            }
             flushDrafts()
+            if (selected == null && destination != null) open(destination)
         } catch (_: Exception) { error = "Could not prepare a copy. Check Saved drafts." }
     }
 

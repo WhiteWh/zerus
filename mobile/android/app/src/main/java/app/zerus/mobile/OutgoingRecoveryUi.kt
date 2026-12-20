@@ -13,7 +13,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 internal const val OUTGOING_WARNING_DISMISSAL_NOTICE =
-    "Dismiss the warning on this phone to send other messages. Delivery may still be confirmed later."
+    "Dismiss to send other messages. The original stays in Drafts under Outgoing messages and can still be confirmed."
 
 @Composable internal fun OutgoingRecovery(message: OutgoingMessage, checking: Boolean, onCheck: () -> Unit, onReview: () -> Unit,
     dismissing: Boolean = false) {

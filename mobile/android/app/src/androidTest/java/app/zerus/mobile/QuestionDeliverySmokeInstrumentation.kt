@@ -119,7 +119,9 @@ class QuestionDeliverySmokeInstrumentation : Instrumentation() {
         val unknownId = "00000000-0000-4000-8000-000000000002"
         val original = OutgoingMessage(confirmedId, target, "Original receipt-confirmed message", emptyList(), 1.0, status = "uncertain")
         store.saveMessageState(MessageState(outgoing = listOf(original), drafts = listOf(Draft(target, "Next composition retained"))))
-        store.saveReadState(ConversationReadState().head(target, "fixture-epoch", 63, 63, true))
+        // The visible reply below becomes sequence 74. Its alias can advance only
+        // a contiguous read prefix. It cannot acknowledge a gap for the person.
+        store.saveReadState(ConversationReadState().head(target, "fixture-epoch", 73, 73, true).acknowledged(target, 73))
         val raw = JSONObject().put("name", target.session).put("run_id", target.run).put("conversation_id", target.conversation)
             .put("tracked", true).put("runtime_state", "live").put("process_state", "running").put("activity", "idle").put("phase", "idle")
             .put("agent", "codex").put("pending_questions", JSONArray()).put("events", JSONArray().put(JSONObject()
@@ -130,6 +132,16 @@ class QuestionDeliverySmokeInstrumentation : Instrumentation() {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             check(request.url.host == "relay.example.test" && request.header("Authorization") == "Bearer fixture-token")
+            if (request.method == "GET" && request.url.encodedPath in setOf("/v1/capabilities", "/v1/computers")) {
+                val capabilities = JSONObject().put("protocol_version", 1).put("operations", JSONArray(listOf("inspect", "answer", "send")))
+                val response = if (request.url.encodedPath == "/v1/capabilities") capabilities else synchronized(raw) {
+                    JSONObject().put("computers", JSONArray().put(JSONObject().put("id", target.computerId)
+                        .put("name", "Fixture computer").put("online", true).put("snapshot", JSONObject()
+                            .put("mobile_capabilities", capabilities).put("sessions", JSONArray().put(JSONObject(raw.toString()))))))
+                }
+                return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(response.toString().toResponseBody("application/json".toMediaType())).build()
+            }
             val receipt = if (request.method == "GET") {
                 val id = request.url.pathSegments.last()
                 check(request.url.encodedPath == "/v1/requests/$id" && id in setOf(confirmedId, unknownId))
@@ -245,7 +257,22 @@ class QuestionDeliverySmokeInstrumentation : Instrumentation() {
             check(answers.get() == 0) { "Enter on an earlier question submitted the request" }
             node("Choose the second answer")
             check(answers.get() == 0) { "Enter on an earlier question submitted the request" }
+            // Enter hides the IME and moves the next card. Resolve the physical
+            // tap coordinates after that transition, before returning to part one.
+            uiAutomation.waitForIdle(300, 2_000)
+            if (Build.VERSION.SDK_INT >= 30) {
+                fun imeVisible() = main { activity.window.decorView.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true }
+                if (imeVisible()) {
+                    sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    await("keyboard clear of the second choice") { !imeVisible() }
+                    uiAutomation.waitForIdle(300, 2_000)
+                }
+            }
             revealOption("Yes second"); physicalTap("Yes second")
+            await("both answer choices saved") { main {
+                val rows = JSONArray(model.draft(target, model.conversationQuestions.single()).answers).objects()
+                rows.size == 2 && rows.all { it.getJSONArray("selected_option_ids").toString() == "[\"yes\"]" }
+            } }
             physicalTap("Previous part")
             node("Choose the first answer")
             check(main { JSONArray(model.draft(target, model.conversationQuestions.single()).answers).objects().all {
@@ -254,7 +281,8 @@ class QuestionDeliverySmokeInstrumentation : Instrumentation() {
             screenshot("final-send")
             physicalTap("Send all")
             await("one exact complete answer") { answers.get() == 1 }
-            check(unknownReads.get() == 2 && confirmedReads.get() == 1 && sends.get() == 0)
+            // One manual read plus at most four automatic reads for this visit.
+            check(unknownReads.get() in 2..5 && confirmedReads.get() == 1 && sends.get() == 0)
             check(main { model.draft(target).text == "Next composition retained" })
         } finally { main { model.back(); activity.finish() } }
     }
