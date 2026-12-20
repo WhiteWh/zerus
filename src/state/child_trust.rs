@@ -235,6 +235,16 @@ impl Startup<'_> {
             if !self.matches(&record) {
                 return;
             }
+            // started_record publishes the supervisor as its own child until
+            // spawn_checked has recorded Claude's PID. The panel may already
+            // be visible. Never bind its hash to that temporary process, or
+            // restart an observation if the native identity later goes away.
+            if l.agent == "claude" && record["pid"] == record["supervisor"]["pid"] {
+                if claude_panel.is_some() {
+                    return;
+                }
+                continue;
+            }
             // One read per observation. Any different prompt, including a
             // manual hook review, ends startup delegation immediately.
             let Ok(Some((cards, loading))) = super::kimi_tui_choice::observing(|| {
