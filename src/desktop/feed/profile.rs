@@ -1,7 +1,52 @@
-//! One opt-in aggregate for the first successful local Watch snapshot.
-//! No names, paths, packet bodies or per-page collections.
+//! Opt-in timings for the first local snapshot and a synthetic live run.
+//! No names, paths, packet bodies or identifiers in the reports.
 use super::*;
 use crate::desktop::fleet::FleetEvent;
+
+/// scripts/bench/live-status.py follows one local run across the Watch
+/// reader and the service commit. Report transitions only. The driver
+/// checks the committed row separately and uses the same host clock.
+pub(super) struct Live {
+    key: String,
+    busy: bool,
+}
+
+impl Live {
+    pub(super) fn enabled() -> Option<Self> {
+        let run = std::env::var("ZERUS_DESKTOP_LIVE_PROFILE").ok()?;
+        let run = uuid::Uuid::parse_str(&run).ok()?;
+        Some(Self { key: format!("run:{run}"), busy: false })
+    }
+
+    fn transition(&mut self, computer: &str, body: &Body) -> Option<(i64, bool)> {
+        let Body::Delta(delta) = body else { return None };
+        if !computer.is_empty() || delta.topic != watch::topic::CATALOG {
+            return None;
+        }
+        let item = delta.upsert.iter().find(|row| row.key == self.key)?;
+        let busy = match item.row["activity"].as_str()? {
+            "busy" => true,
+            "idle" => false,
+            _ => return None,
+        };
+        (std::mem::replace(&mut self.busy, busy) != busy).then_some((delta.cursor, busy))
+    }
+
+    fn report(&mut self, event: &FleetEvent, start: Instant) {
+        use std::{io::Write, time::SystemTime};
+        let end = Instant::now();
+        let Ok(at) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else { return };
+        let Packet::Watch { computer, frame, .. } = &event.packet else { return };
+        let Some(received) = event.received else { return };
+        let Some((cursor, busy)) = self.transition(computer, &frame.body) else { return };
+        let report = json!({
+            "cursor": cursor, "busy": busy, "end_us": at.as_micros(),
+            "queue_us": start.saturating_duration_since(received).as_micros(),
+            "write_us": end.saturating_duration_since(start).as_micros(),
+        });
+        let _ = writeln!(std::io::stderr(), "ZERUS_DESKTOP_LIVE={report}");
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Walk {
@@ -105,7 +150,11 @@ impl Broker {
         event: &FleetEvent,
     ) -> Result<Option<Value>> {
         let page = self.profile.as_mut().and_then(|walk| walk.begin(event));
+        let start = self.live_profile.as_ref().map(|_| Instant::now());
         let result = self.apply(store, producer, &event.packet);
+        if let (Some(profile), Some(start), Ok(Some(_))) = (&mut self.live_profile, start, &result) {
+            profile.report(event, start);
+        }
         if let (Some(walk), Some((start, last))) = (self.profile.as_mut(), page) {
             if result.is_err() {
                 *walk = Walk::default();
@@ -118,6 +167,30 @@ impl Broker {
         }
         result
     }
+}
+
+#[test]
+fn live_probe_requires_a_transition_for_the_selected_local_run() {
+    let mut profile = Live { key: "run:chosen".into(), busy: false };
+    let delta = |topic: &str, key: &str, activity: &str| Body::Delta(watch::Delta {
+        topic: topic.into(),
+        cursor: 9,
+        upsert: vec![watch::CatalogItem {
+            key: key.into(),
+            row: json!({"activity": activity}),
+        }],
+        remove: Vec::new(),
+    });
+    let busy = delta(watch::topic::CATALOG, "run:chosen", "busy");
+    let idle = delta(watch::topic::CATALOG, "run:chosen", "idle");
+    assert_eq!(profile.transition("", &idle), None);
+    assert_eq!(profile.transition("peer", &busy), None);
+    assert_eq!(profile.transition("", &delta("other", "run:chosen", "busy")), None);
+    assert_eq!(profile.transition("", &delta(watch::topic::CATALOG, "run:other", "busy")), None);
+    assert_eq!(profile.transition("", &busy), Some((9, true)));
+    assert_eq!(profile.transition("", &busy), None);
+    assert_eq!(profile.transition("", &delta(watch::topic::CATALOG, "run:chosen", "unknown")), None);
+    assert_eq!(profile.transition("", &idle), Some((9, false)));
 }
 
 #[test]

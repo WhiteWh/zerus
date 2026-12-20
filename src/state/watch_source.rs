@@ -276,7 +276,7 @@ pub(crate) fn structure_now() -> Result<u64> {
 /// a whole listing can tell: the panes no longer show exactly the listed
 /// sessions under their listed names (one started, ended or was renamed), or
 /// a wanted session does not run its saved binding in its pane.
-pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)>> {
+pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64, Duration)>> {
     local_sessions()?;
     if !root().exists() {
         return Ok(None);
@@ -284,8 +284,8 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
     let (sessions, ids) = terminal()?;
     // As in a listing: the panes and the bindings are read under the lock, so
     // a rename is seen before it began or after it finished (zerus-gd02).
-    let (snapshot, mut names, records) = {
-        let _guard = lock(None)?;
+    let (snapshot, mut names, records, wait) = {
+        let (_guard, wait) = storage::watch_lock()?;
         let (snapshot, names) = live_sessions()?;
         let mut records = Vec::with_capacity(wanted.len());
         for name in wanted {
@@ -294,7 +294,7 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
                 _ => return Ok(None),
             }
         }
-        (snapshot, names, records)
+        (snapshot, names, records, wait)
     };
     let shape = structure(&sessions, &ids, &snapshot, &names);
     let consistent = sessions.len() == snapshot.len()
@@ -354,7 +354,7 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
         rows.push(session);
     }
     finish_rows(&mut rows, &marks, &names);
-    Ok(Some((rows, shape)))
+    Ok(Some((rows, shape, wait)))
 }
 
 fn watch_screens(

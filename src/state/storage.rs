@@ -158,6 +158,49 @@ pub(super) fn atomic_private(path: &Path, contents: &str) -> Result<()> {
 pub(super) type Guard = crate::platform::FileLock;
 
 pub(super) fn lock(path: Option<&Path>) -> Result<Guard> {
+    lock_with(path, Guard::exclusive)
+}
+
+/// Time only a contended acquisition. Opening the lock and performing
+/// recovery are work even when another process was holding the file.
+pub(super) fn watch_lock() -> Result<(Guard, std::time::Duration)> {
+    #[cfg(not(target_os = "macos"))]
+    return Ok((lock(None)?, std::time::Duration::ZERO));
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut wait = std::time::Duration::ZERO;
+        let guard = lock_with(None, |file| match file.try_lock_exclusive() {
+            Ok(()) => Ok(Guard::held(file)),
+            Err(error) if crate::platform::lock_contended(&error) => {
+                let start = std::time::Instant::now();
+                let guard = Guard::exclusive(file)?;
+                wait = start.elapsed();
+                Ok(guard)
+            }
+            Err(error) => Err(error),
+        })?;
+        Ok((guard, wait))
+    }
+}
+
+#[test]
+fn watch_guard_excludes_a_writer_until_drop_without_charging_uncontended_work() {
+    let dir = tempfile::tempdir().unwrap();
+    with_test_state_root(dir.path(), || {
+        let path = root().join(".lock");
+        let (guard, wait) = watch_lock().unwrap();
+        assert_eq!(wait, std::time::Duration::ZERO);
+        assert!(lock_until(&path, std::time::Instant::now()).unwrap().is_none());
+        drop(guard);
+        assert!(lock_until(&path, std::time::Instant::now()).unwrap().is_some());
+    });
+}
+
+fn lock_with(
+    path: Option<&Path>,
+    acquire: impl FnOnce(fs::File) -> std::io::Result<Guard>,
+) -> Result<Guard> {
     refuse_picker_io()?;
     let default = root().join(".lock");
     let path = path.unwrap_or(&default);
@@ -166,7 +209,7 @@ pub(super) fn lock(path: Option<&Path>) -> Result<Guard> {
     let guard = if let Some(deadline) = listing_scope::deadline() {
         lock_open_until(file, deadline)?.ok_or_else(listing_scope::refuse)?
     } else {
-        Guard::exclusive(file).map_err(|error| error.to_string())?
+        acquire(file).map_err(|error| error.to_string())?
     };
     if path == default {
         if listing_scope::active() {

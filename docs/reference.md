@@ -11785,8 +11785,14 @@ live row can refresh on the current pulse. With a verified indexed terminal
 subset, up to 20 such rows can refresh together on that pulse. Pending
 scans, probes, ambiguous identities and mixed batches keep the ordinary
 schedule. Even at the faster 250 ms cadence, row refreshes stay at least
-four times the previous cost apart. After an indexed walk of at least one
-second, an invalidated roster or publication race can use one early full
+four times the previous cost apart. On macOS, if a successful live refresh
+blocked on another state writer, Watch shifts the pacing origin by that
+wait and multiplies only the remaining work. The minimum spacing still
+applies from the shifted origin. Opening the lock, recovery and failed
+reads retain their full cost. See the [status timings](benchmarks/2026-12-20-mac-frames.md).
+
+After an indexed walk of at least one second, an invalidated roster or
+publication race can use one early full
 retry. The next early retry requires a start after two normal intervals.
 Periodic checks and partial refreshes keep their regular spacing.
 
@@ -11837,10 +11843,11 @@ This check leaves the Activity and Git cursors on the normal pulse.
 If publication is still behind and the verified live subset contains
 1–20 terminals, the retry window can grow to the duration of the last
 walk, capped at five seconds from the first failure. A current page with
-unmatched stamps gets only the original window. After 500 ms and on new
-activity during recovery, Watch can probe that small subset under the
-normal terminal, identity and cost checks. The probe neither advances
-the revision cursor nor cancels a required listing.
+unmatched stamps gets only the original window. Watch can probe that
+small subset after 250 ms on macOS or 500 ms elsewhere, and again on new
+activity during recovery. The normal terminal, identity and cost checks
+apply. The probe neither advances the revision cursor nor cancels a
+required listing.
 
 A newer matching stamp in the same revision page can
 supersede an earlier mismatch for the purpose of collecting names to

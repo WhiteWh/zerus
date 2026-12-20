@@ -42,6 +42,9 @@ const PULSE: Duration = Duration::from_millis(250);
 const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Minimum spacing for listings and ordinary row refreshes.
 const LISTING_GAP: Duration = Duration::from_millis(500);
+/// macOS can still be draining file events a pulse after the hook. Start
+/// the bounded live read then, retaining ordinary spacing between reads.
+const LIVE_PROBE_DELAY: Duration = if cfg!(target_os = "macos") { PULSE } else { LISTING_GAP };
 /// What no file shows is probed this often: a session that starts, ends, is
 /// killed, renamed, attached or detached, an exited agent process, ended
 /// background work, a session that has not reported a hook event yet
@@ -341,6 +344,11 @@ struct RevisionRetry {
 }
 
 impl RevisionRetry {
+    fn first_live_probe(&self, now: Instant) -> bool {
+        let threshold = self.since + LIVE_PROBE_DELAY;
+        self.last < threshold && now >= threshold
+    }
+
     fn recheck_due(&self) -> Option<Instant> {
         // A live hook often races the worker's 60 ms coalescing window.
         // Try once between pulses, with no change to the overall deadline.
@@ -492,6 +500,7 @@ struct ListingTiming {
     walk_work: u128,
     refresh_queue: u128,
     refresh_work: u128,
+    refresh_lock_wait: u128,
     publication_wait: u128,
 }
 
@@ -650,7 +659,7 @@ enum Probe {
     Structure,
 }
 
-type RefreshResult = std::result::Result<Option<Vec<Value>>, String>;
+type RefreshResult = std::result::Result<Option<(Vec<Value>, Duration)>, String>;
 
 fn small_live_batch(names: &BTreeSet<String>, by_name: &BTreeMap<String, Vec<usize>>, rows: &[(String, Value)]) -> bool {
     (1..=LIVE_REFRESH_LIMIT).contains(&names.len()) && names.iter().all(|name| {
@@ -684,13 +693,15 @@ fn read_refresh(
             && (structure.is_none() || source::structure_now().ok() != structure) => return Ok(None),
         _ => {}
     }
+    let mut wait = Duration::ZERO;
     let mut rows = Vec::new();
     if !wanted.is_empty() {
-        let Some((derived, observed)) = source::rows(&wanted)? else { return Ok(None) };
+        let Some((derived, observed, blocked)) = source::rows(&wanted)? else { return Ok(None) };
         if Some(observed) != structure {
             return Ok(None);
         }
         rows = derived;
+        wait = blocked;
     }
     if native {
         let derived = source::native_rows()?;
@@ -703,7 +714,7 @@ fn read_refresh(
         }
         rows.extend(derived);
     }
-    Ok(Some(rows))
+    Ok(Some((rows, wait)))
 }
 
 type Identities = BTreeMap<PathBuf, Option<(String, String)>>;
@@ -1203,20 +1214,33 @@ impl<'a> Watch<'a> {
             self.update_mode(Instant::now());
             return;
         }
-        match result {
+        let wait = match result {
             Ok(rows) => {
-                if !rows.is_some_and(|rows| self.apply_refresh(rows, &requests)) {
+                let wait = rows.and_then(|(rows, wait)| self.apply_refresh(rows, &requests).then_some(wait));
+                wait.unwrap_or_else(|| {
                     self.schedule(started, "row_refresh_unavailable");
-                }
+                    Duration::ZERO
+                })
             }
             Err(error) => {
                 self.out.failure("listing_failed", &error, Some(topic::CATALOG), None);
                 self.schedule(started, "row_refresh_failed");
+                Duration::ZERO
             }
-        }
-        self.refresh_cost = started.elapsed();
+        };
+        self.record_refresh_cost(started, started.elapsed(), wait);
+    }
+
+    fn record_refresh_cost(&mut self, started: Instant, elapsed: Duration, wait: Duration) {
+        // A writer can hold the state lock through an entire burst. Pay
+        // for its wait once, then pace actual work at the usual 4x rate.
+        // Keep the full minimum spacing after admission.
+        let wait = wait.min(elapsed);
+        self.refreshed_at = Some(started + wait);
+        self.refresh_cost = elapsed - wait;
         if let Some(counters) = &mut self.listing_counters {
-            counters.timing.refresh_work += self.refresh_cost.as_micros();
+            counters.timing.refresh_work += elapsed.as_micros();
+            counters.timing.refresh_lock_wait += wait.as_micros();
         }
     }
 
@@ -1937,10 +1961,7 @@ impl<'a> Watch<'a> {
 
     fn check_publication(&mut self, now: Instant, journal: Journal) {
         let new_activity = matches!(&journal, Journal::Names(names) if !names.is_empty());
-        let first_overrun = self.revision_retry.as_ref().is_some_and(|retry| {
-            let threshold = retry.since + LISTING_GAP;
-            retry.last < threshold && now >= threshold
-        });
+        let first_overrun = self.revision_retry.as_ref().is_some_and(|retry| retry.first_live_probe(now));
         let (since, journal) = match self.revision_retry.take() {
             Some(retry) => {
                 if let Some(counters) = &mut self.listing_counters {
@@ -1995,10 +2016,10 @@ impl<'a> Watch<'a> {
         if self.applied_cut.is_some()
             && matches!(whole, Some("index_pending" | "revision_pending" | "revision_unready" | "revision_stamp" | "journal_pending"))
         {
-            // After two ordinary pulses, use the same verified live subset
+            // After the grace period, use the same verified live subset
             // as the terminal probe. A journal name is never a row identity.
             // This does not certify the interval or cancel a required walk.
-            if (first_overrun || new_activity && (self.listing_due.is_some() || now >= since + LISTING_GAP))
+            if (first_overrun || new_activity && (self.listing_due.is_some() || now >= since + LIVE_PROBE_DELAY))
                 && matches!(&journal, Journal::Names(names) if !names.is_empty())
             {
                 self.probe_small_live_subset(now);
@@ -3203,6 +3224,17 @@ mod tests {
     }
 
     #[test]
+    fn live_probe_crosses_the_grace_period_only_once_per_retained_interval() {
+        let start = Instant::now();
+        let due = start + if cfg!(target_os = "macos") { PULSE } else { LISTING_GAP };
+        let mut retry = RevisionRetry::keep(start, start, Journal::Unchanged, Duration::ZERO).unwrap();
+        assert!(!retry.first_live_probe(start + Duration::from_millis(100)));
+        assert!(retry.first_live_probe(due));
+        retry.last = due;
+        assert!(!retry.first_live_probe(due + PULSE));
+    }
+
+    #[test]
     fn late_publication_probe_reads_only_a_small_unique_live_subset_and_preserves_a_walk() {
         let dir = tempfile::tempdir().unwrap();
         let config = test_config(dir.path());
@@ -3322,6 +3354,27 @@ mod tests {
             Ok(Input::Inspected(done)) => done,
             _ => panic!("the inspection did not return"),
         }
+    }
+
+    #[test]
+    fn refresh_spacing_charges_a_blocked_writer_once_and_preserves_work_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let writer = Writer::spawn(Sink::default(), protocol::QUEUE_BYTES, Duration::from_secs(3600), || {});
+        let (results, _received) = mpsc::channel();
+        let mut watch = Watch::with_root(&config, writer, results, dir.path().to_owned());
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut next = |elapsed, wait, spacing| {
+            watch.refresh_due = None;
+            watch.record_refresh_cost(start, ms(elapsed), ms(wait));
+            watch.schedule_refresh(start + ms(elapsed), spacing);
+            watch.refresh_due.unwrap().duration_since(start)
+        };
+        assert_eq!(next(500, 0, PULSE), ms(2000));
+        assert_eq!(next(500, 400, PULSE), ms(800));
+        assert_eq!(next(500, 400, LISTING_GAP), ms(400) + LISTING_GAP);
+        assert_eq!(next(500, 490, PULSE), ms(490) + PULSE);
     }
 
     #[test]
