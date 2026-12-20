@@ -9,7 +9,7 @@ use std::{
 
 const QUEUE_EVENTS: usize = 256;
 const PATH_BYTES: usize = 4096;
-const BARRIER: &str = ".hgs-display-barrier";
+const CREATE_NO_DEFER: u32 = 0x2;
 const CREATE_FILE_EVENTS: u32 = 0x10;
 const CREATE_WATCH_ROOT: u32 = 0x4;
 const EVENT_MUST_SCAN: u32 = 0x1;
@@ -163,10 +163,9 @@ extern "C" fn deliver(
         // live below this root and must never start another barrier.
         let path = Path::new(OsStr::from_bytes(bytes));
         if *flags & EVENT_LOSS == 0
-            && path.strip_prefix(&state.root).is_ok_and(|rel| {
-                rel.starts_with("listing-metadata")
-                    && rel != Path::new("listing-metadata/.hgs-display-barrier")
-            })
+            && path.strip_prefix(&state.root).ok()
+                .and_then(|rel| rel.strip_prefix("listing-metadata").ok())
+                .is_some_and(|rel| rel != Path::new(Directory::LISTING_BARRIER))
         {
             continue;
         }
@@ -262,7 +261,7 @@ impl Changes {
                 array.0,
                 u64::MAX,
                 0.005,
-                CREATE_FILE_EVENTS | CREATE_WATCH_ROOT,
+                CREATE_FILE_EVENTS | CREATE_WATCH_ROOT | CREATE_NO_DEFER,
             )
         };
         if stream.is_null() {
@@ -276,7 +275,7 @@ impl Changes {
             return Err(unavailable("cannot create the native callback queue"));
         }
         unsafe { FSEventStreamSetDispatchQueue(stream, queue) };
-        let marker = root.join("listing-metadata").join(BARRIER);
+        let marker = root.join("listing-metadata").join(Directory::LISTING_BARRIER);
         let mut changes = Self {
             stream,
             queue,
@@ -298,13 +297,43 @@ impl Changes {
         Ok(Some(changes))
     }
 
+    /// Let consecutive hooks settle without contending for their writer
+    /// gate. This is only a wakeup hint. Leave every event for drain.
+    pub fn wait_for_activity(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let delivered = Arc::clone(&state.delivered);
+        let mut until = Instant::now() + Duration::from_millis(200);
+        let mut stop = None;
+        let mut checked = 0;
+        loop {
+            if state.restart || state.events.len() >= QUEUE_EVENTS / 2 {
+                return;
+            }
+            let now = Instant::now();
+            for event in state.events.range(checked..) {
+                if event.flags & EVENT_LOSS != 0 {
+                    return;
+                }
+                if Key::at(&self.root, &event.path).is_some() {
+                    let limit = *stop.get_or_insert(now + Duration::from_millis(320));
+                    until = limit.min(now + Duration::from_millis(70));
+                }
+            }
+            checked = state.events.len();
+            if now >= until {
+                return;
+            }
+            (state, _) = delivered.wait_timeout(state, until - now)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     fn start_barrier(&mut self) -> anyhow::Result<()> {
         unsafe { FSEventStreamFlushSync(self.stream) };
         let latest = unsafe { FSEventStreamGetLatestEventId(self.stream) };
         self.after = if latest == u64::MAX { 0 } else { latest };
         #[cfg(test)]
         eprintln!("native listing barrier sampled after={}", self.after);
-        let nonce = uuid::Uuid::new_v4().to_string();
         self.pending.clear();
         // FSEvents orders this entire stream. A fence in the private
         // index directory leaves every source membership stamp untouched.
@@ -312,8 +341,8 @@ impl Changes {
             checked(directory.verify())?;
         }
         let root = &self.existing_namespaces[&self.root];
-        let index = checked(root.ensure_child("listing-metadata"))?;
-        checked(index.replace_file(BARRIER, nonce.as_bytes()))?;
+        let index = checked(root.ensure_listing_metadata_child("listing-metadata"))?;
+        checked(index.signal_listing_barrier())?;
         checked(index.verify())?;
         self.pending.insert(self.marker.clone());
         self.barrier_started = Some(Instant::now());
@@ -460,7 +489,7 @@ impl Changes {
     }
 
     #[cfg(test)]
-    fn inject_at(&self, path: &Path, flags: u32) {
+    pub(in crate::state::listing_metadata) fn inject_at(&self, path: &Path, flags: u32) {
         let mut state = self.state.lock().unwrap();
         if state.events.len() == QUEUE_EVENTS {
             state.restart = true;

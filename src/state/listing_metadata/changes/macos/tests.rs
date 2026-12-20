@@ -42,6 +42,7 @@ fn actual_directory_events_are_bounded_candidates_through_the_delivery_barrier()
         )
         .unwrap();
     }
+    feed.wait_for_activity();
     let keys = collect(&mut feed, 3, 32);
     assert_eq!(keys.len(), 32);
     assert!(feed.state.lock().unwrap().events.len() <= QUEUE_EVENTS);
@@ -78,6 +79,7 @@ fn every_native_loss_or_queue_overflow_requires_a_new_census() {
         let root = scratch();
         let mut feed = Changes::new(root.path()).unwrap().unwrap();
         feed.inject(flags);
+        feed.wait_for_activity();
         let batch = feed.drain(256).unwrap();
         assert!(
             batch.restart && !batch.caught_up,
@@ -89,6 +91,7 @@ fn every_native_loss_or_queue_overflow_requires_a_new_census() {
     for _ in 0..300 {
         feed.inject(0);
     }
+    feed.wait_for_activity();
     let batch = feed.drain(256).unwrap();
     assert!(batch.restart && !batch.caught_up);
     assert!(feed.state.lock().unwrap().events.len() <= QUEUE_EVENTS);
@@ -152,7 +155,7 @@ fn a_replaced_namespace_cannot_receive_an_outstanding_barrier() {
     fs::rename(&bindings, root.path().join("saved")).unwrap();
     fs::create_dir(&bindings).unwrap();
     assert!(feed.start_barrier().is_err());
-    assert!(!bindings.join(BARRIER).exists());
+    assert!(!bindings.join(Directory::LISTING_BARRIER).exists());
 }
 
 #[test]

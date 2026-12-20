@@ -1,11 +1,11 @@
 //! Fixed-size local diagnostics for Shared listing gaps and publisher retries.
-//! A Linux collector opts in by binding a datagram socket in the private
+//! A Linux or macOS collector opts in by binding a datagram socket in the private
 //! listing directory. Each observation gets one nonblocking send, with no
 //! retry, stored log, or effect on the publication result.
 
 use super::{gap_at, sqlite_busy, store, Duration, Path};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) const SOCKET_PATH: &str = "listing-metadata/publisher-trace.sock";
 
 #[derive(Clone, Copy)]
@@ -82,7 +82,7 @@ fn send(
     retry_wait: Option<Duration>,
     nonce: Option<uuid::Uuid>,
 ) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::{
             io::Write,
@@ -118,6 +118,6 @@ fn send(
             let _ = socket.send_to(&bytes[..len], address);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = (root, event, phase, cause, retry_wait, nonce);
 }

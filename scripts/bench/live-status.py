@@ -138,8 +138,8 @@ def advances(fixture, runs, activity, initial, accounting=None):
 
 @contextlib.contextmanager
 def publisher_trace(fixture):
-    """Aggregate the private Linux trace without retaining gap identities."""
-    if sys.platform != "linux":
+    """Aggregate the private publisher trace without retaining gap identities."""
+    if sys.platform not in ("linux", "darwin"):
         yield None
         return
     stats = {"counts": {}, "max_wait_us": 0}
@@ -360,9 +360,9 @@ def main():
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion in Watch.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
-    parser.add_argument("--trace-publishers", action="store_true", help="Count Linux publisher retries and gaps.")
+    parser.add_argument("--trace-publishers", action="store_true", help="Count publisher retries and gaps.")
     parser.add_argument("--hold-publisher-ms", type=int, default=0,
-                        help="Hold the Linux fixture writer gate once at the third round, up to 1000 ms.")
+                        help="Hold the fixture writer gate once at the third round, up to 1000 ms.")
     parser.add_argument("--idle-before", type=int, default=0,
                         help="Additional idle seconds after the initial Watch catalog.")
     args = parser.parse_args()
@@ -372,8 +372,8 @@ def main():
         parser.error("--tool-events requires --watch-only")
     if args.count_clones and not args.watch_only:
         parser.error("--count-clones requires --watch-only")
-    if args.trace_publishers and (not args.watch_only or sys.platform != "linux"):
-        parser.error("--trace-publishers requires --watch-only on Linux")
+    if args.trace_publishers and (not args.watch_only or sys.platform not in ("linux", "darwin")):
+        parser.error("--trace-publishers requires --watch-only on Linux or macOS")
     if args.hold_publisher_ms and (not args.trace_publishers or args.events < 3 or not 1 <= args.hold_publisher_ms <= 1000):
         parser.error("--hold-publisher-ms requires --trace-publishers, at least 3 events and 1–1000 ms")
     if args.idle_before and (not args.watch_only or args.idle_before < 0):

@@ -11884,13 +11884,21 @@ of requested delay. A busy open or a pinned WAL keeps the collected
 events. The worker drains again after acquiring the gate. Resetting the
 feed discards the batch and requires a fresh census.
 
-On macOS the worker waits for delivery of a private FSEvents marker
-before trusting the candidate set. It requires another marker after
-staging the certificate. Flushing the stream alone cannot establish
-delivery. A newer event for the marker must arrive and the queue must
-be empty. Another source event invalidates staging even if the same
-source is already in the batch. Loss, overflow and namespace changes
-always retain the ordinary restart path.
+On macOS a native binding event starts a 70 ms quiet period outside the
+writer gate. Further binding events can extend the wait to 320 ms from
+the first observation. Loss or a half-full queue ends it immediately.
+Before taking the gate the worker can spend up to 60 ms collecting
+further keys through FSEvents markers. The stream requests immediate
+delivery of the first event after a quiet interval.
+
+The worker requires another private marker after staging the certificate.
+Only the atomic rename of this empty marker matters. Its contents are
+never recovered, so it skips disk sync. Certificates, canonical records
+and index transactions retain their ordinary durability requirements.
+A flush or a timeout cannot establish delivery. A newer event for the
+marker must arrive and the queue must be empty. Another source event
+invalidates staging even if the same source is already in the batch.
+Loss, overflow and namespace changes always retain the restart path.
 
 Each slice handles at most 256 native events and 16 MiB of source input.
 Up to three attempts share one cooperative point publication budget of
@@ -11898,8 +11906,12 @@ Up to three attempts share one cooperative point publication budget of
 candidate keys can continue once after releasing the gate. Only the keys
 carry over. The next slice reopens the store, drains the same native feed
 and checks every source again before publishing the union. A second
-incomplete drain falls back to ordinary reconciliation. See the
-[burst and delivery measurements](benchmarks/2026-12-20-mac-publication.md).
+incomplete drain falls back to ordinary reconciliation. On macOS an
+empty drain that no longer covers the shared writer state, or an
+incomplete match against the settlement journal, can use the same
+single continuation. If the mismatch persists after redelivery the
+worker starts a fresh census. See the [burst measurements](benchmarks/2026-12-20-mac-publication.md)
+and [macOS delivery checks](benchmarks/2026-12-20-mac-fences.md).
 
 The proof covers every changed source since the last verified base in
 at most 32 contiguous revisions and 512 KiB. The publisher first tries to
