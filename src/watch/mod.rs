@@ -489,6 +489,23 @@ struct ListingCounters {
     timing: ListingTiming,
     #[serde(skip)]
     last: RefreshProfile,
+    #[serde(skip)]
+    queued: Option<WalkProfile>,
+    #[serde(skip)]
+    walk: WalkProfile,
+}
+
+// Keep the request and its dispatch together even if another reason
+// arrives while the worker is busy. No paths or journal names.
+#[derive(Default, serde::Serialize)]
+struct WalkProfile {
+    cause: &'static str,
+    source_revision: i64,
+    journal_seq: i64,
+    queued_us: u128,
+    start_us: u128,
+    finish_us: u128,
+    accepted: bool,
 }
 
 // One sample in the private counter stream. The driver accepts it only
@@ -1026,6 +1043,13 @@ impl<'a> Watch<'a> {
         { self.publication_retry_until = None; }
         if let Some(counters) = &mut self.listing_counters {
             counters.timing.queued_walk.get_or_insert_with(Instant::now);
+            counters.queued.get_or_insert_with(|| WalkProfile {
+                cause,
+                source_revision: self.source_revision,
+                journal_seq: self.journal_max,
+                queued_us: profile_micros(),
+                ..WalkProfile::default()
+            });
             let counts = if self.listing_due.is_some() {
                 &mut counters.coalesced
             } else {
@@ -1061,6 +1085,8 @@ impl<'a> Watch<'a> {
         { self.publication_retry_until = None; }
         if let Some(counters) = &mut self.listing_counters {
             counters.full_walks = counters.full_walks.saturating_add(1);
+            counters.walk = counters.queued.take().unwrap_or_default();
+            counters.walk.start_us = profile_micros();
             if let Some(queued) = counters.timing.queued_walk.take() {
                 counters.timing.walk_queue += now.saturating_duration_since(queued).as_micros();
             }
@@ -1108,6 +1134,7 @@ impl<'a> Watch<'a> {
         let now = self.listed_at.expect("listing start");
         if let Some(counters) = &mut self.listing_counters {
             counters.timing.walk_work += now.elapsed().as_micros();
+            counters.walk.finish_us = profile_micros();
         }
         let mode_changed = self.indexed != crate::state::listing_watch_enabled(&self.root);
         if pages > 0 {
@@ -1133,6 +1160,7 @@ impl<'a> Watch<'a> {
                 }
                 self.workspaces.plan = workspaces;
                 if let Some(counters) = &mut self.listing_counters {
+                    counters.walk.accepted = true;
                     counters.packed_rows = packed.iter().flatten().count();
                     counters.eligible_walks += u64::from(live_subset.is_some());
                     counters.saved_sources = slots.values().filter(|s| s.saved_source.is_some()).count();
@@ -1771,13 +1799,23 @@ impl<'a> Watch<'a> {
                 }
             }
         }
+        self.commit_interval(through);
+        None
+    }
+
+    fn commit_interval(&mut self, through: i64) {
+        // A certified interval closes a previous empty-poll failure too.
+        // Otherwise unrelated short publication races separated by many
+        // successful journal refreshes can look like a single long outage.
+        if self.point_clean && self.listing_due.is_none() {
+            self.point_pending_since = None;
+        }
         if through > self.source_revision {
             if let Some(counters) = &mut self.listing_counters {
                 counters.revision_batches = counters.revision_batches.saturating_add(1);
             }
         }
         self.source_revision = through;
-        None
     }
 
     // ---- Pulse -------------------------------------------------------------
@@ -2955,7 +2993,7 @@ impl<'a> Watch<'a> {
                 if let Some(counters) = &self.listing_counters {
                     let cut = self.applied_cut.as_ref().map(crate::state::WatchCut::profile);
                     eprintln!("ZERUS_WATCH_COUNTERS={}", json!({"indexed": self.indexed, "counts": counters, "cut": cut,
-                        "timing_us": counters.timing, "last_refresh": counters.last}));
+                        "timing_us": counters.timing, "last_refresh": counters.last, "walk": counters.walk}));
                 }
                 self.out.put(&Body::Pong(protocol::Pong { id: ping.id }));
             }
@@ -3424,6 +3462,40 @@ mod tests {
             Ok(Input::Inspected(done)) => done,
             _ => panic!("the inspection did not return"),
         }
+    }
+
+    #[test]
+    fn certified_intervals_separate_point_outages_but_preserve_required_walks() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let writer = Writer::spawn(Sink::default(), protocol::QUEUE_BYTES, Duration::from_secs(3600), || {});
+        let (results, _received) = mpsc::channel();
+        let mut watch = Watch::with_root(&config, writer, results, dir.path().to_owned());
+        let now = Instant::now();
+        watch.listing_counters = Some(ListingCounters::default());
+        watch.listing_due = None;
+        watch.point_clean = true;
+        watch.source_revision = 42;
+        for revision in [42, 43] {
+            watch.point_pending_since = Some(now - PROBE);
+            watch.commit_interval(revision);
+            assert_eq!(watch.source_revision, revision);
+            assert!(watch.point_pending_since.is_none());
+        }
+
+        watch.point_pending_since = Some(now);
+        watch.schedule(now, "revision_unready");
+        watch.schedule(now, "global_inputs");
+        watch.commit_interval(44);
+        assert_eq!(watch.point_pending_since, Some(now));
+        assert!(watch.listing_due.is_some());
+        assert!(!watch.point_clean);
+        let counts = watch.listing_counters.as_ref().unwrap();
+        let queued = counts.queued.as_ref().unwrap();
+        assert_eq!(queued.cause, "revision_unready");
+        assert_eq!(queued.source_revision, 43);
+        assert_eq!(counts.coalesced["global_inputs"], 1);
+        assert_eq!(counts.revision_batches, 2);
     }
 
     #[test]

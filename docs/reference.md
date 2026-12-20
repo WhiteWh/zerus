@@ -11886,6 +11886,12 @@ cannot extend the original 750 ms window. A missing file at this check,
 an unresolved stamp, a retention gap, a tombstone or an unknown journal
 range requires a full listing.
 
+While checking saved rows, Watch allows one second for a pending
+publication. A successful revision check through the journal also
+ends that wait when the applied catalog is still eligible. The next
+failure starts a new one-second interval. A scheduled walk remains
+due. See the [recovery measurements](benchmarks/2026-12-20-watch-recovery.md).
+
 The shared index writer can reopen the database once after transient
 SQLite contention during open, within the same 50 ms gate deadline.
 Reservation, the canonical write and settlement are never replayed.

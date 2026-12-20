@@ -280,6 +280,19 @@ def refresh_times(before, after, seq, journal_ms, delivery_ms):
                 read_to_apply=finish - start, apply_to_delivery=delivery_ms - finish)
 
 
+def walk_observation(before, after, start_ms, delivery_ms):
+    """Report one completed walk overlapping the group, without assigning causality."""
+    walk = after.get("walk")
+    if not walk or after["counts"]["full_walks"] != before["counts"]["full_walks"] + 1:
+        return None
+    queued, start, finish = (walk[key] / 1000 for key in ("queued_us", "start_us", "finish_us"))
+    if not (0 < queued <= start <= finish <= delivery_ms and start_ms < finish):
+        return None
+    return dict(cause=walk["cause"], accepted=walk["accepted"], source_revision=walk["source_revision"],
+                journal_seq=walk["journal_seq"], queued_ms=queued - start_ms, start_ms=start - start_ms,
+                finish_ms=finish - start_ms, overlap_ms=finish - max(start_ms, start))
+
+
 def watch_only(args, fixture, runs, accounting=None, worker=None):
     """Isolate catalog rebuilds from the extra stages of a desktop run."""
     watch_type = runpy.run_path(str(Path(__file__).with_name("watch-scale.py")))["Watch"]
@@ -335,6 +348,7 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
             late_rows += len(frame["upsert"])
 
         stages = []
+        walks = []
 
         def after_group(i, status, start, journal):
             nonlocal previous
@@ -344,6 +358,11 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                                        start + samples[-1])
                 if sample is not None:
                     stages.append(sample)
+                walk = walk_observation(previous, report, start, start + samples[-1])
+                if walk is not None:
+                    walks.append(walk["overlap_ms"])
+                    if args.verbose:
+                        print("walk", i, journal.cursor, json.dumps(walk), flush=True)
             if args.verbose:
                 print(i, status, round(samples[-1], 1), elapsed_ms(report, previous),
                       report["counts"]["full_walks"] - previous["counts"]["full_walks"], flush=True)
@@ -403,6 +422,8 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                               history_events=args.history_events, watch_cpu=cpu, worker_cpu=worker_cpu,
                               idle_after=args.idle_after,
                               stage_samples=len(stages) if args.stages else None,
+                              walk_samples=len(walks) if args.stages else None,
+                              walk_overlap_ms=distribution(walks) if walks else None,
                               refreshes=counters["row_refreshes"] - before["counts"]["row_refreshes"],
                               ms=dict(watch=distribution(samples), **times), counts=counters)), flush=True)
     finally:

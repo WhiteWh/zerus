@@ -11,6 +11,23 @@ bench = runpy.run_path(str(Path(__file__).with_name("live-status.py")))
 
 
 class LiveStatusStages(unittest.TestCase):
+    def test_only_one_complete_overlapping_walk_is_counted(self):
+        observe = bench["walk_observation"]
+        before = dict(counts=dict(full_walks=5))
+        after = dict(counts=dict(full_walks=6))
+        self.assertIsNone(observe(before, after, 6, 11))  # Older build
+        walk = dict(queued_us=2000, start_us=5000, finish_us=10500, cause="point_pending",
+                    journal_seq=87, source_revision=4, accepted=False)
+        after["walk"] = walk
+        self.assertEqual(observe(before, after, 6, 11),
+                         dict(cause="point_pending", accepted=False, source_revision=4, journal_seq=87,
+                              queued_ms=-4, start_ms=-1, finish_ms=4.5, overlap_ms=4.5))
+        for change in (dict(start_us=1999), dict(queued_us=0), dict(finish_us=0),
+                       dict(finish_us=6000), dict(finish_us=12000)):
+            self.assertIsNone(observe(before, dict(after, walk=walk | change), 6, 11))
+        for count in (5, 7):
+            self.assertIsNone(observe(before, dict(after, counts=dict(full_walks=count)), 6, 11))
+
     def test_watch_read_requires_an_exact_journal_interval(self):
         classify = bench["refresh_times"]
         before = dict(last_refresh=dict(observations=5), counts=dict(row_refreshes=6, full_walks=1))
