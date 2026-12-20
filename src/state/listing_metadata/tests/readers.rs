@@ -2064,6 +2064,10 @@ fn revision_pages_enforce_the_byte_budget() {
         ));
         storage::atomic(&selected, &value.to_string()).unwrap();
     }
+    // This counts one revision per seed. Drain setup events first so a
+    // cold restart cannot contribute another partial generation.
+    #[cfg(target_os = "macos")]
+    settle_cold_fixture(root.path());
     assert!(repair_to_end(root.path()).complete);
     let reader = pages::Reader::open(root.path()).unwrap();
     let mut cursor = None;

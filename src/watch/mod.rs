@@ -12,6 +12,7 @@ mod activity;
 mod catalog;
 mod dashboard;
 mod git;
+mod live_walk;
 mod processes;
 mod stamps;
 mod startup;
@@ -85,6 +86,7 @@ const PAGE_LIMIT: usize = protocol::PAGE_BYTES - 4096;
 enum Input {
     Metrics(Option<Value>),
     Listed(Box<anyhow::Result<Listing>>, u32),
+    WalkRows(live_walk::Sample),
     Scanned(Box<anyhow::Result<LegacyScan>>),
     #[cfg(target_os = "linux")]
     Progress(Option<Box<crate::state::SavedProgress>>),
@@ -208,7 +210,8 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
                 }
             }
             Ok(Input::Scanned(result)) => watch.finish_scan(*result),
-            Ok(Input::Listed(result, pages)) => watch.finish_listing(*result, pages),
+            Ok(Input::Listed(result, pages)) => watch.settle_listing(*result, pages),
+            Ok(Input::WalkRows(sample)) => watch.finish_walk_rows(sample),
             Ok(Input::Refreshed(result, requests)) => watch.finish_refresh(result, requests),
             Ok(Input::Metrics(result)) => watch.finish_metrics(result),
             Ok(Input::Inspected(done)) => watch.inspected(done),
@@ -478,6 +481,9 @@ struct ListingCounters {
     revision_batches: u64,
     revision_retries: u64,
     row_refreshes: u64,
+    walk_reads: u64,
+    walk_updates: u64,
+    walk_confirmations: u64,
     point_upserts: u64,
     saved_progress: u64,
     point_retries: u64,
@@ -821,6 +827,7 @@ struct Watch<'a> {
     structure: Option<u64>,
     listing_due: Option<Instant>,
     catalog_job: Option<CatalogJob>,
+    walk_live: live_walk::Progress,
     probe_due: Option<Probe>,
     live_subset: Option<Vec<usize>>,
     by_name: BTreeMap<String, Vec<usize>>,
@@ -925,6 +932,7 @@ impl<'a> Watch<'a> {
             structure: None,
             listing_due: None,
             catalog_job: None,
+            walk_live: Default::default(),
             probe_due: None,
             live_subset: None,
             by_name: BTreeMap::new(),
@@ -1079,6 +1087,11 @@ impl<'a> Watch<'a> {
             self.start_scan();
             return;
         }
+        // A refresh can finish in the very iteration that dispatches the
+        // replacement. Send its verified delta before freezing the roster.
+        if self.indexed && self.snapshot_sent && self.pending && !self.catalog_resync {
+            self.emit_catalog();
+        }
         self.point_clean = false;
         self.point_pending_since = None;
         #[cfg(target_os = "linux")]
@@ -1105,6 +1118,7 @@ impl<'a> Watch<'a> {
         self.refresh_due = None;
         self.probe_due = None;
         self.catalog_job = Some(CatalogJob::List);
+        self.walk_live.begin();
         let config = self.config.clone();
         let indexed = self.indexed;
         let initial = !self.listed;
@@ -1124,7 +1138,7 @@ impl<'a> Watch<'a> {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Listing worker stopped")));
             let _ = sender.send(Input::Listed(Box::new(result), prefix.pages()));
         }) {
-            self.finish_listing(Err(error.into()), 0);
+            self.settle_listing(Err(error.into()), 0);
         }
     }
 
@@ -2221,6 +2235,8 @@ impl<'a> Watch<'a> {
         // is reading. The next pulse coalesces all intervening changes.
         if self.catalog_idle() {
             self.pulse_catalog(now);
+        } else if self.catalog_job == Some(CatalogJob::List) {
+            self.sample_walk_rows(now);
         }
         self.activity(now);
         self.pulse_git(now);
@@ -3397,6 +3413,7 @@ mod tests {
                 #[cfg(target_os = "linux")]
                 Input::Progress(_) => unreachable!(),
                 Input::Listed(..)
+                | Input::WalkRows(_)
                 | Input::Scanned(_)
                 | Input::WarmFolder(..)
                 | Input::Workspace(_)
@@ -3409,7 +3426,7 @@ mod tests {
 
     /// The stream's stdout in a test.
     #[derive(Clone, Default)]
-    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(super) struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for Sink {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -3423,7 +3440,7 @@ mod tests {
 
     impl Sink {
         /// Waits up to 5 s for `text` in what was written.
-        fn shows(&self, text: &str) -> bool {
+        pub(super) fn shows(&self, text: &str) -> bool {
             let until = Instant::now() + Duration::from_secs(5);
             while Instant::now() < until {
                 if String::from_utf8_lossy(&self.0.lock().unwrap()).contains(text) {
@@ -3442,7 +3459,7 @@ mod tests {
         Ok((json!({"name":name,"run_id":"r","status":"idle"}), None))
     }
 
-    fn test_config(dir: &std::path::Path) -> Config {
+    pub(super) fn test_config(dir: &std::path::Path) -> Config {
         Config {
             home: dir.to_string_lossy().into_owned(),
             dir: dir.to_owned(),
