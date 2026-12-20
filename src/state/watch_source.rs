@@ -279,6 +279,15 @@ pub(crate) fn structure_now() -> Result<u64> {
 /// sessions under their listed names (one started, ended or was renamed), or
 /// a wanted session does not run its saved binding in its pane.
 pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64, Duration)>> {
+    terminal_rows(wanted, true)
+}
+
+/// A full listing still owns approval and completion reconciliation.
+pub(crate) fn display_rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64, Duration)>> {
+    terminal_rows(wanted, false)
+}
+
+fn terminal_rows(wanted: &BTreeSet<String>, reconcile: bool) -> Result<Option<(Vec<Value>, u64, Duration)>> {
     local_sessions()?;
     if !root().exists() {
         return Ok(None);
@@ -352,7 +361,11 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64,
             .ok_or("invalid session")?
             .extend(telemetry::unavailable().as_object().unwrap().clone());
         let screen = screens.remove(&index).filter(|_| std::time::Instant::now() < until);
-        live_row_with_screen(&mut session, record, &shared, &mut process_work, screen)?;
+        if reconcile {
+            live_row_with_screen(&mut session, record, &shared, &mut process_work, screen)?;
+        } else {
+            live_display_row(&mut session, record, &shared, &mut process_work, screen)?;
+        }
         rows.push(session);
     }
     finish_rows(&mut rows, &marks, &names);

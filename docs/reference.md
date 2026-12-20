@@ -11856,12 +11856,31 @@ most 512 KiB each with a 150 ms work budget and a one-second child timeout.
 The names do not establish status, identity, counts, selection or absence.
 They may differ from the final ordering.
 
-Watch runs one catalog job at a time. Full listings, terminal probes and
-live row reads run on a worker while the stream handles controls and other
+Watch serializes full listings, ordinary row refreshes and terminal
+probes. They run on a worker while the stream handles controls and other
 topics. Snapshot pages use one frozen catalog. For eligible saved rows the
 worker keeps a small set of fields for lookups and a lossless serialized
 copy for publication. The 512 MiB input budget charges the original rows.
 Rows with parent links stay expanded so their parent state can change.
+
+An indexed replacement can overlap one additional display read at a time
+after a complete snapshot. Watch first sends any pending delta. During
+the walk it can sample 1–20 uniquely tracked live terminals together.
+The first sample covers activity seen before dispatch. Later samples
+require a journal version change. Reads keep the usual pulse and cost
+limits. A sample never moves the journal or index cursor, settles a
+native approval or completes an agent. The entire batch must match the
+terminal structure, names, run, session and conversation identities.
+Parent links keep their full-catalog state only with unchanged links and
+process liveness. Backpressure, resync and ambiguous samples leave the
+full listing in charge.
+
+When the walk returns, Watch discards late samples. If the replacement
+disagrees with a live run updated during the walk, a worker reads those
+conflicting runs again before the replacement can be sent. A failed
+confirmation requires a fresh listing with interim reads suppressed for
+one attempt. Removals, new runs and transitions to saved rows still come
+from the full listing. See the [overlap measurements](benchmarks/2026-12-21-watch-live-walk.md).
 
 While an indexed publication settles, Watch retries the same revision
 interval for up to 750 ms, retaining at most 128 journal names of at most
