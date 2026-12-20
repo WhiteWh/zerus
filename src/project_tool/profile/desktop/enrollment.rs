@@ -619,6 +619,7 @@ fn receiver_state(
     Ok((book, receipts))
 }
 
+#[cfg(windows)]
 /// The broker reads the owner-created private intent and proves it belongs
 /// to its exact verified peer. The client cannot supply the wire credential.
 pub(crate) fn wire(
@@ -706,6 +707,7 @@ pub(crate) fn wire(
     })
 }
 
+#[cfg(windows)]
 /// Only the broker receiver consumes this frame. Prepare and owner approval
 /// never create a route. Commit needs the exact approved receipt and key.
 pub(crate) fn receive(
@@ -716,6 +718,7 @@ pub(crate) fn receive(
     receive_at(config, hello, wire, now()?)
 }
 
+#[cfg(windows)]
 fn receive_at(
     config: &Config,
     hello: &channel::Hello,
