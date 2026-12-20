@@ -190,8 +190,14 @@ pub fn manage(action: &str, path: &Path, input: &Value) -> Result<Value> {
         let bytes = read(path)?;
         let mut settings = value(bytes.as_deref())?;
         let server = input["server_url"].as_str().ok_or("HTTPS relay required")?;
-        if !server.starts_with("https://") {
-            return refuse("HTTPS relay required");
+        // WhiteWh fork: plain HTTP only at a private IP literal, as `checked_url`.
+        let private = server.starts_with("http://")
+            && crate::url::urlsplit(server)
+                .ok()
+                .and_then(|split| split.hostname())
+                .is_some_and(|host| crate::url::private_address(&host));
+        if !server.starts_with("https://") && !private {
+            return refuse("HTTPS relay required, or HTTP at a private network address");
         }
         let replacement = input["node_token"].as_str().unwrap_or("");
         let token = if replacement.is_empty() {
