@@ -30,6 +30,10 @@ fn addressing(event: &Value) -> bool {
     .contains(&string(event, "tool_name"))
 }
 
+pub(super) fn task_tool(event: &Value) -> bool {
+    creating(event) || addressing(event)
+}
+
 fn created(event: &Value) -> Option<String> {
     let response = &event["tool_response"];
     if response["isError"] != false {
@@ -58,7 +62,7 @@ pub(super) fn observe(record: &mut Value, event: &Value) -> bool {
         || string(record, "run_id").is_empty()
         || !string(event, "agent_id").is_empty()
         || event["session_id"] != record["conversation_id"]
-        || !(creating(event) || addressing(event))
+        || !task_tool(event)
     {
         return false;
     }

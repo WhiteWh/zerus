@@ -1,7 +1,9 @@
 import contextlib
+import json
 from pathlib import Path
 import runpy
 import sqlite3
+import tempfile
 import unittest
 
 
@@ -9,6 +11,49 @@ bench = runpy.run_path(str(Path(__file__).with_name("live-status.py")))
 
 
 class LiveStatusStages(unittest.TestCase):
+    def test_only_same_activity_for_known_live_rows_can_follow_a_group(self):
+        check = bench["check_late_delta"]
+        row = dict(key="run:live", row=dict(activity="idle"))
+        delta = dict(t="delta", upsert=[row], remove=[])
+        check(delta, {"run:live"}, "idle")
+        for change in (dict(t="snapshot"), dict(remove=["run:live"]), dict(upsert=[]),
+                       dict(upsert=[row, dict(row, key="run:another")]),
+                       dict(upsert=[row, dict(row, row=dict(activity="busy"))])):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                check(delta | change, {"run:live"}, "idle")
+
+    def test_journal_checks_each_run_in_order_and_skips_earlier_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.sqlite3"
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, payload TEXT)")
+
+                def event(run, kind, at):
+                    payload = json.dumps(dict(run_id=run, type=kind, at=at))
+                    db.execute("INSERT INTO events(payload) VALUES (?)", (payload,))
+                    db.commit()
+
+                event("old", "Stop", 1)
+                journal = bench["HookJournal"](path, {"a": {"run_id": "r"}, "b": {"run_id": "s"}}, True)
+                event("r", "PreToolUse", 2)
+                event("s", "PreToolUse", 3)
+                journal.check("busy", 1500)
+                event("s", "PostToolUse", 4)
+                event("r", "PostToolUse", 5)
+                event("r", "Stop", 6)
+                with self.assertRaises(RuntimeError):
+                    journal.check("idle", 3500)
+                event("s", "Stop", 7)
+                journal.check("idle", 3500)
+                self.assertEqual(journal.times["journal_span"], [1000, 3000])
+                self.assertEqual(journal.times["journal_last"], [1500, 3500])
+                event("s", "Stop", 8)
+                event("s", "PostToolUse", 9)
+                event("r", "PostToolUse", 10)
+                event("r", "Stop", 11)
+                with self.assertRaises(RuntimeError):
+                    journal.check("idle", 7500)
+
     def test_receipt_precedes_queue_and_commit(self):
         event = dict(cursor=8, busy=True, end_us=120_000, queue_us=500, write_us=1_500)
         times = bench["stage_times"](event, 5, "busy", 100, 107)

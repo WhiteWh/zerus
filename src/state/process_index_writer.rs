@@ -255,7 +255,11 @@ fn directory(root: &Path) -> anyhow::Result<(Arc<Directory>, Arc<Directory>)> {
         checked(root.owner_controls_entries())?,
         "State directory is not owned by this writer"
     );
-    let index = Arc::new(checked(root.ensure_child("process-index"))?);
+    let index = Arc::new(checked(if cfg!(target_os = "macos") {
+        root.ensure_process_index()
+    } else {
+        root.ensure_child("process-index")
+    })?);
     anyhow::ensure!(
         checked(index.private())?,
         "Process-index directory is not private"

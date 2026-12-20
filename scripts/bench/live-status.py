@@ -91,7 +91,44 @@ def hold_publisher(fixture, milliseconds):
             release.join()
 
 
-def transitions(args, fixture, names):
+class HookJournal:
+    """Check only the fixture's new events after timing each complete group."""
+
+    def __init__(self, path, runs, tools):
+        self.uri = path.as_uri() + "?mode=ro"
+        self.runs = {row["run_id"] for row in runs.values()}
+        self.tools = tools
+        self.times = {"journal_first": [], "journal_last": [], "journal_span": []}
+        with contextlib.closing(sqlite3.connect(self.uri, uri=True)) as db:
+            self.cursor = db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
+
+    def check(self, activity, start):
+        if self.tools:
+            expected = ["PreToolUse"] if activity == "busy" else ["PostToolUse", "Stop"]
+        else:
+            expected = ["UserPromptSubmit"] if activity == "busy" else ["Stop"]
+        with contextlib.closing(sqlite3.connect(self.uri, uri=True)) as db:
+            rows = db.execute("""SELECT seq, json_extract(payload,'$.run_id'),
+                    json_extract(payload,'$.type'), json_extract(payload,'$.at')
+                FROM events WHERE seq>? ORDER BY seq LIMIT ?""",
+                              (self.cursor, len(expected) * len(self.runs) + 1)).fetchall()
+        observed = {run: [] for run in self.runs}
+        for _, run, kind, _ in rows:
+            observed.setdefault(run, []).append(kind)
+        if observed != dict.fromkeys(self.runs, expected):
+            raise RuntimeError(f"Unexpected hook sequence for {activity} after {self.cursor}")
+        first, last = rows[0][3] * 1000, rows[-1][3] * 1000
+        if not start <= first <= last:
+            raise RuntimeError("Unexpected hook timestamps")
+        self.cursor = rows[-1][0]
+        self.times["journal_first"].append(first - start)
+        self.times["journal_last"].append(last - start)
+        self.times["journal_span"].append(last - first)
+
+
+def transitions(args, fixture, names, times):
+    if args.journal:
+        journal = HookJournal(fixture.root / "state/events.sqlite3", names, args.tool_events)
     for i in range(args.events):
         activity, status = ("busy", "working") if i % 2 == 0 else ("idle", "ready")
         if args.jitter:
@@ -109,6 +146,10 @@ def transitions(args, fixture, names):
             start = now()
             fixture.t(*command)
             yield i, activity, status, start
+        if args.journal:
+            journal.check(activity, start)
+    if args.journal:
+        times.update({key: distribution(values) for key, values in journal.times.items()})
 
 
 def index_position(fixture, runs, activity, accounting=None):
@@ -195,6 +236,14 @@ def binding_file(state, name, binding):
     raise RuntimeError("Missing live fixture binding")
 
 
+def check_late_delta(frame, keys, activity):
+    if frame["t"] != "delta" or frame.get("remove") or not frame.get("upsert"):
+        raise RuntimeError(f"Unexpected late catalog change: {frame['t']}")
+    for row in frame["upsert"]:
+        if row["key"] not in keys or row["row"]["activity"] != activity:
+            raise RuntimeError("Late catalog row has an unexpected key or activity")
+
+
 def watch_only(args, fixture, runs, accounting=None):
     """Isolate catalog rebuilds from the extra stages of a desktop run."""
     watch_type = runpy.run_path(str(Path(__file__).with_name("watch-scale.py")))["Watch"]
@@ -219,9 +268,19 @@ def watch_only(args, fixture, runs, accounting=None):
         samples = []
         baseline = index_position(fixture, runs, "idle", accounting)
         before = previous = watch.listing_counters(1)
+        late_rows = 0
+
+        def count_late(frame):
+            # The journal and final index checks can overlap another
+            # publication of the same live state. Reject any regression.
+            nonlocal late_rows
+            check_late_delta(frame, keys, activity)
+            late_rows += len(frame["upsert"])
+
         trace = publisher_trace(fixture) if args.trace_publishers else contextlib.nullcontext()
         with trace as publishers:
-            for i, activity, status, start in transitions(args, fixture, runs):
+            times = {}
+            for i, activity, status, start in transitions(args, fixture, runs, times):
                 pending = keys.copy()
                 deadline = time.monotonic() + 30
                 while pending:
@@ -247,20 +306,20 @@ def watch_only(args, fixture, runs, accounting=None):
                     if row["run_id"] != run_id or set(tools) != ({"bench"} if activity == "busy" else set()):
                         raise RuntimeError(f"Unexpected active tools in group {i}")
                 if args.verbose:
-                    report = watch.listing_counters(200 + i)
+                    report = watch.listing_counters(200 + i, check_catalog=count_late if args.journal else None)
                     print(i, status, round(samples[-1], 1), elapsed_ms(report, previous),
                           report["counts"]["full_walks"] - previous["counts"]["full_walks"],
                           flush=True)
                     previous = report
         index = advances(fixture, runs, activity, baseline, accounting)
-        report = watch.listing_counters(2)
+        report = watch.listing_counters(2, check_catalog=count_late if args.journal else None)
         counters = report["counts"]
         print(json.dumps(dict(platform=sys.platform, jitter=args.jitter, tool_events=args.tool_events,
                               saved=args.saved, events=len(samples),
                               live=len(runs), index=index, extra_walks=counters["full_walks"] - before["counts"]["full_walks"],
                               publishers=publishers, hold_publisher_ms=args.hold_publisher_ms, idle_before=args.idle_before,
-                              cumulative_ms=elapsed_ms(report, before),
-                              ms=dict(watch=distribution(samples)), counts=counters)), flush=True)
+                              cumulative_ms=elapsed_ms(report, before), late_rows=late_rows,
+                              ms=dict(watch=distribution(samples), **times), counts=counters)), flush=True)
     finally:
         try:
             watch.close()
@@ -350,7 +409,8 @@ def measure(args, fixture, runs, db, service, reports):
         samples = []
         time.sleep(1)
         baseline = index_position(fixture, runs, "idle")
-        for i, activity, status, start in transitions(args, fixture, runs):
+        times = {}
+        for i, activity, status, start in transitions(args, fixture, runs, times):
             def recorded():
                 with binding_path.open("rb") as stream:
                     record = json.load(stream)
@@ -399,10 +459,11 @@ def measure(args, fixture, runs, db, service, reports):
                 print(i, status, {k: round(v, 1) for k, v in sample.items()}, flush=True)
             samples.append(sample)
         fields = sorted({key for sample in samples for key in sample})
+        times.update({k: distribution([s[k] for s in samples if k in s]) for k in fields})
         observed = sum("hook_to_index" in sample for sample in samples) if args.stages else None
         print(json.dumps(dict(platform=sys.platform, gui=bool(gui), jitter=args.jitter, live=len(keys), saved=args.saved, events=len(samples),
                               index=advances(fixture, runs, activity, baseline), index_samples=observed,
-                              ms={k: distribution([s[k] for s in samples if k in s]) for k in fields})), flush=True)
+                              ms=times)), flush=True)
 
 
 def main():
@@ -416,6 +477,7 @@ def main():
     parser.add_argument("--live", type=int, default=1, help="Switch this many agents together. For GUI timing keep the last agent visible.")
     parser.add_argument("--saved", type=int, default=0)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--journal", action="store_true", help="Check hook order and measure first to last event in each group.")
     parser.add_argument("--stages", action="store_true", help="Time the selected binding, certified row, Watch receipt and service write.")
     parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion in Watch.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")

@@ -363,7 +363,7 @@ class Watch:
                     "listing_failures": self.listing_failures,
                 }
 
-    def listing_counters(self, barrier, deadline=None):
+    def listing_counters(self, barrier, deadline=None, *, check_catalog=None):
         self.process.stdin.write(json.dumps({"op": "ping", "id": barrier}) + "\n")
         self.process.stdin.flush()
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
@@ -375,6 +375,9 @@ class Watch:
                     raise RuntimeError("Watch did not report indexed counters")
                 return report
             if frame and frame.get("topic") == "catalog":
+                if check_catalog is not None:
+                    check_catalog(frame)
+                    continue
                 raise RuntimeError(f"unexpected catalog frame at the counter barrier: {frame['t']}")
 
     def updated(self, key, prompt, *, single_row=False):

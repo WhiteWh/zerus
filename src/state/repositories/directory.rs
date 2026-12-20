@@ -151,19 +151,37 @@ impl Directory {
     /// A descendant alias is never resolved before the no-follow open, and
     /// creation uses the held parent rather than a second pathname walk.
     pub(in crate::state) fn ensure_child(&self, name: &str) -> Result<Self> {
+        let (child, _) = self.exclusive_child(name)?;
+        crate::platform::sync_dir(&self.path).map_err(|e| e.to_string())?;
+        Ok(child)
+    }
+
+    /// The advisory index can be rebuilt. Reopening its verified directory
+    /// does not publish an entry in the parent. Keep exclusive creation and
+    /// sync the pinned parent before accepting a new directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::state) fn ensure_process_index(&self) -> Result<Self> {
+        let (child, created) = self.exclusive_child("process-index")?;
+        if created {
+            self.sync()?;
+        }
+        Ok(child)
+    }
+
+    fn exclusive_child(&self, name: &str) -> Result<(Self, bool)> {
         if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
             return Err("Invalid directory entry name".into());
         }
         self.verify()?;
-        let child = match std::fs::symlink_metadata(self.path.join(name)) {
-            Ok(_) => self.child(name)?,
+        let (child, created) = match std::fs::symlink_metadata(self.path.join(name)) {
+            Ok(_) => (self.child(name)?, false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound =>
-                self.create(name,&format!(".hgs-dir-{}",uuid::Uuid::new_v4()))?,
+                (self.create(name, &format!(".hgs-dir-{}", uuid::Uuid::new_v4()))?, true),
             Err(error) => return Err(error.to_string()),
         };
-        self.verify()?; child.verify()?;
-        crate::platform::sync_dir(&self.path).map_err(|e| e.to_string())?;
-        Ok(child)
+        self.verify()?;
+        child.verify()?;
+        Ok((child, created))
     }
 
     /// Listing metadata may open an existing internal child without another

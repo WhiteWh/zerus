@@ -11791,6 +11791,13 @@ wait and multiplies only the remaining work. The minimum spacing still
 applies from the shifted origin. Opening the lock, recovery and failed
 reads retain their full cost. See the [status timings](benchmarks/2026-12-20-mac-frames.md).
 
+Concurrent hooks still serialize session changes under the state writer
+lock. On macOS, reopening the existing private `process-index`
+directory verifies the original parent and child without syncing the
+unchanged parent. Creation still requires an exclusive publish and a
+parent sync. Session file and directory syncs remain mandatory. See the
+[concurrent hook measurements](benchmarks/2026-12-20-hook-writers.md).
+
 After an indexed walk of at least one second, an invalidated roster or
 publication race can use one early full
 retry. The next early retry requires a start after two normal intervals.
