@@ -485,6 +485,23 @@ struct ListingCounters {
     coalesced: BTreeMap<&'static str, u64>,
     #[serde(skip)]
     timing: ListingTiming,
+    #[serde(skip)]
+    last: RefreshProfile,
+}
+
+// One sample in the private counter stream. The driver accepts it only
+// when one journal observation and one complete read fit the timed group.
+#[derive(Default, serde::Serialize)]
+struct RefreshProfile {
+    observations: u64,
+    journal_seq: i64,
+    seen_us: u128,
+    start_us: u128,
+    finish_us: u128,
+}
+
+fn profile_micros() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros()
 }
 
 // Only collected in profile mode. Report cumulative microseconds so a
@@ -1182,6 +1199,8 @@ impl<'a> Watch<'a> {
     fn refresh_rows(&mut self, now: Instant) {
         if let Some(counters) = &mut self.listing_counters {
             counters.row_refreshes = counters.row_refreshes.saturating_add(1);
+            counters.last.start_us = profile_micros();
+            counters.last.finish_us = 0;
             if let Some(queued) = counters.timing.queued_refresh.take() {
                 counters.timing.refresh_queue += now.saturating_duration_since(queued).as_micros();
             }
@@ -1228,6 +1247,9 @@ impl<'a> Watch<'a> {
                 Duration::ZERO
             }
         };
+        if let Some(counters) = &mut self.listing_counters {
+            counters.last.finish_us = profile_micros();
+        }
         self.record_refresh_cost(started, started.elapsed(), wait);
     }
 
@@ -1951,6 +1973,13 @@ impl<'a> Watch<'a> {
             return;
         }
         let journal = self.poll_journal();
+        if let Some(counters) = &mut self.listing_counters {
+            if matches!(&journal, Journal::Names(names) if !names.is_empty()) {
+                counters.last.observations = counters.last.observations.saturating_add(1);
+                counters.last.journal_seq = self.journal_max;
+                counters.last.seen_us = profile_micros();
+            }
+        }
         // Until the first successful listing there is no revision to
         // advance. An already scheduled walk includes all intervening writes.
         if !self.listed && self.listing_due.is_some() {
@@ -2885,7 +2914,7 @@ impl<'a> Watch<'a> {
                 if let Some(counters) = &self.listing_counters {
                     let cut = self.applied_cut.as_ref().map(crate::state::WatchCut::profile);
                     eprintln!("ZERUS_WATCH_COUNTERS={}", json!({"indexed": self.indexed, "counts": counters, "cut": cut,
-                        "timing_us": counters.timing}));
+                        "timing_us": counters.timing, "last_refresh": counters.last}));
                 }
                 self.out.put(&Body::Pong(protocol::Pong { id: ping.id }));
             }

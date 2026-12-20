@@ -11,6 +11,30 @@ bench = runpy.run_path(str(Path(__file__).with_name("live-status.py")))
 
 
 class LiveStatusStages(unittest.TestCase):
+    def test_watch_read_requires_an_exact_journal_interval(self):
+        classify = bench["refresh_times"]
+        before = dict(last_refresh=dict(observations=5), counts=dict(row_refreshes=6, full_walks=1))
+        last = dict(observations=6, journal_seq=101, seen_us=5000, start_us=7000, finish_us=10500)
+        current = dict(last_refresh=last, counts=dict(row_refreshes=7, full_walks=1))
+        self.assertEqual(classify(before, current, 101, 2, 11),
+                         dict(journal_to_watch_poll=3, poll_to_read=2, read_to_apply=3.5, apply_to_delivery=.5))
+        for change in (dict(observations=7), dict(journal_seq=102), dict(seen_us=1500),
+                       dict(start_us=4000), dict(finish_us=0), dict(finish_us=12000)):
+            self.assertIsNone(classify(before, dict(current, last_refresh=last | change), 101, 2, 11))
+        for change in (dict(row_refreshes=6), dict(row_refreshes=8), dict(full_walks=2)):
+            self.assertIsNone(classify(before, dict(current, counts=current["counts"] | change), 101, 2, 11))
+
+    def test_synthetic_history_uses_the_existing_fixture_and_stays_before_the_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.sqlite3"
+            with self.assertRaises(sqlite3.OperationalError):
+                bench["seed_history"](path, 12)
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, name TEXT, conversation TEXT, payload TEXT)")
+            bench["seed_history"](path, 12)
+            journal = bench["HookJournal"](path, {"a": {"run_id": "r"}}, False)
+            self.assertEqual(journal.cursor, 12)
+
     def test_only_same_activity_for_known_live_rows_can_follow_a_group(self):
         check = bench["check_late_delta"]
         row = dict(key="run:live", row=dict(activity="idle"))

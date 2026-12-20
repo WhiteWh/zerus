@@ -103,14 +103,16 @@ pub(crate) fn data_version(db: &Connection) -> Result<i64> {
         .map_err(|e| e.to_string())
 }
 
+// MIN and MAX in one aggregate scan every retained event on each change.
+// Seek both ends of the integer primary key in the same read snapshot.
+const JOURNAL_BOUNDS: &str = "SELECT
+    COALESCE((SELECT seq FROM events ORDER BY seq LIMIT 1),0),
+    COALESCE((SELECT seq FROM events ORDER BY seq DESC LIMIT 1),0)";
+
 /// The oldest and newest retained `seq` (0 when the journal is empty).
 pub(crate) fn bounds(db: &Connection) -> Result<(i64, i64)> {
-    db.query_row(
-        "SELECT COALESCE(MIN(seq),0), COALESCE(MAX(seq),0) FROM events",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .map_err(|e| e.to_string())
+    db.query_row(JOURNAL_BOUNDS, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| e.to_string())
 }
 
 /// The journal names with rows after `after`, from at most `limit` rows.
@@ -504,6 +506,27 @@ pub(crate) fn binding_identity(path: &Path) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_bounds_seek_the_retained_endpoints_even_with_holes() {
+        use rusqlite::StatementStatus;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE events(seq INTEGER PRIMARY KEY, name TEXT, conversation TEXT, payload TEXT);
+            CREATE INDEX events_session ON events(name, conversation, seq);").unwrap();
+        assert_eq!(bounds(&db).unwrap(), (0, 0));
+        db.execute("INSERT INTO events(seq) VALUES(70001)", []).unwrap();
+        assert_eq!(bounds(&db).unwrap(), (70001, 70001));
+        db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+            INSERT INTO events(seq) SELECT i FROM n;
+            DELETE FROM events WHERE seq<=100 OR seq=1234;").unwrap();
+        let mut query = db.prepare(JOURNAL_BOUNDS).unwrap();
+        let range: (i64, i64) = query.query_row([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(range, (101, 70001));
+        assert_eq!(query.get_status(StatementStatus::FullscanStep), 0);
+        assert!(query.get_status(StatementStatus::VmStep) < 100);
+        db.execute("DELETE FROM events WHERE seq=70001", []).unwrap();
+        assert_eq!(bounds(&db).unwrap(), (101, 50000));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
