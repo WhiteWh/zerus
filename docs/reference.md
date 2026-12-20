@@ -11934,6 +11934,14 @@ stay unchanged and the native queue is empty. The two-second deadline
 is fixed. Shared index checks, reconciliation and native waits continue.
 Any queued event, pending barrier, prepared batch, ongoing census or
 deferred rename requires the normal path.
+When no binding key arrived but a directory stamp changed, the macOS
+worker releases the writer gate before checking the roster on a pinned
+reader. The next slice requires a new native delivery barrier and normal
+writer admission. Only a verified match for the same database, epoch,
+generation, revision and both sets of directory stamps can update the
+directory witness. Gap and coverage checks still run with the gate held.
+New native keys and controls follow the ordinary update or restart path.
+
 Before taking the gate the worker can spend up to 60 ms collecting
 further keys through FSEvents markers. The stream requests immediate
 delivery of the first event after a quiet interval.
@@ -11953,10 +11961,15 @@ Up to three attempts share one cooperative point publication budget of
 candidate keys can continue once after releasing the gate. Only the keys
 carry over. The next slice reopens the store, drains the same native feed
 and checks every source again before publishing the union. A second
-incomplete drain falls back to ordinary reconciliation. On macOS an
-empty drain that no longer covers the shared writer state, or an
-incomplete match against the settlement journal, can use the same
-single continuation. If the mismatch persists after redelivery the
+incomplete drain falls back to ordinary reconciliation. On macOS, when
+two or more keys need this continuation, the worker releases the gate
+and lets the burst settle for 70 ms after the last binding event, up
+to 200 ms in total. Feed loss and a half-full queue end this wait early.
+The wait runs once per continuation and provides no evidence of delivery.
+See the [writer measurements](benchmarks/2026-12-20-index-writer-gate.md).
+The same single continuation is available on macOS for an empty drain
+that no longer covers shared writer state or an incomplete match against
+the settlement journal. If the mismatch persists after redelivery the
 worker starts a fresh census. See the [burst measurements](benchmarks/2026-12-20-mac-publication.md)
 and [macOS delivery checks](benchmarks/2026-12-20-mac-fences.md).
 
