@@ -4,7 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { inTauri } from "../../../bridge";
 import { Icon } from "../../lib/icons";
-import { Actions, Group, Lines, SectionHead, Select, Status, ToggleRow } from "./ui";
+import { Actions, Group, Lines, Row, SectionHead, Select, Status, ToggleRow } from "./ui";
+import { TextInput } from "../../lib/TextField";
 import { flag, setSetting } from "../../../store/settings";
 import {createPhoneActions,targetOf,phoneKey,targetKey,type PhoneActions} from "./phone-actions";
 import { createMobile, type MobileState, type Phone, type PhoneList, type View } from "./mobile-page";
@@ -168,7 +169,7 @@ function DeliveryPanel(props: { view?: View; set: (value: string) => void }) {
 }
 
 /** Task 102: the fork's Windows mobile services (client/src-tauri mobile.rs `LocalServices`). */
-interface LocalServices { available: boolean; relay_bundled: boolean; relay: boolean; running: boolean; port: number; database: string; connector: boolean }
+interface LocalServices { available: boolean; relay_bundled: boolean; relay: boolean; running: boolean; port: number; addresses: string[]; database: string; connector: boolean }
 
 /**
  * Task 102 (Qt's WindowsMobileServices::optionsPanel): the bundled connector
@@ -189,6 +190,14 @@ function LocalServicesPanel() {
     catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
   };
+  // WhiteWh fork: more addresses the relay answers on, saved when the field is left.
+  const addresses = async (text: string) => {
+    if (text.trim() === (view()?.addresses ?? []).join(" ")) return;
+    setBusy(true); setError("");
+    try { setView(await invoke<LocalServices>("mobile_local_relay_addresses", { addresses: text })); }
+    catch (reason) { setError(String(reason)); }
+    finally { setBusy(false); }
+  };
   return (
     <Show when={view()?.available ? view() : undefined}>{(v) => (
       <Group title={trNoop("Connector on this computer")}>
@@ -196,8 +205,14 @@ function LocalServicesPanel() {
           onChange={(on) => void setSetting("mobile/runConnector", on)} />
         <Show when={v().relay_bundled}>
           <ToggleRow label={tr("Run a relay on this computer (127.0.0.1:%1)", v().port)} checked={v().relay} disabled={busy()}
-            hint={tr("A phone reaches it only over HTTPS, for example with Tailscale: tailscale serve --bg --https=443 http://127.0.0.1:%1. Its database is %2.", v().port, v().database)}
+            hint={tr("A phone reaches it over HTTPS, for example with Tailscale: tailscale serve --bg --https=443 http://127.0.0.1:%1, or over HTTP at this computer's address in an encrypted overlay network such as Nebula or WireGuard, given below. Its database is %2.", v().port, v().database)}
             onChange={(on) => void relay(on)} />
+          <Row label={trNoop("Also answer on")} for="relay-addresses"
+            hint={tr("IP addresses of this computer, separated by spaces, such as its overlay network address. The phone then connects to http://ADDRESS:%1. Use only addresses of an encrypted network: HTTP itself is not encrypted.", v().port)}>
+            <TextInput id="relay-addresses" class="field mono set-wide-field" maxlength={400} disabled={busy()}
+              placeholder="192.0.2.10" value={v().addresses.join(" ")}
+              onChange={(e) => void addresses(e.currentTarget.value)} />
+          </Row>
         </Show>
         <Show when={error()}>{(text) => <Status kind="error">{text()}</Status>}</Show>
       </Group>

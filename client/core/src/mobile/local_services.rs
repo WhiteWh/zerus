@@ -12,6 +12,7 @@
 use crate::actions::{Exit, Invocation};
 use crate::settings::Settings;
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,11 +25,38 @@ pub const RELAY: &str = if cfg!(windows) {
 
 /// The choices, as Qt reads them (its defaults: no relay, port 8787, the
 /// connector started with Zerus).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choices {
     pub relay: bool,
     pub port: u16,
     pub connector: bool,
+    /// WhiteWh fork: more addresses the relay answers on besides 127.0.0.1
+    /// (`mobile/localRelayAddresses`), such as this computer's address in an
+    /// encrypted overlay network a phone reaches it through.
+    pub addresses: Vec<IpAddr>,
+}
+
+/// The most extra addresses the relay is given.
+pub const ADDRESSES_MAX: usize = 8;
+
+/// The extra relay addresses in a setting's text: IP addresses separated by
+/// spaces or commas, in order, without repeats, loopback or unspecified
+/// ones. Anything else is left out.
+pub fn addresses(text: &str) -> Vec<IpAddr> {
+    let mut found: Vec<IpAddr> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || c == ',') {
+        let Ok(address) = word.parse::<IpAddr>() else {
+            continue;
+        };
+        if address.is_loopback() || address.is_unspecified() || found.contains(&address) {
+            continue;
+        }
+        found.push(address);
+        if found.len() == ADDRESSES_MAX {
+            break;
+        }
+    }
+    found
 }
 
 pub fn choices(settings: &Settings) -> Choices {
@@ -39,6 +67,7 @@ pub fn choices(settings: &Settings) -> Choices {
             .filter(|port| *port > 0)
             .unwrap_or(8787),
         connector: settings.flag("mobile/runConnector"),
+        addresses: addresses(&settings.text("mobile/localRelayAddresses")),
     }
 }
 
@@ -106,15 +135,43 @@ pub fn relay_copy(source: &Path, home: &Path) -> PathBuf {
     }
 }
 
-/// The relay's command line to serve: `--database <db> serve --port <port>`.
-pub fn serve_args(database: &Path, port: u16) -> Vec<String> {
-    vec![
+/// The relay's command line to serve: `--database <db> serve --port <port>`,
+/// then `--also-host <address>` for each extra address.
+pub fn serve_args(database: &Path, port: u16, addresses: &[IpAddr]) -> Vec<String> {
+    let mut args = vec![
         "--database".into(),
         database.to_string_lossy().into_owned(),
         "serve".into(),
         "--port".into(),
         port.to_string(),
-    ]
+    ];
+    for address in addresses {
+        args.push("--also-host".into());
+        args.push(address.to_string());
+    }
+    args
+}
+
+/// WhiteWh fork: the extra addresses the running relay was started with,
+/// written beside its log, so a changed choice restarts it.
+pub fn addresses_record(home: &Path) -> PathBuf {
+    state_dir(home).join("relay-addresses")
+}
+
+fn addresses_text(addresses: &[IpAddr]) -> String {
+    addresses
+        .iter()
+        .map(IpAddr::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a relay that answers was started with other extra addresses than
+/// the ones chosen now. A relay started before the record existed counts as
+/// started with none.
+pub fn addresses_changed(home: &Path, addresses: &[IpAddr]) -> bool {
+    let recorded = std::fs::read_to_string(addresses_record(home)).unwrap_or_default();
+    recorded.trim() != addresses_text(addresses)
 }
 
 /// Whether a relay answers on `port` (`healthcheck --port`, 5 s at most).
@@ -133,7 +190,7 @@ pub fn running(relay: &Path, port: u16) -> bool {
 
 /// Starts the relay hidden, outliving the client, its output appended to
 /// its log (Qt's `startHidden`).
-pub fn start(relay: &Path, home: &Path, port: u16) -> std::io::Result<()> {
+pub fn start(relay: &Path, home: &Path, port: u16, addresses: &[IpAddr]) -> std::io::Result<()> {
     let database = database(home);
     if let Some(folder) = database.parent() {
         std::fs::create_dir_all(folder)?;
@@ -146,7 +203,7 @@ pub fn start(relay: &Path, home: &Path, port: u16) -> std::io::Result<()> {
     let err = out.try_clone()?;
     let mut command = std::process::Command::new(relay);
     command
-        .args(serve_args(&database, port))
+        .args(serve_args(&database, port, addresses))
         .current_dir(home)
         .stdin(std::process::Stdio::null())
         .stdout(out)
@@ -157,7 +214,8 @@ pub fn start(relay: &Path, home: &Path, port: u16) -> std::io::Result<()> {
         // CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         command.creation_flags(0x0800_0000 | 0x0000_0008 | 0x0000_0200);
     }
-    command.spawn().map(drop)
+    command.spawn()?;
+    std::fs::write(addresses_record(home), addresses_text(addresses))
 }
 
 /// Stops every bundled relay of this user, as Qt does (`taskkill /F /IM`).
@@ -217,11 +275,13 @@ mod tests {
             relay: true,
             port: 8787,
             connector: true,
+            addresses: Vec::new(),
         };
         let off = Choices {
             relay: false,
             port: 8787,
             connector: false,
+            addresses: Vec::new(),
         };
         assert!(start_relay_now(&on, true, false));
         assert!(!start_relay_now(&on, true, true), "a relay already answers");
@@ -271,9 +331,21 @@ mod tests {
         );
         assert_eq!(log(&home), home.join(".local/state/hgs/relay.log"));
         assert_eq!(
-            serve_args(Path::new("db"), 9000),
+            serve_args(Path::new("db"), 9000, &[]),
             ["--database", "db", "serve", "--port", "9000"]
         );
+        let extra = addresses("192.0.2.7, 192.0.2.7 127.0.0.1 0.0.0.0 relay.example 2001:db8::1");
+        assert_eq!(extra.iter().map(ToString::to_string).collect::<Vec<_>>(), ["192.0.2.7", "2001:db8::1"]);
+        assert_eq!(
+            serve_args(Path::new("db"), 9000, &extra),
+            ["--database", "db", "serve", "--port", "9000", "--also-host", "192.0.2.7", "--also-host", "2001:db8::1"]
+        );
+        std::fs::create_dir_all(state_dir(&home)).unwrap();
+        assert!(!addresses_changed(&home, &[]), "no record means none");
+        assert!(addresses_changed(&home, &extra));
+        std::fs::write(addresses_record(&home), "192.0.2.7 2001:db8::1").unwrap();
+        assert!(!addresses_changed(&home, &extra));
+        assert!(addresses_changed(&home, &extra[..1]));
         assert_eq!(
             bundled_relay(Path::new("hgs"), Some(source.parent().unwrap())),
             Some(source.clone())

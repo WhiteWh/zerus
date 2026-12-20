@@ -65,6 +65,26 @@
       "operation": "session_question_route_person_status",
       "marker": "question_route_person_revision",
       "class": "read"
+    },
+    {
+      "operation": "model_servers",
+      "marker": "model_servers",
+      "class": "read"
+    },
+    {
+      "operation": "model_server_up",
+      "marker": "model_servers",
+      "class": "mutation"
+    },
+    {
+      "operation": "model_server_up_result",
+      "marker": "model_servers",
+      "class": "read"
+    },
+    {
+      "operation": "model_server_down",
+      "marker": "model_servers",
+      "class": "mutation"
     }
   ],
   "markers": {
@@ -75,6 +95,7 @@
     "send_receipt": "delivery-receipt-v1",
     "question_routing": "session-question-routing-v1",
     "question_route_person": "question-route-person-v1",
-    "question_route_person_revision": "question-route-person-v2"
+    "question_route_person_revision": "question-route-person-v2",
+    "model_servers": "Mobile model servers ABI: model-servers-v1 (model-server overview --json)"
   }
 }

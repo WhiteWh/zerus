@@ -382,6 +382,8 @@ impl Store {
             };
             rows.extend(t.all(&format!("SELECT id,workspace_id FROM {projection_reads} WHERE operation='history_projection' AND state IN ('completed','failed','uncertain') AND updated<? ORDER BY updated,id LIMIT ?"),args![at-self.db.cfg.retention.min(3600) as f64,batch]).await?);
             rows.extend(t.all("SELECT id,workspace_id FROM requests WHERE operation='archive_list' AND state IN ('completed','failed','uncertain') AND updated<? ORDER BY updated,id LIMIT ?",args![at-3600.0,batch]).await?);
+            // WhiteWh fork: the phone's model server reads.
+            rows.extend(t.all(&format!("SELECT id,workspace_id FROM requests WHERE operation IN {} AND state IN ('completed','failed','uncertain') AND updated<? ORDER BY updated,id LIMIT ?", crate::model_servers::READ_SQL),args![at-crate::model_servers::READ_RETENTION,batch]).await?);
             // Attachment bytes are carried, never kept: a result leaves shortly
             // after the phone read it, or after a short TTL if it never does.
             // The partial `attachment_history` index holds only these rows.
@@ -414,7 +416,9 @@ impl Store {
                             | "voice_profiles"
                             | "voice_status"
                             | "task_exchange"
-                            | "task_done" => 120.0,
+                            | "task_done"
+                            | "model_servers"
+                            | "model_server_up_result" => 120.0,
                             "attachment_read" | "file_read" => ATTACHMENT_RESULT_TTL,
                             _ => self.db.cfg.retention.min(3600) as f64,
                         }

@@ -18,6 +18,7 @@ pub mod files;
 pub mod fleet;
 pub mod fsguard;
 pub mod git_status;
+pub mod model_servers;
 pub mod hook_health;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;

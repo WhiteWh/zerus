@@ -426,6 +426,18 @@ pub fn validate(
         .map_err(|_| error("invalid repository acquisition fields"))?;
         return Ok(validated("", request.get("payload").cloned()));
     }
+    if zerus_relay::model_servers::OPERATIONS.contains(&operation) {
+        if request.get("session").and_then(Value::as_str) != Some("") {
+            return Err(error("model servers use no session target"));
+        }
+        crate::model_servers::validate(
+            operation,
+            request.get("payload").unwrap_or(&Value::Null),
+            request_id,
+        )
+        .map_err(|_| error("invalid model server fields"))?;
+        return Ok(validated("", request.get("payload").cloned()));
+    }
     if operation == crate::git_status::OPERATION {
         if request.get("session").and_then(Value::as_str) != Some("") {
             return Err(error("Git status uses no session target"));

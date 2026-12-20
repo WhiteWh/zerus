@@ -299,6 +299,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        Repository acquisition ABI: repository-clone-v1
        Mobile repository acquisition ABI: repository-acquisition-v1
        Mobile Git status ABI: git-status-v1
+       Mobile model servers ABI: model-servers-v1 (model-server overview --json)
        Mobile project assignment ABI: session-project-v1
        Mobile clear-context ABI: dismiss-prompt-v1
        session-favorite-v1

@@ -2109,6 +2109,94 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             } finally { actionFlights-=action.requestId }
         }
     }
+    // WhiteWh fork: a computer's model servers (ModelServers.kt). Reads refresh while
+    // the sheet shows; a start or stop is one request, never repeated by the phone.
+    var modelServersKey by mutableStateOf<MachineKey?>(null);private set
+    var modelServerRows by mutableStateOf<List<ModelServerRow>>(emptyList());private set
+    var modelServersLoading by mutableStateOf(false);private set
+    var modelServersError by mutableStateOf("");private set
+    var modelServersCheckedAt by mutableStateOf(0L);private set
+    var modelServerBusy by mutableStateOf<Set<String>>(emptySet());private set
+    var modelActions by mutableStateOf<Map<String,ModelAction>>(emptyMap());private set
+    private var modelServersJob:Job?=null
+    fun modelServersSupported(key:MachineKey)=!demo && ModelServersProtocol.supported(relayOperations[key.connectionId].orEmpty(),machineOperations[key].orEmpty())
+    fun modelServersReason(key:MachineKey):String {
+        if(demo || !storageReady) return "Connect a workspace to manage model servers."
+        val machine=machines.find { it.connectionId==key.connectionId && it.id==key.computerId } ?: return "This computer is not connected."
+        return ModelServersProtocol.reason(machine.online && !machine.lastKnown,relayOperations[key.connectionId].orEmpty(),machineOperations[key].orEmpty(),machine.name)
+    }
+    fun openModelServers(key:MachineKey) {
+        closeModelServers()
+        modelServersKey=key;modelServerRows=emptyList();modelServersError="";modelActions=emptyMap();modelServersCheckedAt=0L
+        modelServersJob=viewModelScope.launch {
+            while(modelServersKey==key) { readModelServers(key);delay(10_000) }
+        }
+    }
+    fun closeModelServers() { modelServersJob?.cancel();modelServersJob=null;modelServersKey=null }
+    fun refreshModelServers() { val key=modelServersKey ?: return;viewModelScope.launch { readModelServers(key) } }
+    private suspend fun modelServerRequest(key:MachineKey,operation:String,payload:JSONObject,id:String=UUID.randomUUID().toString()):JSONObject {
+        val connection=connections.find { it.id==key.connectionId } ?: error("Reconnect to this workspace, then try again.")
+        val initial=api.submit(connection,Target(key.computerId,"","","",key.connectionId),operation,payload,id,SendAttempt())
+        return ModelServersProtocol.native(api.await(connection,initial))
+    }
+    private suspend fun readModelServers(key:MachineKey) {
+        val reason=modelServersReason(key);if(reason.isNotBlank()) { modelServersError=reason;return }
+        modelServersLoading=true
+        try {
+            val result=modelServerRequest(key,ModelServersProtocol.READ,JSONObject())
+            if(modelServersKey==key) { modelServerRows=ModelServersProtocol.parse(result);modelServersError="";modelServersCheckedAt=System.currentTimeMillis() }
+        } catch(e:CancellationException) { throw e } catch(e:Exception) {
+            if(modelServersKey==key) modelServersError=e.message.orEmpty().ifBlank { "Could not read the model servers." }
+        } finally { modelServersLoading=false }
+    }
+    private fun noteModelAction(slot:String,action:ModelAction) { modelActions=modelActions+(slot to action) }
+    /** Starts a model detached and follows that start until hgs reports its end. */
+    fun modelServerUp(server:String,model:String) {
+        val key=modelServersKey ?: return;val slot="$server/$model";if(slot in modelServerBusy) return
+        val id=UUID.randomUUID().toString()
+        val args=try { ModelServersProtocol.arguments(id,server,model) } catch(e:Exception) { modelServersError=e.message.orEmpty();return }
+        modelServerBusy=modelServerBusy+slot
+        noteModelAction(slot,ModelAction(server,model,"","sending","Asking the computer to start it…",System.currentTimeMillis()))
+        viewModelScope.launch {
+            try {
+                val started=modelServerRequest(key,ModelServersProtocol.UP,args,id)
+                val runId=started.string("run_id")
+                if(started.string("status")=="started" && runId.isNotBlank()) {
+                    noteModelAction(slot,ModelAction(server,model,runId,"running","Starting…",System.currentTimeMillis()))
+                    val deadline=System.currentTimeMillis()+(started.optInt("timeout_minutes",30).coerceIn(1,240)+1)*60_000L
+                    while(modelServersKey==key && System.currentTimeMillis()<deadline) {
+                        delay(4_000)
+                        val outcome=try { modelServerRequest(key,ModelServersProtocol.UP_RESULT,JSONObject().put("run_id",runId)) }
+                            catch(e:CancellationException) { throw e } catch(_:Exception) { continue }
+                        val (status,message)=ModelServersProtocol.startMessage(outcome)
+                        noteModelAction(slot,ModelAction(server,model,runId,status,message,System.currentTimeMillis()))
+                        if(status!="running") break
+                    }
+                } else noteModelAction(slot,ModelAction(server,model,"",started.string("status"),
+                    if(started.opt("exit")==0) "Started." else "The start finished with exit ${started.opt("exit")}.",System.currentTimeMillis()))
+            } catch(e:CancellationException) { throw e } catch(e:Exception) {
+                noteModelAction(slot,ModelAction(server,model,"","failed",e.message.orEmpty().ifBlank { "The start was not confirmed. Refresh to see the model's state." },System.currentTimeMillis()))
+            } finally { modelServerBusy=modelServerBusy-slot;if(modelServersKey==key) readModelServers(key) }
+        }
+    }
+    /** Stops a model after the person confirmed it; the server's down command runs once. */
+    fun modelServerDown(server:String,model:String) {
+        val key=modelServersKey ?: return;val slot="$server/$model";if(slot in modelServerBusy) return
+        val id=UUID.randomUUID().toString()
+        val args=try { ModelServersProtocol.arguments(id,server,model) } catch(e:Exception) { modelServersError=e.message.orEmpty();return }
+        modelServerBusy=modelServerBusy+slot
+        noteModelAction(slot,ModelAction(server,model,"","sending","Stopping…",System.currentTimeMillis()))
+        viewModelScope.launch {
+            try {
+                val stopped=modelServerRequest(key,ModelServersProtocol.DOWN,args,id)
+                val exit=stopped.opt("exit")
+                noteModelAction(slot,ModelAction(server,model,"",stopped.string("status"),
+                    if(exit==null || exit==0) "Stopped." else "The stop finished with exit $exit.",System.currentTimeMillis()))
+            } catch(e:CancellationException) { throw e } catch(e:Exception) {
+                noteModelAction(slot,ModelAction(server,model,"","failed",e.message.orEmpty().ifBlank { "The stop was not confirmed. Refresh to see the model's state." },System.currentTimeMillis()))
+            } finally { modelServerBusy=modelServerBusy-slot;if(modelServersKey==key) readModelServers(key) }
+        }
+    }
     var terminalState by mutableStateOf<JSONObject?>(null);private set
     var terminalLoading by mutableStateOf(false);private set
     var terminalError by mutableStateOf("");private set

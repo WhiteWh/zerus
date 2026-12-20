@@ -18,6 +18,7 @@ pub mod protocol;
 pub mod push;
 #[cfg(feature = "server")]
 pub mod registry;
+pub mod model_servers;
 pub mod repositories;
 pub mod send_outcome;
 pub mod send_receipt;

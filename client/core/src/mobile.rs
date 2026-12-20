@@ -264,8 +264,10 @@ pub fn valid_relay(text: &str) -> bool {
     {
         return false;
     }
-    let Some(rest) = text.strip_prefix("https://") else {
-        return false;
+    let (rest, plain) = match (text.strip_prefix("https://"), text.strip_prefix("http://")) {
+        (Some(rest), _) => (rest, false),
+        (None, Some(rest)) => (rest, true),
+        _ => return false,
     };
     let authority = rest.split('/').next().unwrap_or("");
     !authority.is_empty()
@@ -273,6 +275,29 @@ pub fn valid_relay(text: &str) -> bool {
         && !authority.starts_with(':')
         && !text.contains('?')
         && !text.contains('#')
+        && (!plain || private_host(authority))
+}
+
+/// WhiteWh fork: plain HTTP reaches a relay only at an IP literal of this
+/// computer or a private or overlay network (loopback, 10/8, 172.16/12,
+/// 192.168/16, 100.64/10, fc00::/7), as the connector allows it; the network
+/// itself must encrypt the traffic.
+pub fn private_host(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
 }
 
 fn text<'a>(value: &'a Map<String, Value>, key: &str) -> &'a str {

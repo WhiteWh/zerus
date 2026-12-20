@@ -27,7 +27,7 @@ pub type Result<T> = std::result::Result<T, ConnectorError>;
 
 pub const INVALID_SERVER_URL: &str = "invalid server_url";
 pub const INSECURE_SERVER_URL: &str =
-    "server_url requires HTTPS; development HTTP is loopback-only";
+    "server_url requires HTTPS; plain HTTP reaches only a loopback or private network address";
 pub const FOREIGN_IDENTITY: &str =
     "identity_url may only preserve the previous official relay binding";
 pub const INVALID_TOKEN: &str = "invalid node_token";

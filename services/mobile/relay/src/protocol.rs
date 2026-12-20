@@ -10,6 +10,8 @@ use uuid::Uuid;
 pub const MIB: usize = 1024 * 1024;
 pub const REQUEST_MAX: usize = 29 * MIB;
 pub const READS: &[&str] = &[
+    "model_servers",
+    "model_server_up_result",
     "send_outcome_receipt",
     "session_question_route_person_status",
     "send_receipt",
@@ -88,6 +90,10 @@ pub const MOBILE_DELIVERY: &[&str] = &[
     "away_30",
 ];
 pub const OPERATIONS: &[&str] = &[
+    "model_servers",
+    "model_server_up",
+    "model_server_up_result",
+    "model_server_down",
     "send_outcome",
     "send_outcome_receipt",
     "session_question_route_person_status",
@@ -510,6 +516,7 @@ pub fn request(v: &Value) -> Result<()> {
         1024,
         op == "git_status"
             || crate::repositories::OPERATIONS.contains(&op)
+            || crate::model_servers::OPERATIONS.contains(&op)
             || op == "analytics_read"
             || op == "archive_list"
             || LAUNCH.contains(&op)
@@ -537,6 +544,11 @@ pub fn request(v: &Value) -> Result<()> {
             return Err(Error::BAD);
         }
         crate::repositories::validate(op, p, id)?;
+    } else if crate::model_servers::OPERATIONS.contains(&op) {
+        if v["session"] != "" {
+            return Err(Error::BAD);
+        }
+        crate::model_servers::validate(op, p, id)?;
     } else if op == "git_status" {
         if v["session"] != "" {
             return Err(Error::BAD);

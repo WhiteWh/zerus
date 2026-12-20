@@ -179,10 +179,30 @@ pub fn checked_url(value: &str, allow_insecure_localhost: bool) -> Result<String
     let local = allow_insecure_localhost
         && parsed.scheme == "http"
         && matches!(hostname.as_deref(), Some("localhost" | "127.0.0.1" | "::1"));
-    if !valid || !(secure || local) {
+    let private = parsed.scheme == "http" && hostname.as_deref().is_some_and(private_address);
+    if !valid || !(secure || local || private) {
         return Err(insecure());
     }
     Ok(value.trim_end_matches('/').to_owned())
+}
+
+/// WhiteWh fork: a relay this computer or an encrypted overlay network holds,
+/// reached over plain HTTP. Only IP literals count, never a name a resolver
+/// could point elsewhere: loopback, the private IPv4 ranges (10/8,
+/// 172.16/12, 192.168/16), shared address space (100.64/10, which overlay
+/// networks use) and IPv6 unique local addresses (fc00::/7). The network
+/// itself must encrypt the traffic; the person chooses such an address.
+pub fn private_address(host: &str) -> bool {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
 }
 
 /// `managed_origin(value)`: the official relay a URL names, if exactly one.
@@ -272,6 +292,34 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_http_reaches_only_private_ip_literals() {
+        for url in [
+            "http://127.0.0.1:8787",
+            "http://10.1.2.3:8787",
+            "http://172.16.0.9",
+            "http://192.168.7.7:80",
+            "http://100.64.0.1:8787",
+            "http://[fd00::1]:8787",
+            "http://[::1]:8787",
+        ] {
+            assert_eq!(checked_url(url, false).unwrap(), url, "{url}");
+        }
+        for url in [
+            "http://localhost:8787",
+            "http://relay.example.test",
+            "http://192.0.2.1:8787",
+            "http://8.8.8.8",
+            "http://100.128.0.1",
+            "http://[2001:db8::1]",
+            "ftp://10.0.0.1",
+        ] {
+            assert!(checked_url(url, false).is_err(), "{url}");
+        }
+        assert!(checked_url("http://localhost:8787", true).is_ok());
+        assert!(checked_url("https://relay.example.test", false).is_ok());
+    }
 
     #[test]
     fn splits_like_python() {

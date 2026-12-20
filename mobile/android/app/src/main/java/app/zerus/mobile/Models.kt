@@ -89,11 +89,31 @@ fun JSONObject.string(vararg keys: String): String = keys.firstNotNullOfOrNull {
 object EndpointPolicy {
     fun normalize(value: String): String {
         val uri = URI(value.trim())
-        require(uri.scheme == "https") { "Use an HTTPS URL for your computer or gateway." }
+        require(uri.scheme == "https" || uri.scheme == "http" && privateHost(uri.host)) {
+            "Use an HTTPS URL for your computer or gateway, or HTTP at its address in an encrypted private network."
+        }
         require(!uri.host.isNullOrBlank() && uri.userInfo == null && uri.query == null && uri.fragment == null) {
             "Enter a server URL without credentials, query parameters, or fragments."
         }
         return uri.toASCIIString().trimEnd('/')
+    }
+
+    /**
+     * WhiteWh fork: plain HTTP reaches a relay only at an IP literal of a private or
+     * overlay network (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) or loopback,
+     * as the connector and the desktop allow it. Names never count: a resolver could
+     * point them elsewhere. The network itself (Nebula, WireGuard) encrypts the traffic.
+     */
+    fun privateHost(host: String?): Boolean {
+        val text = host?.removePrefix("[")?.removeSuffix("]")?.lowercase() ?: return false
+        val v4 = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""").matchEntire(text)
+        if (v4 != null) {
+            val parts = v4.groupValues.drop(1).map { it.toInt() }
+            if (parts.any { it > 255 }) return false
+            val (a, b) = parts[0] to parts[1]
+            return a == 127 || a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168) || (a == 100 && b in 64..127)
+        }
+        return text == "::1" || Regex("""^f[cd][0-9a-f]{0,2}:[0-9a-f:]*$""").matches(text)
     }
 }
 

@@ -355,6 +355,8 @@ pub struct LocalServices {
     pub relay: bool,
     pub running: bool,
     pub port: u16,
+    /// WhiteWh fork: the relay's extra addresses besides 127.0.0.1.
+    pub addresses: Vec<String>,
     pub database: String,
     pub connector: bool,
 }
@@ -389,6 +391,11 @@ fn local_view(app: &AppHandle) -> LocalServices {
         relay: choices.relay,
         running,
         port: choices.port,
+        addresses: choices
+            .addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         database: home
             .map(|home| {
                 local_services::database(&home)
@@ -422,11 +429,45 @@ pub fn mobile_local_relay(app: AppHandle, on: bool) -> Result<LocalServices, Str
         let home = user_home().ok_or("The home folder is unknown.")?;
         let relay = local_services::relay_copy(&source, &home);
         if !local_services::running(&relay, choices.port) {
-            local_services::start(&relay, &home, choices.port)
+            local_services::start(&relay, &home, choices.port, &choices.addresses)
                 .map_err(|error| format!("The relay did not start: {error}"))?;
         }
     } else {
         local_services::stop();
+    }
+    Ok(local_view(&app))
+}
+
+/// WhiteWh fork: the relay's extra addresses (IP addresses separated by
+/// spaces or commas). A running relay is started again with them.
+#[tauri::command(async)]
+pub fn mobile_local_relay_addresses(
+    app: AppHandle,
+    addresses: String,
+) -> Result<LocalServices, String> {
+    use zerus_client_core::mobile::local_services;
+    let chosen = local_services::addresses(&addresses);
+    let text = chosen
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    app.state::<crate::settings::Store>()
+        .0
+        .set("mobile/localRelayAddresses", serde_json::json!(text))
+        .map_err(|error| error.to_string())?;
+    let choices = local_services::choices(&app.state::<crate::settings::Store>().0);
+    if choices.relay {
+        let source = local_services::bundled_relay(&default_hgs(), client_dir().as_deref())
+            .ok_or("No relay is bundled with this build.")?;
+        let home = user_home().ok_or("The home folder is unknown.")?;
+        let relay = local_services::relay_copy(&source, &home);
+        if local_services::running(&relay, choices.port) {
+            local_services::stop();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        local_services::start(&relay, &home, choices.port, &choices.addresses)
+            .map_err(|error| format!("The relay did not start: {error}"))?;
     }
     Ok(local_view(&app))
 }
@@ -482,9 +523,19 @@ pub fn ensure_local_services(app: AppHandle) {
                 user_home(),
             ) {
                 let relay = local_services::relay_copy(&source, &home);
-                let answering = choices.relay && local_services::running(&relay, choices.port);
+                let mut answering =
+                    choices.relay && local_services::running(&relay, choices.port);
+                // WhiteWh fork: a relay started with other extra addresses
+                // is started again with the chosen ones.
+                if answering && local_services::addresses_changed(&home, &choices.addresses) {
+                    local_services::stop();
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    answering = false;
+                }
                 if local_services::start_relay_now(&choices, true, answering) {
-                    if let Err(error) = local_services::start(&relay, &home, choices.port) {
+                    if let Err(error) =
+                        local_services::start(&relay, &home, choices.port, &choices.addresses)
+                    {
                         eprintln!("zerus-client: the local relay did not start: {error}");
                     }
                     std::thread::sleep(std::time::Duration::from_secs(1));

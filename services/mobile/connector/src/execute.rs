@@ -744,6 +744,9 @@ impl<N: Native + 'static> Connector<N> {
         if operation == crate::git_status::OPERATION && !flags.git_status {
             return Err(Failure::text(crate::git_status::UNAVAILABLE));
         }
+        if zerus_relay::model_servers::OPERATIONS.contains(&operation) && !flags.model_servers {
+            return Err(Failure::text(crate::model_servers::UNAVAILABLE));
+        }
         if operation == "analytics_read" && !flags.analytics {
             return Err(Failure::text("native analytics read ABI is unavailable"));
         }
@@ -869,6 +872,22 @@ impl<N: Native + 'static> Connector<N> {
                     .call(crate::repositories::call(operation, payload))
                     .await?;
                 crate::repositories::project(operation, payload, &result).map_err(Failure::text)
+            }
+            operation if zerus_relay::model_servers::OPERATIONS.contains(&operation) => {
+                let payload = payload.expect("validated");
+                if ["model_server_up", "model_server_down"].contains(&operation) {
+                    mutation_started.set(true);
+                }
+                let answer = self
+                    .call(crate::model_servers::call(operation, payload))
+                    .await?;
+                let refused = answer.get("ok") == Some(&Value::Bool(false));
+                let projected = crate::model_servers::project(operation, answer);
+                if refused {
+                    // hgs refused before running anything: a definite failure.
+                    mutation_started.set(false);
+                }
+                projected.map_err(|text| Failure::text(&text))
             }
             crate::git_status::OPERATION => {
                 let payload = payload.expect("validated");

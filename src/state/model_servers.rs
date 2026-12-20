@@ -453,7 +453,8 @@ impl Failure {
         }
     }
     pub(crate) fn value(&self) -> Value {
-        json!({"status": "error", "error": self.kind(), "detail": self.detail()})
+        // `ok: false` lets the mobile connector pass the refusal to the phone.
+        json!({"status": "error", "ok": false, "error": self.kind(), "detail": self.detail()})
     }
 }
 
@@ -1841,11 +1842,76 @@ pub(crate) fn apply_session_secrets() -> Result<()> {
     Ok(())
 }
 
-/// `hgs model-server list|status|up|up-result|sessions|down|logs|save|test`.
+/// WhiteWh fork: the most servers and models per server `overview` carries.
+const OVERVIEW_SERVERS: usize = 16;
+const OVERVIEW_MODELS: usize = 120;
+/// The longest description of a model `overview` keeps, in characters.
+const OVERVIEW_USE_FOR: usize = 240;
+
+/// WhiteWh fork: every server of this computer with its status, read at the
+/// same time, in the short form a phone shows (`hgs model-server overview
+/// --json`, the mobile model servers ABI). A server that fails keeps its
+/// failure as `error` beside the others. Keys and command templates never
+/// appear; a model's long notes are cut.
+pub(crate) fn overview(config: &Config, servers: &[Server]) -> Value {
+    let servers = &servers[..servers.len().min(OVERVIEW_SERVERS)];
+    let statuses: Vec<std::result::Result<Value, Failure>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = servers.iter().map(|server| scope.spawn(move || status(config, server))).collect();
+        handles.into_iter().map(|handle| handle.join().unwrap_or_else(|_| Err(Failure::Refused("The status read failed".into())))).collect()
+    });
+    let rows: Vec<Value> = servers.iter().zip(statuses).map(|(server, status)| {
+        let public = public(server);
+        let mut row = json!({"name": server.name, "kind": server.kind,
+            "up": public["command"]["up"].as_bool().unwrap_or(false) || super::model_catalog::is_catalog(server),
+            "down": public["command"]["down"].as_bool().unwrap_or(false) || super::model_catalog::is_catalog(server)});
+        match status {
+            Ok(value) => {
+                row["memory"] = value["memory"].clone();
+                let models: Vec<Value> = value["models"].as_array().into_iter().flatten().take(OVERVIEW_MODELS).map(overview_model).collect();
+                row["models"] = json!(models);
+                row["models_truncated"] = json!(value["models"].as_array().is_some_and(|all| all.len() > OVERVIEW_MODELS));
+            }
+            Err(failure) => {
+                row["error"] = failure.value();
+                row["models"] = json!([]);
+            }
+        }
+        row
+    }).collect();
+    json!({"servers": rows})
+}
+
+/// One model of `overview`: what a phone shows and may act on.
+fn overview_model(model: &Value) -> Value {
+    let mut row = json!({"name": model["name"], "state": model["state"]});
+    for key in ["display_name", "state_detail", "fit", "needs_gib", "memory_gib", "tok_s", "tok_s_kind", "since", "managed", "exclusive"] {
+        if !model[key].is_null() {
+            row[key] = model[key].clone();
+        }
+    }
+    if let Some(actions) = model["actions"].as_object() {
+        row["actions"] = json!({"up": actions.get("up").and_then(Value::as_bool).unwrap_or(false),
+            "down": actions.get("down").and_then(Value::as_bool).unwrap_or(false)});
+    }
+    if let Some(text) = model["use_for"].as_str().filter(|text| !text.is_empty()) {
+        let mut cut: String = text.chars().take(OVERVIEW_USE_FOR).collect();
+        if cut.len() < text.len() {
+            cut.push('…');
+        }
+        row["use_for"] = json!(cut);
+    }
+    row
+}
+
+/// `hgs model-server list|status|up|up-result|sessions|down|logs|save|test|overview`.
 pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<i32> {
     let command = args.first().map(String::as_str).unwrap_or("list");
     let servers = load(config)?;
     match command {
+        "overview" => {
+            println!("{}", overview(config, &servers));
+            Ok(0)
+        }
         "" | "list" => {
             let rows: Vec<Value> = servers.iter().map(public).collect();
             if args.iter().any(|arg| arg == "--json") {

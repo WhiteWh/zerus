@@ -204,8 +204,9 @@ fn connection(config: &Config) -> Result<Option<Connection>> {
                 .strip_prefix(origin)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
         });
-    let insecure =
-        loopback && std::env::var("HGS_MOBILE_ALLOW_INSECURE_LOCALHOST").as_deref() == Ok("1");
+    let insecure = (loopback
+        && std::env::var("HGS_MOBILE_ALLOW_INSECURE_LOCALHOST").as_deref() == Ok("1"))
+        || private_http(server);
     let valid = server.len() <= 2048
         && (server.starts_with("https://") || insecure)
         && !server
@@ -765,9 +766,44 @@ fn encode(text: &str) -> String {
         .collect()
 }
 
+/// WhiteWh fork: a relay at an IP literal of this computer or a private or
+/// overlay network (loopback, 10/8, 172.16/12, 192.168/16, 100.64/10,
+/// fc00::/7) is reached over plain HTTP, as the connector reaches it; the
+/// network itself must encrypt the traffic.
+fn private_http(server: &str) -> bool {
+    let Some(rest) = server.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_http_reaches_only_a_private_ip_literal_relay() {
+        assert!(private_http("http://10.0.0.4:8787"));
+        assert!(private_http("http://127.0.0.1:8787/base"));
+        assert!(private_http("http://[fd00::4]:8787"));
+        assert!(!private_http("http://192.0.2.4:8787"));
+        assert!(!private_http("http://relay.example.test"));
+        assert!(!private_http("https://10.0.0.4"));
+    }
 
     #[test]
     fn absent_or_empty_windows_ca_bundle_preserves_curl_arguments() {

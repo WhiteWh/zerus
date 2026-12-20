@@ -36,6 +36,12 @@ class RelaySafetyTest {
             assertThrows(IllegalArgumentException::class.java) { EndpointPolicy.normalize(it) }
         }
     }
+    @Test fun plainHttpReachesOnlyPrivateNetworkAddresses() {
+        listOf("http://10.0.0.4:8787", "http://172.20.1.1:8787", "http://192.168.1.2:8787", "http://100.64.0.9:8787", "http://[fd00::4]:8787")
+            .forEach { assertEquals(it, EndpointPolicy.normalize(it)) }
+        listOf("http://192.0.2.4:8787", "http://8.8.8.8", "http://100.128.0.1", "http://localhost:8787", "http://[2001:db8::1]")
+            .forEach { assertThrows(IllegalArgumentException::class.java) { EndpointPolicy.normalize(it) } }
+    }
     @Test fun lostTransportMakesOnlyOneNativeMutationAttempt() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))

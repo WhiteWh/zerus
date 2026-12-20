@@ -12,7 +12,8 @@ internal object WorkspaceProtocol {
     // Service scheduling hints only. Every request still owns a permanent endpoint identity.
     private val reads=setOf("send_outcome_receipt","session_question_route_person_status","send_receipt","analytics_read","archive_list","speech_config","speech_config_status","inspect","history","history_projection",
         "hooks_status","git_status","process_output","project_assignment","terminal_snapshot","catalog","dirs","worktrees","mark_read",
-        "attachment_read","file_read","speech_profiles","speech_stats","speech_status","voice_profiles","voice_status")
+        "attachment_read","file_read","speech_profiles","speech_stats","speech_status","voice_profiles","voice_status",
+        "model_servers","model_server_up_result")
     fun operationClass(operation:String)=if(operation in reads) "read" else "mutation"
     private val encoder = Base64.getUrlEncoder().withoutPadding()
     private val decoder = Base64.getUrlDecoder()

@@ -2119,6 +2119,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         mobile::mobile_legacy_close,
         mobile::mobile_local_services,
         mobile::mobile_local_relay,
+        mobile::mobile_local_relay_addresses,
         private_store_notices::private_store_notices_known,
         private_store_notices::private_store_notices_save,
         mobile::mobile_view,

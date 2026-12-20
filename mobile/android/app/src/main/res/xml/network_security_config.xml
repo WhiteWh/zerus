@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WhiteWh fork: plain HTTP is allowed at the platform level so a relay can be
+  reached at its address in an encrypted private network (Nebula, WireGuard).
+  The app itself still refuses every plain HTTP address except private and
+  overlay IP literals (EndpointPolicy.privateHost); everything else uses
+  HTTPS with the system's certificate authorities only.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

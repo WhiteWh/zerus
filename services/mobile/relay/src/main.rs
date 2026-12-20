@@ -25,6 +25,12 @@ enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
+        /// WhiteWh fork: another address to answer on as well, on the same
+        /// port, such as this computer's address in an encrypted overlay
+        /// network. Repeatable. An address that cannot be bound yet (its
+        /// interface is down) is retried every 30 s without stopping the relay.
+        #[arg(long = "also-host")]
+        also_host: Vec<std::net::IpAddr>,
         #[arg(long, default_value_t = 8787)]
         port: u16,
     },
@@ -71,6 +77,34 @@ enum Command {
         port: u16,
     },
 }
+/// WhiteWh fork: answers on one more address until the relay stops. Binding
+/// is retried every 30 s while the address is missing, for example while the
+/// overlay network's interface is not up yet.
+async fn serve_also(
+    address: std::net::IpAddr,
+    port: u16,
+    app: App,
+    shutdown: CancellationToken,
+) {
+    loop {
+        match tokio::net::TcpListener::bind((address, port)).await {
+            Ok(listener) => {
+                eprintln!("zerus-relay also answers on {address}:{port}");
+                if let Err(error) = serve(listener, app, shutdown).await {
+                    eprintln!("zerus-relay: {address}:{port} stopped: {error}");
+                }
+                return;
+            }
+            Err(error) => {
+                eprintln!("zerus-relay: cannot listen on {address}:{port} ({error}); retrying in 30 s")
+            }
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+        }
+    }
+}
 #[tokio::main(worker_threads = 2)]
 async fn main() {
     if let Err(e) = run(Cli::parse()).await {
@@ -107,7 +141,11 @@ async fn run(cli: Cli) -> Result<()> {
     let store = Store::new(db.clone());
     let outcome = async {
         let value = match cli.command {
-            Command::Serve { host, port } => {
+            Command::Serve {
+                host,
+                also_host,
+                port,
+            } => {
                 store.maintain_at_startup(!db.postgres).await?;
                 let app = App::new(store.clone()).await?;
                 let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
@@ -132,7 +170,18 @@ async fn run(cli: Cli) -> Result<()> {
                     signal.cancel();
                 });
                 eprintln!("zerus-relay ready");
-                serve(listener, app, shutdown).await?;
+                let extra: Vec<_> = also_host
+                    .into_iter()
+                    .map(|address| {
+                        tokio::spawn(serve_also(address, port, app.clone(), shutdown.clone()))
+                    })
+                    .collect();
+                let served = serve(listener, app, shutdown.clone()).await;
+                shutdown.cancel();
+                for task in extra {
+                    let _ = task.await;
+                }
+                served?;
                 return Ok(());
             }
             Command::Provision {

@@ -12493,6 +12493,14 @@ A session records its model server and model. `hgs resume` applies those
 settings again; when the server is no longer configured the resume is refused
 with a message naming it instead of falling back to the cloud account.
 
+WhiteWh fork: `hgs model-server overview --json` reads every server's status
+at the same time and prints the short form a phone shows (name, kind, memory,
+each model's state, speed, needs and whether Up or Down applies; a model's
+notes are cut to 240 characters, at most 16 servers and 120 models each); a
+server that fails keeps its failure as `error`. A failure answer of any
+`model-server` command also carries `"ok": false`. The phone uses it through
+the mobile model servers ABI (`docs/fork-mobile-overlay.md`).
+
 ### Model servers on model-catalog/2
 
 A server row with `"protocol": "model-catalog/2"` reads one catalog document

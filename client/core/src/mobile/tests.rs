@@ -366,9 +366,15 @@ fn pair_and_revoke_name_the_pinned_commands_qt_runs() {
 fn relay_addresses_are_checked_as_qt_checks_them() {
     assert!(valid_relay("https://relay.example.net"));
     assert!(valid_relay("https://relay.example.com:8443/base"));
+    // WhiteWh fork: plain HTTP to a private or overlay IP literal.
+    assert!(valid_relay("http://10.0.0.4:8787"));
+    assert!(valid_relay("http://127.0.0.1:8787"));
+    assert!(valid_relay("http://[fd00::4]:8787"));
     for bad in [
         "",
         "http://relay.example.com",
+        "http://192.0.2.4:8787",
+        "http://localhost:8787",
         "https://",
         "https://name@example.com",
         "https://relay.example.com/?q=1",

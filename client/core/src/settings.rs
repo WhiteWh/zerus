@@ -304,6 +304,11 @@ pub const KEYS: &[Key] = &[
             max: 65535,
         },
     },
+    // WhiteWh fork: more addresses the local relay answers on (local_services).
+    Key {
+        name: "mobile/localRelayAddresses",
+        kind: Kind::Text(""),
+    },
     Key {
         name: "mobile/runConnector",
         kind: Kind::Flag(true),

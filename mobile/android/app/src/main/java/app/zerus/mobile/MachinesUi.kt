@@ -8,6 +8,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.*
@@ -62,6 +63,7 @@ private val Muted = Color(0xFFABB9CA)
             }
         }
     }
+    ModelServersSheet(model)
     coloring?.let { machine ->
         val key = MachineKey(machine.connectionId,machine.id)
         ObscureConversation()
@@ -147,6 +149,10 @@ private val Muted = Color(0xFFABB9CA)
                     if (caption.isNotEmpty()) Text(caption, color = Muted, style = MaterialTheme.typography.bodySmall)
                     Text(MachineCatalog.status(machine),
                         color = if (machine.online && !machine.lastKnown) Mint else Muted, style = MaterialTheme.typography.bodySmall)
+                    if (!model.demo && model.modelServersSupported(machineKey)) TextButton(onClick = { model.openModelServers(machineKey) },
+                        contentPadding = PaddingValues(0.dp)) {
+                        Icon(Icons.Default.Memory, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("Model servers")
+                    }
                 }
             }
             if (!model.demo) {
@@ -159,6 +165,10 @@ private val Muted = Color(0xFFABB9CA)
                             onClick = { menu = false; onRename(machine) })
                         DropdownMenuItem(text = { Text("Label color") }, leadingIcon = { Icon(Icons.Default.Palette, null) },
                             onClick = { menu = false; onColor(machine) })
+                        // WhiteWh fork: the computer's model servers.
+                        if (model.modelServersSupported(machineKey)) DropdownMenuItem(text = { Text("Model servers") },
+                            leadingIcon = { Icon(Icons.Default.Memory, null) },
+                            onClick = { menu = false; model.openModelServers(machineKey) })
                     }
                 }
             }

@@ -99,6 +99,11 @@ pub const WINDOWS_OPERATIONS: &[&str] = &[
     "catalog",
     "dirs",
     "launch",
+    // WhiteWh fork: this computer's model servers.
+    "model_servers",
+    "model_server_up",
+    "model_server_up_result",
+    "model_server_down",
 ];
 pub const CLEAR_CONTEXT_DISMISS_HELP_MARKER: &str = "Mobile clear-context ABI: dismiss-prompt-v1";
 
@@ -117,6 +122,10 @@ pub const IMPLEMENTED: &[&str] = &[
     "dirs",
     "file_read",
     "git_status",
+    "model_servers",
+    "model_server_up",
+    "model_server_up_result",
+    "model_server_down",
     "repository_check",
     "repository_clone",
     "repository_status",
@@ -204,6 +213,8 @@ pub enum Gate {
     /// A phone's signed latch statement (zerus-sa9qn.50).
     QuestionRoutePerson,
     QuestionRoutePersonRevision,
+    /// WhiteWh fork: this computer's model servers (`hgs model-server`).
+    ModelServers,
 }
 
 impl Gate {
@@ -219,6 +230,7 @@ impl Gate {
             Gate::QuestionRouting => flags.question_routing,
             Gate::QuestionRoutePerson => flags.question_route_person,
             Gate::QuestionRoutePersonRevision => flags.question_route_person_revision,
+            Gate::ModelServers => flags.model_servers,
         }
     }
 
@@ -235,6 +247,7 @@ impl Gate {
             Gate::QuestionRouting => "question_routing",
             Gate::QuestionRoutePerson => "question_route_person",
             Gate::QuestionRoutePersonRevision => "question_route_person_revision",
+            Gate::ModelServers => "model_servers",
         }
     }
 
@@ -252,6 +265,7 @@ impl Gate {
             Gate::QuestionRoutePersonRevision => {
                 crate::session_question_route_person::REVISION_HELP_MARKER
             }
+            Gate::ModelServers => crate::model_servers::HELP_MARKER,
         }
     }
 }
@@ -341,6 +355,27 @@ pub const CONNECTOR_ONLY: &[ConnectorOnly] = &[
         operation: "session_question_route_person_status",
         gate: Gate::QuestionRoutePersonRevision,
         class: Class::Read,
+    },
+    // WhiteWh fork: this computer's model servers.
+    ConnectorOnly {
+        operation: "model_servers",
+        gate: Gate::ModelServers,
+        class: Class::Read,
+    },
+    ConnectorOnly {
+        operation: "model_server_up",
+        gate: Gate::ModelServers,
+        class: Class::Mutation,
+    },
+    ConnectorOnly {
+        operation: "model_server_up_result",
+        gate: Gate::ModelServers,
+        class: Class::Read,
+    },
+    ConnectorOnly {
+        operation: "model_server_down",
+        gate: Gate::ModelServers,
+        class: Class::Mutation,
     },
 ];
 
@@ -457,6 +492,8 @@ pub struct Flags {
     /// `inspect <session> --current-read`: a main inspection names the reply
     /// and attention a read mark may acknowledge now. Not an operation.
     pub current_read: bool,
+    /// WhiteWh fork: `hgs model-server overview|up|up-result|down` for the phone.
+    pub model_servers: bool,
 }
 
 impl Flags {
@@ -521,6 +558,9 @@ impl Flags {
             git_status: help
                 .lines()
                 .any(|line| line.trim() == crate::git_status::HELP_MARKER),
+            model_servers: help
+                .lines()
+                .any(|line| line.trim() == crate::model_servers::HELP_MARKER),
             clear_context_dismiss: help
                 .lines()
                 .any(|line| line.trim() == CLEAR_CONTEXT_DISMISS_HELP_MARKER),
