@@ -43,7 +43,20 @@ fn traced_fixture() -> (TracedRoot, UnixDatagram) {
     (root, socket)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+use std::os::unix::net::UnixDatagram;
+
+#[cfg(target_os = "macos")]
+fn traced_fixture() -> (tempfile::TempDir, UnixDatagram) {
+    // Default Darwin TMPDIR can already exceed the socket path limit.
+    let directory = tempfile::tempdir_in("/private/tmp").unwrap();
+    enable(directory.path());
+    let socket = UnixDatagram::bind(directory.path().join(publisher_trace::SOCKET_PATH)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    (directory, socket)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_trace(socket: &UnixDatagram, root: &Path, expected: [&str; 4]) -> u128 {
     let mut buffer = [0; 129];
     let length = socket.recv(&mut buffer).unwrap();
@@ -114,9 +127,9 @@ fn shared_maintenance_rechecks_intents_under_the_writer_gate() {
 
 #[test]
 fn publisher_busy_clears_without_marking_a_gap() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let (root, trace) = traced_fixture();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let root = fixture();
     let path = path(root.path());
     let value = record();
@@ -143,7 +156,7 @@ fn publisher_busy_clears_without_marking_a_gap() {
         .path()
         .join("listing-metadata/coverage-lost.json")
         .exists());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(
         assert_trace(
             &trace,
@@ -163,9 +176,9 @@ fn publisher_busy_clears_without_marking_a_gap() {
 
 #[test]
 fn publisher_busy_past_the_deadline_marks_a_gap() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let (root, trace) = traced_fixture();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let root = fixture();
     let path = path(root.path());
     let value = record();
@@ -186,7 +199,7 @@ fn publisher_busy_past_the_deadline_marks_a_gap() {
         .path()
         .join("listing-metadata/coverage-lost.json")
         .is_file());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert_trace(
         &trace,
         root.path(),
@@ -202,7 +215,7 @@ fn publisher_busy_past_the_deadline_marks_a_gap() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn publisher_gap_without_trace_listener_keeps_canonical_result() {
     let root = fixture();

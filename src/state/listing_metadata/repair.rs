@@ -1073,12 +1073,13 @@ fn try_point(
     store: &Store,
     coverage: &Directory,
     changes: &mut changes::Changes,
-    batch: &mut changes::Batch,
+    candidate: &mut Prepared,
     stats: &mut Stats,
     live_proof: &mut Option<LiveProof>,
     #[cfg(test)] before_commit: &mut Option<PointCommitHook>,
     until: Instant,
 ) -> anyhow::Result<bool> {
+    let batch = &mut candidate.batch;
     if store.index != store::Index::Certified || !batch.caught_up || batch.restart || batch.keys.is_empty()
         || batch.keys.len() > point::PROOF_ROWS as usize {
         return Ok(false);
@@ -1130,7 +1131,18 @@ fn try_point(
     let stamps = replacements.iter().map(|(key, _, _, _, _, stamp, _)| {
         (key.0.as_str(), stamp.as_str())
     }).collect();
-    let Some(canonical) = store.point_fence(&cut, &stamps)? else { return Ok(false) };
+    let Some(canonical) = store.point_fence(&cut, &stamps)? else {
+        // A settled writer can precede its FSEvents callback. Demand
+        // another delivery cut outside the gate, then prove the whole
+        // union again. On a second mismatch even a clone could omit a
+        // settled key, so rediscover the sources instead.
+        #[cfg(target_os = "macos")]
+        {
+            batch.caught_up = false;
+            batch.restart = candidate.continued;
+        }
+        return Ok(false);
+    };
     // A second burst can replace a file before the old interval needs
     // renewal. Only this worker's prior commit proves that old file. The
     // incoming stamp is checked independently here and again at commit.
@@ -1251,19 +1263,32 @@ fn try_point(
 
 impl Background {
     #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn await_point(&mut self) {
+    pub(super) fn await_points(&mut self, count: usize) -> &mut Vec<Key> {
         let until = Instant::now() + Duration::from_secs(3);
         let batch = self.changes.as_mut().unwrap().point_barrier(STEP_ENTRIES, until).unwrap();
-        assert!(batch.caught_up && !batch.restart && batch.keys.len() == 1);
-        self.prepared = Some(Prepared { batch, continued: false });
+        assert!(batch.caught_up && !batch.restart && batch.keys.len() == count);
         self.next_point_budget = Some(Duration::from_secs(2));
+        &mut self.prepared.insert(Prepared { batch, continued: false }).batch.keys
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn wait_for_activity(&self, millis: i32) {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn deliver_key(&self, key: &Key) {
+        self.changes.as_ref().unwrap().inject_at(&self.root.join(&key.0), 0);
+    }
+
+    pub(super) fn wait_for_activity(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(changes) = &self.changes {
-            changes.wait_for_activity(millis);
+            #[cfg(target_os = "linux")]
+            {
+                changes.wait_for_activity(140);
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            #[cfg(target_os = "macos")]
+            changes.wait_for_activity();
+            return;
         }
+        std::thread::sleep(Duration::from_millis(200));
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -1349,9 +1374,20 @@ impl Background {
             })?;
             #[cfg(target_os = "macos")]
             if !batch.restart && !batch.caught_up && batch.entries < STEP_ENTRIES && !batch.keys.is_empty() {
-                let until = Instant::now() + Duration::from_millis(40);
-                let extra = changes.point_barrier(STEP_ENTRIES - batch.entries, until)?;
-                extend_batch(&mut batch, extra);
+                // A callback can include both the sentinel and newer
+                // bindings. Let a burst finish before competing with the
+                // remaining writers, within one time and input budget.
+                let until = Instant::now() + Duration::from_millis(60);
+                loop {
+                    let extra = changes.point_barrier(STEP_ENTRIES - batch.entries, until)?;
+                    let more = !extra.keys.is_empty();
+                    extend_batch(&mut batch, extra);
+                    if !more || batch.restart || !batch.caught_up || batch.entries >= STEP_ENTRIES
+                        || batch.keys.len() > point::PROOF_ROWS as usize || Instant::now() >= until
+                    {
+                        break;
+                    }
+                }
             }
             self.prepared = Some(Prepared { batch, continued: false });
         }
@@ -1567,10 +1603,11 @@ impl Background {
                 // A late event invalidates the staged certificate. Roll back
                 // and re-read the entire union, sharing one time, raw input
                 // and native event budget across at most three attempts.
+                let mut candidate = Prepared { batch, continued };
                 for _ in 0..3 {
-                    let entries = batch.entries;
+                    let entries = candidate.batch.entries;
                     if try_point(
-                        &store, &coverage, changes, &mut batch, &mut point_stats, &mut self.live_proof,
+                        &store, &coverage, changes, &mut candidate, &mut point_stats, &mut self.live_proof,
                         #[cfg(test)]
                         &mut self.before_point_commit,
                         until,
@@ -1578,17 +1615,33 @@ impl Background {
                         self.covered_cut = point_stats.published_cut.clone();
                         return Ok(point_stats);
                     }
-                    if batch.entries == entries || batch.restart || !batch.caught_up
+                    if candidate.batch.entries == entries || candidate.batch.restart || !candidate.batch.caught_up
                         || Instant::now() >= until || watch::WatchIndexDisabled::observed(&self.root)
                     {
                         break;
                     }
                 }
+                batch = candidate.batch;
             }
             if store.index == store::Index::Certified && watch::WatchIndexDisabled::observed(&self.root) {
                 return Ok(point_stats);
             }
             if batch.restart {
+                return self.control_step(&store, batch);
+            }
+            let idle_cut = batch.caught_up
+                && batch.keys.is_empty()
+                && (self.storage == store::Index::Shared
+                    || store.active_cut()?.is_some_and(|cut| store.covers(&cut)));
+            // A settled replacement can be visible before the first
+            // native key. Give it the same single continuation. Never
+            // clone an empty set across a persistent coverage mismatch.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let missing_keys = cfg!(target_os = "macos") && !idle_cut && batch.keys.is_empty()
+                && store.index == store::Index::Certified;
+            #[cfg(target_os = "macos")]
+            if continued && missing_keys {
+                batch.restart = true;
                 return self.control_step(&store, batch);
             }
             // One burst can exceed a raw event page even for a handful of
@@ -1597,7 +1650,7 @@ impl Background {
             // The next slice must reacquire the gate, drain the same feed
             // through its barrier and validate the full union from scratch.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if !continued && !batch.caught_up && !batch.keys.is_empty()
+            if !continued && (missing_keys || (!batch.caught_up && !batch.keys.is_empty()))
                 && batch.keys.len() <= point::PROOF_ROWS as usize && store.index == store::Index::Certified
             {
                 point_stats.entries = batch.entries;
@@ -1606,10 +1659,6 @@ impl Background {
                 self.prepared = Some(Prepared { batch, continued: true });
                 return Ok(point_stats);
             }
-            let idle_cut = batch.caught_up
-                && batch.keys.is_empty()
-                && (self.storage == store::Index::Shared
-                    || store.active_cut()?.is_some_and(|cut| store.covers(&cut)));
             if let (true, Some((true, dirs, gap))) = (idle_cut, current.as_ref()) {
                 if let Some(observed) = observed.filter(|observed| {
                     // The resident publisher can finish a bounded large roster

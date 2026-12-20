@@ -55,7 +55,7 @@ fn live_versions_survive_a_staging_failure_and_reject_late_changes() {
         row["phase"] = json!("working");
         row["activity"] = json!("busy");
         write(&row);
-        work.as_mut().unwrap().await_point();
+        work.as_mut().unwrap().await_points(1);
         let current = publish(&root, &mut work);
         assert_eq!(current.generation, original.generation);
         assert_eq!(current.high_water, original.high_water + 1);
@@ -68,7 +68,7 @@ fn live_versions_survive_a_staging_failure_and_reject_late_changes() {
         row["phase"] = json!("tool");
         row["active_tools"] = json!({"read":{"name":"Read","detail":"fixture","started":12}});
         write(&row);
-        work.as_mut().unwrap().await_point();
+        work.as_mut().unwrap().await_points(1);
         let current = publish(&root, &mut work);
         assert_eq!(current.generation, original.generation);
         assert_eq!(current.high_water, original.high_water + 2);
@@ -83,7 +83,7 @@ fn live_versions_survive_a_staging_failure_and_reject_late_changes() {
         row["activity"] = json!("idle");
         write(&row);
         let background = work.as_mut().unwrap();
-        background.await_point();
+        background.await_points(1);
         let source = file.clone();
         background.before_point_commit = Some(Box::new(move || {
             match case {
@@ -123,5 +123,66 @@ fn live_versions_survive_a_staging_failure_and_reject_late_changes() {
                 .unwrap();
             assert_eq!(count, 0);
         }
+    }
+}
+
+#[test]
+fn late_native_keys_get_one_more_delivery_cut_without_publishing_a_subset() {
+    for (count, deliver) in [(1, true), (2, true), (1, false), (2, false)] {
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let replace = |prompt: &str| {
+            for i in 0..count {
+                let name = format!("codex/example/late-{i}");
+                let file = root.join(format!("{}.json", storage::label_key(&name)));
+                let mut row = live_record();
+                row["name"] = json!(name);
+                row["prompt"] = json!(prompt);
+                write_at(&root, &file, &row, |publication| {
+                    storage::atomic_observed(&file, &row.to_string(), publication)
+                })
+                .unwrap();
+            }
+        };
+        replace("Before");
+        let mut work = None;
+        let original = publish(&root, &mut work);
+        replace("After");
+
+        // The writer transactions have settled. Withhold the final native
+        // key from the initial drain to model both an empty and a partial
+        // callback without depending on dispatch queue scheduling.
+        let late = work.as_mut().unwrap().await_points(count).pop().unwrap();
+        let step = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
+        assert!(step.continuing && !step.complete && step.published_cut.is_none());
+        assert_eq!(step.cloned_rows, 0);
+        let reader = Store::read_listing(&root, store::Index::Certified).unwrap();
+        assert_eq!(reader.active_cut().unwrap().unwrap(), original);
+        assert!(!reader.covers(&original));
+        drop(reader);
+        let background = work.as_mut().unwrap();
+        background.next_point_budget = Some(Duration::from_secs(2));
+        if deliver {
+            background.deliver_key(&late);
+        }
+        let step = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
+        assert!(!step.continuing);
+        if deliver {
+            let cut = step.published_cut.unwrap();
+            assert_eq!(cut.generation, original.generation);
+            assert_eq!(cut.high_water, original.high_water + count as i64);
+            assert_eq!(step.cloned_rows, 0);
+        } else {
+            let cut = step.published_cut.unwrap_or_else(|| publish(&root, &mut work));
+            assert!(cut.generation > original.generation);
+        }
+        let reader = Store::read_listing(&root, store::Index::Certified).unwrap();
+        let updated: i64 = reader.db.query_row(
+            "SELECT count(*) FROM snapshots WHERE generation=(SELECT generation FROM meta WHERE id=1)
+             AND json_extract(seed,'$.record.prompt')='After'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(updated, count as i64);
     }
 }
