@@ -2935,8 +2935,9 @@ worktree and its repository. Only **Trust everything** covers that wider
 request. Zerus checks both displayed paths, the main checkout reported by Git
 and the worktree metadata in both directions. For a long path in Claude's
 framed display, every row must match the verified path in order. A shortened
-path or a missing row cannot grant trust. Zerus observes the same Claude
-prompt through startup before sending the first key. A permission mode
+path or a missing row cannot grant trust. Zerus waits for the supervisor
+to record Claude's own process before checking that the same prompt stays
+visible through startup. A permission mode
 confirmation that follows remains a separate decision.
 
 Codex can show an empty composer before its folder prompt. Zerus waits through the loading screen and checks twice

@@ -33,6 +33,37 @@ if (root/'early-composer').exists():
     time.sleep(1.1)
 '''
 
+# Hold the private fixture's binding at started_record while the child is
+# already drawing. Publish the exact original child record afterwards.
+LATE_CLAUDE_PID = r'''
+import hashlib,json,threading
+state = root / 'state'
+binding = state / 'sessions' / (os.environ['HGS_SESSION_ID'] + '.json')
+if not binding.exists():
+    binding = state / (hashlib.sha256(os.environ['HGS_SESSION'].encode()).hexdigest() + '.json')
+deadline = time.monotonic() + 2
+while True:
+    child = binding.read_bytes()
+    record = json.loads(child)
+    if record['pid'] == os.getpid():
+        break
+    assert time.monotonic() < deadline
+    time.sleep(.005)
+def publish(data):
+    temp = binding.with_suffix('.next')
+    temp.write_bytes(data)
+    temp.replace(binding)
+supervisor = record['supervisor']
+record.update(pid=supervisor['pid'], process_start=supervisor['start'])
+publish(json.dumps(record).encode())
+def release():
+    if (root / 'received').exists() or (state / 'approval-audit').exists():
+        (root / 'early').touch()
+    publish(child)
+    (root / 'published').touch()
+threading.Timer(.6, release).start()
+'''
+
 
 @unittest.skipUnless(sys.platform in ('linux', 'darwin') and test_pause.TMUX, 'needs private tmux')
 class ChildStartup(test_pause.Harness):
@@ -96,7 +127,7 @@ if sys.argv[1:] == ['--version']:
         self.assertEqual(saved['categories'], ['child_folder_trust'])
         self.assertEqual(saved['scope'], str(self.project.resolve()))
 
-    def claude_worktree(self, version, *, wrong_root=False, selected=False, stale=False, long=False):
+    def claude_worktree(self, version, *, wrong_root=False, selected=False, stale=False, long=False, late_pid=False):
         main = self.root / ('main-' + 'm' * 64 + ' with spaces' if long else 'main')
         for command in [
             ['git', 'init', '-q', str(main)],
@@ -134,12 +165,33 @@ if sys.argv[1:] == ['--version']:
         self.env['CLAUDE_TRUST_FIXTURE'] = str(fixture)
         label = 'Yes, I trust this ' + ('repository' if version == 353 else 'folder and its repository')
         agent = test_claude_trust.FAKE.replace('Yes, I trust this folder', label)
+        if late_pid:
+            agent = agent.replace('def render(*args):', LATE_CLAUDE_PID + 'def render(*args):')
+            # Start observing only after the fixture has staged the initial
+            # record. Seeing a child PID revert to its supervisor must refuse.
+            wrapper = self.bin / 'tmux'
+            private = self.bin / 'private-tmux'
+            wrapper.rename(private)
+            self.script('tmux', '''#!/bin/sh
+set -e
+"$(dirname "$0")/private-tmux" "$@"
+if [ "$2" = new-session ]; then
+    for i in $(seq 1 200); do
+        test ! -f "$INPUT_FIXTURE/agent-pid" || exit 0
+        sleep .01
+    done
+    exit 1
+fi
+''')
         # Native Claude ignores the first arrow while the panel is still settling.
         agent = agent.replace(
             "buf+=value", "if time.monotonic() - drawn < 0.15:continue\n  buf+=value"
         ).replace("signal.signal(signal.SIGUSR1,render);render();", "signal.signal(signal.SIGUSR1,render);render();drawn=time.monotonic();")
         self.script('claude', '#!/usr/bin/env python3\n' + agent)
         self.hgs('claude', folder, '--account', 'work', *self.args[2:])
+        if late_pid:
+            self.assertTrue((self.root / 'published').exists())
+            self.assertFalse((self.root / 'early').exists())
         if wrong_root or selected or stale:
             child = f'claude/{self.project.name}/kid'
             view = json.loads(self.hgs('inspect', child, '--skip-processes'))
@@ -165,6 +217,9 @@ if sys.argv[1:] == ['--version']:
 
     def test_claude_worktree_binds_framed_repository(self):
         self.claude_worktree(353, long=True)
+
+    def test_claude_trust_waits_for_the_agent_binding_before_observing(self):
+        self.claude_worktree(353, late_pid=True)
 
     def test_claude_worktree_binds_framed_repository_after_security_guide(self):
         self.claude_worktree(346, long=True)
