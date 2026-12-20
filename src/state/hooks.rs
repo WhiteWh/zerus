@@ -2186,6 +2186,20 @@ fn format_agent(record: &str, environment: Option<String>) -> String {
     }
 }
 
+/// Only task tracking, terminal prompt attribution and advisor context
+/// consume this proof. Avoid a process ancestry walk for unrelated events
+/// under the writer lock. Session admission and clear checks are separate.
+fn needs_main_codex_caller(record: &Value, event: &Value) -> bool {
+    if record["agent"] != "codex" || !string(event, "agent_id").is_empty() {
+        return false;
+    }
+    match string(event, "hook_event_name") {
+        "PreToolUse" => codex_tasks::task_tool(event),
+        "PostToolUse" | "SessionStart" | "UserPromptSubmit" | "PostCompact" => true,
+        _ => false,
+    }
+}
+
 fn advisor_context_event(agent: &str, event: &Value, accepts_input: bool) -> Option<&'static str> {
     let child = string(event, "agent_id");
     if !(child.is_empty() || agent == "kimi" && child == "main")
@@ -2655,7 +2669,9 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
     tasks::observe(&mut record, &event);
     processes::observe(&mut record, &event);
     keep_warm::observe(&mut record, &mut event, now());
-    let main_codex = external_agents::main_codex_hook(&record);
+    // macOS launches ps for each ancestor. Keep the existing lookup on other platforms.
+    let main_codex = (!cfg!(target_os = "macos") || needs_main_codex_caller(&record, &event))
+        && external_agents::main_codex_hook(&record);
     if main_codex && codex_tasks::observe(&mut record, &event) {
         // A newly created task can emit its own SessionStart immediately.
         // Do not let a busy activity journal lose the main/task distinction.
@@ -2791,6 +2807,24 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
 mod tests {
     use super::windows::{self as forms, CLAUDE_EXEC_FORM};
     use super::*;
+
+    #[test]
+    fn codex_caller_checks_cover_tasks_prompt_receipts_and_advisor_boundaries() {
+        let record = json!({"agent":"codex"});
+        for kind in ["SessionStart", "PostCompact", "UserPromptSubmit", "PostToolUse"] {
+            let event = json!({"hook_event_name":kind});
+            assert!(needs_main_codex_caller(&record, &event));
+            assert!(!needs_main_codex_caller(&json!({"agent":"claude"}), &event));
+            assert!(!needs_main_codex_caller(&record, &json!({"hook_event_name":kind,"agent_id":"child"})));
+        }
+        for verb in ["create_thread", "fork_thread", "send_message_to_thread", "read_thread"] {
+            let event = json!({"hook_event_name":"PreToolUse","tool_name":format!("mcp__codex_tui__{verb}")});
+            assert!(needs_main_codex_caller(&record, &event));
+        }
+        for kind in ["PreToolUse", "Stop", "PermissionRequest", "SessionEnd"] {
+            assert!(!needs_main_codex_caller(&record, &json!({"hook_event_name":kind,"tool_name":"Bash"})));
+        }
+    }
 
     #[test]
     fn advisor_context_uses_only_supported_main_hook_output() {

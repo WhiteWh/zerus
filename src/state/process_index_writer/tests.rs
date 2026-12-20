@@ -19,6 +19,37 @@ impl Root {
         self.directory.path()
     }
 }
+
+#[test]
+fn only_reopening_the_advisory_directory_skips_parent_sync() {
+    let root = Root::new();
+    let path = root.path().join("process-index");
+    let parent = Directory::open(&crate::platform::canonical(root.path()).unwrap()).unwrap();
+    super::super::repositories::directory::fail_publication_sync(Some(root.path().to_owned()));
+    let creation = parent.ensure_process_index();
+    let reopen = parent.ensure_process_index();
+    super::super::repositories::directory::fail_publication_sync(None);
+    assert!(matches!(creation, Err(e) if e.contains("fixture directory sync failure")));
+    let index = reopen.unwrap();
+    assert_eq!(index.path, crate::platform::canonical(&path).unwrap());
+    assert!(index.private().unwrap());
+    index.verify().unwrap();
+}
+
+#[test]
+fn reopening_the_process_index_rejects_an_alias_and_a_nonprivate_directory() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = Root::new();
+    let target = Root::new();
+    let path = root.path().join("process-index");
+    symlink(target.path(), &path).unwrap();
+    assert!(directory(root.path()).is_err());
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(directory(root.path()).is_err());
+}
+
 fn fixture() -> (Root, PathBuf, Value) {
     let root = Root::new();
     let scope = scope(root.path()).unwrap();
