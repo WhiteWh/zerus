@@ -19,6 +19,43 @@ class OutgoingDismissalTest {
         status = "uncertain", error = "Delivery is unconfirmed.")
     private val editor = Draft(target, "Next distinct composition", attachments = listOf(file.copy(id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")))
 
+    @Test fun editCopyKeepsTheOriginalAndExistingEditorThroughRestartAndALateReceipt() {
+        val message = original.copy(attachments = original.attachments + editor.attachments)
+        val question = Draft(target, "An answer", questionId = "q", questionHash = "hash")
+        val state = MessageState(listOf(editor, question), listOf(message))
+        val copy = Draft(target, message.text, attachments = message.attachments)
+        val result = MessageChanges.copyUnconfirmed(state, message, copy, "parked")
+        val restored = MessageCodec.state(JSONObject(MessageCodec.stateJson(result).toString()))
+        assertEquals(result, restored)
+        assertEquals(message.copy(deliveryDismissed = true), restored.outgoing.single())
+        assertEquals(listOf(question, editor.copy(detachedId = "parked"), copy), restored.drafts)
+        assertFalse(restored.outgoing.single().blocksSending)
+        assertThrows(IllegalArgumentException::class.java) { restored.enqueue(copy, request, 200.0) }
+        val late = MessageChanges.result(restored, request) { it.copy(status = "submitted") }
+        assertEquals(restored.drafts, late.drafts)
+        assertSame(late, MessageChanges.copyUnconfirmed(late, message, copy, "parked"))
+    }
+
+    @Test fun copyRequiresTheOriginalAndAnEditableMatchingConversation() {
+        val state = MessageState(listOf(editor), listOf(original))
+        val copy = Draft(target, original.text, attachments = original.attachments)
+        fun checkRejected(current: MessageState = state, message: OutgoingMessage = original, draft: Draft = copy) {
+            assertSame(current, MessageChanges.copyUnconfirmed(current, message, draft, "parked"))
+        }
+        checkRejected(state.copy(pickerDraft = editor))
+        checkRejected(state.copy(drafts = listOf(editor.begin())))
+        checkRejected(state.copy(outgoing = listOf(original.copy(status = "submitted"))))
+        checkRejected(state.copy(outgoing = listOf(original.copy(status = "sending"))))
+        checkRejected(draft = copy.copy(target = target.copy(run = "other")))
+        checkRejected(draft = copy.copy(attachments = emptyList()))
+        checkRejected(draft = copy.copy(requestId = request))
+        val dismissed = MessageChanges.dismissOutgoing(state, original)
+        checkRejected(dismissed)
+        val again = MessageChanges.copyUnconfirmed(dismissed, dismissed.outgoing.single(), copy, "parked")
+        assertEquals(copy, QuestionPolicies.savedDraft(again.drafts, target, null))
+        assertEquals(dismissed.outgoing, again.outgoing)
+    }
+
     @Test fun dismissalRetainsUnknownPayloadAndLeavesEveryDraftUnchanged() {
         val question = Draft(target, "Saved answer", questionId = "question", questionHash = "hash")
         val detached = editor.copy(detachedId = "saved-composition")

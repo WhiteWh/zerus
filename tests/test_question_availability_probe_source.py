@@ -226,6 +226,10 @@ ATTACHMENT_LIMIT_SHA = "d6c2ae92d79847613dd7b939288032ffe4a61df51b5c214c6b2c3d69
 # answer submission and verification writes remain unchanged.
 MESSAGE_ATTACHMENTS = ROOT / "tests/fixtures/question-availability-message-attachments.patch"
 MESSAGE_ATTACHMENTS_SHA = "d7cbe93cb283274bbae7d32741a5dab0b375e01f545c23d98f7c87a7ca311e5d"
+# Only normal outgoing delivery recovery changed. Question submission, routing
+# and verification remain subject to the same exact source comparison.
+RECEIPT_REVIEW = ROOT / "tests/fixtures/question-availability-receipt-review.patch"
+RECEIPT_REVIEW_SHA = "660bde0eec0ad3ade5f4cd7ce991da5046f3c2a6265adb95f2913a6c5a010c20"
 WORKSPACE_BASE_SHA = {
     "ZerusViewModel.kt": "5932d92ca74ccf37da9595a580bcb1457c93c83951976606c8defa8d1ee83326",
     "MainActivity.kt": "f68902349d1e0ac939582e9e139548663f5763c430a3c566f8823d9f045645f0",
@@ -234,6 +238,7 @@ BOTH_FILES = ("ZerusViewModel.kt", "MainActivity.kt")
 # Every reviewed update, newest first: reverse_reviewed_updates reverses them in
 # this order, and each fixture's duplicated-hunk check reverses the newer ones.
 REVIEWED_CHAIN = (
+    (RECEIPT_REVIEW, RECEIPT_REVIEW_SHA, BOTH_FILES),
     (MESSAGE_ATTACHMENTS, MESSAGE_ATTACHMENTS_SHA, BOTH_FILES),
     (ATTACHMENT_LIMIT, ATTACHMENT_LIMIT_SHA, ("ZerusViewModel.kt",)),
     (CHAT_SYNC_UPDATES, CHAT_SYNC_UPDATES_SHA, BOTH_FILES),
@@ -712,6 +717,18 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
                 with self.subTest(source=name, replacement=replacement[:40]):
                     self.assertFalse(original_source(name, source.replace(addition, replacement, 1), REVIEWED_CHAIN[at:]))
             self.assert_refuses_duplicated_hunk(name, SYNC_STATUS_UPDATES, addition.splitlines(keepends=True)[-1])
+
+    def test_receipt_review_preserves_question_controls_and_verification(self):
+        for name, line in (
+            ("MainActivity.kt", "    val recoveringDelivery = offeredQuestionCount == 0 && outgoing.any { it.status == \"uncertain\" && it.blocksSending }\n"),
+            ("ZerusViewModel.kt", "            message.status == \"uncertain\" && message.inDrafts && message.belongsTo(target) &&\n"),
+        ):
+            source = (MAIN / name).read_text()
+            self.assertTrue(original_source(name, source))
+            self.assertEqual(source.count(line), 1)
+            for replacement in ("", line + line, line.replace("uncertain", "sending")):
+                self.assertFalse(original_source(name, source.replace(line, replacement, 1)))
+            self.assert_refuses_duplicated_hunk(name, RECEIPT_REVIEW, line)
 
     def test_message_file_limit_preserves_the_reviewed_question_checks(self):
         for name, line in (

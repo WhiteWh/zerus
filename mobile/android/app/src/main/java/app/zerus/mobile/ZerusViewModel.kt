@@ -1189,10 +1189,19 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private var navigationId = 0L
     private var catalogErrorOwner: String? = null
     private var detailReadErrorOwner: Pair<Target,Long>? = null
+    private var receiptNotice: OutgoingMessage? = null
+    private var receiptNoticeTimer: Job? = null
     private var errorValue by mutableStateOf("")
     var error: String
         get() = errorValue
-        private set(value) { errorValue = value; catalogErrorOwner = null;detailReadErrorOwner=null }
+        private set(value) {
+            receiptNoticeTimer?.cancel()
+            receiptNoticeTimer = null
+            receiptNotice = null
+            errorValue = value
+            catalogErrorOwner = null
+            detailReadErrorOwner = null
+        }
     var demo by mutableStateOf(false); private set
     var storageReady by mutableStateOf(false); private set
     var receiptFlights by mutableStateOf<Set<String>>(emptySet()); private set
@@ -1296,6 +1305,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private fun syncOutgoing() {
         retainOutbox()
         normalizedOutgoing = messageState.outgoing.map { if (it.status == "sending" && it.requestId !in deliveryFlights) it.recover() else it }
+        receiptNotice?.let { if (it !in normalizedOutgoing) clearError() }
         preparePresentation()
     }
     private fun editState(reduce: (MessageState) -> MessageState) {
@@ -1497,9 +1507,10 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             if (activityVerified && messages.any { it.requestId in merged.recordedRequestIds && (it.status != "recorded" || merged.exactRepresentations[it.requestId]?.let { proof -> proof != it.coverage } == true) }) {
                 editState { state -> OutboxRetention.recorded(state, merged.recordedRequestIds, merged.exactRepresentations) }
             }
-            if (activityVerified) messages.lastOrNull { it.status == "uncertain" && it.requestId !in merged.recordedRequestIds }?.let { message ->
+            if (activityVerified) messages.lastOrNull { it.status == "uncertain" && !it.deliveryDismissed && it.requestId !in merged.recordedRequestIds }?.let { message ->
                 if (outgoingReceiptProbe.claim(target, navigationId, message,
-                    message.requestId in deliveryFlights || "outgoing:${message.requestId}" in receiptFlights)) checkOutgoing(message, automatic = true)
+                    message.requestId in deliveryFlights || "outgoing:${message.requestId}" in receiptFlights ||
+                        "dismiss:${message.requestId}" in receiptFlights)) checkOutgoing(message, automatic = true)
             }
             // Last: opening a child replaces this parent presentation.
             if (activityVerified) openPendingAgent()
@@ -3498,7 +3509,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     }
     private fun cancelDetail() {
         cancelTerminalAvailability()
-        if(detailReadErrorOwner!=null) error=""
+        if (detailReadErrorOwner != null || receiptNotice != null) clearError()
         cacheJob?.cancel()
         savedWindowJob?.cancel()
         checkingCache = false
@@ -3932,6 +3943,17 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         val connection = connections.find { it.id == message.target.connectionId } ?: return
         val flight = "outgoing:${message.requestId}"
         if (flight in receiptFlights || "dismiss:${message.requestId}" in receiptFlights || message.status == "sending") return
+        val navigation = navigationId
+        fun feedback(reason: String) {
+            if (automatic || navigationId != navigation || message !in outgoing) return
+            error = if (message.blocksSending) "$reason Message saved. Choose Review to continue."
+                else "$reason The original message remains saved."
+            receiptNotice = message
+            receiptNoticeTimer = viewModelScope.launch {
+                delay(6_000)
+                clearError()
+            }
+        }
         receiptFlights += flight
         try {
             val supported=SendReceiptRecovery.supported(relayOperations[message.target.connectionId],machineOperations[MachineKey(message.target.connectionId,message.target.computerId)])
@@ -3946,12 +3968,12 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                     durable({ NativeSendOutcome.settle(it,message,checked.proof,checked.deadlineMs,SendReceiptRecovery.nowMs()) })
                     if(selected?.target?.let(message::belongsTo)==true) refreshActivity()
                 }
-                SendReceiptCheck.Unconfirmed -> if(!automatic) error="Delivery is still unconfirmed. The original message remains saved."
+                SendReceiptCheck.Unconfirmed -> feedback("Delivery is still unconfirmed.")
             }
         }
-        catch (_: kotlinx.coroutines.TimeoutCancellationException) { if (!automatic) error = "Receipt check timed out. You can dismiss the warning and continue; the original message remains saved." }
+        catch (_: kotlinx.coroutines.TimeoutCancellationException) { feedback("Receipt check timed out.") }
         catch (e: CancellationException) { throw e }
-        catch (_: Exception) { if (!automatic) error = "Receipt unavailable. The outgoing message remains saved." }
+        catch (_: Exception) { feedback("Receipt unavailable.") }
         finally { receiptFlights -= flight; retainOutbox() }
     }
     fun dismissOutgoing(message: OutgoingMessage) = viewModelScope.launch {
@@ -3984,6 +4006,30 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { error = "Could not finish removing the local message. Check Drafts again." }
         finally { receiptFlights -= flight; retainOutbox() }
+    }
+
+    fun canCopyUnconfirmed(message: OutgoingMessage): Boolean {
+        val target = selected?.target ?: return false
+        return storageReady && !demo && !terminalVisible && !updateInstallPreparing && target.archiveId.isBlank() &&
+            message.status == "uncertain" && message.inDrafts && message.belongsTo(target) &&
+            message.requestId !in deliveryFlights && "dismiss:${message.requestId}" !in receiptFlights &&
+            !speech.recording && !compactContinuationActive && !contextBlocked(target) &&
+            target.key !in preparingTargets && !hasPendingAttachmentSelection(target) && draft(target).status == "editing" &&
+            outgoing.singleOrNull { it.requestId == message.requestId } == message
+    }
+
+    fun copyUnconfirmed(message: OutgoingMessage) {
+        val target = selected?.target ?: return
+        if (!canCopyUnconfirmed(message)) {
+            error = "Delivery or the editor changed. Review the message again."
+            return
+        }
+        val copy = Draft(target, message.text, attachments = message.attachments)
+        val parkedId = UUID.randomUUID().toString()
+        try {
+            editState { MessageChanges.copyUnconfirmed(it, message, copy, parkedId, recoverInterruptedSending = true) }
+            flushDrafts()
+        } catch (_: Exception) { error = "Could not prepare a copy. Check Saved drafts." }
     }
 
     fun prepareOutgoing(message: OutgoingMessage) {

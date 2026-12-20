@@ -1025,7 +1025,14 @@ Prepare again is available only for a confirmed failed message.
 Android bounds ordinary send preparation and receipt acquisition to 45 seconds.
 Saving an acquired result finishes outside that transport deadline, so a slow
 accepted write cannot turn a confirmed delivery back into an unknown outcome.
-A timed-out manual receipt check reports that the original remains recoverable.
+Android checks an unresolved blocking message on verified chat refreshes, first
+immediately and then after minimum intervals of 10, 30 and 90 seconds per visit.
+Automatic reads stop on dismissal or confirmation. A manual check reports an
+unresolved result briefly and only while the same warning is current. The
+composer keeps Review accessible during a check. Edit a copy makes a fresh
+editor draft, parking any existing composition and clearing the warning in the
+same local edit. The original delivery identity stays available for late proof.
+Only an explicit later send can submit the copy with a new request ID.
 
 Android and iOS retain a new text-only send's exact native payload and options
 inside its encrypted outbox row before transport, bounded by the existing 64 KiB
