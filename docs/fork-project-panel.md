@@ -80,3 +80,26 @@ the account and the model. A computer that serves local models makes a
 private assistant that works wherever the phone reaches it (for example over
 an encrypted overlay network, see `docs/fork-mobile-overlay.md`): start the
 session there with the account that points at its local model server.
+
+### Models of a local model server
+
+A Claude account whose own `settings.json` points Claude Code at a gateway
+(`env.ANTHROPIC_BASE_URL`, a local model server) offers that gateway's models
+(`GET /v1/models`) wherever a model is chosen:
+
+- `hgs account model-settings <account> --json` lists them in place of Claude's
+  cloud list, so the desktop's New session and the account's model defaults
+  can choose one.
+- `hgs account ls --json` adds them to the account's row as `model_options`
+  (plain names, at most 128). The list is read within 2 seconds and kept for a
+  minute in the private state folder (`model-servers/gateway-models-*.json`),
+  so a gateway that is off delays a listing at most once a minute.
+- The connector passes them to the phone. A phone launch of a Claude account
+  may name one of them; the relay accepts a plain name (no spaces, controls or
+  leading dash, at most 256 bytes) only with an account, the connector only
+  when that account's fresh row offers it, and it reaches Claude as its own
+  `--model` flag after `--`, as the desktop passes it. Effort stays OpenCode's.
+
+The phone remembers, per computer, the agent, account and model of the last
+session it created there, and New session opens with them while they are
+still offered.

@@ -97,8 +97,20 @@ object LaunchPresentation {
     fun validModel(value:String) = value.isNotBlank() && value.length<=120 && value.contains('/') && value.none(Char::isISOControl)
     fun validEffort(value:String) = NativeEfforts.valid(value)
     /** The model's own variants in native order; a missing label shows the ID. */
-    /** Only exact models offered by this computer's selected native OpenCode account. */
+    /** WhiteWh fork: a model name of a Claude account's own model server (gateway), as its connector offers it. */
+    fun validGatewayModel(value:String) = value.isNotBlank() && value.length<=256 && !value.startsWith("-") && value.none { it.isWhitespace() || it.isISOControl() }
+    const val GATEWAY_MODELS = 128
+    /** Only exact models offered by this computer's selected native OpenCode account, or by a Claude account's model server. */
     fun models(raw:JSONObject?,provider:String,accountId:String):List<LaunchModel> {
+        if(provider=="claude") {
+            val account=raw?.optJSONArray("accounts")?.objects().orEmpty().singleOrNull { it.string("provider")==provider && it.string("id")==accountId } ?: return emptyList()
+            val rows=account.optJSONArray("model_options") ?: return emptyList()
+            return (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }.mapNotNull { row ->
+                val value=(row.opt("value") as? String)?.takeIf(::validGatewayModel) ?: return@mapNotNull null
+                val label=(row.opt("label") as? String)?.takeIf { it.isNotBlank() && it.length<=160 && it.none(Char::isISOControl) } ?: value
+                LaunchModel(value,label,provider="gateway",providerLabel="Model server")
+            }.distinctBy { it.value }.take(GATEWAY_MODELS)
+        }
         if(provider!="opencode") return emptyList()
         val account=raw?.optJSONArray("accounts")?.objects().orEmpty().singleOrNull { it.string("provider")==provider && it.string("id")==accountId } ?: return emptyList()
         return OpenCodeCatalog.models(account.optJSONArray("model_options")).map { model ->

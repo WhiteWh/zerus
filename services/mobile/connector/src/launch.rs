@@ -413,13 +413,20 @@ fn validate_launch(payload: &Map<String, Value>) -> PyResult<()> {
     if let Some(model) = payload.get("model") {
         let model = bounded(Some(model), 256, false)?;
         let (provider, identity) = model.split_once('/').unwrap_or((&model, ""));
-        if agent != "opencode"
-            || !is_str(payload.get("account_id"), "native-opencode")
-            || model.len() > 256
-            || !model.contains('/')
-            || identity.is_empty()
-            || !model_provider(provider)
-            || model.chars().any(py_isspace)
+        // WhiteWh fork (owner, 2026-12-21): a Claude account behind its own
+        // gateway takes one of that gateway's model names; the fresh account
+        // projection decides membership.
+        let gateway = agent == "claude"
+            && payload.get("account_id").is_some()
+            && crate::accounts::gateway_model(&model);
+        if !gateway
+            && (agent != "opencode"
+                || !is_str(payload.get("account_id"), "native-opencode")
+                || model.len() > 256
+                || !model.contains('/')
+                || identity.is_empty()
+                || !model_provider(provider)
+                || model.chars().any(py_isspace))
         {
             return Err(invalid(
                 "model selection requires the native OpenCode account and provider/model",
@@ -678,7 +685,11 @@ impl<N: Native + 'static> Connector<N> {
         if payload.get("account_id").is_some() {
             argv.extend(["--account", text("account_id")]);
         }
-        if payload.get("model").is_some() {
+        // A Claude model is Claude's own flag, after `--`, as the desktop
+        // passes it; hgs's --model is OpenCode's.
+        if payload.get("model").is_some() && agent == "claude" {
+            argv.extend(["--", "--model", text("model")]);
+        } else if payload.get("model").is_some() {
             argv.extend(["--model", text("model")]);
         }
         if payload.get("effort").is_some() {
@@ -1043,6 +1054,22 @@ mod tests {
             assert!(launch(json!({"model": model})).is_err(), "{model}");
         }
         assert!(launch(json!({"model": "a/b", "account_id": "other"})).is_err());
+        // WhiteWh fork: a Claude gateway account takes a plain model name.
+        let claude = |model: &str, account: Option<&str>| {
+            let mut payload = json!({"request_id": "r", "agent": "claude", "directory": "/w", "tag": "t", "model": model});
+            if let Some(account) = account {
+                payload["account_id"] = json!(account);
+            }
+            validate("launch", Some(&payload), "r")
+        };
+        assert!(claude("qwen4-35b-a3b", Some("gb10-claude")).is_ok());
+        assert!(claude("org/model:q4", Some("gb10-claude")).is_ok());
+        for model in ["", "a b", "-flag", "x\u{7f}"] {
+            assert!(claude(model, Some("gb10-claude")).is_err(), "{model:?}");
+        }
+        assert!(claude("qwen", None).is_err());
+        assert!(validate("launch", Some(&json!({"request_id": "r", "agent": "claude", "directory": "/w", "tag": "t",
+            "account_id": "gb10-claude", "model": "qwen", "effort": "high"})), "r").is_err());
         // Identifiers are bounded by code points and by UTF-8 bytes.
         let project =
             |id: &str| launch(json!({"swarm_id": "s", "project_id": id, "add_folder": true}));

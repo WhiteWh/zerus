@@ -39,6 +39,10 @@ import app.zerus.mobile.replica.TaskTarget
 
 class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private val store = PrivateStore(application)
+    private val launchMemory = LaunchMemory(application)
+    /** WhiteWh fork: New session's last agent, account and model on a computer. */
+    fun rememberedLaunch(machine:MachineKey) = launchMemory.read(machine.connectionId,machine.computerId)
+    fun rememberLaunch(machine:MachineKey,agent:String,account:String,model:String) = launchMemory.write(machine.connectionId,machine.computerId,agent,account,model)
     private val api = RelayApi(workspace = store.workspaceJournal)
     override fun onCleared() {
         api.closeResultStreams()

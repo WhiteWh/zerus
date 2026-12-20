@@ -74,7 +74,8 @@ object SessionActionPolicies {
             }
             "launch" -> {
                 require(args.getString("agent") in setOf("codex","claude","kimi","dsh","opencode"))
-                if(args.has("model")) require(args.getString("agent")=="opencode" && LaunchPresentation.validModel(args.getString("model"))) { "Choose a valid native OpenCode model." }
+                if(args.has("model")) require(args.getString("agent")=="opencode" && LaunchPresentation.validModel(args.getString("model"))
+                    || args.getString("agent")=="claude" && args.has("account_id") && LaunchPresentation.validGatewayModel(args.getString("model"))) { "Choose a valid native OpenCode model." }
                 if(args.has("effort")) require(args.getString("agent")=="opencode" && args.has("model") && LaunchPresentation.validEffort(args.getString("effort"))) { "Choose an offered OpenCode effort." }
                 require(args.getString("directory").let { it.startsWith('/') && it.length <= 4096 && it.none(Char::isISOControl) })
                 require(args.getString("tag").let { it.isNotBlank() && it.trim() == it && it.toByteArray(Charsets.UTF_8).size <= 120 && it.none { c -> c == '/' || c == '\\' || c == ':' || c == '.' || c.isISOControl() } })

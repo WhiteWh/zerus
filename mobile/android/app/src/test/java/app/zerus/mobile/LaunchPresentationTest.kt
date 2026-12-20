@@ -30,6 +30,21 @@ class LaunchPresentationTest {
         val row=JSONObject().put("id","one").put("provider","codex").put("label","Alias").put("usage",usage)
         return AccountCatalog(machine,"Example",true,true,false,true,1000.0,listOf(AccountSnapshots.account(row)!!))
     }
+    @Test fun claudeGatewayModelsSurviveTheSanitizedCatalogAndReachTheLaunch() {
+        val options=JSONArray().put(JSONObject().put("value","qwen4-35b-a3b").put("label","qwen4-35b-a3b"))
+            .put(JSONObject().put("value","with space")).put(JSONObject().put("value","-flag")).put(JSONObject().put("value","qwen4-35b-a3b"))
+        val account=JSONObject().put("id","gb10-claude").put("provider","claude").put("label","GB10 (local)").put("installed",true).put("model_options",options)
+        val cloud=JSONObject().put("id","native-claude").put("provider","claude").put("label","Claude").put("installed",true).put("is_default",true)
+        val clean=LaunchPresentation.sanitizeCatalog(JSONObject().put("agents",JSONArray(listOf("claude"))).put("accounts",JSONArray().put(cloud).put(account)))
+        val models=LaunchPresentation.models(clean,"claude","gb10-claude")
+        assertEquals(listOf("qwen4-35b-a3b"),models.map { it.value })
+        assertEquals("Model server",models.single().providerLabel)
+        assertTrue(LaunchPresentation.models(clean,"claude","native-claude").isEmpty())
+        val args=LaunchPresentation.arguments(clean,"claude","/home/example/assistant","trip","gb10-claude","",null,"qwen4-35b-a3b")
+        assertEquals("qwen4-35b-a3b",args.getString("model"))
+        assertThrows(IllegalStateException::class.java) { LaunchPresentation.arguments(clean,"claude","/home/example/assistant","trip","native-claude","",null,"qwen4-35b-a3b") }
+    }
+
     @Test fun cachedRowsUseEmailAndOneLimitLineWithoutDefaultOrFailureDetails() {
         val machine=MachineKey("workspace","computer")
         val raw=choiceCatalog(usage().put("refresh_error",true).put("error","private detail"))

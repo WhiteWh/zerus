@@ -583,6 +583,13 @@ fn row(config: &Config, id: &str, p: &Profile, native: bool, installed: bool) ->
     // show that server's speed instead of cloud limits.
     if let Some(gateway) = crate::state::model_servers::account_gateway_url(&home, &p.provider) {
         row["gateway"] = json!(gateway);
+        // WhiteWh fork (owner, 2026-12-21): the gateway's models, for a
+        // launch choice on the phone, as model-settings lists them.
+        if p.provider == "claude" {
+            if let Some(names) = crate::state::model_servers::account_gateway_models(config, &home) {
+                row["model_options"] = json!(names.iter().map(|name| json!({"value": name, "label": name})).collect::<Vec<_>>());
+            }
+        }
     }
     row
 }

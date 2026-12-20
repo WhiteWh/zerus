@@ -1376,7 +1376,18 @@ fn launch(op: &str, p: &Value, id: &str) -> Result<()> {
                     return Err(Error::BAD);
                 }
             }
-            if let Some(v) = p.get("model") {
+            // WhiteWh fork (owner, 2026-12-21): a Claude account behind its
+            // own gateway takes a plain model name of that gateway; the
+            // connector checks it against the account's offered models.
+            let gateway_model = p["agent"] == "claude"
+                && p.get("account_id").is_some()
+                && p.get("model").and_then(Value::as_str).is_some_and(|model| {
+                    !model.is_empty()
+                        && model.len() <= 256
+                        && !model.starts_with('-')
+                        && !model.chars().any(|c| c.is_whitespace() || c.is_control())
+                });
+            if let Some(v) = p.get("model").filter(|_| !gateway_model) {
                 let model = text(v, 256, false)?;
                 let (provider, identity) = model.split_once('/').ok_or(Error::BAD)?;
                 if p["agent"] != "opencode"

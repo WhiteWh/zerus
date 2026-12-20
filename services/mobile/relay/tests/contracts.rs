@@ -46,6 +46,30 @@ fn opencode_launch_model_is_native_account_scoped_and_bounded() {
     }
 }
 
+/// WhiteWh fork: a Claude account behind its own gateway takes a plain model
+/// name; without an account, with spaces, controls or a leading dash it does
+/// not, and effort stays OpenCode's.
+#[test]
+fn claude_gateway_launch_model_is_account_scoped_and_bounded() {
+    let id = Uuid::new_v4().to_string();
+    let value = json!({"request_id":id,"computer_id":Uuid::new_v4().to_string(),"operation":"launch","session":"", "payload":{"request_id":id,"agent":"claude","directory":"/home/example/assistant","tag":"trip","account_id":"gb10-claude","model":"qwen4-35b-a3b"}});
+    protocol::request(&value).unwrap();
+    let mut slash = value.clone();
+    slash["payload"]["model"] = json!("org/model:q4");
+    protocol::request(&slash).unwrap();
+    let mut no_account = value.clone();
+    no_account["payload"].as_object_mut().unwrap().remove("account_id");
+    assert!(protocol::request(&no_account).is_err());
+    for model in ["", "with space", "line\n", "-flag", &"a".repeat(257)] {
+        let mut bad = value.clone();
+        bad["payload"]["model"] = json!(model);
+        assert!(protocol::request(&bad).is_err(), "accepted {model:?}");
+    }
+    let mut effort = value.clone();
+    effort["payload"]["effort"] = json!("high");
+    assert!(protocol::request(&effort).is_err());
+}
+
 fn voice_command(computer: &str, op: &str, message: Option<&str>) -> Value {
     let id = Uuid::new_v4().to_string();
     let mut payload =

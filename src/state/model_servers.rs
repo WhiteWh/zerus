@@ -1646,6 +1646,62 @@ pub(crate) fn account_gateway(home: &Path) -> Option<Server> {
     checked(Server { name: "gateway".into(), base_url: base_url.into(), kind: "anthropic".into(), key: key.into(), ..Default::default() }).ok()
 }
 
+/// How long a Claude account's gateway may take to list its models for an
+/// account listing or a model choice, and how long that list is reused.
+const GATEWAY_LIST_SECS: u64 = 2;
+const GATEWAY_LIST_REUSE_SECS: f64 = 60.0;
+const GATEWAY_LIST_MAX: usize = 128;
+
+/// WhiteWh fork (owner, 2026-12-21): the models the gateway of a Claude
+/// account's own settings lists (`GET /v1/models`), so New session on the
+/// desktop and on the phone can choose one. A list, or a gateway that did not
+/// answer, is kept for a minute in the private state folder, so repeated
+/// account listings do not wait on the same gateway. None without a gateway or
+/// an answer.
+pub(crate) fn account_gateway_models(config: &Config, home: &Path) -> Option<Vec<String>> {
+    let server = account_gateway(home)?;
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(server.base_url.as_bytes());
+        hash.iter().take(8).map(|byte| format!("{byte:02x}")).collect::<String>()
+    };
+    let dir = config.state.join("model-servers");
+    let path = dir.join(format!("gateway-models-{digest}.json"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let saved: Option<Value> = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if let Some(saved) = saved {
+        let at = saved["at"].as_f64().unwrap_or(0.0);
+        if at <= now && now - at < GATEWAY_LIST_REUSE_SECS {
+            return gateway_names(&saved["models"]);
+        }
+    }
+    let names: Option<Vec<String>> = api_models_within(config, &server, Duration::from_secs(GATEWAY_LIST_SECS)).ok().map(|models| {
+        let mut names: Vec<String> = Vec::new();
+        for name in models.iter().filter_map(|model| model["name"].as_str()) {
+            if checked_model(name).is_ok() && !names.iter().any(|seen| seen == name) && names.len() < GATEWAY_LIST_MAX {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    });
+    if platform::private_dir(&dir).is_ok() {
+        let _ = storage::atomic_private(&path, &json!({"at": now, "models": names}).to_string());
+    }
+    gateway_names(&json!(names))
+}
+
+fn gateway_names(value: &Value) -> Option<Vec<String>> {
+    let names: Vec<String> = value
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|name| checked_model(name).is_ok())
+        .take(GATEWAY_LIST_MAX)
+        .map(str::to_owned)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
 /// The root URL of the gateway an account's own configuration points its agent
 /// at, for `account ls`: Claude's `env.ANTHROPIC_BASE_URL`, or the base URL of
 /// Codex's selected `model_provider` in `<home>/config.toml`. None for an
@@ -2632,6 +2688,38 @@ mod tests {
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::write(plain.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
         assert!(account_gateway(&plain).is_none());
+    }
+
+    /// WhiteWh fork: a gateway account's model list is read once, reused for a
+    /// minute, and a gateway that never answered gives none.
+    #[test]
+    fn a_gateway_accounts_models_are_listed_once_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let body = r#"{"data":[{"id":"coder"},{"id":"coder"},{"id":"-bad"},{"id":"small"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let home = dir.path().join("account");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("settings.json"), json!({"env":{"ANTHROPIC_BASE_URL":format!("http://127.0.0.1:{port}")}}).to_string()).unwrap();
+        assert_eq!(account_gateway_models(&config, &home).unwrap(), ["coder", "small"]);
+        handle.join().unwrap();
+        // The listener is gone: the second read is the saved list.
+        assert_eq!(account_gateway_models(&config, &home).unwrap(), ["coder", "small"]);
+        let silent = dir.path().join("silent");
+        std::fs::create_dir_all(&silent).unwrap();
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::fs::write(silent.join("settings.json"), json!({"env":{"ANTHROPIC_BASE_URL":format!("http://127.0.0.1:{closed}")}}).to_string()).unwrap();
+        assert!(account_gateway_models(&config, &silent).is_none());
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(account_gateway_models(&config, &plain).is_none());
     }
 
     /// `account ls` names a local model account's gateway (never its key), so

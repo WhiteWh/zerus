@@ -131,6 +131,18 @@ private val Amber = Color(0xFFFFCB7D)
     val projectDetectionNote = "A matching project is detected automatically. Otherwise this session stays in Inbox."
     LaunchedEffect(providers) { if(provider !in providers) provider = providers.firstOrNull().orEmpty() }
     LaunchedEffect(accounts) { account = LaunchPresentation.defaultAccount(accounts,account) }
+    // WhiteWh fork: the agent, account and model last created on this computer, once per form.
+    var memoryApplied by rememberSaveable(form,machine) { mutableStateOf(false) }
+    LaunchedEffect(catalog,providers) {
+        if(memoryApplied || catalog==null || providers.isEmpty()) return@LaunchedEffect
+        memoryApplied=true
+        val memory=model.rememberedLaunch(machine) ?: return@LaunchedEffect
+        if(memory.agent !in providers) return@LaunchedEffect
+        provider=memory.agent
+        if(LaunchPresentation.accounts(catalog,memory.agent).none { it.id==memory.account }) return@LaunchedEffect
+        account=memory.account
+        if(LaunchPresentation.models(catalog,memory.agent,memory.account).any { it.value==memory.model }) selectedModel=memory.model
+    }
     LaunchedEffect(projects,machine) {
         if(catalog==null) return@LaunchedEffect
         val sameScope=projectConnection==machine.connectionId && projectSwarm==catalog.string("swarm_id")
@@ -205,6 +217,7 @@ private val Amber = Color(0xFFFFCB7D)
     fun create() {
         if(busy || reason.isNotBlank()) return
         val implicitInbox=!projectExplicit && projectId=="ungrouped"
+        model.rememberLaunch(machine,provider,account,selectedModel)
         if(repositorySource) model.cloneAndLaunch(machine,repositoryUrl,repositoryPath,provider,tag,account,allowedCatalog,projectId,selectedModel,effort,implicitInbox)
         else if(automatic) model.launchWithWorktree(machine,provider,folder,tag,account,allowedCatalog,projectId,selectedModel,effort,implicitInbox)
         else model.launchSession(machine,provider,folder,tag,account,allowedCatalog,projectId,placement,selectedModel,effort,implicitInbox)
@@ -364,7 +377,7 @@ private val Amber = Color(0xFFFFCB7D)
                         }
                         if(providers.isEmpty() && !model.launchCatalogLoading && catalog != null) LaunchHint("No installed native providers were reported.")
                     }
-                    if(provider=="opencode") LaunchSection("Model") {
+                    if(provider=="opencode" || modelOptions.isNotEmpty()) LaunchSection("Model") {
                         val chosen=modelOptions.find { it.value==selectedModel }
                         OutlinedButton(onClick={ choosingModel=true },enabled=!busy,modifier=Modifier.fillMaxWidth()) {
                             Text(chosen?.label ?: "Native default model",Modifier.weight(1f))
@@ -373,7 +386,8 @@ private val Amber = Color(0xFFFFCB7D)
                         LaunchPresentation.catalogNotice(catalog,provider,account).takeIf(String::isNotBlank)?.let { LaunchHint(it) }
                         if(effortOptions.isNotEmpty()) LaunchMenuField("Effort",effortOptions.find { it.value==effort }?.label ?: "Model default",!busy,
                             listOf("" to "Model default") + effortOptions.map { it.value to it.label },effort,{ selectedEffort=it;edited=true })
-                        LaunchHint("Models configured on $computer. Native default uses OpenCode's configuration.")
+                        if(provider=="opencode") LaunchHint("Models configured on $computer. Native default uses OpenCode's configuration.")
+                        else LaunchHint("Models of the model server this account uses on $computer. Native default uses the account's own settings.")
                     }
                     LaunchSection("Session name") {
                         OutlinedTextField(tag,{ tag = it },Modifier.fillMaxWidth(),singleLine = true,readOnly = busy,shape = RoundedCornerShape(12.dp),

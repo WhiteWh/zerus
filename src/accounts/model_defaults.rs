@@ -204,6 +204,7 @@ pub(super) fn inspect(config: &Config, id: &str) -> Result<Value> {
     } else {
         models(&profile.provider, &home)
     };
+    gateway_models(config, &profile.provider, &home, &mut result);
     // WhiteWh fork: a host that lists no models yet falls back to what the
     // account's own files show.
     if profile.provider == "dsh" && result["models"].as_array().is_some_and(|models| models.is_empty()) {
@@ -267,6 +268,7 @@ pub(super) fn set(config: &Config, args: &[String], dry: bool) -> Result<Value> 
         } else {
             models(&profile.provider, &home)
         };
+        gateway_models(config, &profile.provider, &home, &mut models);
         if profile.provider == "codex" && !has_model(&models, model) {
             models = codex_catalog::refresh_missing(config, id, &profile, &home, native_account, model, dry)?;
         }
@@ -308,6 +310,25 @@ pub(super) fn models(provider: &str, home: &Path) -> Value {
     } else {
         crate::state::account_models(provider, home)
     }
+}
+/// WhiteWh fork (owner, 2026-12-21): a Claude account whose own settings point
+/// at a gateway (a local model server) offers that gateway's models; Claude's
+/// own cloud list would answer nothing there. Without an answer the native
+/// result stays.
+fn gateway_models(config: &Config, provider: &str, home: &Path, result: &mut Value) {
+    if provider != "claude" {
+        return;
+    }
+    let Some(names) = crate::state::model_servers::account_gateway_models(config, home) else {
+        return;
+    };
+    result["models"] = json!(names
+        .iter()
+        .take(64)
+        .map(|name| json!({"id": name, "label": name, "effort_options": [], "default_effort": ""}))
+        .collect::<Vec<_>>());
+    result["truncated"] = json!(names.len() > 64);
+    result["catalog_unavailable"] = json!(false);
 }
 pub(super) fn has_model(catalog: &Value, model: &str) -> bool {
     selected_model(catalog, model).is_some()

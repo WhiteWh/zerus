@@ -362,6 +362,43 @@ pub fn model_options(profile: &Map<String, Value>) -> Value {
     Value::Array(result)
 }
 
+/// WhiteWh fork (owner, 2026-12-21): the model names a Claude account's own
+/// gateway (a local model server) lists, as `hgs account ls` reports them, for
+/// a launch choice. Plain names only: at most 128, each at most 256 characters
+/// without spaces or controls, never repeated.
+pub const MAX_GATEWAY_MODELS: usize = 128;
+
+pub fn gateway_model(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.starts_with('-')
+        && !value
+            .chars()
+            .any(|c| py_isspace(c) || (c as u32) < 32 || c as u32 == 127)
+}
+
+pub fn gateway_model_options(profile: &Map<String, Value>) -> Option<Value> {
+    let Some(Value::Array(rows)) = profile.get("model_options") else {
+        return None;
+    };
+    let mut result: Vec<Value> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for row in rows.iter().take(256) {
+        let Some(value) = row.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        if !gateway_model(value) || seen.contains(&value) || result.len() >= MAX_GATEWAY_MODELS {
+            continue;
+        }
+        seen.push(value);
+        let label = text(row.get("label"), 160)
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| value.into());
+        result.push(json!({"value": value, "label": label}));
+    }
+    (!result.is_empty()).then_some(Value::Array(result))
+}
+
 /// `accounts.usage(raw)`: never native errors, paths or arbitrary fields.
 pub fn usage(raw: &Value) -> Value {
     let empty = Map::new();
@@ -553,6 +590,10 @@ pub fn catalog(raw: &Value) -> PyResult<Vec<(String, Entry)>> {
             public.insert("model_options".into(), model_options(profile));
             opencode_status(profile, &mut public);
             opencode_providers(profile, &mut public);
+        } else if provider == "claude" {
+            if let Some(options) = gateway_model_options(profile) {
+                public.insert("model_options".into(), options);
+            }
         }
         let seed = usage(profile.get("account_status").unwrap_or(&Value::Null));
         let auth_revision = match profile.get("auth_revision") {
@@ -852,6 +893,10 @@ pub fn launch_catalog(raw: &Value) -> PyResult<Value> {
         if provider == "opencode" {
             account.insert("model_options".into(), model_options(row));
             opencode_status(row, &mut account);
+        } else if provider == "claude" {
+            if let Some(options) = gateway_model_options(row) {
+                account.insert("model_options".into(), options);
+            }
         }
         if !cached.is_empty() {
             account.insert("usage".into(), usage(&Value::Object(cached.clone())));
