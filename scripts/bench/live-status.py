@@ -31,17 +31,25 @@ def process(fixture, argv, **env):
     child = subprocess.Popen(argv, env={**fixture.env, **env}, cwd=fixture.root,
                              pass_fds=(fixture.custody.writer,), stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
-    messages = queue.Queue()
+    messages = queue.Queue(maxsize=64)
+    overflow = threading.Event()
 
     def listen():
         for line in child.stderr:
-            if line.startswith("zerus-client perf: live-status "):
-                messages.put(json.loads(line.split("live-status ", 1)[1]))
+            try:
+                if line.startswith("zerus-client perf: live-status "):
+                    messages.put_nowait(json.loads(line.split("live-status ", 1)[1]))
+                elif line.startswith("ZERUS_DESKTOP_LIVE="):
+                    messages.put_nowait(json.loads(line.split("=", 1)[1]))
+            except queue.Full:
+                overflow.set()
 
     thread = threading.Thread(target=listen, daemon=True)
     thread.start()
     try:
         yield child, messages
+        if overflow.is_set():
+            raise RuntimeError("Too many outstanding status reports")
     finally:
         if child.poll() is None:
             child.terminate()
@@ -260,7 +268,29 @@ def watch_only(args, fixture, runs, accounting=None):
             watch.stop()
 
 
-def measure(args, fixture, runs, db, service):
+def stage_times(event, cursor, activity, start, hook):
+    write = event["write_us"] / 1000
+    queued = event["queue_us"] / 1000
+    service_end = event["end_us"] / 1000
+    received = service_end - write - queued
+    if (event["cursor"] <= cursor or event["busy"] != (activity == "busy")
+            or received < start or min(write, queued) < 0):
+        raise RuntimeError(f"Unexpected Watch transition for {activity}: {event}")
+    return dict(watch=received - start, hook_to_watch=received - hook, service_queue=queued,
+                service_write=write, service_end=service_end - start)
+
+
+def certified(index, source, run_id, activity, stamp):
+    # One indexed lookup in a short transaction. A live read can reach
+    # the service before publication or even skip a whole activity cycle.
+    row = index.execute("""SELECT json_extract(s.seed,'$.record.run_id'),
+            json_extract(s.seed,'$.record.activity'), s.stamp
+        FROM meta m JOIN snapshots s ON s.generation=m.generation AND s.source=?
+        WHERE m.id=1 AND m.ready=1""", (source,)).fetchone()
+    return bool(row and row[:2] == (run_id, activity) and row[2] and json.loads(row[2]) == stamp)
+
+
+def measure(args, fixture, runs, db, service, reports):
     # Keep one fixed badge for frame timing. Check every other live key
     # independently in the service, even when it is outside the viewport.
     name = next(reversed(runs))
@@ -291,12 +321,18 @@ def measure(args, fixture, runs, db, service):
     wait_for(catalog_ready, [service], timeout=120)
     state = fixture.root / "state"
     binding_path = binding_file(state, name, binding)
+    source = binding_path.relative_to(state).as_posix()
     window = contextlib.nullcontext((None, None))
     if args.gui:
         window = process(fixture, [args.gui], ZERUS_CLIENT_HGS=str(args.hgs), ZERUS_CLIENT_DESKTOP_SERVICE="1",
                          ZERUS_CLIENT_PERF="live-status", ZERUS_CLIENT_PERF_LABEL=f"{name.split('/')[-1]}:{expected}")
-    with window as (gui, messages):
+    with window as (gui, messages), contextlib.ExitStack() as stack:
         children = [service, gui] if gui else [service]
+        if args.stages:
+            path = state / "listing-metadata/certified/index.sqlite3"
+            index = stack.enter_context(contextlib.closing(
+                sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)))
+            cursor = -1
 
         def frame():
             while not messages.empty():
@@ -316,13 +352,25 @@ def measure(args, fixture, runs, db, service):
         baseline = index_position(fixture, runs, "idle")
         for i, activity, status, start in transitions(args, fixture, runs):
             def recorded():
-                record = json.loads(binding_path.read_bytes())
-                return record["run_id"] == binding["run_id"] and record["activity"] == activity
+                with binding_path.open("rb") as stream:
+                    record = json.load(stream)
+                    if record["run_id"] == binding["run_id"] and record["activity"] == activity:
+                        return os.fstat(stream.fileno()) if args.stages else True
 
-            wait_for(recorded, children)
+            stat = wait_for(recorded, children)
             hook = now()
+            published = None
+            stamp = None
+            if args.stages:
+                # Match the actual file read above, even if a probe overtook
+                # the previous publication and the activity has cycled back.
+                stamp = [stat.st_dev, stat.st_ino, *divmod(stat.st_mtime_ns, 10**9),
+                         stat.st_size, list(divmod(stat.st_ctime_ns, 10**9))]
 
             def committed():
+                nonlocal published
+                if stamp and published is None and certified(index, source, binding["run_id"], activity, stamp):
+                    published = now()
                 return current() == activity
 
             wait_for(committed, children)
@@ -331,6 +379,14 @@ def measure(args, fixture, runs, db, service):
             if len(keys) > 1:
                 wait_for(lambda: complete(activity), children)
                 sample["all_catalog"] = now() - start
+            if args.stages:
+                report = wait_for(lambda: reports.get_nowait() if not reports.empty() else None, children)
+                sample.update(stage_times(report, cursor, activity, start, hook))
+                cursor = report["cursor"]
+                if published is not None:
+                    sample["hook_to_index"] = published - hook
+                    sample["index_to_watch"] = start + sample["watch"] - published
+                catalog = start + sample["service_end"]
             if gui:
                 event = wait_for(frame, children)
                 seq += 1
@@ -342,9 +398,11 @@ def measure(args, fixture, runs, db, service):
             if args.verbose:
                 print(i, status, {k: round(v, 1) for k, v in sample.items()}, flush=True)
             samples.append(sample)
+        fields = sorted({key for sample in samples for key in sample})
+        observed = sum("hook_to_index" in sample for sample in samples) if args.stages else None
         print(json.dumps(dict(platform=sys.platform, gui=bool(gui), jitter=args.jitter, live=len(keys), saved=args.saved, events=len(samples),
-                              index=advances(fixture, runs, activity, baseline),
-                              ms={k: distribution([s[k] for s in samples]) for k in samples[0]})), flush=True)
+                              index=advances(fixture, runs, activity, baseline), index_samples=observed,
+                              ms={k: distribution([s[k] for s in samples if k in s]) for k in fields})), flush=True)
 
 
 def main():
@@ -358,6 +416,7 @@ def main():
     parser.add_argument("--live", type=int, default=1, help="Switch this many agents together. For GUI timing keep the last agent visible.")
     parser.add_argument("--saved", type=int, default=0)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--stages", action="store_true", help="Time the selected binding, certified row, Watch receipt and service write.")
     parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion in Watch.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count publisher retries and gaps.")
@@ -370,6 +429,8 @@ def main():
         parser.error("Expected positive events and nonnegative saved sessions")
     if args.tool_events and not args.watch_only:
         parser.error("--tool-events requires --watch-only")
+    if args.stages and args.watch_only:
+        parser.error("--stages requires the desktop service")
     if args.count_clones and not args.watch_only:
         parser.error("--count-clones requires --watch-only")
     if args.trace_publishers and (not args.watch_only or sys.platform not in ("linux", "darwin")):
@@ -429,14 +490,15 @@ def main():
         fixture.hgs("listing-index", "enable", "--json")
         if args.watch_only:
             return watch_only(args, fixture, runs)
-        with process(fixture, [args.hgs, "desktop", "serve", "--background"]) as (service, _):
+        profile = {"ZERUS_DESKTOP_LIVE_PROFILE": runs[next(reversed(runs))]["run_id"]} if args.stages else {}
+        with process(fixture, [args.hgs, "desktop", "serve", "--background"], **profile) as (service, reports):
             def ready():
                 return json.loads(fixture.hgs("desktop", "status", "--json"))["running"]
 
             wait_for(ready, [service])
             path = root / "state/desktop/state.sqlite3"
             with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                measure(args, fixture, runs, db, service)
+                measure(args, fixture, runs, db, service, reports)
     finally:
         fixture.tearDown()
 

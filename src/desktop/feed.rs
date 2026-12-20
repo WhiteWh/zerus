@@ -268,6 +268,7 @@ struct Entry {
 }
 pub struct Broker {
     profile: Option<profile::Walk>,
+    live_profile: Option<profile::Live>,
     epoch: String,
     next: u64,
     producer: Option<Arc<Producer>>,
@@ -281,6 +282,7 @@ impl Broker {
     pub fn new(epoch: &str) -> Self {
         Self {
             profile: profile::Walk::enabled(),
+            live_profile: profile::Live::enabled(),
             epoch: epoch.into(),
             next: 0,
             producer: None,
