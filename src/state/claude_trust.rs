@@ -33,11 +33,26 @@ struct Panel {
     fixed_warning: Option<&'static str>,
 }
 
-// Keep the scope as an exact, single absolute path. A wrapped or
-// abbreviated root cannot grant repository trust.
+// Only an exact, unabbreviated absolute path can be the grant.
 fn root_path(path: &str) -> bool {
     path.starts_with('/') && path.len() > 1 && path.trim() == path
         && !path.chars().any(char::is_control) && !path.contains('…')
+}
+
+// Long repository disclosures frame every path row with a bar. Keep
+// those breaks in the question. Never guess whether a break ate a space.
+const FRAME: &str = "│ ";
+fn root_rows(scope: &str) -> Option<Vec<String>> {
+    if scope.len() > 4096 { return None; }
+    if !scope.starts_with(FRAME) {
+        return root_path(scope).then(|| vec![scope.to_owned()]);
+    }
+    let rows: Vec<_> = scope.split('\n').map(|row| {
+        let part = row.strip_prefix(FRAME)?;
+        (!part.is_empty() && !part.contains('…') && !part.chars().any(char::is_control))
+            .then(|| part.to_owned())
+    }).collect::<Option<_>>()?;
+    (rows.len() <= 16 && rows[0].starts_with('/')).then_some(rows)
 }
 
 impl Panel {
@@ -52,18 +67,20 @@ impl Panel {
 
 /// Read the exact scope and affirmative label from the two native worktree
 /// disclosures. The launch policy independently verifies the root with Git.
-pub(crate) fn repository_choice(item: &Value) -> Option<(&str, &'static str)> {
-    if item["question"] != "Trust this Git repository?" { return None; }
+pub(crate) fn repository_choice(item: &Value, checkout: &str) -> Option<&'static str> {
+    if item["question"] != "Trust this Git repository?" || !root_path(checkout) { return None; }
     let (_, body) = item["body"].as_str()?.split_once("\n\n")?;
     let (warning, scope) = body.rsplit_once("\n\n")?;
     if warning.is_empty() || warning.contains(REPO_NOTE) { return None; }
     let scope = scope.strip_prefix(REPO_NOTE)?.strip_prefix('\n')?;
-    let (root, label) = match scope.split_once('\n') {
-        Some((root, REPO_WARNING)) => (root, WORKTREE_LABELS[1]),
-        None if warning == FOLDER_WARNING => (scope, REPO_LABELS[1]),
-        _ => return None,
+    let (root, label) = if let Some(root) = scope.strip_suffix(REPO_WARNING).and_then(|s| s.strip_suffix('\n')) {
+        (root, WORKTREE_LABELS[1])
+    } else if warning == FOLDER_WARNING {
+        (scope, REPO_LABELS[1])
+    } else {
+        return None;
     };
-    root_path(root).then_some((root, label))
+    shows(&root_rows(root)?, checkout).then_some(label)
 }
 
 fn normalized(text: &str) -> String {
@@ -128,12 +145,21 @@ fn parse(screen: &str) -> Option<Panel> {
         let mut repository = None;
         if rows[1] == REPO_TITLE {
             let start = path.iter().position(|row| !row.is_empty())?;
-            if !root_path(&path[start]) { return None; }
-            repository = Some(path[start].clone());
-            let opened = path.get(start + 1)?.strip_prefix("Opened from ")?;
+            let framed = path[start].starts_with(FRAME);
+            let marker = if framed { "│ Opened from " } else { "Opened from " };
+            let end = path.iter().position(|row| row.starts_with(marker))?;
+            let root = path.get(start..end)?.join("\n");
+            root_rows(&root)?;
+            repository = Some(root);
+            let opened = path[end].strip_prefix(marker)?;
             if opened.is_empty() { return None; }
-            path[start + 1] = opened.to_owned();
-            path.drain(..=start);
+            path[end] = opened.to_owned();
+            path.drain(..end);
+            if framed {
+                for row in path.iter_mut().skip(1).take_while(|row| !row.is_empty()) {
+                    *row = row.strip_prefix(FRAME)?.to_owned();
+                }
+            }
         }
         return Some(Panel { rows: path, repository, selected: selected?, fixed_warning: Some(FOLDER_WARNING) });
     }
@@ -141,10 +167,12 @@ fn parse(screen: &str) -> Option<Panel> {
     let mut repository = None;
     let guide = if labels == WORKTREE_LABELS {
         let note = rows[2..first].iter().position(|row| *row == REPO_NOTE)? + 2;
-        let root = *rows.get(note + 1)?;
-        if !root_path(root) || note + 2 >= first
-            || normalized(&rows[note + 2..first].join(" ")) != REPO_WARNING { return None; }
-        repository = Some(root.to_owned());
+        let scope = rows.get(note + 1..first)?;
+        let count = scope.iter().take_while(|row| row.starts_with(FRAME)).count().max(1);
+        let root = scope.get(..count)?.join("\n");
+        root_rows(&root)?;
+        if normalized(&scope[count..].join(" ")) != REPO_WARNING { return None; }
+        repository = Some(root);
         previous(rows, note).filter(|&i| i > 1)?
     } else {
         guide
@@ -311,7 +339,8 @@ mod tests {
         for (screen, labels) in [(old, WORKTREE_LABELS), (new, REPO_LABELS), (linked.as_str(), REPO_LABELS)] {
             let question = produced(&record(), screen).unwrap();
             let item = &question["questions"][0];
-            assert_eq!(repository_choice(item), Some(("/work/main", labels[1])));
+            assert_eq!(repository_choice(item, "/work/main"), Some(labels[1]));
+            assert_eq!(repository_choice(item, "/work/other"), None);
             assert_eq!(item["options"][1]["label"], labels[1]);
             assert_eq!(item["options"][1]["id"], "trust_1");
             assert!(!acknowledged(screen));
@@ -334,6 +363,32 @@ mod tests {
         assert!(produced(&record(), &old.replace("whole repository", "folder")).is_none());
         assert!(produced(&record(), &new.replace("Files here", "Scripts here")).is_none());
         assert!(produced(&record(), &new.replace("Opened from ", "")).is_none());
+    }
+
+    #[test]
+    fn framed_roots_match_the_verified_checkout_across_native_wraps_only() {
+        let old = include_str!("../../tests/fixtures/claude-repository-trust-2.1.346.txt");
+        let new = include_str!("../../tests/fixtures/claude-repository-trust-2.1.353.txt");
+        for (screen, label) in [(old, WORKTREE_LABELS[1]), (new, REPO_LABELS[1])] {
+            let framed = screen.replace("/work/main", "│ /work/ma\n │ in\n │ with spaces")
+                .replace("Opened from /work/example", "│ Opened from /work/ex\n │ ample");
+            let question = produced(&record(), &framed).unwrap();
+            let item = &question["questions"][0];
+            assert_eq!(repository_choice(item, "/work/main with spaces"), Some(label));
+            for other in ["/work/ma", "/work/main", "/work/main with spaces/other", "/work/maint with spaces"] {
+                assert!(repository_choice(item, other).is_none());
+            }
+            let changed = framed.replace("│ in", "│ it");
+            assert_ne!(snapshot(&record(), &framed), snapshot(&record(), &changed));
+            for invalid in ["in", "│ …", "│", ""] {
+                assert!(produced(&record(), &framed.replace("│ in", invalid)).is_none());
+            }
+            if screen == new {
+                for invalid in ["Opened from ", "│ From ", "│ Opened from /other"] {
+                    assert!(produced(&record(), &framed.replace("│ Opened from ", invalid)).is_none());
+                }
+            }
+        }
     }
 
     // Claude Code 2.1.341 at 80 columns, in 24 rows and in 16 rows where Claude

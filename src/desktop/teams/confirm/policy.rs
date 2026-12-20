@@ -342,13 +342,10 @@ fn folder_item(
     // producer writes: the member's folder itself, or the repository's main
     // checkout as Git resolves it. Anything else stays the person's.
     let (scope, label) = if repository && agent == "claude" {
-        let (root, affirmative) = crate::state::claude_repository_choice(item)
-            .ok_or("The Claude repository disclosure changed")?;
         let checkout = main_checkout(folder).ok_or("The repository's main checkout is unknown")?;
-        need(
-            root == checkout && checkout != folder,
-            "The prompt grants a different repository",
-        )?;
+        need(checkout != folder, "The prompt grants a different repository")?;
+        let affirmative = crate::state::claude_repository_choice(item, &checkout)
+            .ok_or("The Claude repository disclosure changed")?;
         (checkout, affirmative)
     } else if repository {
         // The producer emits the note and its root on one line, the root as
