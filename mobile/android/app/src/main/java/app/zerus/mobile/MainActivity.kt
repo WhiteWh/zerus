@@ -423,15 +423,28 @@ class MainActivity : ComponentActivity() {
             TextButton(onClick = { model.checkReceipt(draft); review = null }) { Text("Check receipt") }
         }, dismissButton = { TextButton(onClick = { review = null }) { Text("Cancel") } }) }
     reviewOutgoing?.let { message ->
+        // A receipt can settle while the person is reading the review.
+        val current = model.outgoing.singleOrNull { it.requestId == message.requestId }
+        if (current != message) {
+            LaunchedEffect(message) { if (reviewOutgoing == message) reviewOutgoing = null }
+            return@let
+        }
         val canDismiss = !message.deliveryDismissed && message.status in listOf("uncertain", "failed")
         ZerusAlertDialog(onDismissRequest = { reviewOutgoing = null }, title = { Text("Review delivery") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(if (message.status == "uncertain") "This message may already have reached ${message.target.session}. Check its receipt and conversation for confirmation."
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(if (message.status == "uncertain") "The original may have arrived. Check the conversation before sending a copy to avoid a duplicate."
                 else if (message.error.isNotBlank()) message.error
                 else "This message was not accepted. Review it before trying again.")
+            if (canDismiss) {
+                Text(OUTGOING_WARNING_DISMISSAL_NOTICE, color = Muted, style = MaterialTheme.typography.bodySmall)
+            }
+            if (model.canCopyUnconfirmed(message)) {
+                Text("Edit a copy opens the message and files without sending. Your current draft stays in Saved drafts.",
+                    color = Muted, style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = { model.copyUnconfirmed(message); reviewOutgoing = null }) { Text("Edit a copy") }
+            }
             if (message.text.isNotBlank()) SelectionContainer { Text(message.text, maxLines = 8, overflow = TextOverflow.Ellipsis) }
             AttachmentRows(message.attachments.map(Attachment::displayed), message.target, model)
-            if (canDismiss) Text(OUTGOING_WARNING_DISMISSAL_NOTICE, color = Muted, style = MaterialTheme.typography.bodySmall)
             if (message.status == "failed") Text("Your current composition is kept in Saved drafts. Preparing again does not send the message.", color = Muted, style = MaterialTheme.typography.bodySmall)
         } }, confirmButton = {
             if (message.status == "failed") TextButton(enabled = "outgoing:${message.requestId}" !in model.receiptFlights && "dismiss:${message.requestId}" !in model.receiptFlights,
@@ -1292,9 +1305,10 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
         atLatest = follow.following && !model.hasNewer, unreadLabel = unread?.label.orEmpty(),
         read = model.sharedReadStatus(target))
     val short = shortWindow()
-    // Keep the latest bubble clear while typing. A short landscape window
-    // already hides these controls while the keyboard occupies the viewport.
-    val inlineNavigation = if (short) !imeVisible else imeVisible
+    // Keep navigation off the recovery text and buttons, as when typing.
+    // The question queue has priority in the inline slot.
+    val recoveringDelivery = offeredQuestionCount == 0 && outgoing.any { it.status == "uncertain" && it.blocksSending }
+    val inlineNavigation = if (short) !imeVisible else imeVisible || recoveringDelivery
     val navigationButtons: @Composable (Modifier) -> Unit = { modifier ->
         if ((events.isNotEmpty() || questions.isNotEmpty()) && !(questions.isNotEmpty() && cardVisible))
             Row(modifier,horizontalArrangement = Arrangement.spacedBy(if (short) 2.dp else 8.dp),verticalAlignment = Alignment.CenterVertically) {
@@ -1425,7 +1439,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(loadStatus.text, Modifier.semantics { if (!obscured) liveRegion = LiveRegionMode.Polite }, color = Muted, style = MaterialTheme.typography.bodyMedium)
             }
-            if (!short && !imeVisible) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
+            if (!short && !inlineNavigation) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
             }
             RoundVideoRecordingOverlay(model.speech, Modifier.matchParentSize()) { videoOverlayVisible = it }
         }
@@ -1513,7 +1527,7 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
                     Row {
                         if (outgoing.status == "uncertain") TextButton(onClick = { model.checkOutgoing(outgoing) },
                             enabled = "outgoing:" + outgoing.requestId !in model.receiptFlights) { Text("Check delivery") }
-                        if (!outgoing.deliveryDismissed) TextButton(onClick = { onReview(outgoing) },
+                        if (!outgoing.deliveryDismissed || outgoing.status == "uncertain" && outgoing.inDrafts) TextButton(onClick = { onReview(outgoing) },
                             enabled = "dismiss:" + outgoing.requestId !in model.receiptFlights) { Text("Review") }
                     }
                 }

@@ -254,10 +254,17 @@ notices. The send action explains a blocked submission on request; unknown
 delivery and saved-draft recovery remain visible. Each bubble shows Sending, Sent, Not sent, or
 Delivery unknown; unknown delivery blocks another send to the same conversation
 until its exact receipt or native delivery row confirms it, or an explicit review.
-Opening a verified conversation checks an uncertain message's saved receipt once;
-an unavailable receipt leaves it saved and never resends it. The composer identifies
-that original message with **Check delivery** and **Review**, leaving the next
-message's input hint clear. Sent means the computer accepted the
+A verified conversation checks the blocking message's receipt on opening or
+when delivery becomes uncertain. While the chat stays open, verified refreshes
+can check again after intervals of at least 10, 30 and 90 seconds. Checks never
+overlap or resubmit the message. **Check delivery** remains available manually.
+Under **Review**, **Dismiss warning** unblocks sending and leaves the current
+composition alone. **Edit a copy** also clears the warning and puts the original
+text and attachments into the editor, keeping an existing composition in Saved
+drafts. Both actions preserve the original for late confirmation. Check the
+conversation before manually sending a copy to avoid a duplicate.
+
+Sent means the computer accepted the
 input, not that the model read or answered it. New text is never cleared by an
 older receipt. Native user delivery rows reconcile bubbles by exact request UUID.
 Without such a row, reconciliation requires an unambiguous exact text/time match
@@ -935,8 +942,11 @@ using the same isolated emulator procedure. Run with `-e scenario recovery`, the
 force-stop the test app and run `-e scenario restart` without clearing its data.
 These phases check physical dismissal during a pending receipt lookup, persisted
 warning state and editor, a distinct next send, and exact original confirmation.
-On fresh test data, `-e scenario timeout` exercises the actual 45-second send and
-manual receipt deadlines. It does not shorten production timeouts.
+On fresh test data for each run, `-e scenario late` verifies an automatic receipt
+after an initial unknown result, and `-e scenario copy` verifies that two files,
+a parked draft and a subsequent edit survive recovery without a second send.
+Use `-e scenario timeout` for the actual 45-second send and manual receipt
+deadlines. Dismissal prevents late errors from reopening the warning.
 
 `QuestionDeliverySmokeInstrumentation` exercises physical Next/Enter/Send all controls,
 retained per-question answers, one complete synthetic answer, confirmed and missing

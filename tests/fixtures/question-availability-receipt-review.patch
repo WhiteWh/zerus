@@ -1,0 +1,144 @@
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+index 954d04415402..63ee3be975aa 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+@@ -425,11 +425,24 @@ class MainActivity : ComponentActivity() {
+     reviewOutgoing?.let { message ->
++        // A receipt can settle while the person is reading the review.
++        val current = model.outgoing.singleOrNull { it.requestId == message.requestId }
++        if (current != message) {
++            LaunchedEffect(message) { if (reviewOutgoing == message) reviewOutgoing = null }
++            return@let
++        }
+         val canDismiss = !message.deliveryDismissed && message.status in listOf("uncertain", "failed")
+         ZerusAlertDialog(onDismissRequest = { reviewOutgoing = null }, title = { Text("Review delivery") },
+-        text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+-            Text(if (message.status == "uncertain") "This message may already have reached ${message.target.session}. Check its receipt and conversation for confirmation."
++        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
++            Text(if (message.status == "uncertain") "The original may have arrived. Check the conversation before sending a copy to avoid a duplicate."
+                 else if (message.error.isNotBlank()) message.error
+                 else "This message was not accepted. Review it before trying again.")
++            if (canDismiss) {
++                Text(OUTGOING_WARNING_DISMISSAL_NOTICE, color = Muted, style = MaterialTheme.typography.bodySmall)
++            }
++            if (model.canCopyUnconfirmed(message)) {
++                Text("Edit a copy opens the message and files without sending. Your current draft stays in Saved drafts.",
++                    color = Muted, style = MaterialTheme.typography.bodySmall)
++                OutlinedButton(onClick = { model.copyUnconfirmed(message); reviewOutgoing = null }) { Text("Edit a copy") }
++            }
+             if (message.text.isNotBlank()) SelectionContainer { Text(message.text, maxLines = 8, overflow = TextOverflow.Ellipsis) }
+             AttachmentRows(message.attachments.map(Attachment::displayed), message.target, model)
+-            if (canDismiss) Text(OUTGOING_WARNING_DISMISSAL_NOTICE, color = Muted, style = MaterialTheme.typography.bodySmall)
+             if (message.status == "failed") Text("Your current composition is kept in Saved drafts. Preparing again does not send the message.", color = Muted, style = MaterialTheme.typography.bodySmall)
+@@ -1294,5 +1307,6 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+     val short = shortWindow()
+-    // Keep the latest bubble clear while typing. A short landscape window
+-    // already hides these controls while the keyboard occupies the viewport.
+-    val inlineNavigation = if (short) !imeVisible else imeVisible
++    // Keep navigation off the recovery text and buttons, as when typing.
++    // The question queue has priority in the inline slot.
++    val recoveringDelivery = offeredQuestionCount == 0 && outgoing.any { it.status == "uncertain" && it.blocksSending }
++    val inlineNavigation = if (short) !imeVisible else imeVisible || recoveringDelivery
+     val navigationButtons: @Composable (Modifier) -> Unit = { modifier ->
+@@ -1427,3 +1441,3 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
+             }
+-            if (!short && !imeVisible) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
++            if (!short && !inlineNavigation) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
+             }
+@@ -1515,3 +1529,3 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
+                             enabled = "outgoing:" + outgoing.requestId !in model.receiptFlights) { Text("Check delivery") }
+-                        if (!outgoing.deliveryDismissed) TextButton(onClick = { onReview(outgoing) },
++                        if (!outgoing.deliveryDismissed || outgoing.status == "uncertain" && outgoing.inDrafts) TextButton(onClick = { onReview(outgoing) },
+                             enabled = "dismiss:" + outgoing.requestId !in model.receiptFlights) { Text("Review") }
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+index e7c098ac7a53..5351858e6508 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+@@ -1191,2 +1191,4 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+     private var detailReadErrorOwner: Pair<Target,Long>? = null
++    private var receiptNotice: OutgoingMessage? = null
++    private var receiptNoticeTimer: Job? = null
+     private var errorValue by mutableStateOf("")
+@@ -1194,3 +1196,10 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         get() = errorValue
+-        private set(value) { errorValue = value; catalogErrorOwner = null;detailReadErrorOwner=null }
++        private set(value) {
++            receiptNoticeTimer?.cancel()
++            receiptNoticeTimer = null
++            receiptNotice = null
++            errorValue = value
++            catalogErrorOwner = null
++            detailReadErrorOwner = null
++        }
+     var demo by mutableStateOf(false); private set
+@@ -1298,2 +1307,3 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         normalizedOutgoing = messageState.outgoing.map { if (it.status == "sending" && it.requestId !in deliveryFlights) it.recover() else it }
++        receiptNotice?.let { if (it !in normalizedOutgoing) clearError() }
+         preparePresentation()
+@@ -1499,5 +1509,6 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+             }
+-            if (activityVerified) messages.lastOrNull { it.status == "uncertain" && it.requestId !in merged.recordedRequestIds }?.let { message ->
++            if (activityVerified) messages.lastOrNull { it.status == "uncertain" && !it.deliveryDismissed && it.requestId !in merged.recordedRequestIds }?.let { message ->
+                 if (outgoingReceiptProbe.claim(target, navigationId, message,
+-                    message.requestId in deliveryFlights || "outgoing:${message.requestId}" in receiptFlights)) checkOutgoing(message, automatic = true)
++                    message.requestId in deliveryFlights || "outgoing:${message.requestId}" in receiptFlights ||
++                        "dismiss:${message.requestId}" in receiptFlights)) checkOutgoing(message, automatic = true)
+             }
+@@ -3500,3 +3511,3 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         cancelTerminalAvailability()
+-        if(detailReadErrorOwner!=null) error=""
++        if (detailReadErrorOwner != null || receiptNotice != null) clearError()
+         cacheJob?.cancel()
+@@ -3934,2 +3945,13 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         if (flight in receiptFlights || "dismiss:${message.requestId}" in receiptFlights || message.status == "sending") return
++        val navigation = navigationId
++        fun feedback(reason: String) {
++            if (automatic || navigationId != navigation || message !in outgoing) return
++            error = if (message.blocksSending) "$reason Message saved. Choose Review to continue."
++                else "$reason The original message remains saved."
++            receiptNotice = message
++            receiptNoticeTimer = viewModelScope.launch {
++                delay(6_000)
++                clearError()
++            }
++        }
+         receiptFlights += flight
+@@ -3948,8 +3970,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+                 }
+-                SendReceiptCheck.Unconfirmed -> if(!automatic) error="Delivery is still unconfirmed. The original message remains saved."
++                SendReceiptCheck.Unconfirmed -> feedback("Delivery is still unconfirmed.")
+             }
+         }
+-        catch (_: kotlinx.coroutines.TimeoutCancellationException) { if (!automatic) error = "Receipt check timed out. You can dismiss the warning and continue; the original message remains saved." }
++        catch (_: kotlinx.coroutines.TimeoutCancellationException) { feedback("Receipt check timed out.") }
+         catch (e: CancellationException) { throw e }
+-        catch (_: Exception) { if (!automatic) error = "Receipt unavailable. The outgoing message remains saved." }
++        catch (_: Exception) { feedback("Receipt unavailable.") }
+         finally { receiptFlights -= flight; retainOutbox() }
+@@ -3988,2 +4010,26 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+ 
++    fun canCopyUnconfirmed(message: OutgoingMessage): Boolean {
++        val target = selected?.target ?: return false
++        return storageReady && !demo && !terminalVisible && !updateInstallPreparing && target.archiveId.isBlank() &&
++            message.status == "uncertain" && message.inDrafts && message.belongsTo(target) &&
++            message.requestId !in deliveryFlights && "dismiss:${message.requestId}" !in receiptFlights &&
++            !speech.recording && !compactContinuationActive && !contextBlocked(target) &&
++            target.key !in preparingTargets && !hasPendingAttachmentSelection(target) && draft(target).status == "editing" &&
++            outgoing.singleOrNull { it.requestId == message.requestId } == message
++    }
++
++    fun copyUnconfirmed(message: OutgoingMessage) {
++        val target = selected?.target ?: return
++        if (!canCopyUnconfirmed(message)) {
++            error = "Delivery or the editor changed. Review the message again."
++            return
++        }
++        val copy = Draft(target, message.text, attachments = message.attachments)
++        val parkedId = UUID.randomUUID().toString()
++        try {
++            editState { MessageChanges.copyUnconfirmed(it, message, copy, parkedId, recoverInterruptedSending = true) }
++            flushDrafts()
++        } catch (_: Exception) { error = "Could not prepare a copy. Check Saved drafts." }
++    }
++
+     fun prepareOutgoing(message: OutgoingMessage) {

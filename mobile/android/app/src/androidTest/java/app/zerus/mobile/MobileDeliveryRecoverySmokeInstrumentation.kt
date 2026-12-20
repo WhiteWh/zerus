@@ -12,6 +12,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -47,7 +48,7 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
         val result = Bundle()
         try {
             check(BuildConfig.DEBUG && Build.HARDWARE in setOf("ranchu", "goldfish"))
-            check(scenario in setOf("recovery", "restart", "timeout", "drafts"))
+            check(scenario in setOf("recovery", "restart", "timeout", "drafts", "copy", "late"))
             smoke()
             result.putString("recovery_scenario", scenario)
             result.putString("recovery_checks", observations.joinToString(","))
@@ -245,7 +246,11 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
         check(store.connections().isEmpty()) { "Use isolated app data without a connected workspace" }
         if (scenario != "restart") {
             check(store.messageState() == MessageState()) { "Use fresh isolated app data for recovery/timeout" }
-            val initial = if (scenario == "timeout") emptyList() else listOf(OutgoingMessage(originalId, target, originalText, emptyList(),
+            val files = if (scenario == "copy") runBlocking {
+                val store = AttachmentStore(targetContext)
+                listOf(3_200, 6_400).map { store.importRecording(VoiceProtocol.wav(ByteArray(it))) }
+            } else emptyList()
+            val initial = if (scenario == "timeout") emptyList() else listOf(OutgoingMessage(originalId, target, originalText, files,
                 System.currentTimeMillis() / 1000.0 - 10, status = "uncertain", error = "Synthetic original delivery remains unknown."))
             val editor = Draft(target, if (scenario == "timeout") originalText else nextText)
             if (scenario == "drafts") {
@@ -260,6 +265,7 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
             check(disk.drafts.single().let { it.target == target && it.text == nextText && it.detachedId.isBlank() })
         }
         val network = Network()
+        if (scenario == "copy") network.raw.put("pending_questions", JSONArray())
         val client = OkHttpClient.Builder().retryOnConnectionFailure(false).addInterceptor(network).build()
         val activity = startActivitySync(Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
         val model = main { activity.javaClass.getDeclaredMethod("getModel").apply { isAccessible = true }.invoke(activity) as ZerusViewModel }
@@ -283,6 +289,8 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
             }
             if (scenario != "drafts") await("verified fixture") { main { model.activityVerified && !model.detailBusy } }
             when (scenario) {
+                "copy" -> editorCopy(model, network)
+                "late" -> late(model, network)
                 "recovery" -> recovery(model, network)
                 "restart" -> restart(model, network)
                 "timeout" -> timeout(model, network)
@@ -366,12 +374,61 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
         tap("Review previous message")
         await("exact delivery review") { visible("Review delivery") != null }
         check(visible("Question unavailable") == null && visible("Prepare again") == null)
-        check(visible("This only removes the warning from this phone. Delivery may still be confirmed later.") != null)
+        check(visible("Dismiss the warning on this phone to send other messages. Delivery may still be confirmed later.") != null)
         tap("Dismiss warning")
         await("durable local dismissal") { main { model.outgoing.single { it.requestId == id }.deliveryDismissed && !model.sendingBlocked(target) } && visible("Previous message not confirmed") == null }
         val disk = PrivateStore(targetContext).messageState()
         check(disk.outgoing.single { it.requestId == id }.let { it.status == "uncertain" && it.deliveryDismissed })
         check(disk.drafts.single { it.target == target && it.questionId.isBlank() && it.detachedId.isBlank() }.text == nextText)
+    }
+
+    private fun late(model: ZerusViewModel, network: Network) {
+        await("initial unknown") { network.receiptReads.get() > 0 && main { model.receiptFlights.isEmpty() && model.sendingBlocked(target) } }
+        val reads = network.receiptReads.get()
+        tap("Check previous message delivery")
+        await("manual feedback shown") { main { model.error.contains("Review") } }
+        await("feedback expires without dismissing the original") { main { model.error.isBlank() && model.sendingBlocked(target) } }
+        tap("Review previous message")
+        await("review before the late receipt") { visible("Review delivery") != null }
+        network.confirmOriginal.set(true)
+        await("late automatic receipt", 30_000) { main { model.outgoing.single().status == "submitted" && !model.sendingBlocked(target) } }
+        await("settled message no longer offers a copy") { visible("Review delivery") == null }
+        check(network.receiptReads.get() >= reads + 2 && network.posted().isEmpty())
+        check(main { model.draft(target).text == nextText })
+        observations += "late_automatic_receipt=true, original_posts=0"
+    }
+
+    private fun editorCopy(model: ZerusViewModel, network: Network) {
+        await("initial unknown") { network.receiptReads.get() > 0 && main { model.receiptFlights.isEmpty() && model.sendingBlocked(target) } }
+        val original = main { model.outgoing.single() }
+        tap("Check previous message delivery")
+        await("manual check feedback") { main { model.error.contains("Review") } }
+        uiAutomation.waitForIdle(250, 1500)
+        screenshot("unknown")
+        tap("Review previous message")
+        await("local copy action") { visible("Edit a copy") != null }
+        uiAutomation.waitForIdle(250, 1500)
+        screenshot("review")
+        tap("Edit a copy")
+        await("copy visible in editor") {
+            find(uiAutomation.rootInActiveWindow) { it.isEditable && it.text?.toString() == originalText } != null &&
+                main { !model.sendingBlocked(target) && model.error.isBlank() }
+        }
+        await("copy persisted") { PrivateStore(targetContext).messageState().drafts.size == 2 }
+        val disk = PrivateStore(targetContext).messageState()
+        check(disk.outgoing.single() == original.copy(deliveryDismissed = true))
+        check(disk.drafts.single { it.detachedId.isNotBlank() }.text == nextText)
+        val copy = disk.drafts.single { it.detachedId.isBlank() }
+        check(copy.text == originalText && copy.requestId.isBlank() && copy.attachments == original.attachments)
+        check(runBlocking { AttachmentStore(targetContext).payload(copy.attachments) }.length() == 2)
+        edit("Edited locally")
+        await("copy edited") { main { model.draft(target).text == "Edited locally" } }
+        network.confirmOriginal.set(true)
+        main { model.checkOutgoing(model.outgoing.single()) }
+        await("late receipt accepted") { main { model.outgoing.single().status == "submitted" } }
+        check(main { model.draft(target).text == "Edited locally" && model.draft(target).attachments == copy.attachments })
+        check(network.posted().isEmpty())
+        observations += "preserved_editor=true, attachments=2, late_receipt=true, original_posts=0"
     }
 
     private fun recovery(model: ZerusViewModel, network: Network) {
@@ -449,7 +506,7 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
         await("distinct next send while original check remains pending") { network.posted().size == 2 && main {
             "outgoing:$id" in model.receiptFlights && model.outgoing.any { it.text == nextText && it.status == "submitted" }
         } }
-        await("owned receipt timeout", 50_000) { main { "outgoing:$id" !in model.receiptFlights && model.error.startsWith("Receipt check timed out.") } }
+        await("owned receipt timeout", 50_000) { main { "outgoing:$id" !in model.receiptFlights && !model.error.startsWith("Receipt check timed out.") } }
         val receiptElapsed = SystemClock.elapsedRealtime() - checked
         check(receiptElapsed in 40_000..50_000) { "Unexpected receipt campaign duration $receiptElapsed" }
         await("HTTP receipt cancellation observed") { network.timedOutReceiptCancelled.get() }
