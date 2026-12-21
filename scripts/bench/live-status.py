@@ -344,6 +344,27 @@ def refresh_times(before, after, seq, journal_ms, delivery_ms):
                 read_to_apply=finish - start, apply_to_delivery=delivery_ms - finish)
 
 
+def focus_times(before, after, activity, group_ms, delivery_ms, seq, journal_ms):
+    """Track one actual row transition. It can beat its own journal poll."""
+    prev, row = before.get("focus"), after.get("focus")
+    if not prev or not row:
+        return None
+    start, finish = (row[k] / 1000 for k in ("start_us", "finish_us"))
+    if (row["changes"] != prev["changes"] + 1 or row["busy"] != (activity == "busy")
+            or not before["counts"]["row_refreshes"] < row["refresh"] <= after["counts"]["row_refreshes"]
+            or not group_ms <= start <= finish <= delivery_ms):
+        return None
+    sample = dict(focus_dispatch=start - group_ms, focus_read=finish - start, focus_delivery=delivery_ms - finish)
+    if row["wait_us"] is not None:
+        if not 0 <= row["wait_us"] <= row["finish_us"] - row["start_us"]:
+            return None
+        sample["focus_lock"] = row["wait_us"] / 1000
+    polls = [seen / 1000 for low, high, seen in row["polls"] if low < seq <= high]
+    if len(polls) == 1 and group_ms <= journal_ms <= polls[0] <= start:
+        sample.update(focus_journal_to_poll=polls[0] - journal_ms, focus_poll_to_read=start - polls[0])
+    return sample
+
+
 def walk_observation(before, after, start_ms, delivery_ms):
     """Report one completed walk overlapping the group, without assigning causality."""
     walk = after.get("walk")
@@ -366,8 +387,12 @@ def walk_observation(before, after, start_ms, delivery_ms):
 def watch_only(args, fixture, runs, accounting=None, worker=None):
     """Isolate catalog rebuilds from the extra stages of a desktop run."""
     watch_type = runpy.run_path(str(Path(__file__).with_name("watch-scale.py")))["Watch"]
-    watch = watch_type(args.hgs, dict(fixture.env, ZERUS_WATCH_PROFILE="1"), fixture.root,
-                       120, private_log=True, max_frames=16)
+    run = runs[next(reversed(runs))]["run_id"]
+    focus_key = "run:" + run
+    env = dict(fixture.env, ZERUS_WATCH_PROFILE="1")
+    if args.stages:
+        env["ZERUS_WATCH_PROFILE_RUN"] = run
+    watch = watch_type(args.hgs, env, fixture.root, 120, private_log=True, max_frames=16)
     try:
         initial = watch.first_catalog()
         if initial["unique_keys"] != args.saved + len(runs) or initial["rows"] != args.saved + len(runs):
@@ -453,6 +478,15 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                         samples[-1] - journal.times["last_stop_exit"][-1])
             report = watch.listing_counters(200 + i, check_catalog=count_late if journal else None)
             if args.stages:
+                seq, journal_offset = journal.last_by_run[run]
+                focus = focus_times(previous, report, activity, start, focus_delivery, seq, start + journal_offset)
+                metrics = dict(focus_watch=focus_delivery - start, **(focus or {}))
+                if args.tool_exits and activity == "idle":
+                    metrics["focus_exit_to_watch"] = focus_delivery - start - journal.stop_exits[run]
+                for field, value in metrics.items():
+                    deliveries.setdefault(field, []).append(value)
+                if args.verbose:
+                    print("focus", i, status, json.dumps(metrics), flush=True)
                 current = report.get("walk")
                 delivery = start + samples[-1]
                 if (current and 0 < current["start_us"] / 1000 <= delivery
@@ -505,6 +539,8 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                         if key not in keys:
                             continue
                         if row["row"]["activity"] == activity:
+                            if key == focus_key and key in pending:
+                                focus_delivery = now()
                             pending.discard(key)
                         elif key not in pending:
                             raise RuntimeError("Activity regressed within a burst")
@@ -546,6 +582,8 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                               history_events=args.history_events, watch_cpu=cpu, worker_cpu=worker_cpu,
                               idle_after=args.idle_after,
                               stage_samples=len(stages) if args.stages else None,
+                              focus_reads=len(deliveries.get("focus_read", [])) if args.stages else None,
+                              focus_polls=len(deliveries.get("focus_poll_to_read", [])) if args.stages else None,
                               forced_walk=args.during_walk,
                               start_during_walk=args.start_during_walk,
                               revision_gap=args.revision_gap,

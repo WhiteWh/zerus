@@ -105,6 +105,9 @@ were five extra walk attempts. Multiple refreshes can cover a single group.
 Keep the scheduling thresholds unchanged until individual refreshes can
 be associated with a specific run in a burst. Avoid summing percentiles.
 
+The [per-run Watch follow-up](2026-12-21-watch-burst.md) measures these
+overlapping reads and evaluates two earlier wakeup strategies.
+
 ## Reproduction
 
 Use an isolated tmux directory and a release build of the development
