@@ -240,14 +240,36 @@ pub(super) fn refreshable(row: &Value) -> bool {
         || (row.get("state").is_none() && row["cwd_source"] == "tmux"))
 }
 
-/// Only the indexed builder marks rows with a proven saved source.
-/// Every other row must have a unique, refreshable terminal identity.
+/// A mixed catalog can sample its tracked runs during replacement, but
+/// cannot skip full terminal probes or defer the safety listing.
+#[derive(Debug, PartialEq)]
+pub(super) enum LiveSubset {
+    Complete(Vec<usize>),
+    Mixed(Vec<usize>),
+}
+
+impl LiveSubset {
+    pub(super) fn indices(&self) -> &[usize] {
+        match self {
+            Self::Complete(indices) | Self::Mixed(indices) => indices,
+        }
+    }
+
+    pub(super) fn complete(&self) -> Option<&[usize]> {
+        match self {
+            Self::Complete(indices) => Some(indices),
+            Self::Mixed(_) => None,
+        }
+    }
+}
+
 pub(super) fn live_subset(
     rows: &[(String, Value)],
     slots: &BTreeMap<String, Slot>,
     by_name: &BTreeMap<String, Vec<usize>>,
-) -> Option<Vec<usize>> {
+) -> Option<LiveSubset> {
     let mut live = Vec::new();
+    let mut mixed = false;
     if !slots.values().any(|slot| slot.saved_source.is_some()) {
         return None;
     }
@@ -256,14 +278,27 @@ pub(super) fn live_subset(
             continue;
         }
         let name = row["name"].as_str()?;
-        if live.len() >= 128 || name.is_empty() || by_name.get(name)?.len() != 1
-            || !refreshable(row) || super::source::native(name)
+        if name.is_empty() || by_name.get(name)?.len() != 1 {
+            return None;
+        }
+        // A plain terminal has no binding to refresh. Never publish it
+        // from the live read. The full structure check still includes it.
+        if key.strip_prefix("name:") == Some(name) && row["cwd_source"] == "tmux"
+            && row["tracked"].is_null() && row["run_id"].is_null() && row["state"].is_null()
         {
+            mixed = true;
+            continue;
+        }
+        if live.len() >= 128 || !refreshable(row) || super::source::native(name) {
             return None;
         }
         live.push(index);
     }
-    Some(live)
+    if mixed {
+        (1..=super::LIVE_REFRESH_LIMIT).contains(&live.len()).then_some(LiveSubset::Mixed(live))
+    } else {
+        Some(LiveSubset::Complete(live))
+    }
 }
 
 impl Sent {
@@ -434,11 +469,11 @@ mod tests {
         ]}));
         let slots = slots(&mut rows);
         let mut names = BTreeMap::from([("codex/p/live".to_owned(), vec![0])]);
-        assert_eq!(live_subset(&rows, &slots, &names), Some(vec![0]));
+        assert_eq!(live_subset(&rows, &slots, &names), Some(LiveSubset::Complete(vec![0])));
         rows[0].1.as_object_mut().unwrap().remove("state");
         assert!(live_subset(&rows, &slots, &names).is_none());
         rows[0].1["cwd_source"] = json!("tmux");
-        assert_eq!(live_subset(&rows, &slots, &names), Some(vec![0]));
+        assert_eq!(live_subset(&rows, &slots, &names), Some(LiveSubset::Complete(vec![0])));
         for state in [Value::Null, json!("paused"), json!("stopped")] {
             rows[0].1["state"] = state;
             assert!(live_subset(&rows, &slots, &names).is_none());
@@ -449,6 +484,38 @@ mod tests {
         names.get_mut("codex/p/live").unwrap().pop();
         rows[0].1["tracked"] = false.into();
         assert!(live_subset(&rows, &slots, &names).is_none());
+    }
+
+    #[test]
+    fn plain_terminals_allow_only_bounded_tracked_samples_with_a_saved_source() {
+        let selection = |count: usize, plain: Value, certified: bool| {
+            let mut sessions = vec![plain];
+            for i in 0..count {
+                sessions.push(json!({"name":format!("codex/p/live-{i}"), "run_id":format!("r{i}"),
+                    "tracked":true, "cwd_source":"tmux"}));
+            }
+            if certified {
+                sessions.push(json!({"name":"saved","run_id":"old","_watch_saved_source":"old.json"}));
+            }
+            let (mut rows, _) = split(json!({"sessions":sessions}));
+            let slots = slots(&mut rows);
+            let mut names = BTreeMap::<String, Vec<usize>>::new();
+            for (i, (_, row)) in rows.iter().enumerate() {
+                names.entry(row["name"].as_str().unwrap().to_owned()).or_default().push(i);
+            }
+            live_subset(&rows, &slots, &names)
+        };
+        let plain = json!({"name":"shell","cwd_source":"tmux"});
+        assert_eq!(selection(2, plain.clone(), true), Some(LiveSubset::Mixed(vec![1, 2])));
+        assert!(selection(0, plain.clone(), true).is_none());
+        assert!(selection(1, plain.clone(), false).is_none());
+        assert!(selection(super::super::LIVE_REFRESH_LIMIT + 1, plain.clone(), true).is_none());
+        for (field, value) in [("run_id", "foreign"), ("state", "paused"), ("cwd_source", "saved"),
+                               ("name", "codex/p/live-0")] {
+            let mut changed = plain.clone();
+            changed[field] = json!(value);
+            assert!(selection(1, changed, true).is_none());
+        }
     }
 
     #[test]

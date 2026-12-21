@@ -2456,10 +2456,25 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
     let sid = session.as_str();
     let mut kind_value = string(&event, "hook_event_name").to_owned();
     let kind = kind_value.as_str();
-    let _guard = lock(None)?;
-    let panes = live()?;
+    let (guard, mut timing) = if matches!(kind, "PostToolUse" | "Stop")
+        && std::env::var_os("ZERUS_HOOK_LOCK_PROFILE").is_some_and(|mode| mode == "1")
+    {
+        storage::timed_hook_lock()?
+    } else {
+        (lock(None)?, None)
+    };
     let own = read_own_run(&name, &token)?;
     let background = continuations::foreign(own.as_ref(), sid);
+    if let Some(sample) = &mut timing {
+        sample.terminal_start_us = sample.elapsed();
+    }
+    let panes = match &own {
+        Some(record) if !background => storage::live_for(record)?,
+        _ => live()?,
+    };
+    if let Some(sample) = &mut timing {
+        sample.terminal_us = sample.elapsed();
+    }
     let admitted = if background {
         continuations::owner(&event, sid, &panes)?
     } else {
@@ -2790,6 +2805,9 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
     if changed_conversation && clear_context::cleanup_pending(&record) {
         archive::reserve_clear_source(&record)?;
     }
+    if let Some(sample) = &mut timing {
+        sample.write_start_us = sample.elapsed();
+    }
     write(&mut record)?;
     if (kind == "SessionStart" && string(&event, "agent_id").is_empty()) || agy_confirmed_resume {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2812,6 +2830,9 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
         output.context.clear();
     }
     output.agent = string(&record, "agent").to_owned();
+    if let Some(sample) = timing {
+        sample.finish(guard);
+    }
     Ok(0)
 }
 

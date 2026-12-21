@@ -101,7 +101,7 @@ else:
             tuple(map(int, version.read_text().split()[0].split('.'))) < (2, 1, 296):
         # Older Claude Code stops its start at a Settings Warning for the unknown event.
         (home / 'settings-warning').touch()
-def event(kind, *, require_success=False, **fields):
+def event(kind, *, require_success=False, lock_trace=None, **fields):
     path = home / "history" / (sid + ".jsonl")
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps({"session_id": sid}) + "\n")
@@ -115,7 +115,13 @@ def event(kind, *, require_success=False, **fields):
     else:
         commands = [h["command"] for g in hooks.get(kind, []) for h in g["hooks"]]
     for command in commands:
-        p = subprocess.run(command, shell=True, input=json.dumps(payload), text=True)
+        options = {}
+        if lock_trace is not None:
+            options = dict(env=dict(os.environ, ZERUS_HOOK_LOCK_PROFILE="1"), stderr=subprocess.PIPE)
+        p = subprocess.run(command, shell=True, input=json.dumps(payload), text=True, **options)
+        if lock_trace is not None:
+            lock_trace.extend(json.loads(line.removeprefix("ZERUS_HOOK_LOCK=")) for line in p.stderr.splitlines()
+                              if line.startswith("ZERUS_HOOK_LOCK="))
         if require_success:
             p.check_returncode()
         if p.returncode == 2:
@@ -153,17 +159,18 @@ for line in sys.stdin:
     elif line.strip() == "bench-tool-stop":
         event("PostToolUse", tool_name="Bash", tool_use_id="bench")
         event("Stop")
-    elif line.strip() == "bench-tool-stop-timed":
+    elif line.strip() in ("bench-tool-stop-timed", "bench-tool-stop-locks"):
+        trace = [] if line.strip() == "bench-tool-stop-locks" else None
         started = time.time_ns()
-        event("PostToolUse", require_success=True, tool_name="Bash", tool_use_id="bench")
+        event("PostToolUse", require_success=True, lock_trace=trace, tool_name="Bash", tool_use_id="bench")
         post = time.time_ns()
-        event("Stop", require_success=True)
+        event("Stop", require_success=True, lock_trace=trace)
         stopped = time.time_ns()
         # Record both exits only after the timed calls. Keep one receipt per
         # synthetic agent outside the watched state directory.
         receipt = home / ("tool-exits-" + str(uuid.UUID(os.environ["HGS_RUN_ID"])))
         pending = receipt.with_suffix(".tmp")
-        pending.write_text(json.dumps([started, post, stopped]))
+        pending.write_text(json.dumps([started, post, stopped] + ([] if trace is None else [trace])))
         pending.replace(receipt)
     elif line.strip() == "busy":
         event("UserPromptSubmit")
@@ -2652,6 +2659,30 @@ os.execv(HGS, [HGS, *sys.argv[1:]])
         self.assertEqual(self.binding(name), before)
         self.hgs("kill", name)
         self.assertFalse(self.binding(name))
+
+    def test_hook_checks_all_windows_of_its_exact_terminal(self):
+        name = self.start()
+        peer = name + "-other"
+        self.t("new-session", "-d", "-s", peer, "sleep 300")
+        trace = self.root / "pane-queries"
+        original = (self.bin / "tmux").read_text()
+        self.script("tmux", f'''#!/bin/sh
+if [ "$1" = list-panes ]; then
+    echo "$2 $3 $4" >> {shlex.quote(str(trace))}
+fi
+''' + original)
+        before = self.binding(name)
+        extra = self.t("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=" + name, "sleep 300").strip()
+        self.send_event(name, "UserPromptSubmit", prompt="two windows")
+        self.assertEqual(self.binding(name), before)
+        self.t("kill-window", "-t", extra)
+        self.t("set-option", "-p", "-t", before["pane"], "@hgs_run", "wrong")
+        self.send_event(name, "UserPromptSubmit", prompt="wrong run")
+        self.assertEqual(self.binding(name), before)
+        self.t("set-option", "-p", "-t", before["pane"], "@hgs_run", before["run_id"])
+        self.send_event(name, "UserPromptSubmit", prompt="only mine")
+        self.assertEqual(self.binding(name)["activity"], "busy")
+        self.assertGreaterEqual(trace.read_text().splitlines().count(f"-s -t ={name}"), 3)
 
     def test_untracked_and_replaced_pane_refused(self):
         self.t("new-session", "-d", "-s", "sh/untracked", "sleep 60")

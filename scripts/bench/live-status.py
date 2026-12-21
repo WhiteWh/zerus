@@ -151,21 +151,27 @@ class HookJournal:
             self.times.setdefault("last_post_tool", []).append(post - start)
             self.times.setdefault("last_stop", []).append(last - start)
 
-    def exits(self, root, start):
+    def exits(self, root, start, locks=False):
         """Check each current pair after Watch delivery, outside the timed interval."""
         waiting = {run: root / ("tool-exits-" + str(uuid.UUID(run))) for run in self.runs}
         pairs = {}
+        self.locks = {}
 
         def complete():
             for run, path in waiting.copy().items():
                 try:
-                    started, post, stop = json.loads(path.read_text())
+                    started, post, stop, *extra = json.loads(path.read_text())
                 except FileNotFoundError:
                     continue
                 if started / 1e6 < start:
                     continue
                 if not started <= post <= stop:
                     raise RuntimeError("Unexpected tool hook exit timestamps")
+                if locks:
+                    if len(extra) != 1 or len(extra[0]) != 2:
+                        raise RuntimeError("Expected one lock trace per hook. Check the CLI build.")
+                    self.locks[run] = [hook_lock_sample(sample, begin, end, start)
+                                       for sample, begin, end in zip(extra[0], (started, post), (post, stop))]
                 pairs[run] = (started, post, stop)
                 del waiting[run]
             return not waiting
@@ -176,6 +182,37 @@ class HookJournal:
         self.times.setdefault("last_stop_exit", []).append(max(self.stop_exits.values()))
         self.times.setdefault("post_duration", []).extend((p - s) / 1e6 for s, p, _ in pairs.values())
         self.times.setdefault("stop_duration", []).extend((t - p) / 1e6 for _, p, t in pairs.values())
+        if locks:
+            for samples in self.locks.values():
+                for kind, sample in zip(("post", "stop"), samples):
+                    for field, value in sample.items():
+                        self.times.setdefault(f"{kind}_{field}", []).append(value)
+
+
+def hook_lock_sample(raw, begin, end, start):
+    """Validate monotonic durations against the calling agent's wall clock."""
+    fields = ("acquired", "wait", "held", "recovery", "terminal", "publish")
+    values = {k: raw[k + "_us"] for k in fields}
+    if (any(type(v) is not int or v < 0 for v in values.values())
+            or sum(values[k] for k in ("recovery", "terminal", "publish")) > values["held"]
+            or values["acquired"] - values["wait"] < begin // 1000
+            or values["acquired"] + values["held"] > end // 1000):
+        raise RuntimeError("Hook lock timings outside this hook invocation")
+    sample = {k: v / 1000 for k, v in values.items()}
+    sample["acquired"] -= start
+    return sample
+
+
+def group_locks(locks, run, focus):
+    metrics = {f"focus_{kind}_{key}": value for kind, sample in zip(("post", "stop"), locks[run])
+               for key, value in sample.items()}
+    spans = [(s["acquired"], s["acquired"] + s["held"]) for pair in locks.values() for s in pair]
+    metrics["hooks_held"] = sum(end - begin for begin, end in spans)
+    if focus:
+        start = focus["focus_dispatch"]
+        end = start + focus["focus_read"]
+        metrics["hooks_during_read"] = sum(max(0, min(stop, end) - max(begin, start)) for begin, stop in spans)
+    return metrics
 
 
 def verify_tools(paths, activity, i):
@@ -202,7 +239,7 @@ def transitions(args, fixture, names, times, after_group=None, before_group=None
         if args.tool_events:
             action = "bench-tool-start" if activity == "busy" else "bench-tool-stop"
             if args.tool_exits and activity == "idle":
-                action = "bench-tool-stop-timed"
+                action = "bench-tool-stop-locks" if args.hook_locks else "bench-tool-stop-timed"
         for name in names:
             if command:
                 command.append(";")
@@ -218,7 +255,7 @@ def transitions(args, fixture, names, times, after_group=None, before_group=None
         if args.journal:
             journal.check(activity, start)
             if args.tool_exits and activity == "idle":
-                journal.exits(fixture.root, start)
+                journal.exits(fixture.root, start, args.hook_locks)
         if after_group:
             after_group(i, status, start, journal)
     if args.journal:
@@ -322,10 +359,12 @@ def binding_file(state, name, binding):
     raise RuntimeError("Missing live fixture binding")
 
 
-def check_late_delta(frame, keys, activity):
+def check_late_delta(frame, keys, activity, other_keys=()):
     if frame["t"] != "delta" or frame.get("remove") or not frame.get("upsert"):
         raise RuntimeError(f"Unexpected late catalog change: {frame['t']}")
     for row in frame["upsert"]:
+        if row["key"] in other_keys and not row["row"].get("run_id") and not row["row"].get("activity"):
+            continue
         if row["key"] not in keys or row["row"]["activity"] != activity:
             raise RuntimeError("Late catalog row has an unexpected key or activity")
 
@@ -395,18 +434,20 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
     watch = watch_type(args.hgs, env, fixture.root, 120, private_log=True, max_frames=16)
     try:
         initial = watch.first_catalog()
-        if initial["unique_keys"] != args.saved + len(runs) or initial["rows"] != args.saved + len(runs):
-            raise RuntimeError("Incomplete initial catalog")
+        expected = args.saved + len(runs) + args.other_terminals
+        if initial["unique_keys"] != expected or initial["rows"] != expected:
+            raise RuntimeError(f"Incomplete initial catalog. Expected {expected}, saw {initial['unique_keys']} unique keys in {initial['rows']} rows")
         # Startup can follow its snapshot with live terminal details. Drain
         # only idle upserts for our agents before sampling the counters.
         keys = {"run:" + binding["run_id"] for binding in runs.values()}
+        other_keys = {f"name:unrelated{i}" for i in range(args.other_terminals)}
 
         def drain(seconds, expected="idle"):
             deadline = time.monotonic() + seconds
             while time.monotonic() < deadline:
                 frame = watch.next(deadline)
                 if frame and frame.get("topic") == "catalog":
-                    check_late_delta(frame, keys, expected)
+                    check_late_delta(frame, keys, expected, other_keys)
 
         cpu = {}
         worker_cpu = {}
@@ -441,7 +482,7 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
             # The journal and final index checks can overlap another
             # publication of the same live state. Reject any regression.
             nonlocal late_rows
-            check_late_delta(frame, keys, activity)
+            check_late_delta(frame, keys, activity, other_keys)
             late_rows += len(frame["upsert"])
 
         stages = []
@@ -459,7 +500,7 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 report = watch.listing_counters(f"walk-{i}", deadline,
-                    check_catalog=lambda frame: check_late_delta(frame, keys, "busy" if i % 2 else "idle"))
+                    check_catalog=lambda frame: check_late_delta(frame, keys, "busy" if i % 2 else "idle", other_keys))
                 walk = report["walk"]
                 if walk["start_us"] > previous["walk"]["start_us"] and not walk["finish_us"]:
                     previous = report
@@ -483,6 +524,8 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                 metrics = dict(focus_watch=focus_delivery - start, **(focus or {}))
                 if args.tool_exits and activity == "idle":
                     metrics["focus_exit_to_watch"] = focus_delivery - start - journal.stop_exits[run]
+                    if args.hook_locks:
+                        metrics.update(group_locks(journal.locks, run, focus))
                 for field, value in metrics.items():
                     deliveries.setdefault(field, []).append(value)
                 if args.verbose:
@@ -583,6 +626,8 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                               idle_after=args.idle_after,
                               stage_samples=len(stages) if args.stages else None,
                               focus_reads=len(deliveries.get("focus_read", [])) if args.stages else None,
+                              hook_locks=args.hook_locks, other_terminals=args.other_terminals,
+                              lock_matches=len(deliveries.get("hooks_during_read", [])) if args.hook_locks else None,
                               focus_polls=len(deliveries.get("focus_poll_to_read", [])) if args.stages else None,
                               forced_walk=args.during_walk,
                               start_during_walk=args.start_during_walk,
@@ -788,6 +833,8 @@ def main():
     parser.add_argument("--jitter", action="store_true", help="Vary the pause between events from 0 to 500 ms.")
     parser.add_argument("--events", type=int, default=40)
     parser.add_argument("--live", type=int, default=1, help="Switch this many agents together. For GUI timing keep the last agent visible.")
+    parser.add_argument("--other-terminals", type=int, default=0,
+                        help="Add up to 1000 unrelated tmux sessions sharing one window to the Watch fixture.")
     parser.add_argument("--saved", type=int, default=0)
     parser.add_argument("--history-events", type=int, default=0, help="Preload up to 50,000 synthetic Activity events.")
     parser.add_argument("--verbose", action="store_true")
@@ -802,6 +849,7 @@ def main():
     parser.add_argument("--select", action="store_true", help="Open the timed session before measuring the GUI.")
     parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion.")
     parser.add_argument("--tool-exits", action="store_true", help="Measure the actual completion of both tool hooks.")
+    parser.add_argument("--hook-locks", action="store_true", help="Time hook state lock waits and holds against Watch.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count publisher retries and gaps.")
     parser.add_argument("--hold-publisher-ms", type=int, default=0,
@@ -813,10 +861,14 @@ def main():
     args = parser.parse_args()
     if args.events < 1 or args.saved < 0:
         parser.error("Expected positive events and nonnegative saved sessions")
+    if not 0 <= args.other_terminals <= 1000 or (args.other_terminals and not args.watch_only):
+        parser.error("--other-terminals requires --watch-only and 0–1000 sessions")
     if not 0 <= args.history_events <= 50000:
         parser.error("Expected 0–50,000 history events.")
     if args.select and not args.gui:
         parser.error("--select requires --gui")
+    if args.hook_locks and not (args.tool_exits and args.watch_only and args.stages):
+        parser.error("--hook-locks requires --watch-only --stages --tool-exits")
     if args.tool_exits and not (args.tool_events and args.journal and args.events >= 2):
         parser.error("--tool-exits requires --tool-events --journal and at least two groups")
     if args.stages and args.watch_only and not args.journal:
@@ -868,6 +920,25 @@ def main():
         for _ in range(1, args.live):
             other = fixture.start("codex", "latency-" + secrets.token_hex(6))
             runs[other] = fixture.binding(other)
+        if args.other_terminals:
+            # Share one persistent pane. Keep batches small because tmux
+            # can allocate a temporary PTY before joining the group.
+            fixture.t("new-session", "-d", "-s", "unrelated0", "sleep 3600")
+            batch = 4 if sys.platform == "darwin" else 8
+            for first in range(1, args.other_terminals, batch):
+                command = []
+                for i in range(first, min(first + batch, args.other_terminals)):
+                    command.extend(["new-session", "-d", "-t", "unrelated0", "-s", f"unrelated{i}", ";"])
+                try:
+                    fixture.t(*command)
+                except subprocess.CalledProcessError as error:
+                    raise RuntimeError(f"Creating unrelated terminals failed at {first}: {error.stderr[:200]}") from None
+                if sys.platform == "darwin":
+                    time.sleep(.1)
+            inventory = fixture.t("list-panes", "-a", "-F", "#{session_name} #{pane_id}").splitlines()
+            peers = [line.split()[1] for line in inventory if line.startswith("unrelated")]
+            if len(peers) != args.other_terminals or len(set(peers)) != 1:
+                raise RuntimeError("Unexpected terminal inventory")
         if args.history_events:
             seed_history(root / "state/events.sqlite3", args.history_events)
         if args.saved:

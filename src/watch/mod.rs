@@ -611,7 +611,7 @@ struct Listing {
     meta: Value,
     cut: Option<crate::state::WatchCut>,
     structure: Option<u64>,
-    live_subset: Option<Vec<usize>>,
+    live_subset: Option<catalog::LiveSubset>,
     by_name: BTreeMap<String, Vec<usize>>,
     parents: bool,
 }
@@ -836,7 +836,7 @@ struct Watch<'a> {
     catalog_job: Option<CatalogJob>,
     walk_live: live_walk::Progress,
     probe_due: Option<Probe>,
-    live_subset: Option<Vec<usize>>,
+    live_subset: Option<catalog::LiveSubset>,
     by_name: BTreeMap<String, Vec<usize>>,
     parents: bool,
     listed_at: Option<Instant>,
@@ -1189,7 +1189,7 @@ impl<'a> Watch<'a> {
                 if let Some(counters) = &mut self.listing_counters {
                     counters.walk.accepted = true;
                     counters.packed_rows = packed.iter().flatten().count();
-                    counters.eligible_walks += u64::from(live_subset.is_some());
+                    counters.eligible_walks += u64::from(matches!(&live_subset, Some(catalog::LiveSubset::Complete(_))));
                     counters.saved_sources = slots.values().filter(|s| s.saved_source.is_some()).count();
                 }
                 self.packed = packed;
@@ -1360,10 +1360,12 @@ impl<'a> Watch<'a> {
             updated.insert(index);
         }
         if !updated.is_empty() {
-            if self.live_subset.as_ref().is_none_or(|live| updated.iter().any(|i| {
-                live.binary_search(i).is_err() || !catalog::refreshable(&roster[*i].1)
+            if self.live_subset.as_ref().is_some_and(|live| updated.iter().any(|i| {
+                live.indices().binary_search(i).is_err() || !catalog::refreshable(&roster[*i].1)
             })) {
                 self.live_subset = None;
+            }
+            if !matches!(&self.live_subset, Some(catalog::LiveSubset::Complete(_))) {
                 self.point_clean = false;
             }
             self.parents |= updated.iter().any(|&i| roster[i].1["parent"].is_object());
@@ -1395,7 +1397,7 @@ impl<'a> Watch<'a> {
             self.schedule(now, "catalog_unavailable");
             return;
         }
-        match &self.live_subset {
+        match self.live_subset.as_ref().and_then(catalog::LiveSubset::complete) {
             // Derivation already checks the full terminal structure. Read
             // live rows once, including choosers without a hook event.
             Some(live) if !live.is_empty() => {
@@ -1971,7 +1973,7 @@ impl<'a> Watch<'a> {
             // While a saved-only walk keeps being superseded, give active
             // writers two quiet pulses before retrying. No other request
             // can be deferred and the original five-second ceiling holds.
-            if self.live_subset.as_ref().is_some_and(Vec::is_empty) {
+            if self.complete_live_subset().is_some_and(|live| live.is_empty()) {
                 if let (Some(until), Some(due)) = (self.publication_retry_until, &mut self.listing_due) {
                     *due = (*due).max(until.min(Instant::now() + 2 * PULSE));
                 }
@@ -2165,8 +2167,8 @@ impl<'a> Watch<'a> {
             self.probe_small_live_subset(now);
         }
         if self.applied_cut.is_some() && whole.is_some_and(RevisionRetry::transient) {
-            // After the grace period, use the same verified live subset
-            // as the terminal probe. A journal name is never a row identity.
+            // After the grace period, use the same small set as an
+            // in-flight walk. A journal name is never a row identity.
             // This does not certify the interval or cancel a required walk.
             if (first_overrun || new_activity && (self.listing_due.is_some() || now >= since + LIVE_PROBE_DELAY))
                 && matches!(&journal, Journal::Names(names) if !names.is_empty())
@@ -2213,12 +2215,16 @@ impl<'a> Watch<'a> {
         }
     }
 
+    fn complete_live_subset(&self) -> Option<&[usize]> {
+        self.live_subset.as_ref()?.complete()
+    }
+
     fn small_live_subset(&self) -> Option<&[usize]> {
-        self.live_subset.as_deref().filter(|live| (1..=LIVE_REFRESH_LIMIT).contains(&live.len()))
+        self.complete_live_subset().filter(|live| (1..=LIVE_REFRESH_LIMIT).contains(&live.len()))
     }
 
     fn probe_small_live_subset(&mut self, now: Instant) {
-        let Some(live) = self.small_live_subset() else { return };
+        let Some(live) = self.sample_targets() else { return };
         if self.refresh_due.is_some()
             || self.stale_native || self.probe_due.is_some() || !self.stale.is_empty()
             || !self.snapshot_sent || self.catalog_resync || self.pending || self.out.writer.backlog() > DEFER_BYTES
@@ -2255,7 +2261,7 @@ impl<'a> Watch<'a> {
         }
         // Certified saved bindings have no live chooser or terminal. Keep
         // probing the terminal structure every five seconds in both modes.
-        let interval = if self.live_subset.is_some() && self.indexed { Duration::from_secs(300) } else { FULL };
+        let interval = if self.complete_live_subset().is_some() && self.indexed { Duration::from_secs(300) } else { FULL };
         if !self.full_emit_pending && self.full_observed_at.or(self.listed_at).is_none_or(|at| now >= at + interval) {
             self.schedule(now, "safety_interval");
         }
@@ -3415,11 +3421,11 @@ mod tests {
         watch.listing_due = Some(now);
         watch.publication_retry_until = Some(now + FULL);
         for live in [None, Some(vec![]), Some((0..=LIVE_REFRESH_LIMIT).collect())] {
-            watch.live_subset = live;
+            watch.live_subset = live.map(catalog::LiveSubset::Complete);
             watch.defer_live_retry(now);
             assert_eq!(watch.listing_due, Some(now));
         }
-        watch.live_subset = Some(vec![0]);
+        watch.live_subset = Some(catalog::LiveSubset::Complete(vec![0]));
         watch.catalog_resync = true;
         watch.defer_live_retry(now);
         assert_eq!(watch.listing_due, Some(now));
@@ -3467,10 +3473,10 @@ mod tests {
             Arc::make_mut(&mut watch.rows).push((name.clone(),
                 json!({"tracked":true,"cwd_source":"tmux","name":name})));
         }
-        watch.live_subset = Some((0..=LIVE_REFRESH_LIMIT).collect());
+        watch.live_subset = Some(catalog::LiveSubset::Complete((0..=LIVE_REFRESH_LIMIT).collect()));
         watch.probe_small_live_subset(now);
         assert!(watch.refresh_due.is_none());
-        watch.live_subset = Some(vec![1, 2]);
+        watch.live_subset = Some(catalog::LiveSubset::Complete(vec![1, 2]));
         watch.by_name.insert("live-1".into(), vec![1, 3]);
         watch.probe_small_live_subset(now);
         assert!(watch.refresh_due.is_none());
@@ -3649,7 +3655,7 @@ mod tests {
             rows.push((label.clone(), json!({"tracked":true,"cwd_source":"tmux"})));
         }
         watch.indexed = true;
-        watch.live_subset = Some(std::iter::once(0).chain(2..watch.rows.len()).collect());
+        watch.live_subset = Some(catalog::LiveSubset::Complete(std::iter::once(0).chain(2..watch.rows.len()).collect()));
         let mut due = |names: &[&str], cost: Duration, previous: Option<Instant>| {
             watch.stale.clear();
             watch.refresh_due = None;

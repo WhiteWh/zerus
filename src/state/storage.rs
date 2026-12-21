@@ -161,6 +161,59 @@ pub(super) fn lock(path: Option<&Path>) -> Result<Guard> {
     lock_with(path, Guard::exclusive)
 }
 
+/// Private live-status fixture. Time the same blocking acquire as lock(None).
+/// Recovery inside lock_with already owns the state lock.
+pub(super) fn timed_hook_lock() -> Result<(Guard, Option<HookLockTiming>)> {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    let mut sample = None;
+    let guard = lock_with(None, |file| {
+        let requested = Instant::now();
+        let guard = Guard::exclusive(file)?;
+        let acquired = Instant::now();
+        let acquired_us = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros();
+        sample = Some(HookLockTiming {
+            acquired, acquired_us, wait_us: acquired.duration_since(requested).as_micros(),
+            ready_us: 0, terminal_start_us: 0, terminal_us: 0, write_start_us: 0,
+        });
+        Ok(guard)
+    })?;
+    if let Some(sample) = &mut sample {
+        sample.ready_us = sample.elapsed();
+    }
+    Ok((guard, sample))
+}
+
+pub(super) struct HookLockTiming {
+    acquired: std::time::Instant,
+    acquired_us: u128,
+    wait_us: u128,
+    ready_us: u128,
+    pub(super) terminal_start_us: u128,
+    pub(super) terminal_us: u128,
+    pub(super) write_start_us: u128,
+}
+
+impl HookLockTiming {
+    pub(super) fn elapsed(&self) -> u128 {
+        self.acquired.elapsed().as_micros()
+    }
+
+    pub(super) fn finish(self, guard: Guard) {
+        let held_us = self.elapsed();
+        drop(guard);
+        // Never block a writer on diagnostic I/O. Only numeric timings
+        // leave this process, through the invoking fake agent's pipe.
+        let _ = writeln!(std::io::stderr(), "ZERUS_HOOK_LOCK={}", json!({
+            "acquired_us": self.acquired_us,
+            "wait_us": self.wait_us,
+            "held_us": held_us,
+            "recovery_us": self.ready_us,
+            "terminal_us": self.terminal_us - self.terminal_start_us,
+            "publish_us": held_us - self.write_start_us,
+        }));
+    }
+}
+
 /// Time only a contended acquisition. Opening the lock and performing
 /// recovery are work even when another process was holding the file.
 pub(super) fn watch_lock() -> Result<(Guard, std::time::Duration)> {
@@ -1197,9 +1250,17 @@ pub(super) fn live() -> Result<Snapshot> {
 /// `live`, and from the same answer each live session's name by its immutable
 /// session ID (`$N`), which a rename keeps.
 pub(super) fn live_sessions() -> Result<(Snapshot, BTreeMap<String, String>)> {
+    Ok(pane_snapshot(backend::current().panes()?))
+}
+
+pub(super) fn live_for(record: &Value) -> Result<Snapshot> {
+    Ok(pane_snapshot(backend::current().panes_for(terminal_name(record))?).0)
+}
+
+fn pane_snapshot(rows: Vec<backend::PaneRow>) -> (Snapshot, BTreeMap<String, String>) {
     let mut result: Snapshot = BTreeMap::new();
     let mut names = BTreeMap::new();
-    for row in backend::current().panes()? {
+    for row in rows {
         if !row.session_id.is_empty() {
             names.insert(row.session_id, row.session.clone());
         }
@@ -1208,7 +1269,7 @@ pub(super) fn live_sessions() -> Result<(Snapshot, BTreeMap<String, String>)> {
             .or_default()
             .push((row.pane, row.dead, row.run_marker));
     }
-    Ok((result, names))
+    (result, names)
 }
 
 /// The terminal session `record`'s agent runs in (zerus-ucck P3b): its

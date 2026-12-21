@@ -117,3 +117,6 @@ waiting for the state lock alongside Watch's lock wait during the same
 burst. Earlier observation can overlap writes or precede certification
 and require another read. Preserve verified ownership, durable publication,
 the revision cursor and the independent terminal probe.
+
+The [hook lock measurements](2026-12-21-hook-locks.md) pair the
+two clocks and check how unrelated terminal sessions affect delivery.
