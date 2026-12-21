@@ -1112,7 +1112,7 @@ impl<'a> Watch<'a> {
             *count = count.saturating_add(1);
         }
         if self.publication_retry_until.is_some() && self.listing_due.is_some()
-            && self.small_live_subset().is_some() && (RevisionRetry::transient(cause) || cause == "revision_gap")
+            && self.can_defer_publication() && (RevisionRetry::transient(cause) || cause == "revision_gap")
         {
             // A gap cannot heal until this replacement succeeds. Repeating
             // that observation on each pulse must not restart the retry.
@@ -2242,7 +2242,7 @@ impl<'a> Watch<'a> {
             // While the index itself is behind, a walk can wait on that
             // same admission and then block the live worker for seconds.
             // A current page with unmatched stamps gets no extra time.
-            let live_budget = if !matches!(whole, Some("revision_stamp" | "journal_pending")) && self.small_live_subset().is_some() {
+            let live_budget = if !matches!(whole, Some("revision_stamp" | "journal_pending")) && self.can_defer_publication() {
                 // A burst of serialized hooks can span several publications
                 // on Mac. A short failed admission is a poor estimate of the
                 // next full walk. Keep the original probe deadline fixed.
@@ -2270,7 +2270,7 @@ impl<'a> Watch<'a> {
     }
 
     fn defer_live_retry(&mut self, now: Instant) {
-        if self.small_live_subset().is_some() && self.snapshot_sent && !self.catalog_resync {
+        if self.can_defer_publication() && self.snapshot_sent && !self.catalog_resync {
             if let (Some(until), Some(due)) = (self.publication_retry_until, &mut self.listing_due) {
                 // Leave up to three quiet pulses for the index to catch up.
                 // Never shorten cost pacing or move the five-second ceiling.
@@ -2283,8 +2283,13 @@ impl<'a> Watch<'a> {
         self.live_subset.as_ref()?.complete()
     }
 
-    fn small_live_subset(&self) -> Option<&[usize]> {
-        self.complete_live_subset().filter(|live| (1..=LIVE_REFRESH_LIMIT).contains(&live.len()))
+    // macOS can keep sampling a small live roster while its file events
+    // drain. The independent saved probe still runs and can demand a walk.
+    // This never authorizes a saved point update or advances the cursor.
+    fn can_defer_publication(&self) -> bool {
+        let covered = self.complete_live_subset().is_some()
+            || cfg!(target_os = "macos") && matches!(self.live_subset, Some(catalog::LiveSubset::Checked(..)));
+        covered && self.sample_targets().is_some()
     }
 
     fn probe_small_live_subset(&mut self, now: Instant) {
