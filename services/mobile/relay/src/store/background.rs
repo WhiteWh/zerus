@@ -4,6 +4,8 @@ use crate::{
     protocol::{ATTACHMENT_READ_GRACE, ATTACHMENT_RESULT_TTL, READS, READ_SQL},
 };
 use std::collections::BTreeSet;
+/// WhiteWh fork: how long a finished session inspection stays for its phone.
+const INSPECT_RETENTION: f64 = 120.0;
 impl Store {
     pub async fn acquire_poll(&self, c: &Credential, ttl: f64) -> Result<String> {
         let mut t = self.db.begin().await?;
@@ -310,6 +312,10 @@ impl Store {
             for (predicate, threshold) in [
                 ("operation='analytics_read'".into(), at - 120.0),
                 ("operation='terminal_snapshot'".into(), at - 120.0),
+                // WhiteWh fork: a phone polls its open conversation every few
+                // seconds and each answer can be hundreds of KiB; an hour of
+                // them filled the workspace payload budget.
+                ("operation='inspect'".into(), at - INSPECT_RETENTION),
                 // The `task_exchange_history` and `task_done_history` indexes hold only these rows.
                 ("operation='task_exchange'".into(), at - 120.0),
                 ("operation='task_done'".into(), at - 120.0),
@@ -419,6 +425,7 @@ impl Store {
                             | "task_done"
                             | "model_servers"
                             | "model_server_up_result" => 120.0,
+                            "inspect" => INSPECT_RETENTION,
                             "attachment_read" | "file_read" => ATTACHMENT_RESULT_TTL,
                             _ => self.db.cfg.retention.min(3600) as f64,
                         }
