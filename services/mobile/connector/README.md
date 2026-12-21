@@ -177,6 +177,28 @@ receipt. The phone verifies the envelope before expanding at most 1 MiB.
 Earlier gateways and recovery before sealing may send the original full
 receipt. Once sealed, exact retries reuse the stored ciphertext.
 
+### Encrypted snapshot refresh
+
+Every successful v2 heartbeat posts the route manifest and complete presence
+and notification signals, including withdrawals. The connector also checks
+each reader's current authorization. After an explicit successful snapshot
+acknowledgement, an unchanged route and recipient can skip the full encrypted
+upload until the first heartbeat at or after 30 seconds. This does not delay
+new replies, questions, session changes, read state or membership changes.
+
+For ordinary listings, only host metrics and each row's goal observation
+clock are ignored when comparing the prepared packet. Every upload retains
+the original values. Tiered inventory compares the exact packet, including
+its retained revision. The comparison also covers the current membership,
+recipient identity, reader opt-in and deadline.
+
+The connector keeps at most 4,096 acknowledgements in memory, one per journal
+snapshot slot. A failed heartbeat clears them. Withdrawal discards the
+affected slots. After restart the connector publishes a full snapshot even
+if it can reuse the journal's ciphertext. An unconfirmed upload invalidates
+the previous acknowledgement before any retry. The relay and phone formats
+are unchanged.
+
 ### Opt-in encrypted inventory
 
 The local encrypted gateway accepts `inventory_reader` as a computer-scoped

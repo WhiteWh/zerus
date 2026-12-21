@@ -22,6 +22,7 @@ use zerus_relay::alerts;
 
 mod chat_sync;
 mod inventory;
+mod publication;
 mod snapshot_budget;
 
 const MAX_POLL: usize = 41 * 1024 * 1024;
@@ -148,6 +149,7 @@ struct Engine<'a, N: Native> {
     profile: RefCell<Rc<Profile>>,
     machine: RefCell<Option<String>>,
     published: RefCell<HashSet<String>>,
+    snapshot_acks: RefCell<publication::Acknowledgements>,
     inventory: RefCell<Option<inventory::Retained>>,
     authorization: tokio::sync::Mutex<()>,
     native_edits_slot: bool,
@@ -505,8 +507,24 @@ impl<N: Native + 'static> Engine<'_, N> {
                 continue;
             };
             let mut expires_at = (bucket + 12) * 300;
-            let identity = checked(Identity::from_record(&current.identity))?;
             let slot = format!("{route}/{}", recipient.device_id);
+            let change = zerus_relay::json::digest(encoded(&(
+                &snapshot.listing_digest,
+                &current.membership.head,
+                recipient,
+                opted_in,
+                opt_in_until,
+                tiered,
+            ))?);
+            if self
+                .snapshot_acks
+                .borrow_mut()
+                .current(&slot, &change, crate::now() as u64)
+            {
+                delivered = true;
+                continue;
+            }
+            let identity = checked(Identity::from_record(&current.identity))?;
             let mut fingerprint_input = vec![
                 json!(zerus_relay::json::digest(plain)),
                 json!(current.membership.head),
@@ -552,7 +570,7 @@ impl<N: Native + 'static> Engine<'_, N> {
             if body.len() > MAX_SMALL {
                 return Err(Failure::Retry);
             }
-            call(
+            let response = call(
                 self.relay,
                 Method::POST,
                 "/v2/node/snapshot",
@@ -560,6 +578,11 @@ impl<N: Native + 'static> Engine<'_, N> {
                 MAX_SMALL,
             )
             .await?;
+            if response["ok"] == true {
+                self.snapshot_acks
+                    .borrow_mut()
+                    .acknowledged(slot, change, now);
+            }
             delivered = true;
         }
         if !delivered && snapshot.for_reader(false).is_none() {
@@ -687,11 +710,18 @@ impl<N: Native + 'static> Engine<'_, N> {
             })
             .collect();
         journal(self.connector.journal.encrypted_drop_snapshots(&slots))?;
+        self.snapshot_acks.borrow_mut().retain(&slots);
         Ok(())
     }
     async fn heartbeats(&self) -> Result<()> {
         loop {
-            match self.heartbeat().await {
+            let result = self.heartbeat().await;
+            if result.is_err() {
+                // A failed manifest, listing or signal may have removed a
+                // route remotely. Reconcile from full snapshots on recovery.
+                self.snapshot_acks.take();
+            }
+            match result {
                 Ok(()) => {}
                 Err(Failure::Fatal(e)) => return Err(Failure::Fatal(e)),
                 Err(Failure::Retry | Failure::CachePressure) => runtime::log(
@@ -1161,6 +1191,7 @@ pub async fn run<N: Native + 'static>(
         profile: RefCell::new(Rc::new(profile)),
         machine: RefCell::new(None),
         published: RefCell::default(),
+        snapshot_acks: RefCell::default(),
         inventory: RefCell::default(),
         authorization: tokio::sync::Mutex::new(()),
         native_edits_slot,
@@ -1505,6 +1536,7 @@ mod tests {
                 profile: RefCell::new(Rc::new(workspace::load_active(&self.private_dir).unwrap())),
                 machine: RefCell::new(Some(MACHINE.into())),
                 published: RefCell::default(),
+                snapshot_acks: RefCell::default(),
                 inventory: RefCell::default(),
                 authorization: tokio::sync::Mutex::new(()),
                 native_edits_slot: true,

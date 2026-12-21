@@ -5,6 +5,7 @@
 use super::*;
 use zerus_mobile_crypto::{self as crypto, DevicePublic, Identity};
 
+pub(crate) const SNAPSHOT_SLOTS: usize = 4096;
 const IDENTITIES: i64 = 1_000_000;
 const PAYLOAD_BYTES: i64 = 256 * 1024 * 1024;
 const INVENTORY_READER_SECONDS: u64 = 24 * 60 * 60;
@@ -535,7 +536,7 @@ impl Journal {
                 |r| r.get(0),
             )
             .optional()?;
-        if count + if old.is_some() { 0 } else { 1 } > 4096
+        if count + if old.is_some() { 0 } else { 1 } > SNAPSHOT_SLOTS as i64
             || bytes - old.unwrap_or(0) + envelope.len() as i64 > 64 * 1024 * 1024
         {
             return Err(refused(RETAINED_LIMIT));
@@ -547,10 +548,10 @@ impl Journal {
     pub fn encrypted_drop_snapshots(&self, valid_slots: &HashSet<String>) -> Result<()> {
         let slots: Vec<String> = self
             .db
-            .prepare("SELECT slot FROM encrypted_snapshots LIMIT 4097")?
-            .query_map([], |r| r.get(0))?
+            .prepare("SELECT slot FROM encrypted_snapshots LIMIT ?")?
+            .query_map([SNAPSHOT_SLOTS + 1], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        if slots.len() > 4096 {
+        if slots.len() > SNAPSHOT_SLOTS {
             return Err(refused(RETAINED_LIMIT));
         }
         let tx = self.db.unchecked_transaction()?;

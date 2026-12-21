@@ -27,6 +27,7 @@ const INVALID_CURSOR: &str = "Inventory cursor is invalid";
 const INVALID_PAYLOAD: &str = "Invalid inventory request";
 
 pub(super) struct Snapshot {
+    pub(super) listing_digest: String,
     legacy: Option<Vec<u8>>,
     tiered: Option<Vec<u8>>,
     pub(super) retained: Option<Retained>,
@@ -42,6 +43,7 @@ impl Snapshot {
         let retainable = opted_in && plain.len() <= RETAINED_BYTES;
         match snapshot_budget::fit(&mut row, plain) {
             Ok(plain) => Ok(Self {
+                listing_digest: super::publication::listing_digest(&mut row)?,
                 legacy: Some(plain),
                 tiered: None,
                 retained: retainable.then(|| Retained::complete(row)).flatten(),
@@ -49,6 +51,8 @@ impl Snapshot {
             Err(Failure::Retry) if retainable => {
                 let (plain, retained) = tier(row, signals)?;
                 Ok(Self {
+                    // A tiered packet is inseparable from the exact retained revision.
+                    listing_digest: zerus_relay::json::digest(&plain),
                     legacy: None,
                     tiered: Some(plain),
                     retained: Some(retained),

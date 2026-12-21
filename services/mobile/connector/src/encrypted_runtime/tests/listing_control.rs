@@ -174,6 +174,7 @@ struct Receiver {
     url: String,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     rows: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    confirm: std::sync::Arc<std::sync::atomic::AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 impl Receiver {
@@ -189,6 +190,8 @@ impl Receiver {
         let rows = Arc::new(Mutex::new(Vec::new()));
         let stopped = Arc::clone(&stop);
         let captured = Arc::clone(&rows);
+        let confirm = Arc::new(AtomicBool::new(true));
+        let confirmed = Arc::clone(&confirm);
         let task = tokio::task::spawn_blocking(move || {
             let until = Instant::now() + Duration::from_secs(15);
             while !stopped.load(Ordering::SeqCst) && Instant::now() < until {
@@ -234,17 +237,25 @@ impl Receiver {
                     serde_json::from_slice(&bytes[start..start + length]).unwrap(),
                 );
                 captured.lock().unwrap().push(row);
-                stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                    )
-                    .unwrap();
+                let reply: &[u8] = if confirmed.load(Ordering::SeqCst) {
+                    br#"{"ok":true}"#
+                } else {
+                    b"{}"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                )
+                .unwrap();
+                stream.write_all(reply).unwrap();
             }
         });
         Self {
             url,
             stop,
             rows,
+            confirm,
             task: Some(task),
         }
     }
@@ -988,5 +999,145 @@ async fn optional_archive_preview_fits_the_packet_while_current_rows_stay_exact(
         "mandatory overflow reached the healthy receiver"
     );
     assert!(!receiver.task.as_ref().unwrap().is_finished());
+    receiver.finish().await;
+}
+
+#[tokio::test]
+async fn quiet_listings_still_signal_and_only_confirmed_snapshots_can_be_skipped() {
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    let profile = receiver.bind(&mut f);
+    let gateway = &profile.identity.device;
+    let engine = f.engine();
+    let publish = |clock, reply: &str| {
+        engine.snapshot(
+            &profile,
+            MACHINE,
+            &gateway.device_id,
+            "Private computer",
+            json!({"host":"test","metrics":{"uptime_seconds":clock},
+                "sessions":[{"name":"codex/fixture/session","goal_observed_at":clock,
+                    "phase":"ready","reply_id":reply}]}),
+            json!({"away_for":clock}),
+        )
+    };
+    let uploads = || {
+        receiver
+            .requests()
+            .into_iter()
+            .filter(|(line, _)| line.starts_with("POST /v2/node/snapshot "))
+            .collect::<Vec<_>>()
+    };
+    publish(1, "first").await.unwrap();
+    publish(2, "first").await.unwrap();
+    assert_eq!(uploads().len(), 1);
+    let signals = receiver.requests().pop().unwrap();
+    assert!(signals.0.starts_with("POST /v2/node/signals "));
+    assert_eq!(signals.1["presence"]["away_for"], 2);
+    // A changed reply must be sent immediately, with its current observations.
+    publish(3, "second").await.unwrap();
+    let packets = uploads();
+    assert_eq!(packets.len(), 2);
+    let envelope: EncryptedEnvelope =
+        serde_json::from_value(packets[1].1["envelope"].clone()).unwrap();
+    let raw = crypto::open(&f.phone, gateway, &envelope.header, &envelope).unwrap();
+    let decoded: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(decoded["snapshot"]["metrics"]["uptime_seconds"], 3);
+    assert_eq!(decoded["snapshot"]["sessions"][0]["goal_observed_at"], 3);
+    assert_eq!(decoded["snapshot"]["sessions"][0]["reply_id"], "second");
+
+    receiver.confirm.store(false, Ordering::SeqCst);
+    publish(4, "third").await.unwrap();
+    publish(4, "third").await.unwrap();
+    receiver.confirm.store(true, Ordering::SeqCst);
+    publish(5, "second").await.unwrap();
+    assert_eq!(uploads().len(), 5);
+    assert_eq!(receiver.requests().len(), 11);
+    // A new engine may reuse durable ciphertext, never a previous acknowledgement.
+    drop(engine);
+    f.engine()
+        .snapshot(
+            &profile,
+            MACHINE,
+            &gateway.device_id,
+            "Private computer",
+            json!({"host":"test","metrics":{"uptime_seconds":5},
+            "sessions":[{"name":"codex/fixture/session","goal_observed_at":5,
+                "phase":"ready","reply_id":"second"}]}),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploads().len(), 6);
+    receiver.finish().await;
+}
+
+#[tokio::test]
+async fn membership_changes_refresh_every_recipient_and_idle_routes_only_send_signals() {
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    let mut profile = receiver.bind(&mut f);
+    let engine = f.engine();
+    let listing = |sample| {
+        json!({"host":"test","metrics":{"sampled_at":sample},
+        "sessions":[{"name":"codex/fixture/session","goal_observed_at":sample,
+        "details":"a".repeat(128 * 1024)}]})
+    };
+    engine
+        .snapshot(
+            &profile,
+            MACHINE,
+            &profile.identity.device.device_id,
+            "Computer",
+            listing(0),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    let added =
+        Identity::generate("00000000-0000-4000-8000-000000000004".into(), Role::Phone).unwrap();
+    enroll_inventory_devices(&f, &mut profile, &[&added]);
+    let gateway = &profile.identity.device;
+    for sample in 1..=10 {
+        engine
+            .snapshot(
+                &profile,
+                MACHINE,
+                &gateway.device_id,
+                "Computer",
+                listing(sample),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+    }
+    let requests = receiver.requests();
+    let packets: Vec<_> = requests
+        .iter()
+        .filter(|(line, _)| line.starts_with("POST /v2/node/snapshot "))
+        .collect();
+    assert_eq!(packets.len(), 3);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v2/node/signals "))
+            .count(),
+        11
+    );
+    for phone in [&f.phone, &added] {
+        let wire = packets[1..]
+            .iter()
+            .find(|(_, body)| {
+                body["envelope"]["header"]["recipient_device_id"] == phone.public().device_id
+            })
+            .unwrap();
+        let envelope: EncryptedEnvelope =
+            serde_json::from_value(wire.1["envelope"].clone()).unwrap();
+        assert_eq!(envelope.header.membership_head, profile.membership.head);
+        let raw = crypto::open(phone, gateway, &envelope.header, &envelope).unwrap();
+        let row: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(row["snapshot"]["metrics"]["sampled_at"], 1);
+    }
     receiver.finish().await;
 }
