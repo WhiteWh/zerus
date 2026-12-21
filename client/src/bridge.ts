@@ -940,10 +940,10 @@ export async function accountDistributionProgress(handle:string,receive:(row:Acc
   if(!inTauri())return ()=>{};
   return listen<AccountDistributionProgress>("account-distribution-progress",event=>{if(event.payload.handle===handle)receive(event.payload);});
 }
-/** Sessions' explicit account chooser reads catalogs, without profile inspects. */
-export async function accountFiltersView(force = false, hosts?: string[]): Promise<AccountsView> {
+/** Catalogs only. Token reports can label unresolved profiles before the chooser shows them. */
+export async function accountFiltersView(force = false, hosts?: string[], tokenUsage = false): Promise<AccountsView> {
   if (!inTauri()) return emptyAccounts([DESKTOP_ONLY]);
-  return invoke<AccountsView>("account_filters_view", hosts ? { force, hosts } : { force });
+  return invoke<AccountsView>("account_filters_view", { force, ...(hosts && { hosts }), ...(tokenUsage && { tokenUsage }) });
 }
 
 /** The Machines view; `force` is Refresh. */

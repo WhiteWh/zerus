@@ -44,6 +44,9 @@ export interface Label {
   // An index into the UI's transient account readings. No credentials or
   // account identities travel back with the worker's aggregation.
   slot?: number;
+  profile?: string;
+  auth?: "oauth_token" | "oauth" | "api_key" | "chatgpt";
+  original?: string;
   id: string;
   name: string;
   agent?: string;
@@ -80,6 +83,7 @@ export interface Query {
   offset: number;
   unknown: string;
   unassigned: string;
+  aliases?: Record<string, string>;
 }
 export interface Sum {
   total: number;
@@ -146,7 +150,7 @@ export const tableSize = 20,
 
 const search = (names: Names, l: Label, term: string) =>
   !term ||
-  [l.name, l.agent, l.machine, names.project.get(l.project ?? "")?.name]
+  [l.name, l.original, l.profile, l.agent, l.machine, names.project.get(l.project ?? "")?.name]
     .join(" ")
     .toLowerCase()
     .includes(term.trim().toLowerCase());
@@ -161,13 +165,30 @@ export const providers: Record<string, string> = {
   hermes: "Hermes",
   opencode: "OpenCode",
 };
+export function accountName(label: Label, aliases?: Query["aliases"]): Label {
+  const name = label.original ?? label.name;
+  const alias = aliases?.[label.id];
+  if (alias) return { ...label, original: name, name: alias };
+  return label.original ? { ...label, original: undefined, name } : label;
+}
+
 function identity(names: Names, q: Query, k: Group, id: string, agent?: string): Label {
   if (k === "component") return { id, name: id };
   if (k === "provider") return { id, name: providers[id] || id, agent: id };
   if (k === "machine") return { id, name: names.machines?.get(id) || id };
   if (k === "account" && !id) return { id, name: q.unassigned };
   const known = k === "account" || k === "session" || k === "project" ? names[k].get(id) : undefined;
-  const anonymous = k === "session" || k === "account";
+  if (k === "account") {
+    const suffix = id.slice(id.lastIndexOf(":") + 1).slice(0, 7);
+    const label = known ?? {
+      id,
+      name: ((agent && providers[agent]) || q.unknown) + " " + suffix,
+      agent,
+      machine: names.machines?.get(id.split(":")[0]),
+    };
+    return accountName(label, q.aliases);
+  }
+  const anonymous = k === "session";
   return (
     known ?? {
       id,
@@ -186,7 +207,7 @@ export function snapshot(facts: Fact[], names: Names) {
   let result: ReturnType<typeof aggregate>;
   let options: Label[] = [];
   return (q: Query): Result => {
-    const scope = JSON.stringify([q.time, q.unknown, q.unassigned]);
+    const scope = JSON.stringify([q.time, q.unknown, q.unassigned, q.aliases]);
     const current = JSON.stringify([scope, q.group, q.sort, q.desc, q.focus, q.filters, q.color]);
     if (groupKey !== current) {
       result = aggregate(facts, names, q);

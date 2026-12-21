@@ -621,3 +621,14 @@
 .tu-page .an-read { margin-top:16px; }
 .tu-page details summary { cursor:pointer; padding:8px 0; }
 .tu-page .an-read .tu-count { display:inline-flex; margin-left:6px; }
+
+.tu-profile-dialog {
+  width: min(390px, 94vw);
+}
+.tu-profile-dialog .field {
+  width: 100%;
+  margin: 10px 0 6px;
+}
+.tu-profile-dialog small {
+  color: var(--z-color-muted);
+}
