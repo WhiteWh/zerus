@@ -106,6 +106,24 @@ class Recovery(unittest.TestCase):
     def test_claude_delivery_acknowledgement_and_cancel(self):self.exercise('claude')
     def test_kimi_delivery_acknowledgement_and_cancel(self):self.exercise('kimi')
 
+    def test_claude_truncated_stream_uses_network_continuation(self):
+        self.prepare('claude')
+        detail = 'API Error: Claude CLI stream ended before message_stop'
+        self.hook('StopFailure', error_message=detail)
+        self.tick()
+        info = self.inspect()
+        self.assertEqual(info['recovery_error_class'], 'network')
+        job = info['recovery']
+        self.assertEqual((job['state'], job['class'], job['action']),
+                         ('waiting', 'network', 'continue_message'))
+        self.assertEqual(self.received(), b'')
+        self.command('recovery', 'action', payload=dict(name=self.name, id=job['id'], action='now'))
+        self.tick()
+        self.wait_for(lambda: self.received().endswith(b'\r'))
+        self.tick()
+        self.assertEqual(self.received().count(b'[HGS automatic recovery]'), 1)
+        self.assertEqual(self.inspect()['recovery']['attempt'], 1)
+
     def pending_codex_with_age(self, age):
         self.prepare('codex');self.tick();job=self.inspect()['recovery']
         self.command('recovery','action',payload=dict(name=self.name,id=job['id'],action='now'))
