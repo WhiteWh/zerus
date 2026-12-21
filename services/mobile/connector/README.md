@@ -39,6 +39,21 @@ existing Rust copy. Installation does not start or switch a gateway. Follow the
 explicit [per-computer cutover](../../../docs/mobile-deployment.md#move-a-computer-to-the-rust-connector)
 procedure; existing Python gateways remain supported until they move.
 
+In encrypted workspaces, the local computer publishes before peer discovery.
+Each successful local refresh can start one guarded inventory and a complete
+route manifest. Up to four peers collect listings concurrently. Their uploads
+run one at a time in completion order and recheck each binding before release.
+Local refreshes continue while that batch runs. The connector waits one poll
+interval after polling peers, then uses the next successful local refresh.
+It never queues missed polls or sends a partial manifest that would withdraw
+the other routes.
+
+On Unix, the capability check and the guarded remote command share one
+short-lived SSH supervisor. Its shell detection lasts only for that call.
+The supervisor reloads the enabled route and checks the connection options
+after the capability check. A changed route receives no request. The remote
+helper still verifies the exact target machine before native dispatch.
+
 With native `hooks-health-v1`, `hooks_status` reads content-free configuration and
 observed-callback metadata for an exact current session/run/conversation. Unknown
 native trust/effective settings remain unknown. No account-wide or repair call

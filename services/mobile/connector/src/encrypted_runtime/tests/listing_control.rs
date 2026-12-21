@@ -179,6 +179,10 @@ struct Receiver {
 }
 impl Receiver {
     fn new() -> Self {
+        Self::with_membership(Value::Null)
+    }
+    fn with_membership(membership: Value) -> Self {
+        let membership = serde_json::to_vec(&membership).unwrap();
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc, Mutex,
@@ -234,10 +238,16 @@ impl Receiver {
                 }
                 let row = (
                     header.lines().next().unwrap().to_owned(),
-                    serde_json::from_slice(&bytes[start..start + length]).unwrap(),
+                    if length == 0 {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(&bytes[start..start + length]).unwrap()
+                    },
                 );
                 captured.lock().unwrap().push(row);
-                let reply: &[u8] = if confirmed.load(Ordering::SeqCst) {
+                let reply: &[u8] = if header.starts_with("GET /v2/node/membership?") {
+                    &membership
+                } else if confirmed.load(Ordering::SeqCst) {
                     br#"{"ok":true}"#
                 } else {
                     b"{}"
@@ -1139,5 +1149,99 @@ async fn membership_changes_refresh_every_recipient_and_idle_routes_only_send_si
         let row: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(row["snapshot"]["metrics"]["sampled_at"], 1);
     }
+    receiver.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_peer_never_blocks_local_or_fast_peer_and_cannot_publish_after_withdrawal() {
+    let mut f = Fixture::new();
+    let settings = &mut Rc::get_mut(&mut f.connector).unwrap().settings;
+    settings.interval = 0.05;
+    settings.default_timeout = 10.0;
+    let profile = workspace::load_active(&f.private_dir).unwrap();
+    let receiver = Receiver::with_membership(json!({
+        "changes": [], "membership_revision": profile.membership.revision,
+        "membership_head": profile.membership.head
+    }));
+    receiver.bind(&mut f);
+    let native = &f.connector.native;
+    let mut peers = ["one", "two"].map(|via| {
+        let machine = uuid::Uuid::new_v4().to_string();
+        (crate::fleet::route_id(via, &machine), via, machine)
+    });
+    peers.sort();
+    let [(slow, via, _), (fast, _, _)] = &peers;
+    *native.slow_peer.borrow_mut() = via.to_string();
+    *native.peers.borrow_mut() = peers
+        .iter()
+        .map(|(_, via, id)| json!({"via":via,"machine_id":id,"name":via,"online":true}))
+        .collect();
+    let engine = f.engine();
+    let gateway = &profile.identity.device.device_id;
+    let signals = |route: &str| {
+        receiver
+            .requests()
+            .iter()
+            .filter(|(_, body)| body["complete_route"] == route)
+            .count()
+    };
+    let scenario = async {
+        native.peer_started.wait().await;
+        let first = signals(gateway);
+        assert!(first >= 1);
+        while signals(gateway) < first + 2 || signals(fast) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            native
+                .observation
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .inventory_reads,
+            1
+        );
+        assert_eq!(signals(slow), 0);
+        let manifests: Vec<_> = receiver
+            .requests()
+            .into_iter()
+            .filter(|(path, _)| path.starts_with("POST /v2/node/routes "))
+            .collect();
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].1["routes"].as_array().unwrap().len(), 3);
+        // Model a previously published route withdrawn during the slow listing.
+        engine.published.borrow_mut().insert(slow.clone());
+        f.connector
+            .fleet
+            .as_ref()
+            .unwrap()
+            .routes
+            .borrow_mut()
+            .remove(slow);
+        native.peers.borrow_mut().retain(|row| row["via"] != *via);
+        native.peer_release.set();
+        while signals(fast) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rows = receiver.requests();
+        assert!(rows
+            .iter()
+            .any(|(path, _)| path.starts_with(&format!("DELETE /v2/node/routes/{slow} "))));
+        assert!(!rows
+            .iter()
+            .any(|(_, body)| body["envelope"]["header"]["route_id"] == *slow));
+        assert_eq!(signals(slow), 0);
+    };
+    let run = async {
+        if let Either::Left(_) =
+            future::select(Box::pin(engine.heartbeats()), Box::pin(scenario)).await
+        {
+            panic!("heartbeat loop stopped before the slow listing settled");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
     receiver.finish().await;
 }

@@ -10,6 +10,7 @@ use crate::{
     workspace::{self, Profile},
 };
 use futures_util::future::{self, Either};
+use futures_util::{stream, StreamExt};
 use http::Method;
 use serde_json::{json, Value};
 use std::{
@@ -602,23 +603,69 @@ impl<N: Native + 'static> Engine<'_, N> {
         let limit = self
             .has_inventory_reader(&profile)?
             .then_some(inventory::RETAINED_BYTES);
-        Connector::<N>::encrypted_guarded(machine.to_owned(), async {
-            let snapshot = self
-                .connector
-                .snapshot_with_output_limit(limit)
-                .await
-                .map_err(|_| Failure::Retry)?;
-            self.connector.discover().await;
-            Ok(snapshot)
-        })
+        Connector::<N>::encrypted_guarded(
+            machine.to_owned(),
+            self.connector.snapshot_with_output_limit(limit),
+        )
         .await
+        .map_err(|_| Failure::Retry)
     }
-    async fn heartbeat(&self) -> Result<()> {
+    async fn local_heartbeat(&self) -> Result<String> {
         let profile = self.refresh().await?;
         let machine = self.local_identity().await?;
         let snapshot = self.observe_local(&machine).await?;
-        let gateway = profile.identity.device.device_id.clone();
         let presence = self.connector.state.borrow().presence.clone();
+        // The relay binds and refreshes the local route on snapshot POST.
+        // Never send a local-only manifest: omissions withdraw peer routes.
+        self.snapshot(
+            &profile,
+            &machine,
+            &profile.identity.device.device_id,
+            &profile.computer_name,
+            snapshot,
+            presence,
+        )
+        .await?;
+        Ok(machine)
+    }
+    async fn discover_peers(&self, machine: &str) {
+        Connector::<N>::encrypted_guarded(machine.to_owned(), self.connector.discover()).await;
+    }
+    async fn publish_peer(
+        &self,
+        fleet: &crate::fleet::Fleet,
+        route: crate::fleet::Route,
+        uploads: &tokio::sync::Mutex<()>,
+    ) -> Result<Option<String>> {
+        let id = route.route_id.clone();
+        let Some(context) = fleet.contexts.borrow().get(&id).cloned() else {
+            return Ok(None);
+        };
+        let Ok(snapshot) = context.snapshot().await else {
+            return Ok(None);
+        };
+        let presence = context.state.borrow().presence.clone();
+        // Keep polling other native pipes while one upload awaits the relay.
+        // Recheck the binding after both the observation and the upload queue.
+        let _upload = uploads.lock().await;
+        if fleet.routes.borrow().get(&id) != Some(&route) {
+            return Ok(None);
+        }
+        let profile = self.profile.borrow().clone();
+        self.snapshot(
+            &profile,
+            &route.machine_id,
+            &id,
+            &route.name,
+            snapshot,
+            presence,
+        )
+        .await?;
+        Ok(Some(id))
+    }
+    async fn fleet_heartbeat(&self, machine: &str) -> Result<()> {
+        self.discover_peers(machine).await;
+        let gateway = self.profile.borrow().identity.device.device_id.clone();
         let mut manifest = vec![json!({"route_id":gateway,"computer_id":machine})];
         if let Some(fleet) = &self.connector.fleet {
             manifest.extend(
@@ -638,47 +685,24 @@ impl<N: Native + 'static> Engine<'_, N> {
             MAX_SMALL,
         )
         .await?;
-        self.snapshot(
-            &profile,
-            &machine,
-            &gateway,
-            &profile.computer_name,
-            snapshot,
-            presence,
-        )
-        .await?;
         let mut current = HashSet::from([gateway]);
         if let Some(fleet) = &self.connector.fleet {
             let routes: Vec<_> = fleet
                 .routes
                 .borrow()
-                .iter()
-                .map(|(id, r)| (id.clone(), r.clone()))
+                .values()
+                .filter(|r| r.online)
+                .cloned()
                 .collect();
-            for (id, route) in routes {
-                if !route.online {
-                    continue;
+            // Bound retained listings as well as native calls.
+            let uploads = tokio::sync::Mutex::new(());
+            let mut reads = stream::iter(routes)
+                .map(|route| self.publish_peer(fleet, route, &uploads))
+                .buffer_unordered(crate::fleet::PEER_SLOTS);
+            while let Some(result) = reads.next().await {
+                if let Some(id) = result? {
+                    current.insert(id);
                 }
-                let Some(context) = fleet.contexts.borrow().get(&id).cloned() else {
-                    continue;
-                };
-                let Ok(snapshot) = context.snapshot().await else {
-                    continue;
-                };
-                if fleet.routes.borrow().get(&id) != Some(&route) {
-                    continue;
-                }
-                let presence = context.state.borrow().presence.clone();
-                self.snapshot(
-                    &profile,
-                    &route.machine_id,
-                    &id,
-                    &route.name,
-                    snapshot,
-                    presence,
-                )
-                .await?;
-                current.insert(id);
             }
         }
         let old: Vec<_> = self
@@ -698,6 +722,10 @@ impl<N: Native + 'static> Engine<'_, N> {
             .await?;
             self.published.borrow_mut().remove(&route);
         }
+        // A local update can have admitted a new phone during discovery.
+        // Do not prune an in-flight local publication or use the old membership.
+        let _guard = self.authorization.lock().await;
+        let profile = self.profile.borrow().clone();
         let slots: HashSet<_> = current
             .iter()
             .flat_map(|r| {
@@ -713,32 +741,55 @@ impl<N: Native + 'static> Engine<'_, N> {
         self.snapshot_acks.borrow_mut().retain(&slots);
         Ok(())
     }
-    async fn heartbeats(&self) -> Result<()> {
-        loop {
-            let result = self.heartbeat().await;
-            if result.is_err() {
-                // A failed manifest, listing or signal may have removed a
-                // route remotely. Reconcile from full snapshots on recovery.
+    fn heartbeat_result<T>(&self, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(Failure::Fatal(e)) => Err(Failure::Fatal(e)),
+            Err(Failure::Retry | Failure::CachePressure) => {
                 self.snapshot_acks.take();
-            }
-            match result {
-                Ok(()) => {}
-                Err(Failure::Fatal(e)) => return Err(Failure::Fatal(e)),
-                Err(Failure::Retry | Failure::CachePressure) => runtime::log(
+                runtime::log(
                     "WARNING",
                     "Encrypted workspace refresh is unavailable; private transport remains closed",
-                ),
-            }
-            if runtime::until_stopped(
-                &self.connector.stopping,
-                tokio::time::sleep(Duration::from_secs_f64(self.connector.settings.interval)),
-            )
-            .await
-            .is_none()
-            {
-                return Ok(());
+                );
+                Ok(None)
             }
         }
+    }
+    async fn heartbeats(&self) -> Result<()> {
+        let interval = Duration::from_secs_f64(self.connector.settings.interval);
+        let (ready, mut ticks) = tokio::sync::watch::channel(None);
+        let local = async {
+            loop {
+                let machine = self.heartbeat_result(self.local_heartbeat().await)?;
+                ready.send_replace(machine);
+                tokio::time::sleep(interval).await;
+            }
+        };
+        let peers = async {
+            while ticks.changed().await.is_ok() {
+                let machine = ticks.borrow_and_update().clone();
+                if let Some(machine) = machine {
+                    self.heartbeat_result(self.fleet_heartbeat(&machine).await)?;
+                    // Preserve the post-poll delay for SSH even when the next
+                    // local update happens to land just after a slow batch.
+                    if self
+                        .connector
+                        .fleet
+                        .as_ref()
+                        .is_some_and(|fleet| !fleet.routes.borrow().is_empty())
+                    {
+                        tokio::time::sleep(interval).await;
+                    }
+                    // Wait for a fresh successful local cycle. Slow peers
+                    // never queue catch-up work or refresh a stale manifest.
+                    ticks.mark_unchanged();
+                }
+            }
+            Ok(())
+        };
+        // The outer stop guard drops both futures, including any pending
+        // read-only native observations. No detached polling tasks survive.
+        future::try_join(local, peers).await.map(|((), ())| ())
     }
     fn seal_receipt(
         &self,
@@ -1267,6 +1318,10 @@ mod tests {
         calls: RefCell<Vec<Vec<String>>>,
         payloads: RefCell<Vec<Option<Value>>>,
         observation: RefCell<Option<Observation>>,
+        peers: RefCell<Vec<Value>>,
+        slow_peer: RefCell<String>,
+        peer_started: runtime::Event,
+        peer_release: runtime::Event,
         task_endpoint: RefCell<Option<zerus_mobile_task_edit::Endpoint>>,
         before_edit: RefCell<Option<Box<dyn FnOnce()>>>,
         edit_timeout: std::cell::Cell<bool>,
@@ -1280,6 +1335,22 @@ mod tests {
         async fn call(&self, call: Call) -> NativeResult {
             self.calls.borrow_mut().push(call.argv.clone());
             self.payloads.borrow_mut().push(call.payload.clone());
+            if call.argv == ["swarm", "mobile-peer", "--json"] {
+                let body = call.payload.unwrap();
+                return match body["argv"][0].as_str() {
+                    Some("--help") => Ok(Output::Text(String::new())),
+                    Some("ls") => {
+                        if body["via"] == self.slow_peer.borrow().as_str() {
+                            self.peer_started.set();
+                            self.peer_release.wait().await;
+                        }
+                        Ok(Output::Json(json!({"host":body["via"],"sessions":[]})))
+                    }
+                    Some("swarm") => Ok(Output::Json(json!({"schema":1,"initialized":false}))),
+                    Some("account") => Ok(Output::Json(json!({"profiles":[]}))),
+                    _ => Err(NativeError::Failed(crate::native::FAILED)),
+                };
+            }
             if call.argv
                 == [
                     "--expect-machine",
@@ -1383,7 +1454,7 @@ mod tests {
                     ["swarm", "mobile-peers", "--json"] => {
                         observation.inventory_reads += 1;
                         Ok(Output::Json(json!({"schema": 1,
-                            "local": {"machine_id": observation.machine}, "peers": []})))
+                            "local": {"machine_id": observation.machine}, "peers": *self.peers.borrow()})))
                     }
                     _ => Err(NativeError::Failed(crate::native::FAILED)),
                 };
@@ -2123,6 +2194,7 @@ mod tests {
         });
         let engine = f.engine();
         engine.observe_local(MACHINE).await.unwrap();
+        engine.discover_peers(MACHINE).await;
         let calls = f.connector.native.calls.borrow();
         assert!(calls.iter().all(|argv| {
             argv.starts_with(&["--expect-machine".to_owned(), MACHINE.to_owned()])
@@ -2169,6 +2241,7 @@ mod tests {
         });
         let engine = f.engine();
         engine.observe_local(MACHINE).await.unwrap();
+        engine.discover_peers(MACHINE).await;
         assert_eq!(
             f.connector.native.calls.borrow().last().unwrap(),
             &[
