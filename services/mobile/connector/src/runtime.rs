@@ -925,6 +925,52 @@ impl<N: Native + 'static> Connector<N> {
         }
     }
 
+    /// One fixed projection, negotiated at both ends of a direct route.
+    /// No client-provided command or argument participates in this read.
+    async fn peer_catalog(&self) -> Option<Value> {
+        let flags = self.flags.get();
+        if !self.peer
+            || !flags.peer_catalog
+            || !flags.task_exchange
+            || !self
+                .gateway_flags
+                .as_ref()
+                .is_some_and(|gateway| gateway.get().peer_catalog)
+        {
+            return None;
+        }
+        let now = self.clock();
+        let accounts = self.state.borrow().accounts.catalog_due(now);
+        let mut argv = vec!["__mobile-catalog", "--json"];
+        if accounts {
+            argv.push("--accounts");
+        }
+        let timeout = SWARM_TIMEOUT
+            + TASK_DIGESTS_TIMEOUT
+            + if accounts {
+                accounts::CATALOG_TIMEOUT
+            } else {
+                0.0
+            };
+        let mut bundle = self
+            .native(Call::new(argv).timeout(timeout))
+            .await
+            .ok()?
+            .json();
+        if bundle["schema"] != 1 || !bundle["projects"].is_object() {
+            return None;
+        }
+        if accounts && bundle["accounts"].is_object() {
+            let mut state = self.state.borrow_mut();
+            state.accounts.next_catalog = now + accounts::CATALOG_SECONDS;
+            state
+                .accounts
+                .apply_catalog(accounts::catalog(&bundle["accounts"]), self.wall());
+        }
+        bundle.as_object_mut()?.remove("accounts");
+        Some(bundle)
+    }
+
     /// `enrich_projects`' native part: the catalog every 15 s, the cached
     /// one (marked stale after a failed read) in between.
     async fn read_projects(&self, host: Option<Value>) -> Option<Value> {
@@ -938,26 +984,28 @@ impl<N: Native + 'static> Connector<N> {
         };
         if due {
             let snapshot = json!({"host": host.unwrap_or(Value::Null)});
-            let mut fresh = self
-                .native(Call::new(["swarm", "get"]).timeout(SWARM_TIMEOUT))
-                .await
-                .ok()
-                .and_then(|native| {
-                    let raw = native.json();
-                    if self.flags.get().session_labels
-                        && raw.get("session_id_memberships").is_none()
-                    {
-                        return None;
-                    }
-                    let primary = projects::PrimaryMemberships::read(&raw).ok()?;
-                    let mut catalog = if primary.available() {
-                        projects::normalize(&raw, &snapshot, &self.settings.binding).ok()?
-                    } else {
-                        projects::unavailable(&self.settings.binding)
-                    };
-                    primary.project(&mut catalog);
-                    Some((catalog, primary))
-                });
+            let mut bundle = self.peer_catalog().await;
+            let raw = match &mut bundle {
+                Some(batch) => Some(batch["projects"].take()),
+                None => self
+                    .native(Call::new(["swarm", "get"]).timeout(SWARM_TIMEOUT))
+                    .await
+                    .ok()
+                    .map(Output::json),
+            };
+            let mut fresh = raw.and_then(|raw| {
+                if self.flags.get().session_labels && raw.get("session_id_memberships").is_none() {
+                    return None;
+                }
+                let primary = projects::PrimaryMemberships::read(&raw).ok()?;
+                let mut catalog = if primary.available() {
+                    projects::normalize(&raw, &snapshot, &self.settings.binding).ok()?
+                } else {
+                    projects::unavailable(&self.settings.binding)
+                };
+                primary.project(&mut catalog);
+                Some((catalog, primary))
+            });
             let primary = fresh.as_ref().map(|(_, primary)| primary.clone());
             let mut fresh = fresh.take().map(|(catalog, _)| catalog);
             // Each project's phone-view digest; a failed read leaves them out.
@@ -965,9 +1013,16 @@ impl<N: Native + 'static> Connector<N> {
                 self.flags.get().task_exchange && catalog["available"] == json!(true)
             };
             if let Some(catalog) = fresh.as_mut().filter(digests) {
-                let call = Call::new(["task", "digests", "--json"]).timeout(TASK_DIGESTS_TIMEOUT);
-                if let Ok(native) = self.native(call).await {
-                    projects::apply_task_digests(catalog, &native.json());
+                if let Some(batch) = bundle {
+                    if batch["digests"].is_object() {
+                        projects::apply_task_digests(catalog, &batch["digests"]);
+                    }
+                } else {
+                    let call =
+                        Call::new(["task", "digests", "--json"]).timeout(TASK_DIGESTS_TIMEOUT);
+                    if let Ok(native) = self.native(call).await {
+                        projects::apply_task_digests(catalog, &native.json());
+                    }
                 }
             }
             let mut state = self.state.borrow_mut();

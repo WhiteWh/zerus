@@ -25,6 +25,7 @@ mod chat_sync;
 mod inventory;
 mod publication;
 mod snapshot_budget;
+mod snapshot_sync;
 
 const MAX_POLL: usize = 41 * 1024 * 1024;
 const MAX_SMALL: usize = 2 * 1024 * 1024;
@@ -151,6 +152,7 @@ struct Engine<'a, N: Native> {
     machine: RefCell<Option<String>>,
     published: RefCell<HashSet<String>>,
     snapshot_acks: RefCell<publication::Acknowledgements>,
+    snapshot_sync: RefCell<snapshot_sync::Snapshots>,
     inventory: RefCell<Option<inventory::Retained>>,
     authorization: tokio::sync::Mutex<()>,
     native_edits_slot: bool,
@@ -509,7 +511,14 @@ impl<N: Native + 'static> Engine<'_, N> {
             };
             let mut expires_at = (bucket + 12) * 300;
             let slot = format!("{route}/{}", recipient.device_id);
+            let sync = !tiered
+                && self.snapshot_sync.borrow_mut().enabled(
+                    &current.membership.head,
+                    &recipient.device_id,
+                    crate::now() as u64,
+                );
             let change = zerus_relay::json::digest(encoded(&(
+                sync,
                 &snapshot.listing_digest,
                 &current.membership.head,
                 recipient,
@@ -521,13 +530,27 @@ impl<N: Native + 'static> Engine<'_, N> {
                 .snapshot_acks
                 .borrow_mut()
                 .current(&slot, &change, crate::now() as u64)
+                && !self
+                    .snapshot_sync
+                    .borrow()
+                    .full_due(&slot, crate::now() as u64)
             {
                 delivered = true;
                 continue;
             }
             let identity = checked(Identity::from_record(&current.identity))?;
+            let frame = if sync {
+                self.snapshot_sync
+                    .borrow()
+                    .frame(&slot, machine, plain, crate::now() as u64)?
+            } else {
+                None
+            };
+            let wire = frame
+                .as_ref()
+                .map_or(plain, |packet| packet.bytes.as_slice());
             let mut fingerprint_input = vec![
-                json!(zerus_relay::json::digest(plain)),
+                json!(zerus_relay::json::digest(wire)),
                 json!(current.membership.head),
                 json!(recipient),
                 json!(bucket),
@@ -553,7 +576,7 @@ impl<N: Native + 'static> Engine<'_, N> {
                     OperationClass::Read,
                     expires_at,
                 );
-                let envelope = checked(crypto::seal(&identity, recipient, header, plain))?;
+                let envelope = checked(crypto::seal(&identity, recipient, header, wire))?;
                 let text = String::from_utf8(encoded(&envelope)?).map_err(|_| Failure::Retry)?;
                 journal(self.connector.journal.encrypted_save_snapshot(
                     &slot,
@@ -580,6 +603,9 @@ impl<N: Native + 'static> Engine<'_, N> {
             )
             .await?;
             if response["ok"] == true {
+                self.snapshot_sync
+                    .borrow_mut()
+                    .confirmed(&slot, plain, frame.as_ref(), now);
                 self.snapshot_acks
                     .borrow_mut()
                     .acknowledged(slot, change, now);
@@ -739,6 +765,7 @@ impl<N: Native + 'static> Engine<'_, N> {
             .collect();
         journal(self.connector.journal.encrypted_drop_snapshots(&slots))?;
         self.snapshot_acks.borrow_mut().retain(&slots);
+        self.snapshot_sync.borrow_mut().retain(&slots);
         Ok(())
     }
     fn heartbeat_result<T>(&self, result: Result<T>) -> Result<Option<T>> {
@@ -983,6 +1010,10 @@ impl<N: Native + 'static> Engine<'_, N> {
         }
         // A transport preference, never a native argument. Earlier gateways
         // discard the entire binding and return a normal full inspection.
+        let sync = h.operation_class == OperationClass::Read
+            && body["operation"] == "inspect"
+            && binding[snapshot_sync::FIELD] == true
+            && h.membership_head == profile.membership.head;
         let chat = chat_sync::Preference::parse(&body, h.operation_class);
         let object = body.as_object_mut().ok_or(Failure::Retry)?;
         object.remove("encrypted_transport");
@@ -1014,7 +1045,48 @@ impl<N: Native + 'static> Engine<'_, N> {
         ))? {
             return Ok(());
         }
+        if sync {
+            self.snapshot_sync.borrow_mut().enable(
+                &profile.membership.head,
+                &sender.device_id,
+                crate::now() as u64,
+            );
+        }
         let operation = body["operation"].as_str().unwrap_or("");
+        if operation == snapshot_sync::RECOVER {
+            let now = crate::now() as u64;
+            let source = {
+                let mut sync = self.snapshot_sync.borrow_mut();
+                let payload = &body["payload"];
+                if h.operation_class == OperationClass::Read
+                    && h.membership_head == profile.membership.head
+                    && body["session"] == ""
+                    && payload.as_object().is_some_and(|p| p.len() == 1)
+                    && sync.enabled(&profile.membership.head, &sender.device_id, now)
+                {
+                    payload["base"].as_str().and_then(|expected| {
+                        sync.recover(
+                            &format!("{}/{}", h.route_id, sender.device_id),
+                            &machine,
+                            expected,
+                            now,
+                        )
+                    })
+                } else {
+                    None
+                }
+            };
+            let receipt = match source {
+                Some(base) => crate::request::receipt("completed", base, None),
+                None => crate::request::receipt(
+                    "failed",
+                    Value::Null,
+                    Some("Snapshot base unavailable"),
+                ),
+            };
+            self.seal_receipt(&profile, h, receipt)?;
+            return Ok(());
+        }
         if matches!(operation, inventory::READER | inventory::ROWS) {
             let now = crate::now() as u64;
             let receipt = if !local || h.operation_class != OperationClass::Read {
@@ -1243,6 +1315,7 @@ pub async fn run<N: Native + 'static>(
         machine: RefCell::new(None),
         published: RefCell::default(),
         snapshot_acks: RefCell::default(),
+        snapshot_sync: RefCell::default(),
         inventory: RefCell::default(),
         authorization: tokio::sync::Mutex::new(()),
         native_edits_slot,
@@ -1337,8 +1410,14 @@ mod tests {
             self.payloads.borrow_mut().push(call.payload.clone());
             if call.argv == ["swarm", "mobile-peer", "--json"] {
                 let body = call.payload.unwrap();
+                let projects = json!({"schema":1,"initialized":true,"node_id":"peer","swarm_id":"fixture",
+                    "organization":{"projects":[{"id":"project","name":"Project","folders":[],"sessions":[]}]}});
+                let digests = json!({"schema":1,"projects":{"project":{"digest":"a".repeat(64)}}});
                 return match body["argv"][0].as_str() {
-                    Some("--help") => Ok(Output::Text(String::new())),
+                    Some("--help") => Ok(Output::Text("Mobile peer catalog ABI: mobile-peer-catalog-v1\nhgs task exchange|digests --json".into())),
+                    Some("__mobile-catalog") => Ok(Output::Json(json!({"schema":1,"projects":projects,
+                        "digests":digests,"accounts":{"profiles":[]}}))),
+                    Some("task") => Ok(Output::Json(digests)),
                     Some("ls") => {
                         if body["via"] == self.slow_peer.borrow().as_str() {
                             self.peer_started.set();
@@ -1346,7 +1425,7 @@ mod tests {
                         }
                         Ok(Output::Json(json!({"host":body["via"],"sessions":[]})))
                     }
-                    Some("swarm") => Ok(Output::Json(json!({"schema":1,"initialized":false}))),
+                    Some("swarm") => Ok(Output::Json(projects)),
                     Some("account") => Ok(Output::Json(json!({"profiles":[]}))),
                     _ => Err(NativeError::Failed(crate::native::FAILED)),
                 };
@@ -1608,6 +1687,7 @@ mod tests {
                 machine: RefCell::new(Some(MACHINE.into())),
                 published: RefCell::default(),
                 snapshot_acks: RefCell::default(),
+                snapshot_sync: RefCell::default(),
                 inventory: RefCell::default(),
                 authorization: tokio::sync::Mutex::new(()),
                 native_edits_slot: true,

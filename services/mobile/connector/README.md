@@ -54,6 +54,13 @@ The supervisor reloads the enabled route and checks the connection options
 after the capability check. A changed route receives no request. The remote
 helper still verifies the exact target machine before native dispatch.
 
+When both CLIs advertise `mobile-peer-catalog-v1` and the peer supports task
+exchange, one guarded read collects projects, task digests and, when due,
+the account catalog. The peer accepts only the fixed projections and no
+input. Older peers and failed batch reads fall back to the individual calls.
+Phone support for [compressed computer snapshots](../../../docs/encrypted-workspaces.md#compressed-computer-snapshots)
+is negotiated independently for each encrypted reader.
+
 With native `hooks-health-v1`, `hooks_status` reads content-free configuration and
 observed-callback metadata for an exact current session/run/conversation. Unknown
 native trust/effective settings remain unknown. No account-wide or repair call

@@ -66,6 +66,7 @@ public struct RelayClient: Sendable {
     public static let requestLimit = 1024 * 1024
     public static let deviceName = "Zerus iOS"
 
+    let snapshotSync = SnapshotSync()
     let session: URLSession
     let workspace: SQLiteWorkspaceJournal?
     let catalogNowSeconds: @Sendable () -> Int64
