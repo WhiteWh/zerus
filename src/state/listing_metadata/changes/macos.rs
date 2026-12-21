@@ -9,6 +9,8 @@ use std::{
 
 const QUEUE_EVENTS: usize = 256;
 const PATH_BYTES: usize = 4096;
+const QUIET: Duration = Duration::from_millis(70);
+const BURST: Duration = Duration::from_millis(320);
 const CREATE_NO_DEFER: u32 = 0x2;
 const CREATE_FILE_EVENTS: u32 = 0x10;
 const CREATE_WATCH_ROOT: u32 = 0x4;
@@ -31,6 +33,58 @@ const EVENT_LOSS: u32 = EVENT_MUST_SCAN
     | EVENT_ROOT_CHANGED
     | EVENT_MOUNT
     | EVENT_UNMOUNT;
+
+// A run of different bindings can include PostToolUse followed by Stop
+// for each agent. Allow one extra window measured from the first key.
+// Neither repeated keys nor a busy stream can keep moving the limit.
+enum BindingWait {
+    Idle,
+    Single(Key, Instant),
+    Fixed(Instant),
+}
+
+impl BindingWait {
+    fn observe(&mut self, key: Key, now: Instant) -> Instant {
+        let limit = match self {
+            Self::Idle => {
+                let deadline = now + BURST;
+                *self = Self::Single(key, deadline);
+                deadline
+            }
+            Self::Single(first, deadline) if key != *first && now < *deadline => {
+                let deadline = *deadline + BURST;
+                *self = Self::Fixed(deadline);
+                deadline
+            }
+            Self::Single(_, deadline) | Self::Fixed(deadline) => *deadline,
+        };
+        limit.min(now + QUIET)
+    }
+}
+
+// The stream is recursive. Keep unrelated journal and cache traffic
+// out of the bounded queue. Never filter loss or the delivery marker.
+fn auxiliary(root: &Path, path: &Path, flags: u32) -> bool {
+    if flags & EVENT_LOSS != 0 {
+        return false;
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    relative
+        .strip_prefix("listing-metadata")
+        .is_ok_and(|rel| rel != Path::new(Directory::LISTING_BARRIER))
+        || relative.starts_with("process-index")
+        || matches!(
+            relative.to_str(),
+            Some(
+                "events.sqlite3"
+                    | "events.sqlite3-wal"
+                    | "events.sqlite3-shm"
+                    | "events.sqlite3-journal"
+            )
+        )
+}
 
 #[derive(Debug)]
 struct RawEvent {
@@ -159,14 +213,8 @@ extern "C" fn deliver(
             state.restart = true;
             continue;
         }
-        // The stream is recursive. SQLite and the worker's own leases
-        // live below this root and must never start another barrier.
         let path = Path::new(OsStr::from_bytes(bytes));
-        if *flags & EVENT_LOSS == 0
-            && path.strip_prefix(&state.root).ok()
-                .and_then(|rel| rel.strip_prefix("listing-metadata").ok())
-                .is_some_and(|rel| rel != Path::new(Directory::LISTING_BARRIER))
-        {
+        if auxiliary(&state.root, path, *flags) {
             continue;
         }
         if state.events.len() >= QUEUE_EVENTS {
@@ -314,16 +362,17 @@ impl Changes {
         // The worker has already seen several distinct bindings.
         // Use the ordinary quiet interval immediately and stop within
         // one idle poll even if more writes keep arriving.
-        self.wait_for_bindings(Duration::from_millis(70), Some(Instant::now() + Duration::from_millis(200)));
+        self.wait_for_bindings(QUIET, Some(Instant::now() + Duration::from_millis(200)));
     }
 
-    fn wait_for_bindings(&self, first: Duration, mut stop: Option<Instant>) {
+    fn wait_for_bindings(&self, first: Duration, stop: Option<Instant>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let delivered = Arc::clone(&state.delivered);
         let mut until = Instant::now() + first;
         if let Some(deadline) = stop {
             until = until.min(deadline);
         }
+        let mut wait = stop.map_or(BindingWait::Idle, BindingWait::Fixed);
         let mut checked = 0;
         loop {
             if state.restart || state.events.len() >= QUEUE_EVENTS / 2 {
@@ -331,12 +380,11 @@ impl Changes {
             }
             let now = Instant::now();
             for event in state.events.range(checked..) {
-                if event.flags & EVENT_LOSS != 0 {
+                if event.flags & EVENT_LOSS != 0 || self.requires_restart(event) {
                     return;
                 }
-                if Key::at(&self.root, &event.path).is_some() {
-                    let limit = *stop.get_or_insert(now + Duration::from_millis(320));
-                    until = limit.min(now + Duration::from_millis(70));
+                if let Some(key) = Key::at(&self.root, &event.path) {
+                    until = wait.observe(key, now);
                 }
             }
             checked = state.events.len();
@@ -396,6 +444,22 @@ impl Changes {
         self.drain(limit)
     }
 
+    fn requires_restart(&self, event: &RawEvent) -> bool {
+        let control = event.path.strip_prefix(&self.root).is_ok_and(|relative| {
+            ["renames", "name_routes", "labels"]
+                .iter()
+                .any(|path| relative.starts_with(path))
+        });
+        let existing_creation = event.flags & EVENT_CREATED != 0
+            && event.flags & (EVENT_REMOVED | EVENT_RENAMED) == 0
+            && self.existing_namespaces.contains_key(&event.path);
+        control
+            || (event.flags & EVENT_IS_DIR != 0
+                && event.flags & (EVENT_CREATED | EVENT_REMOVED | EVENT_RENAMED) != 0
+                && self.namespaces.contains(&event.path)
+                && !existing_creation)
+    }
+
     pub fn drain(&mut self, limit: usize) -> anyhow::Result<Batch> {
         let mut batch = Batch {
             entries: 0,
@@ -450,20 +514,8 @@ impl Changes {
                 );
                 continue;
             }
-            let rename = event.path.starts_with(self.root.join("renames"));
-            let control = rename
-                || ["name_routes", "labels"]
-                    .iter()
-                    .any(|path| event.path.starts_with(self.root.join(path)));
-            let existing_creation = event.flags & EVENT_CREATED != 0
-                && event.flags & (EVENT_REMOVED | EVENT_RENAMED) == 0
-                && self.existing_namespaces.contains_key(&event.path);
-            let namespace = event.flags & EVENT_IS_DIR != 0
-                && event.flags & (EVENT_CREATED | EVENT_REMOVED | EVENT_RENAMED) != 0
-                && self.namespaces.contains(&event.path)
-                && !existing_creation;
-            if control || namespace {
-                batch.rename = rename;
+            if self.requires_restart(&event) {
+                batch.rename = event.path.starts_with(self.root.join("renames"));
                 batch.restart = true;
                 break;
             }

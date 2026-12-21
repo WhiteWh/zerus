@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -149,6 +150,31 @@ class HookJournal:
             self.times.setdefault("last_post_tool", []).append(post - start)
             self.times.setdefault("last_stop", []).append(last - start)
 
+    def exits(self, root, start):
+        """Check each current pair after Watch delivery, outside the timed interval."""
+        waiting = {root / ("tool-exits-" + str(uuid.UUID(run))) for run in self.runs}
+        pairs = []
+
+        def complete():
+            for path in waiting.copy():
+                try:
+                    started, post, stop = json.loads(path.read_text())
+                except FileNotFoundError:
+                    continue
+                if started / 1e6 < start:
+                    continue
+                if not started <= post <= stop:
+                    raise RuntimeError("Unexpected tool hook exit timestamps")
+                pairs.append((started, post, stop))
+                waiting.remove(path)
+            return not waiting
+
+        wait_for(complete, [], timeout=5)
+        self.times.setdefault("last_post_exit", []).append(max(p for _, p, _ in pairs) / 1e6 - start)
+        self.times.setdefault("last_stop_exit", []).append(max(t for _, _, t in pairs) / 1e6 - start)
+        self.times.setdefault("post_duration", []).extend((p - s) / 1e6 for s, p, _ in pairs)
+        self.times.setdefault("stop_duration", []).extend((t - p) / 1e6 for _, p, t in pairs)
+
 
 def transitions(args, fixture, names, times, after_group=None, before_group=None):
     journal = None
@@ -162,6 +188,8 @@ def transitions(args, fixture, names, times, after_group=None, before_group=None
         action = activity
         if args.tool_events:
             action = "bench-tool-start" if activity == "busy" else "bench-tool-stop"
+            if args.tool_exits and activity == "idle":
+                action = "bench-tool-stop-timed"
         for name in names:
             if command:
                 command.append(";")
@@ -175,6 +203,8 @@ def transitions(args, fixture, names, times, after_group=None, before_group=None
             yield i, activity, status, start
         if args.journal:
             journal.check(activity, start)
+            if args.tool_exits and activity == "idle":
+                journal.exits(fixture.root, start)
         if after_group:
             after_group(i, status, start, journal)
     if args.journal:
@@ -306,8 +336,9 @@ def walk_observation(before, after, start_ms, delivery_ms):
     if not walk:
         return None
     launches = after["counts"]["full_walks"] - before["counts"]["full_walks"]
-    held = (not launches and not before["walk"]["finish_us"]
-            and before["walk"]["start_us"] == walk["start_us"])
+    previous = before.get("walk")
+    held = (not launches and previous and not previous["finish_us"]
+            and previous["start_us"] == walk["start_us"])
     if launches != 1 and not held:
         return None
     queued, start, finish = (walk[key] / 1000 for key in ("queued_us", "start_us", "finish_us"))
@@ -364,6 +395,8 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
             raise RuntimeError("This Watch build does not report walk dispatch")
         if args.idle_before or args.idle_after:
             active = process_cpu(watch.process)
+            if worker:
+                worker_active = process_cpu(worker)
             active_start = time.monotonic()
         late_rows = 0
 
@@ -403,6 +436,9 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
             if journal:
                 deliveries.setdefault("last_event_to_" + status, []).append(
                     samples[-1] - journal.times["journal_last"][-1])
+                if args.tool_exits and status == "ready":
+                    deliveries.setdefault("last_exit_to_ready", []).append(
+                        samples[-1] - journal.times["last_stop_exit"][-1])
             report = watch.listing_counters(200 + i, check_catalog=count_late if journal else None)
             if args.stages:
                 current = report.get("walk")
@@ -439,7 +475,7 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
         trace = publisher_trace(fixture) if args.trace_publishers else contextlib.nullcontext()
         with trace as publishers:
             times = {}
-            callback = after_group if args.verbose or args.stages else None
+            callback = after_group if args.verbose or args.stages or args.tool_exits else None
             gate = wait_for_walk if args.during_walk or args.start_during_walk else None
             for i, activity, status, start in transitions(args, fixture, runs, times, callback, gate):
                 pending = keys.copy()
@@ -472,6 +508,8 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
         if args.idle_before or args.idle_after:
             cpu["active_wall_seconds"] = round(time.monotonic() - active_start, 3)
             cpu["active_seconds"] = round(process_cpu(watch.process) - active, 3)
+            if worker:
+                worker_cpu["active_seconds"] = round(process_cpu(worker) - worker_active, 3)
         index = advances(fixture, runs, activity, baseline, accounting)
         report = watch.listing_counters(2, check_catalog=count_late if args.journal else None)
         counters = report["counts"]
@@ -494,7 +532,7 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
             if "quiet_polls" in final:
                 cpu["after_quiet_polls"] = final["quiet_polls"] - counters["quiet_polls"]
         print(json.dumps(dict(platform=sys.platform, jitter=args.jitter, tool_events=args.tool_events,
-                              saved=args.saved, events=len(samples),
+                              tool_exits=args.tool_exits, saved=args.saved, events=len(samples),
                               live=len(runs), index=index, extra_walks=counters["full_walks"] - before["counts"]["full_walks"],
                               publishers=publishers, hold_publisher_ms=args.hold_publisher_ms, idle_before=args.idle_before,
                               cumulative_ms=elapsed_ms(report, before), late_rows=late_rows,
@@ -677,6 +715,7 @@ def main():
     parser.add_argument("--revision-gap", action="store_true",
                         help="Raise the private revision floor after the first group during a replacement.")
     parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion in Watch.")
+    parser.add_argument("--tool-exits", action="store_true", help="Measure the actual completion of both tool hooks.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count publisher retries and gaps.")
     parser.add_argument("--hold-publisher-ms", type=int, default=0,
@@ -692,6 +731,8 @@ def main():
         parser.error("Expected 0–50,000 history events.")
     if args.tool_events and not args.watch_only:
         parser.error("--tool-events requires --watch-only")
+    if args.tool_exits and not (args.tool_events and args.journal and args.events >= 2):
+        parser.error("--tool-exits requires --tool-events --journal and at least two groups")
     if args.stages and args.watch_only and not args.journal:
         parser.error("--stages with --watch-only requires --journal")
     if args.during_walk and not (args.watch_only and args.stages and args.journal):

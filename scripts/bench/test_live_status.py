@@ -5,12 +5,40 @@ import runpy
 import sqlite3
 import tempfile
 import unittest
+import uuid
+from unittest import mock
 
 
 bench = runpy.run_path(str(Path(__file__).with_name("live-status.py")))
 
 
 class LiveStatusStages(unittest.TestCase):
+    def test_exit_times_wait_for_every_current_run_and_separate_each_hook(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "events.sqlite3"
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY)")
+            runs = {name: {"run_id": str(uuid.uuid4())} for name in ("a", "b")}
+            journal = bench["HookJournal"](path, runs, True)
+            a, b = [root / ("tool-exits-" + run["run_id"]) for run in runs.values()]
+            a.write_text(json.dumps([2_000_000, 6_000_000, 8_000_000]))
+            b.write_text(json.dumps([0, 100, 200]))
+
+            def update(_):
+                b.write_text(json.dumps([3_000_000, 5_000_000, 9_000_000]))
+
+            with mock.patch("time.sleep", side_effect=update) as retry:
+                journal.exits(root, 1)
+            retry.assert_called_once()
+            self.assertEqual(journal.times["last_post_exit"], [5])
+            self.assertEqual(journal.times["last_stop_exit"], [8])
+            self.assertCountEqual(journal.times["post_duration"], [4, 2])
+            self.assertCountEqual(journal.times["stop_duration"], [2, 4])
+            b.write_text(json.dumps([3_000_000, 9_000_000, 5_000_000]))
+            with self.assertRaises(RuntimeError):
+                journal.exits(root, 1)
+
     def test_only_one_complete_overlapping_walk_is_counted(self):
         observe = bench["walk_observation"]
         before = dict(counts=dict(full_walks=5))
@@ -27,6 +55,10 @@ class LiveStatusStages(unittest.TestCase):
             self.assertIsNone(observe(before, dict(after, walk=walk | change), 6, 11))
         for count in (5, 7):
             self.assertIsNone(observe(before, dict(after, counts=dict(full_walks=count)), 6, 11))
+        inflight = dict(after, walk=dict(walk, finish_us=0))
+        self.assertEqual(observe(inflight, after, 6, 11), observe(before, after, 6, 11))
+        inflight["walk"]["start_us"] -= 1
+        self.assertIsNone(observe(inflight, after, 6, 11))
 
     def test_watch_read_requires_an_exact_journal_interval(self):
         classify = bench["refresh_times"]
