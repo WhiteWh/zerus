@@ -9,6 +9,7 @@ use std::{
 
 const QUEUE_EVENTS: usize = 256;
 const PATH_BYTES: usize = 4096;
+const SINGLE_QUIET: Duration = Duration::from_millis(32);
 const QUIET: Duration = Duration::from_millis(70);
 const BURST: Duration = Duration::from_millis(320);
 const CREATE_NO_DEFER: u32 = 0x2;
@@ -58,7 +59,10 @@ impl BindingWait {
             }
             Self::Single(_, deadline) | Self::Fixed(deadline) => *deadline,
         };
-        limit.min(now + QUIET)
+        // A single binding can publish in time for Watch's first retry.
+        // A second binding and a continuation still get the wider window.
+        let quiet = if matches!(self, Self::Single(..)) { SINGLE_QUIET } else { QUIET };
+        limit.min(now + quiet)
     }
 }
 
@@ -562,16 +566,23 @@ impl Changes {
 
     #[cfg(test)]
     pub(in crate::state::listing_metadata) fn inject_at(&self, path: &Path, flags: u32) {
-        let mut state = self.state.lock().unwrap();
-        if state.events.len() == QUEUE_EVENTS {
-            state.restart = true;
-            return;
+        self.injector(path, flags)();
+    }
+
+    #[cfg(test)]
+    pub(in crate::state::listing_metadata) fn injector(
+        &self, path: &Path, flags: u32,
+    ) -> impl FnOnce() + Send + 'static {
+        let queue = Arc::clone(&self.state);
+        let path = path.to_owned();
+        move || {
+            let mut state = queue.lock().unwrap();
+            if state.events.len() == QUEUE_EVENTS {
+                state.restart = true;
+                return;
+            }
+            state.events.push_back(RawEvent { id: 0, path, flags });
         }
-        state.events.push_back(RawEvent {
-            id: 0,
-            path: path.to_path_buf(),
-            flags,
-        });
     }
 }
 
