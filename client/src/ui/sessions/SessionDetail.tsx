@@ -114,7 +114,6 @@ function Header() {
   const copies = createMemo(() => copyEntries(s(), details()));
   const mark = createMemo(() => markEntry(s()));
   const slot = () => headerClearSlot(!subagentOpen() && !isRetiredAgy(s(), details()), s().state);
-  // Stopped and paused sessions use Clear's toolbar position for Resume.
   const resume = () => slot() === "fresh" && !act().change.disabled ? act().change : undefined;
   const fresh = createMemo(() => freshActionEntry(s(), true));
   // Clear session goes through the composer's clear_context (Qt's clearContext): its dialog shows the identity it sends back.
@@ -157,6 +156,10 @@ function Header() {
         </div>
         <div class="dh-actions">
           <span class={`hbadge t-${tone()}`}>{headerCaption()}</span>
+          <Show when={resume()}>{(entry) =>
+            <button type="button" class="icon-btn" data-tip={entry().label} aria-label={entry().label}
+              onClick={() => resume()?.action()}><Icon name="play" size={16} /></button>
+          }</Show>
           <button class="icon-btn" data-tip={folders().folder.hint} aria-label={tr("Open session folder in file manager")} disabled={folders().folder.disabled} onClick={() => folders().folder.action?.()}><Icon name="folder-open" size={16} /></button>
           <button class="icon-btn" data-tip={tr("Open shell in session folder")} aria-label={tr("Open shell in session folder")} disabled={folders().shell.disabled} onClick={() => folders().shell.action?.()}><Icon name="square-terminal" size={16} /></button>
           <button class="icon-btn" data-tip={identity().caption} aria-label={identity().caption} disabled={!identity().value} onClick={copyId}><Icon name="copy" size={15} /></button>
@@ -164,10 +167,6 @@ function Header() {
             <button class="icon-btn" data-tip={clear()?.reason || tr("Clear session")}
               aria-label={clear()?.running ? tr("Clearing…") : tr("Clear session")} disabled={!clear()?.enabled} onClick={() => composer.openClear()}><Icon name="clear" size={15} /></button>
           </Show>
-          <Show when={resume()}>{(entry) =>
-            <button type="button" class="icon-btn" data-tip={entry().label} aria-label={entry().label}
-              onClick={() => resume()?.action()}><Icon name="play" size={16} /></button>
-          }</Show>
           <Show when={!subagentOpen() && s().state === "archived"}><button class="btn small primary" title={act().change.hint} disabled={act().change.disabled} onClick={() => act().change.action()}><Icon name="play" size={12} />{tr("Restore")}</button></Show>
           <button class="icon-btn" data-tip={tr("Session actions")} aria-label={tr("Session actions")} onClick={(e) => setMenu({ x: e.clientX - 200, y: e.clientY + 12, items: actions() })}><Icon name="ellipsis" size={16} /></button>
         </div>
