@@ -1,4 +1,5 @@
 import { desktopService } from "./store/desktopService";
+import { liveBatch } from "./perf/liveBatch";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { emptyAccounts, emptyBatch, emptyMachines, emptyProjects, isEmptyBatch, type AccountsView, type MachinesView, type ProjectsView, type Screen, type Action, type ActivityEvent, type Batch, type ComputerId, type Details, type EditOutcome, type Outcome, type ReadMark, type Target, type TerminalConnected, type TerminalFacts, type TerminalEvent, type TerminalStatus, type TerminalTarget, type ArchivePage, type ArchivedActivity, type ProcessTarget, type Answer, type ComposerTab, type ComposerView, type Inspect, type SendReply, type SessionRef, type AttachmentRef, type Fetched, type TaskFileSource, type ConflictsPage, type DraftSource, type SavedDraftDetail, type SavedDraftsPage, type QuestionEdit, type QuestionReply, type ClearControl, emptyUsage, type TerminalFinished, type SessionUsageRef, type Usage } from "./types";
@@ -147,7 +148,10 @@ function probeCompression() {
   void decodeBatch(emptyObject).then(result => { gzip = Object.keys(result).length === 0; }, () => {});
 }
 const tauriSource: Source = {
-  next: () => invoke<unknown>("next_batch", { rowLimit: budget.rows(), gzip }).then(decodeBatch),
+  next: () => invoke<unknown>("next_batch", { rowLimit: budget.rows(), gzip }).then(reply => {
+    liveBatch?.receive();
+    return decodeBatch(reply);
+  }),
   follow: (request: FollowRequest) => invoke<void>("follow", { ...request }),
   unfollow: (computer: ComputerId, key: string) => invoke<void>("unfollow", { computer, key }),
 };
@@ -225,6 +229,7 @@ export function pump(from: Source, onBatch: (b: Batch) => void, host: PumpHost =
       (reply) => {
         const b = normalize(reply ?? {});
         if (isEmptyBatch(b)) { pull(); return; }
+        liveBatch?.decode();
         deliver(b);
       },
       (error) => {
@@ -246,7 +251,9 @@ export function pump(from: Source, onBatch: (b: Batch) => void, host: PumpHost =
       pumpStats.applied++;
       const measure = from === tauriSource && b.upserts.length >= 128 && !b.replaces.length && !b.removes.length;
       const started = measure ? performance.now() : 0;
+      liveBatch?.begin(b);
       try { onBatch(b); } catch (error) { console.error("Zerus Next: applying a batch failed", error); }
+      finally { liveBatch?.end(); }
       if (measure) budget.sample(b.upserts.length, performance.now() - started);
       pull();
     };

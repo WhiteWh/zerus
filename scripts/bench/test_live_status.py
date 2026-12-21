@@ -35,9 +35,46 @@ class LiveStatusStages(unittest.TestCase):
             self.assertEqual(journal.times["last_stop_exit"], [8])
             self.assertCountEqual(journal.times["post_duration"], [4, 2])
             self.assertCountEqual(journal.times["stop_duration"], [2, 4])
+            first, second = [run["run_id"] for run in runs.values()]
+            journal.last_by_run = {first: (10, 5), second: (11, 6)}
+            completion = bench["completion_times"]
+            sample = dict(watch=6, total=13)
+            self.assertEqual(completion(sample, journal, first),
+                             dict(stop_exit=7, journal_to_exit=2, exit_to_watch=-1, exit_to_total=6))
+            self.assertEqual(completion(sample, journal, second)["exit_to_total"], 5)
+            journal.last_by_run[first] = (10, 8)
+            with self.assertRaises(RuntimeError):
+                completion(sample, journal, first)
             b.write_text(json.dumps([3_000_000, 9_000_000, 5_000_000]))
             with self.assertRaises(RuntimeError):
                 journal.exits(root, 1)
+
+    def test_tool_membership_requires_the_same_run_and_activity(self):
+        verify = bench["verify_tools"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "binding"
+            row = dict(run_id="a", activity="busy", active_tools={"bench": {}})
+            path.write_text(json.dumps(row))
+            verify([(path, "a")], "busy", 1)
+            for change in (dict(run_id="b"), dict(activity="idle"), dict(active_tools={})):
+                path.write_text(json.dumps(row | change))
+                with self.assertRaises(RuntimeError):
+                    verify([(path, "a")], "busy", 1)
+
+    def test_visible_frame_and_optional_batch_must_belong_to_current_transition(self):
+        measure = bench["frame_times"]
+        event = dict(status="ready", seq=3, rows=100, applied=22, first=23, frame=40)
+        timing = dict(received=13, decoded=14, applying=17)
+        args = (3, 100, "ready", 10, 12)
+        self.assertNotIn("decode", measure(event, *args))
+        self.assertEqual(measure(dict(event, batch=timing), *args),
+                         dict(apply=10, first_visible=13, first=1, frames=18, total=30,
+                              service_to_ipc=1, decode=1, batch_wait=3, batch_apply=5))
+        for change in (dict(seq=1), dict(status="working"), dict(rows=99), dict(first=21),
+                       dict(batch=dict(timing, received=9)), dict(batch=dict(timing, decoded=18)),
+                       dict(batch=dict(timing, applying=23))):
+            with self.assertRaises(RuntimeError):
+                measure(event | change, *args)
 
     def test_only_one_complete_overlapping_walk_is_counted(self):
         observe = bench["walk_observation"]

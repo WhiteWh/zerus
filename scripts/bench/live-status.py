@@ -142,6 +142,7 @@ class HookJournal:
         if not start <= first <= last:
             raise RuntimeError("Unexpected hook timestamps")
         self.cursor = rows[-1][0]
+        self.last_by_run = {run: (seq, at * 1000 - start) for seq, run, _, at in rows}
         self.times["journal_first"].append(first - start)
         self.times["journal_last"].append(last - start)
         self.times["journal_span"].append(last - first)
@@ -152,11 +153,11 @@ class HookJournal:
 
     def exits(self, root, start):
         """Check each current pair after Watch delivery, outside the timed interval."""
-        waiting = {root / ("tool-exits-" + str(uuid.UUID(run))) for run in self.runs}
-        pairs = []
+        waiting = {run: root / ("tool-exits-" + str(uuid.UUID(run))) for run in self.runs}
+        pairs = {}
 
         def complete():
-            for path in waiting.copy():
+            for run, path in waiting.copy().items():
                 try:
                     started, post, stop = json.loads(path.read_text())
                 except FileNotFoundError:
@@ -165,19 +166,31 @@ class HookJournal:
                     continue
                 if not started <= post <= stop:
                     raise RuntimeError("Unexpected tool hook exit timestamps")
-                pairs.append((started, post, stop))
-                waiting.remove(path)
+                pairs[run] = (started, post, stop)
+                del waiting[run]
             return not waiting
 
         wait_for(complete, [], timeout=5)
-        self.times.setdefault("last_post_exit", []).append(max(p for _, p, _ in pairs) / 1e6 - start)
-        self.times.setdefault("last_stop_exit", []).append(max(t for _, _, t in pairs) / 1e6 - start)
-        self.times.setdefault("post_duration", []).extend((p - s) / 1e6 for s, p, _ in pairs)
-        self.times.setdefault("stop_duration", []).extend((t - p) / 1e6 for _, p, t in pairs)
+        self.stop_exits = {run: t / 1e6 - start for run, (_, _, t) in pairs.items()}
+        self.times.setdefault("last_post_exit", []).append(max(p for _, p, _ in pairs.values()) / 1e6 - start)
+        self.times.setdefault("last_stop_exit", []).append(max(self.stop_exits.values()))
+        self.times.setdefault("post_duration", []).extend((p - s) / 1e6 for s, p, _ in pairs.values())
+        self.times.setdefault("stop_duration", []).extend((t - p) / 1e6 for _, p, t in pairs.values())
+
+
+def verify_tools(paths, activity, i):
+    for path, run_id in paths:
+        row = json.loads(path.read_bytes())
+        tools = row.get("active_tools") or {}
+        if (row["run_id"] != run_id or row["activity"] != activity
+                or set(tools) != ({"bench"} if activity == "busy" else set())):
+            raise RuntimeError(f"Unexpected active tools in group {i}")
 
 
 def transitions(args, fixture, names, times, after_group=None, before_group=None):
     journal = None
+    tool_paths = [(binding_file(fixture.root / "state", name, row), row["run_id"])
+                  for name, row in names.items()] if args.tool_events else []
     if args.journal:
         journal = HookJournal(fixture.root / "state/events.sqlite3", names, args.tool_events)
     for i in range(args.events):
@@ -201,6 +214,7 @@ def transitions(args, fixture, names, times, after_group=None, before_group=None
             start = now()
             fixture.t(*command)
             yield i, activity, status, start
+        verify_tools(tool_paths, activity, i)
         if args.journal:
             journal.check(activity, start)
             if args.tool_exits and activity == "idle":
@@ -361,8 +375,6 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
         # Startup can follow its snapshot with live terminal details. Drain
         # only idle upserts for our agents before sampling the counters.
         keys = {"run:" + binding["run_id"] for binding in runs.values()}
-        tool_paths = [(binding_file(fixture.root / "state", name, row), row["run_id"])
-                      for name, row in runs.items()] if args.tool_events else []
 
         def drain(seconds, expected="idle"):
             deadline = time.monotonic() + seconds
@@ -497,11 +509,6 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
                         elif key not in pending:
                             raise RuntimeError("Activity regressed within a burst")
                 samples.append(now() - start)
-                for path, run_id in tool_paths:
-                    row = json.loads(path.read_bytes())
-                    tools = row.get("active_tools") or {}
-                    if row["run_id"] != run_id or set(tools) != ({"bench"} if activity == "busy" else set()):
-                        raise RuntimeError(f"Unexpected active tools in group {i}")
         if stages:
             times.update({k: distribution([sample[k] for sample in stages]) for k in stages[0]})
         times.update({k: distribution(values) for k, values in deliveries.items()})
@@ -576,6 +583,36 @@ def certified(index, source, run_id, activity, stamp):
     return bool(row and row[:2] == (run_id, activity) and row[2] and json.loads(row[2]) == stamp)
 
 
+def completion_times(sample, journal, run):
+    # One row may reach the renderer while other agents still hold the
+    # state lock. Pair its exit with its own timestamps before aggregating.
+    stop = journal.stop_exits[run]
+    journal_stop = journal.last_by_run[run][1]
+    if journal_stop > stop:
+        raise RuntimeError("The selected Stop journal event follows its exit")
+    result = dict(stop_exit=stop, journal_to_exit=stop - journal_stop)
+    for key in ("watch", "service_end", "catalog", "first_visible", "total"):
+        if key in sample:
+            result["exit_to_" + key] = sample[key] - stop
+    return result
+
+
+def frame_times(event, seq, expected, status, start, catalog):
+    applied, first, frame = event["applied"], event["first"], event["frame"]
+    if (event["status"] != status or event["seq"] != seq or event["rows"] != expected
+            or not start <= applied <= first <= frame):
+        raise RuntimeError(f"Unexpected frame for {status}: {event}")
+    sample = dict(apply=applied - catalog, first_visible=first - start, first=first - applied,
+                  frames=frame - applied, total=frame - start)
+    if batch := event.get("batch"):
+        received, decoded, applying = batch["received"], batch["decoded"], batch["applying"]
+        if not start <= received <= decoded <= applying <= applied:
+            raise RuntimeError("The live batch does not belong to this transition")
+        sample.update(service_to_ipc=received - catalog, decode=decoded - received,
+                      batch_wait=applying - decoded, batch_apply=applied - applying)
+    return sample
+
+
 def measure(args, fixture, runs, db, service, reports):
     # Keep one fixed badge for frame timing. Check every other live key
     # independently in the service, even when it is outside the viewport.
@@ -610,8 +647,9 @@ def measure(args, fixture, runs, db, service, reports):
     source = binding_path.relative_to(state).as_posix()
     window = contextlib.nullcontext((None, None))
     if args.gui:
+        label = f"{name.split('/')[-1]}:{expected}" + (":select" if args.select else "")
         window = process(fixture, [args.gui], ZERUS_CLIENT_HGS=str(args.hgs), ZERUS_CLIENT_DESKTOP_SERVICE="1",
-                         ZERUS_CLIENT_PERF="live-status", ZERUS_CLIENT_PERF_LABEL=f"{name.split('/')[-1]}:{expected}")
+                         ZERUS_CLIENT_PERF="live-status", ZERUS_CLIENT_PERF_LABEL=label)
     with window as (gui, messages), contextlib.ExitStack() as stack:
         children = [service, gui] if gui else [service]
         if args.stages:
@@ -626,6 +664,8 @@ def measure(args, fixture, runs, db, service, reports):
                 if entry.get("timeout"):
                     raise RuntimeError(entry)
                 if "frame" in entry:
+                    if args.select and not entry.get("selected"):
+                        raise RuntimeError("The timed session must be selected")
                     return entry
 
         if gui:
@@ -637,7 +677,18 @@ def measure(args, fixture, runs, db, service, reports):
         time.sleep(1)
         baseline = index_position(fixture, runs, "idle")
         times = {}
-        for i, activity, status, start in transitions(args, fixture, runs, times):
+        def finish(i, status, start, journal):
+            sample = samples[-1]
+            if status == "ready":
+                for field in ("watch", "all_catalog", "service_end", "total"):
+                    if field in sample:
+                        sample["ready_" + field] = sample[field]
+                if args.tool_exits:
+                    sample.update(completion_times(sample, journal, binding["run_id"]))
+            if args.verbose:
+                print(i, status, {k: round(v, 1) for k, v in sample.items()}, flush=True)
+
+        for i, activity, status, start in transitions(args, fixture, runs, times, finish):
             def recorded():
                 with binding_path.open("rb") as stream:
                     record = json.load(stream)
@@ -677,18 +728,14 @@ def measure(args, fixture, runs, db, service, reports):
             if gui:
                 event = wait_for(frame, children)
                 seq += 1
-                if (event["status"] != status or event["seq"] != seq or event["applied"] < start
-                        or event["rows"] != expected):
-                    raise RuntimeError(f"Unexpected frame for {status}: {event}")
-                sample.update(apply=event["applied"] - catalog, first=event["first"] - event["applied"],
-                              frames=event["frame"] - event["applied"], total=event["frame"] - start)
-            if args.verbose:
-                print(i, status, {k: round(v, 1) for k, v in sample.items()}, flush=True)
+                sample.update(frame_times(event, seq, expected, status, start, catalog))
             samples.append(sample)
         fields = sorted({key for sample in samples for key in sample})
         times.update({k: distribution([s[k] for s in samples if k in s]) for k in fields})
         observed = sum("hook_to_index" in sample for sample in samples) if args.stages else None
         print(json.dumps(dict(platform=sys.platform, gui=bool(gui), jitter=args.jitter, live=len(keys), saved=args.saved, events=len(samples),
+                              tool_events=args.tool_events, tool_exits=args.tool_exits,
+                              selected=args.select, batch_samples=sum("decode" in sample for sample in samples),
                               history_events=args.history_events,
                               index=advances(fixture, runs, activity, baseline), index_samples=observed,
                               ms=times)), flush=True)
@@ -714,7 +761,8 @@ def main():
                        help="Start a burst during one replacement and check recovery after idle.")
     parser.add_argument("--revision-gap", action="store_true",
                         help="Raise the private revision floor after the first group during a replacement.")
-    parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion in Watch.")
+    parser.add_argument("--select", action="store_true", help="Open the timed session before measuring the GUI.")
+    parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion.")
     parser.add_argument("--tool-exits", action="store_true", help="Measure the actual completion of both tool hooks.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count publisher retries and gaps.")
@@ -729,8 +777,8 @@ def main():
         parser.error("Expected positive events and nonnegative saved sessions")
     if not 0 <= args.history_events <= 50000:
         parser.error("Expected 0–50,000 history events.")
-    if args.tool_events and not args.watch_only:
-        parser.error("--tool-events requires --watch-only")
+    if args.select and not args.gui:
+        parser.error("--select requires --gui")
     if args.tool_exits and not (args.tool_events and args.journal and args.events >= 2):
         parser.error("--tool-exits requires --tool-events --journal and at least two groups")
     if args.stages and args.watch_only and not args.journal:
