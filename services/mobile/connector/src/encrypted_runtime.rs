@@ -322,6 +322,21 @@ impl<N: Native + 'static> Engine<'_, N> {
         if !help.contains(GUARD_ABI) {
             return Err(Failure::Retry);
         }
+        let current = crate::capabilities::Flags::from_help(&help);
+        let mut flags = self.connector.flags.get();
+        flags.guarded_snapshot = current.guarded_snapshot && current.archive;
+        self.connector.flags.set(flags);
+        // The new listing verifies the pinned UUID in the process that
+        // produces it. No previously collected row is used to prove identity.
+        if flags.guarded_snapshot && flags.archive {
+            if let Some(machine) = self.machine.borrow().clone() {
+                return Ok(machine);
+            }
+        }
+        self.read_machine().await
+    }
+
+    async fn read_machine(&self) -> Result<String> {
         let identity = self
             .connector
             .native(Call::new(["mobile", "identity", "--json"]))
@@ -636,10 +651,25 @@ impl<N: Native + 'static> Engine<'_, N> {
         .await
         .map_err(|_| Failure::Retry)
     }
+    async fn local_observation(&self) -> Result<(String, Value)> {
+        let machine = self.local_identity().await?;
+        let snapshot = match self.observe_local(&machine).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                // A failed guard must still detect a replacement machine and
+                // stop this generation. Never retry the listing here.
+                if self.connector.flags.get().guarded_snapshot {
+                    self.read_machine().await?;
+                }
+                return Err(error);
+            }
+        };
+        Ok((machine, snapshot))
+    }
+
     async fn local_heartbeat(&self) -> Result<String> {
         let profile = self.refresh().await?;
-        let machine = self.local_identity().await?;
-        let snapshot = self.observe_local(&machine).await?;
+        let (machine, snapshot) = self.local_observation().await?;
         let presence = self.connector.state.borrow().presence.clone();
         // The relay binds and refreshes the local route on snapshot POST.
         // Never send a local-only manifest: omissions withdraw peer routes.
@@ -1387,6 +1417,7 @@ mod tests {
 
     #[derive(Default)]
     struct NativeFixture {
+        guarded_snapshot: std::cell::Cell<bool>,
         listing: RefCell<Option<Value>>,
         calls: RefCell<Vec<Vec<String>>>,
         payloads: RefCell<Vec<Option<Value>>>,
@@ -1512,9 +1543,16 @@ mod tests {
                     .collect::<Vec<_>>()
                     .as_slice()
                 {
+                    ["--help"] if self.guarded_snapshot.get() => Ok(Output::Text(format!(
+                        "{GUARD_ABI}\narchives --json\n{}\n",
+                        crate::capabilities::GUARDED_SNAPSHOT
+                    ))),
                     ["--help"] => Ok(Output::Text(format!(
                         "{GUARD_ABI}\nmobile-peers --json\nmobile-peer --json\n"
                     ))),
+                    ["ls", "--json", "--local", "--no-archives", "--mobile-snapshot"] => {
+                        Ok(Output::Json(self.listing.borrow().clone().unwrap()))
+                    }
                     ["mobile", "identity", "--json"] => {
                         Ok(Output::Json(json!({"machine_id": observation.machine})))
                     }

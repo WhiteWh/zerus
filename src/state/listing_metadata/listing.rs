@@ -50,6 +50,7 @@ fn public_observation(record: &Value) -> bool {
 #[derive(Default)]
 pub(crate) struct Query<'a> {
     pub paged: bool,
+    pub mobile: bool,
     pub cursor: Option<String>,
     pub page_size: usize,
     pub counts: bool,
@@ -864,6 +865,7 @@ pub(in crate::state) fn merge(
         let routing = if query.counts { None } else { question_routing::load() };
         let outcomes = if query.counts { None } else { question_route_outcomes::Reader::load() };
         let shared = Shared {
+            mobile: query.mobile,
             replies,
             marks: &marks,
             preferences: preferences.as_ref(),

@@ -36,6 +36,7 @@ pub(crate) fn listed_live_row(mut record: Value) -> Result<Value> {
     let route_outcomes = question_route_outcomes::Reader::load();
     let replies = ListingReplies::default();
     let shared = Shared {
+        mobile: false,
         replies: &replies,
         marks: &marks,
         preferences: preferences.as_ref(),

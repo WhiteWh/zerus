@@ -328,6 +328,7 @@ fn terminal_rows(wanted: &BTreeSet<String>, reconcile: bool) -> Result<Option<(V
     let until = std::time::Instant::now() + Duration::from_millis(100);
     let mut screens = watch_screens(&records, &snapshot, until);
     let shared = Shared {
+        mobile: false,
         replies: &replies,
         marks: &marks,
         preferences: preferences.as_ref(),
