@@ -127,6 +127,37 @@ fn live_versions_survive_a_staging_failure_and_reject_late_changes() {
 }
 
 #[test]
+fn duplicate_delivery_after_a_live_commit_preserves_the_published_cut() {
+    let dir = fixture();
+    let root = dir.path().canonicalize().unwrap();
+    let file = path(&root);
+    let mut row = live_record();
+    let write = |row: &Value| {
+        write_at(&root, &file, row, |publication| {
+            storage::atomic_observed(&file, &row.to_string(), publication)
+        }).unwrap();
+    };
+    write(&row);
+    let mut work = None;
+    let original = publish(&root, &mut work);
+    row["prompt"] = json!("Latest");
+    write(&row);
+    let key = work.as_mut().unwrap().await_points(1)[0].clone();
+    let current = publish(&root, &mut work);
+    assert_eq!(current.generation, original.generation);
+    let background = work.as_mut().unwrap();
+    background.deliver_key(&key);
+    background.await_points(1);
+    let step = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
+    assert!(step.done && step.complete && step.bytes > 0, "{step:?}");
+    assert!(step.started.is_none() && step.published_cut.is_none());
+    assert_eq!((step.rows, step.cloned_rows), (0, 0));
+    let reader = Store::read_listing(&root, store::Index::Certified).unwrap();
+    assert_eq!(reader.active_cut().unwrap().as_ref(), Some(&current));
+    assert!(reader.covers(&current));
+}
+
+#[test]
 fn idle_membership_releases_the_writer_and_rechecks_late_bindings() {
     for replace in [false, true] {
         let dir = fixture();
@@ -197,6 +228,7 @@ fn interrupted_redrain_rechecks_the_latest_file_and_cannot_loop() {
             background.repeat_after_staging(&key);
             let step = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
             assert!(step.continuing && !step.complete && step.published_cut.is_none());
+            assert!(step.started.is_none());
             assert_eq!(step.cloned_rows, 0);
             let reader = Store::read_listing(&root, store::Index::Certified).unwrap();
             assert_eq!(reader.active_cut().unwrap().unwrap(), original);
@@ -216,7 +248,9 @@ fn interrupted_redrain_rechecks_the_latest_file_and_cannot_loop() {
         let cut = step.published_cut.unwrap_or_else(|| publish(&root, &mut work));
         if interrupt_final {
             assert!(cut.generation > original.generation);
+            assert_eq!(step.started, Some(accounting::Started::Clone(accounting::CloneReason::StageEvent)));
         } else {
+            assert!(step.started.is_none());
             assert_eq!(cut.generation, original.generation);
             assert_eq!(cut.high_water, original.high_water + 1);
             assert_eq!(step.cloned_rows, 0);
@@ -272,12 +306,20 @@ fn late_native_keys_get_one_more_delivery_cut_without_publishing_a_subset() {
         }
         let step = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
         assert!(!step.continuing);
+        assert!(step.started.is_none());
         if deliver {
             let cut = step.published_cut.unwrap();
             assert_eq!(cut.generation, original.generation);
             assert_eq!(cut.high_water, original.high_water + count as i64);
             assert_eq!(step.cloned_rows, 0);
         } else {
+            let step = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
+            let reason = if count == 1 {
+                accounting::CensusReason::MissingKeys
+            } else {
+                accounting::CensusReason::Settlement
+            };
+            assert_eq!(step.started, Some(accounting::Started::Census(reason)));
             let cut = step.published_cut.unwrap_or_else(|| publish(&root, &mut work));
             assert!(cut.generation > original.generation);
         }

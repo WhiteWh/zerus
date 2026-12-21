@@ -1,6 +1,7 @@
 //! One certificate-aware worker per root. An older resident worker may own
 //! the original lease and publish to the compatibility index independently.
 use super::*;
+use super::accounting::Accounting;
 use fs2::FileExt;
 use std::{
     process::{Command, Stdio},
@@ -151,11 +152,20 @@ fn maintain_shared(
     }
     Ok(false)
 }
-fn status(root: &Path, index: store::Index, state: &str, reason: &str) {
+fn status(root: &Path, index: store::Index, state: &str, reason: &str, accounting: &Accounting) {
     let write = || -> anyhow::Result<()> {
         let dir = index.directory(directory(root)?)?;
-        let value = json!({"version":1,"state":state,"reason":reason.chars().take(512).collect::<String>(),"at":now()});
-        checked(dir.replace_file("worker-status.json", format!("{value}\n").as_bytes()))
+        let mut value = json!({
+            "version":1, "state":state, "reason":reason.chars().take(512).collect::<String>(),
+            "at":now(), "accounting":accounting,
+        });
+        let mut bytes = format!("{value}\n");
+        if bytes.len() > 4096 {
+            // Escaping a long error can exhaust the status reader's budget.
+            value.as_object_mut().unwrap().remove("accounting");
+            bytes = format!("{value}\n");
+        }
+        checked(dir.replace_file("worker-status.json", bytes.as_bytes()))
     };
     let _ = write();
 }
@@ -200,10 +210,13 @@ pub(in crate::state) fn entry() -> Result<i32> {
         let mut census_pause = Instant::now();
         let mut empty_cache = false;
         let mut last_state = String::new();
-        let mut cloned_rows = std::env::var_os("ZERUS_WATCH_PROFILE").map(|_| {
-            eprintln!(r#"ZERUS_LISTING_ACCOUNTING={{"cut":null,"cloned_rows":0}}"#);
-            0usize
-        });
+        let mut accounting = Accounting::new();
+        let mut dirty = false;
+        let mut last_status = Instant::now();
+        let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
+        if profile {
+            accounting.profile(None);
+        }
         loop {
             checked(root.verify())?;
             checked(coverage.verify())?;
@@ -268,13 +281,10 @@ pub(in crate::state) fn entry() -> Result<i32> {
                         thread::yield_now();
                         continue;
                     }
-                    if let Some(total) = &mut cloned_rows {
-                        *total = total.saturating_add(stats.cloned_rows);
-                        // The cut comes back from the same successful commit
-                        // as this step's counts, including a zero-clone publish.
-                        if let Some(cut) = &stats.published_cut {
-                            eprintln!("ZERUS_LISTING_ACCOUNTING={}", serde_json::json!({"cut": cut, "cloned_rows": total}));
-                        }
+                    dirty |= stats.started.is_some() || stats.cloned_rows != 0;
+                    accounting.record(&stats);
+                    if profile && stats.published_cut.is_some() {
+                        accounting.profile(stats.published_cut.as_ref());
                     }
                     let state = if stats.complete {
                         "ready"
@@ -283,8 +293,12 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     } else {
                         "building"
                     };
-                    if last_state != state {
-                        status(&root.path, index, state, "");
+                    // A small generation can complete in one ready -> ready
+                    // slice. Coalesce those samples without writing per event.
+                    if last_state != state || (dirty && last_status.elapsed() >= Duration::from_secs(30)) {
+                        status(&root.path, index, state, "", &accounting);
+                        last_status = Instant::now();
+                        dirty = false;
                         last_state = state.into();
                     }
                     if stats.complete {
@@ -327,7 +341,7 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     let pending = publication_pending(&error);
                     if last_state != "unavailable" || !pending {
                         let _ = gap_at(&root.path, index);
-                        status(&root.path, index, "unavailable", &public_index_error(&error));
+                        status(&root.path, index, "unavailable", &public_index_error(&error), &accounting);
                     }
                     last_state = "unavailable".into();
                     work = None;

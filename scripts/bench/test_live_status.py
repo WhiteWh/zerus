@@ -14,6 +14,18 @@ bench = runpy.run_path(str(Path(__file__).with_name("live-status.py")))
 
 
 class LiveStatusStages(unittest.TestCase):
+    def test_worker_accounting_matches_one_interval_and_accepts_legacy(self):
+        delta = bench["accounting_delta"]
+        old = dict(worker_started_at=10, cloned_rows=100, clones={"gap": 1}, censuses={"stream_start": 1})
+        new = dict(old, cloned_rows=310, clones={"gap": 1, "deadline": 2})
+        self.assertEqual(delta(old, new), dict(cloned_rows=210, clones={"deadline": 2}, censuses={}))
+        self.assertEqual(delta({"cloned_rows": 1}, {"cloned_rows": 2}), {"cloned_rows": 1})
+        for invalid in [dict(new, worker_started_at=11), dict(new, cloned_rows=40),
+                        dict(new, clones={}), dict(new, clones={"gap": 0}),
+                        dict(new, censuses=None), dict(new, cloned_rows=True)]:
+            with self.assertRaises(RuntimeError):
+                delta(old, invalid)
+
     def test_only_requested_saved_sessions_require_canonical_reads(self):
         generate = runpy.run_path(str(Path(__file__).with_name("search-scale.py")))["generate"]
         with tempfile.TemporaryDirectory() as tmp:

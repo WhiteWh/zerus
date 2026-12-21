@@ -372,11 +372,31 @@ def index_position(fixture, runs, activity, accounting=None, stamps=None):
         return wait_for(published, [])
 
 
+def accounting_delta(before, after):
+    """Older binaries report only cloned rows. Never infer zero restarts."""
+    def delta(old, new):
+        if type(old) is not int or type(new) is not int or not 0 <= old <= new:
+            raise RuntimeError("Invalid or decreasing worker counter")
+        return new - old
+
+    change = {"cloned_rows": delta(before["cloned_rows"], after["cloned_rows"])}
+    if "worker_started_at" not in before and "worker_started_at" not in after:
+        return change
+    if not before.get("worker_started_at") or before["worker_started_at"] != after.get("worker_started_at"):
+        raise RuntimeError("Listing worker changed during the measurement")
+    for group in ("clones", "censuses"):
+        old, new = before.get(group), after.get(group)
+        if not isinstance(old, dict) or not isinstance(new, dict) or old.keys() - new.keys():
+            raise RuntimeError("Missing worker counters")
+        change[group] = {key: diff for key, value in new.items() if (diff := delta(old.get(key, 0), value))}
+    return change
+
+
 def advances(fixture, runs, activity, initial, accounting=None, stamps=None):
-    generation, revision, clones = index_position(fixture, runs, activity, accounting, stamps)
+    generation, revision, counts = index_position(fixture, runs, activity, accounting, stamps)
     change = dict(generations=generation - initial[0], revisions=revision - initial[1])
     if accounting is not None:
-        change["cloned_rows"] = clones - initial[2]
+        change.update(accounting_delta(initial[2], counts))
     return change
 
 
@@ -970,7 +990,7 @@ def main():
     parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion.")
     parser.add_argument("--tool-exits", action="store_true", help="Measure the actual completion of both tool hooks.")
     parser.add_argument("--hook-locks", action="store_true", help="Time foreground hook state lock waits and holds.")
-    parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
+    parser.add_argument("--count-clones", action="store_true", help="Count copied rows and available clone and census reasons between certified cuts.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count publisher retries and gaps.")
     parser.add_argument("--hold-publisher-ms", type=int, default=0,
                         help="Hold the fixture writer gate once at the third round, up to 1000 ms.")
@@ -1077,12 +1097,12 @@ def main():
             (metadata / "disabled").unlink()
             env = dict(fixture.env, ZERUS_WATCH_PROFILE="1")
             with scale["counted_worker"](args.hgs, env, root, 120, prepared=True) as (worker, log):
-                def clones(cut):
-                    return scale["worker_accounting"](worker, log, cut, 10)["cloned_rows"]
+                def counters(cut):
+                    return scale["worker_accounting"](worker, log, cut, 10)
 
                 if args.watch_only:
-                    return watch_only(args, fixture, runs, clones, worker)
-                return desktop(args, fixture, runs, clones)
+                    return watch_only(args, fixture, runs, counters, worker)
+                return desktop(args, fixture, runs, counters)
         fixture.hgs("listing-index", "enable", "--json")
         if args.watch_only:
             return watch_only(args, fixture, runs)

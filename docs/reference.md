@@ -10446,6 +10446,28 @@ candidates. A private marker records delivery progress. Dropped events, overflow
 or replaced namespaces require fresh coverage. Local status reduces the same
 verified inventory to counts. Windows retains its native host inventory.
 
+`hgs listing-index status --json` includes an optional `accounting` sample
+from the certified worker. Compare samples with the same `worker_started_at`
+and check `sampled_at` (both Unix seconds). Both the worker and the counters
+restart on binary replacement. During startup the sample can still be from
+the previous worker. Readiness always comes from a separate live check.
+
+- `clones` counts starts of a generation copied from a covered base, grouped
+  by the final reason a smaller update could not be used.
+- `censuses` counts starts of fresh discovery, including the first native
+  stream, coverage resets and unresolved writer settlements.
+- `cloned_rows` counts rows actually copied across committed slices.
+  A restart can abandon a partial copy. A census can reuse source versions
+  without copying a generation.
+
+The worker counts a start when the first slice commits. Reopening a busy
+writer, continuing a drain or resuming a slice does not add another start.
+The existing private status file stays within 4 KiB. State transitions
+refresh it. Changed counters within one state are coalesced for 30 seconds
+and sampled at the next worker check. No extra timer or event log is needed.
+See [listing worker diagnostics](benchmarks/2026-12-22-index-reasons.md)
+for the reason labels and how to measure a specific interval.
+
 The [initial index build](benchmarks/2026-12-18-index-queue.md) walks
 saved bindings in key order. It may reuse a pinned parent directory for
 up to 128 consecutive sources in one page. Each file still has its own

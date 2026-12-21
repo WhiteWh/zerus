@@ -133,6 +133,7 @@ impl Fixture {
         let step = repair::background_for(&self.state, store::Index::Certified, &mut self.work)
             .unwrap();
         assert_eq!(step.cloned_rows, 0);
+        assert!(step.started.is_none());
         let cut = step.published_cut.expect("bounded replacement did not publish");
         assert_eq!(cut.generation, before.generation);
         assert_eq!(cut.high_water, before.high_water + 1);
@@ -835,6 +836,67 @@ fn saved_burst_keeps_a_complete_predecessor_and_checks_the_entire_interval() {
     writer.db.execute("DELETE FROM point_versions WHERE until_revision=?1", [cut.high_water - 1]).unwrap();
     assert!(fixture.reader().page_limit(Some(&cursor), 1).is_err());
     assert!(applied.saved_change(&fixture.state).is_err());
+}
+
+#[test]
+fn closing_without_a_write_keeps_the_cut_but_never_hides_a_second_source() {
+    let mut fixture = Fixture::new(4);
+    fixture.publish(0);
+    let cut = fixture.reader().active_cut().unwrap().unwrap();
+    let first = fixture.binding(fixture.names.first().unwrap());
+    let second = fixture.names.last().unwrap().clone();
+    let close = || drop(fs::OpenOptions::new().append(true).open(&first).unwrap());
+    close();
+    fixture.stage_next_point();
+    let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+    assert!(step.done && step.complete && step.entries > 0 && step.bytes > 0, "{step:?}");
+    assert!(step.started.is_none() && step.published_cut.is_none());
+    assert_eq!((step.rows, step.cloned_rows), (0, 0));
+    assert_eq!(fixture.reader().active_cut().unwrap().as_ref(), Some(&cut));
+
+    fixture.replace_prompt(&second, "First real write");
+    let current = fixture.publish_point(&cut);
+    close();
+    fixture.replace_prompt(&second, "Mixed with a duplicate");
+    let (_, revision) = fixture.publish(current.generation);
+    // Reconciliation journals both dirty keys, including the duplicate.
+    assert_eq!(revision, current.high_water + 2);
+    let page = fixture.reader().page_limit(None, 128).unwrap();
+    assert!(page.rows.iter().any(|(_, v)| v["record"]["prompt"] == "Mixed with a duplicate"));
+}
+
+#[test]
+fn accounting_counts_one_start_across_all_committed_slices() {
+    let mut fixture = Fixture::new(270);
+    drop(Store::open(&fixture.state).unwrap());
+    let mut counts = accounting::Accounting::new();
+    for change in [false, true] {
+        if change {
+            fixture.replace_prompt(fixture.names.first().unwrap(), "Rebuild once");
+            fixture.work.as_mut().unwrap().next_point_budget = Some(Duration::ZERO);
+        }
+        let mut slices = 0;
+        for _ in 0..2048 {
+            let stats = repair::background_for(
+                &fixture.state, store::Index::Certified, &mut fixture.work,
+            ).unwrap();
+            counts.record(&stats);
+            slices += 1;
+            if stats.published_cut.is_some() {
+                break;
+            }
+        }
+        assert!((3..2048).contains(&slices));
+        let sample = json!(counts);
+        assert_eq!(sample["censuses"], json!({"stream_start":1}));
+        if change {
+            assert_eq!(sample["clones"], json!({"deadline":1}));
+            assert_eq!(sample["cloned_rows"], 270);
+        } else {
+            assert_eq!(sample["clones"], json!({}));
+            assert_eq!(sample["cloned_rows"], 0);
+        }
+    }
 }
 
 #[test]
