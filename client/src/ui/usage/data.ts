@@ -6,8 +6,9 @@ import { groupOf, grouping } from "../../store/organization";
 import { accountFiltersView } from "../../bridge";
 import { accountsPage } from "../../store/accounts";
 import { limitProfile, type LimitProfile } from "./forecast";
-import { accountMark } from "../../store/accountMarks";
+import { accountAppearance, accountMark } from "../../store/accountMarks";
 import { settings } from "../../store/settings";
+import { profileLabel } from "./profileLabels";
 import type { Label, Query, Result, Coverage, Source, Outcome } from "./report";
 import UsageWorker from "./usage.worker?worker";
 
@@ -18,12 +19,12 @@ async function scopedAccounts(hosts: string[], stopped: () => boolean) {
   try {
     // Read the hub's current limits even if a previous screen left behind
     // an older snapshot. A warm catalog never triggers a provider inspect.
-    let view = await accountFiltersView(!warm, hosts);
+    let view = await accountFiltersView(!warm, hosts, true);
     for (let i = 0; i < 8 && view.catalog_loading; i++) {
-      if (stopped() || hosts.every((h) => view.accounts.some((a) => a.members.some((m) => m.host === h)))) break;
+      if (stopped()) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
       if (stopped()) break;
-      view = await accountFiltersView(false, hosts);
+      view = await accountFiltersView(false, hosts, true);
     }
     return view.accounts;
   } catch {
@@ -163,22 +164,16 @@ export function loader(onResult: (r: Result, q: Query) => void, failed: () => vo
     };
     if (!remaining) return meta;
     const accounts: (Label & { host: string })[] = [];
-    for (const a of await scopedAccounts([...included], () => stopped))
+    for (const a of await scopedAccounts([...included], () => stopped)) {
+      const mark = accountMark(a, settings);
+      const custom = !!mark.emoji || !!accountAppearance(settings, a.members).color;
       for (const m of a.members) {
         if (!included.has(m.host) || !m.id) continue;
-        const mark = accountMark(a, settings, m.machine);
-        accounts.push({
-          slot: limits.length,
-          host: m.host,
-          id: m.id,
-          name: m.label || m.id,
-          agent: m.provider,
-          machine: m.machine,
-          mark: mark.emoji || mark.glyph,
-          color: mark.color,
-        });
+        const label = profileLabel(m, mark, custom);
+        accounts.push({ ...label, slot: limits.length, host: m.host });
         limits.push(limitProfile(a, m));
       }
+    }
     for (let i = 0; i < accounts.length; i += 256) await send({ accounts: accounts.slice(i, i + 256) });
     const seen = new Set<string>();
     const headers = new Map(grouping().headers.map((h) => [h.id, h.name]));

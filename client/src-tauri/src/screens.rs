@@ -1025,6 +1025,7 @@ impl Screens {
         &self,
         force: bool,
         only: Option<&[ComputerId]>,
+        token_usage: bool,
     ) -> Revisioned<AccountsView> {
         if force && self.0.allowed {
             let mut hub = self.current();
@@ -1045,6 +1046,19 @@ impl Screens {
             self.run(runs);
         }
         let mut hub = self.current();
+        if token_usage {
+            // A private lookup, never the displayed Accounts/Overview snapshot.
+            let value = self.project_or(
+                Screen::Accounts,
+                || accounts::token_accounts(&hub.fleet, &hub.accounts, only),
+                AccountsView::default,
+            );
+            hub.view_revision += 1;
+            return Revisioned {
+                value,
+                revision: hub.view_revision,
+            };
+        }
         let view = self.accounts_of(&mut hub);
         let revision = remember(&mut hub, &ACCOUNT_SCREENS, &view);
         Revisioned {
@@ -1511,6 +1525,7 @@ pub fn account_filters_view(
     state: State<'_, Screens>,
     force: bool,
     hosts: Option<Vec<String>>,
+    token_usage: Option<bool>,
 ) -> Result<Revisioned<AccountsView>, String> {
     let only = hosts.map(|hosts| {
         hosts
@@ -1519,7 +1534,7 @@ pub fn account_filters_view(
             .map(ComputerId)
             .collect::<Vec<_>>()
     });
-    Ok(state.filter_accounts(force, only.as_deref()))
+    Ok(state.filter_accounts(force, only.as_deref(), token_usage.unwrap_or_default()))
 }
 
 #[tauri::command(async)]
@@ -2284,26 +2299,36 @@ mod tests {
     #[test]
     fn sessions_account_picker_refreshes_catalogs_without_profile_or_session_inspects() {
         let h = harness(local_accounts(), true);
-        assert!(h.screens.filter_accounts(true, None).catalog_loading);
+        assert!(h.screens.filter_accounts(true, None, false).catalog_loading);
         h.drain();
-        let view = h.screens.filter_accounts(false, None);
+        let view = h.screens.filter_accounts(false, None, false);
         assert!(!view.catalog_loading);
         assert!(!view.accounts.is_empty());
         assert_eq!(h.count("account ls"), 1);
         assert!(h.fake.calls().iter().all(|call| !call.contains("inspect")));
-        h.screens.filter_accounts(true, None);
+        h.screens.filter_accounts(true, None, false);
         h.drain();
         assert_eq!(h.count("account ls"), 2);
         assert!(h.fake.calls().iter().all(|call| !call.contains("inspect")));
         // Account marks ask only the computers they name (zerus-j648h).
         h.screens
-            .filter_accounts(true, Some(&[ComputerId("elsewhere".into())]));
+            .filter_accounts(true, Some(&[ComputerId("elsewhere".into())]), false);
         h.drain();
         assert_eq!(h.count("account ls"), 2, "an unlisted host reads nothing");
         h.screens
-            .filter_accounts(true, Some(&[ComputerId::local()]));
+            .filter_accounts(true, Some(&[ComputerId::local()]), true);
         h.drain();
         assert_eq!(h.count("account ls"), 3);
+        assert!(!h
+            .screens
+            .filter_accounts(false, None, true)
+            .accounts
+            .is_empty());
+        assert!(h.fake.calls().iter().all(|call| !call.contains("inspect")));
+        assert_eq!(
+            view.value,
+            h.screens.filter_accounts(false, None, false).value
+        );
     }
 
     #[test]
