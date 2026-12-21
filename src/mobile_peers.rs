@@ -47,6 +47,17 @@ const MAX_PEERS: usize = 32;
 const CAPABILITY: &str = "mobile-peer ABI 1";
 #[cfg(unix)]
 const IDENTITY_HELPER: &str = "~/.local/bin/hgs swarm __mobile-peer-identity --json";
+/// WhiteWh fork: a mobile request refused before anything ran (shape,
+/// identity or route checks) exits with this code and prefix, so the
+/// connector records a definite failure instead of an uncertain one.
+const REFUSED_CODE: i32 = 9;
+const REFUSED_PREFIX: &str = "mobile request refused before it ran: ";
+
+fn refused(error: anyhow::Error) -> i32 {
+    eprintln!("hgs: {REFUSED_PREFIX}{error:#}");
+    REFUSED_CODE
+}
+
 #[cfg(unix)]
 const LOCAL_HELPER: &str = "~/.local/bin/hgs swarm __mobile-peer-local --json";
 #[cfg(unix)]
@@ -855,11 +866,8 @@ fn validate(request: &LocalRequest) -> Result<()> {
         }
         "claude" | "codex" | "kimi" | "dsh" | "opencode" => {
             ensure!(
-                rest.len() == 7 || rest.len() == 9 || (op=="opencode" && rest.len()==11),
-                "native launch shape is not allowed"
-            );
-            ensure!(
-                session(&rest[0])
+                rest.len() >= 7
+                    && session(&rest[0])
                     && rest[1] == "--new"
                     && rest[2] == "-n"
                     && session(&rest[3])
@@ -868,18 +876,55 @@ fn validate(request: &LocalRequest) -> Result<()> {
                     && uuid(&rest[6]),
                 "native launch shape is not allowed"
             );
-            if rest.len() >= 9 {
-                ensure!(
-                    rest[7] == "--account" && session(&rest[8]),
-                    "native launch account is invalid"
-                );
-            }
-            if rest.len()==11 {ensure!(rest[9]=="--model" && rest[10].split_once('/').is_some_and(|(provider,model)|!provider.is_empty() && !model.is_empty()) && text(&rest[10],256,true),"invalid OpenCode model");}
+            native_launch_options(op, &rest[7..])?;
             no_payload()?;
         }
         _ => bail!("native operation is not allowed"),
     }
     Ok(())
+}
+
+/// What a mobile launch may add after its fixed shape, in the connector's
+/// order: `--account ID`; then a model, OpenCode's `--model provider/model`
+/// or a Claude gateway account's own `-- --model NAME`; then, for OpenCode
+/// with a model, `--effort VARIANT` (the variants the connector offers).
+fn native_launch_options(op: &str, mut rest: &[String]) -> Result<()> {
+    if rest.first().is_some_and(|flag| flag == "--account") {
+        ensure!(rest.len() >= 2 && session(&rest[1]), "native launch account is invalid");
+        rest = &rest[2..];
+    }
+    match (op, rest) {
+        (_, []) => Ok(()),
+        ("opencode", [flag, model, effort @ ..]) if flag == "--model" => {
+            ensure!(
+                model.split_once('/').is_some_and(|(provider, name)| !provider.is_empty() && !name.is_empty())
+                    && text(model, 256, true),
+                "invalid OpenCode model"
+            );
+            match effort {
+                [] => Ok(()),
+                [flag, variant] if flag == "--effort" => {
+                    ensure!(opencode_effort(variant), "invalid OpenCode effort");
+                    Ok(())
+                }
+                _ => bail!("native launch shape is not allowed"),
+            }
+        }
+        ("claude", [separator, flag, model]) if separator == "--" && flag == "--model" => {
+            ensure!(
+                !model.is_empty() && model.len() <= 256 && !model.starts_with('-')
+                    && !model.chars().any(|c| c.is_whitespace() || c.is_control()),
+                "invalid Claude model"
+            );
+            Ok(())
+        }
+        _ => bail!("native launch shape is not allowed"),
+    }
+}
+
+/// An OpenCode variant id as the connector admits it (`opencode_effort_id`).
+fn opencode_effort(value: &str) -> bool {
+    (1..=40).contains(&value.len()) && !value.chars().any(|c| c.is_whitespace() || c.is_control() || c == '/')
 }
 
 fn session(value: &str) -> bool {
@@ -1397,7 +1442,9 @@ fn discovery(config: &Config) -> Result<Value> {
 }
 
 fn local(config: &Config, request: LocalRequest) -> Result<i32> {
-    validate(&request)?;
+    if let Err(error) = validate(&request) {
+        return Ok(refused(error));
+    }
     let machine = if request
         .argv
         .get(..2)
@@ -1407,10 +1454,9 @@ fn local(config: &Config, request: LocalRequest) -> Result<i32> {
     } else {
         swarm::local_node_id(config)?
     };
-    ensure!(
-        machine == request.target_machine_id,
-        "mobile target identity changed; refresh computers"
-    );
+    if machine != request.target_machine_id {
+        return Ok(refused(anyhow::anyhow!("mobile target identity changed; refresh computers")));
+    }
     // Rebind stdin to a private anonymous file, then invoke the existing native
     // dispatcher in this same process. No shell, routing, or second hop exists.
     let mut input = tempfile::tempfile()?;
@@ -1486,7 +1532,9 @@ fn execute(config: &Config, args: &[String]) -> Result<i32> {
                 argv: request.argv,
                 payload: request.payload,
             };
-            validate(&local)?;
+            if let Err(error) = validate(&local) {
+                return Ok(refused(error));
+            }
             // Only acquisition uses the extended bounded route. Its connector
             // wrapper ends at 75 seconds, before the ordinary 90-second stop.
             let deadline = Instant::now() + peer_budget(&local.argv);
@@ -1986,6 +2034,31 @@ mod tests {
         for agent in ["codex","dsh","sh"] {let mut wrong=valid;wrong[0]=agent;assert!(validate(&request(&wrong,None)).is_err());}
         let mut wrong=valid;wrong[10]="--hostname";assert!(validate(&request(&wrong,None)).is_err());
         let mut wrong=valid;wrong[11]="invalid";assert!(validate(&request(&wrong,None)).is_err());
+    }
+    #[test]
+    fn opencode_launch_takes_an_offered_effort_after_its_model() {
+        let base=["opencode","/fixture/project","--new","-n","fixture","-d","--launch-id",ID,"--account","native-opencode","--model","gb10/qwen4-35b-a3b"];
+        let with=|tail:&[&str]| { let mut argv=base.to_vec(); argv.extend_from_slice(tail); validate(&request(&argv,None)) };
+        assert!(with(&["--effort","high"]).is_ok());
+        assert!(with(&["--effort","bad/id"]).is_err());
+        assert!(with(&["--effort"]).is_err());
+        assert!(with(&["--effort","high","--effort","low"]).is_err());
+        assert!(with(&["--hostname","high"]).is_err());
+        // An effort needs the model it belongs to, and only OpenCode takes one.
+        assert!(validate(&request(&["opencode","/fixture/project","--new","-n","fixture","-d","--launch-id",ID,"--effort","high"],None)).is_err());
+        let mut codex=base.to_vec();codex[0]="codex";codex.extend(["--effort","high"]);
+        assert!(validate(&request(&codex,None)).is_err());
+    }
+    #[test]
+    fn claude_launch_takes_its_gateway_model_after_the_separator() {
+        let base=["claude","/fixture/project","--new","-n","fixture","-d","--launch-id",ID,"--account","gb10-claude"];
+        let with=|tail:&[&str]| { let mut argv=base.to_vec(); argv.extend_from_slice(tail); validate(&request(&argv,None)) };
+        assert!(with(&[]).is_ok());
+        assert!(with(&["--","--model","qwen4-35b-a3b"]).is_ok());
+        assert!(with(&["--","--model","--dangerously-skip-permissions"]).is_err());
+        assert!(with(&["--","--model","two words"]).is_err());
+        assert!(with(&["--","--resume","x"]).is_err());
+        assert!(with(&["--model","qwen4-35b-a3b"]).is_err());
     }
     #[test]
     fn supports_existing_connector_shapes_without_global_dispatch() {

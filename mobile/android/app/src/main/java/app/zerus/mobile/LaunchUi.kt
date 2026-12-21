@@ -294,7 +294,16 @@ private val Amber = Color(0xFFFFCB7D)
                     } }
                     pendingLaunch?.let { action -> LaunchNotice(Amber) {
                         Text("Launch result unknown. A native session may already exist. This request has not been retried.",style = MaterialTheme.typography.bodyMedium)
-                        TextButton(onClick = { model.checkSessionAction(action) },enabled = !busy && "action:${action.requestId}" !in model.receiptFlights) { Text("Check original launch result") }
+                        // WhiteWh fork: the way out of an unknown launch, here where it blocks.
+                        var review by remember(action.requestId) { mutableStateOf(false) }
+                        Row {
+                            TextButton(onClick = { model.checkSessionAction(action) },enabled = !busy && "action:${action.requestId}" !in model.receiptFlights) { Text("Check original launch result") }
+                            TextButton(onClick = { review = true },enabled = !busy) { Text("Review") }
+                        }
+                        if(review) ZerusAlertDialog(onDismissRequest = { review = false },title = { Text("Review this launch?") },
+                            text = { Text("Check $computer first: if the session exists, open it from the list. Marking this launch reviewed lets you start a new one; it never undoes or repeats this one.") },
+                            confirmButton = { TextButton(onClick = { model.reviewSessionAction(action); review = false }) { Text("Mark reviewed") } },
+                            dismissButton = { TextButton(onClick = { review = false }) { Text("Cancel") } })
                     } }
                     confirmed?.let { action -> LaunchNotice(MaterialTheme.colorScheme.primary) {
                         Text("$computer confirmed creation of ${action.resultTarget?.session}.",style = MaterialTheme.typography.bodyMedium)

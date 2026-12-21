@@ -45,6 +45,9 @@ pub enum Failure {
     Generic,
     /// The connector stopped before the call (divergence h).
     Stopped,
+    /// WhiteWh fork: hgs refused the request before it ran anything; the
+    /// receipt fails definitely even after a mutation began.
+    Refused(String),
 }
 
 impl Failure {
@@ -56,6 +59,7 @@ impl Failure {
             Failure::Connector(text) => text,
             Failure::Generic => GENERIC,
             Failure::Stopped => RESTART_ERROR,
+            Failure::Refused(text) => text,
         }
     }
 }
@@ -67,6 +71,7 @@ impl From<NativeError> for Failure {
             NativeError::Unicode => Failure::Generic,
             NativeError::Stopping => Failure::Stopped,
             NativeError::SessionChanged => Failure::text(crate::session_selector::CHANGED),
+            NativeError::Refused(text) => Failure::Refused(text),
         }
     }
 }
@@ -477,7 +482,7 @@ impl<N: Native + 'static> Connector<N> {
         }
         .await;
         let failed = |failure: Failure| {
-            let state = if mutation_started.get() {
+            let state = if mutation_started.get() && !matches!(failure, Failure::Refused(_)) {
                 "uncertain"
             } else {
                 "failed"

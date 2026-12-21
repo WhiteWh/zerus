@@ -1504,6 +1504,7 @@ fn native_text(error: NativeError) -> String {
         NativeError::Unicode => crate::execute::GENERIC.into(),
         NativeError::Stopping => crate::journal::RESTART_ERROR.into(),
         NativeError::SessionChanged => crate::session_selector::CHANGED.into(),
+        NativeError::Refused(text) => text,
     }
 }
 

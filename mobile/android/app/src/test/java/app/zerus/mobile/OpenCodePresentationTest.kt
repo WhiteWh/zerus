@@ -73,6 +73,7 @@ class OpenCodePresentationTest {
         assertTrue(SessionActionsMenu.nativeTerminalReason(target,JSONObject().put("terminal_supported","true")).isNotBlank())
         assertEquals("Files are unavailable",NativeAttachments.reason(target,raw))
         assertTrue(NativeAttachments.reason(target,null).isNotBlank())
+        assertEquals("",NativeAttachments.reason(target,JSONObject().put("attachments_supported",true)))
         assertEquals("",SessionControlPresentation.reason(target,"pause",raw))
         assertEquals("Archiving is not supported",SessionControlPresentation.reason(target,"archive",raw))
         assertTrue(SessionControlPresentation.reason(target,"terminate",raw).isNotBlank())

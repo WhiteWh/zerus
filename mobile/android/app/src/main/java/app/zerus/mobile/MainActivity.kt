@@ -1633,8 +1633,24 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
         else -> ""
     }
     val retainedPreview = !recording && !model.speech.savingRecording && model.speech.draft != null
+    // WhiteWh fork: what the session does right now, above the composer.
+    val activityRaw = model.activity?.takeIf { it.string("run_id") == target.run } ?: session.raw
+    var activityNow by remember(lane) { mutableStateOf(System.currentTimeMillis() / 1000.0) }
+    val activityLine = ActivityLine.of(activityRaw, online, activityNow)
+    LaunchedEffect(lane, activityLine != null) {
+        while (activityLine != null) { delay(1000); activityNow = System.currentTimeMillis() / 1000.0 }
+    }
     Column(Modifier.fillMaxWidth().background(Background).padding(horizontal = 4.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        activityLine?.let { line ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CircularProgressIndicator(Modifier.size(12.dp), color = Mint, strokeWidth = 1.5.dp)
+                Text(line.text, Modifier.weight(1f), color = Muted, style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (line.elapsed.isNotEmpty()) Text(line.elapsed, color = Muted, style = MaterialTheme.typography.bodySmall)
+            }
+        }
         // A retained preview shares the constrained height with the editor instead
         // of receiving only what the expanded editor leaves below the open IME.
         if (model.speech.recording && (!model.speech.touchRecording || model.speech.videoRecorder != null) || model.speech.savingRecording || model.speech.draft != null) {

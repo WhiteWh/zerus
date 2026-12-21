@@ -1106,7 +1106,18 @@ fn settings_reason(record: &Value, models: &[ModelOption]) -> &'static str {
 /// Settings apply now while the session is Ready as the listing reports it, or
 /// while a new session waits at its first prompt; otherwise they wait for Ready.
 fn ready(record: &Value) -> bool {
-    telemetry::settled(record) || input::first_message_ready(record)
+    telemetry::settled(record) || input::first_message_ready(record) || failed_turn_ready(record)
+}
+
+/// WhiteWh fork: Claude's StopFailure ends its turn with a provider error (a
+/// gateway 500 for an unloaded model, a refused request): the prompt is back
+/// and `/model` is the way out of that model, so settings apply now instead of
+/// waiting for an idle reading that only a later turn would bring.
+fn failed_turn_ready(record: &Value) -> bool {
+    string(record, "agent") == "claude"
+        && string(record, "phase") == "error"
+        && !record["main_done"].as_bool().unwrap_or(false)
+        && !telemetry::work_remains(record)
 }
 
 /// Claude's PostModelSwitch: the exact model the session runs from now on,
@@ -3734,6 +3745,25 @@ mod tests {
         assert!(input::first_message_candidate(&record));
     }
 
+    #[test]
+    fn claude_settings_apply_after_a_turn_that_ended_with_a_provider_error() {
+        let failed = json!({"agent":"claude","phase":"error","activity":"unknown","main_done":false});
+        assert!(ready(&failed));
+        for agent in ["codex", "kimi", "agy"] {
+            let mut other = failed.clone();
+            other["agent"] = json!(agent);
+            assert!(!ready(&other), "{agent}");
+        }
+        // A child, tool or other work still running keeps the settings waiting.
+        for (case, mut record) in telemetry::remaining_work() {
+            if !telemetry::work_remains(&record) {
+                continue;
+            }
+            record["agent"] = json!("claude");
+            record["phase"] = json!("error");
+            assert!(!ready(&record), "{case}");
+        }
+    }
     #[test]
     fn settings_apply_now_when_the_listing_reports_ready() {
         assert!(ready(&telemetry::stale_hook_child()));

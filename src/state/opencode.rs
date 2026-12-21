@@ -118,19 +118,49 @@ pub(crate) fn config_home() -> PathBuf {
 }
 /// A fresh OpenCode identifier: the prefix and 26 random letters or digits.
 pub(super) fn new_id(prefix: &str) -> String {
+    format!("{prefix}{}", base62(26))
+}
+
+/// `count` random letters or digits.
+fn base62(count: usize) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut suffix = String::with_capacity(26);
+    let mut suffix = String::with_capacity(count);
     // Bytes 6 and 8 of a v4 UUID carry fixed version and variant bits, so
     // only the other 14 are random. 248 = 4 * 62: bytes at or above it are
     // dropped to avoid modulo bias.
-    while suffix.len() < 26 {
+    while suffix.len() < count {
         for (index, byte) in uuid::Uuid::new_v4().into_bytes().into_iter().enumerate() {
-            if index != 6 && index != 8 && byte < 248 && suffix.len() < 26 {
+            if index != 6 && index != 8 && byte < 248 && suffix.len() < count {
                 suffix.push(ALPHABET[byte as usize % ALPHABET.len()] as char);
             }
         }
     }
-    format!("{prefix}{suffix}")
+    suffix
+}
+
+/// WhiteWh fork: a message ID in OpenCode's own ascending form
+/// (`Identifier.ascending`): 12 hex digits of `milliseconds * 0x1000 +
+/// counter` in 48 bits, then 14 random letters or digits. OpenCode lists a
+/// session's messages by ID, so a message Zerus sends takes its place by the
+/// time it was sent; a random ID put it anywhere in the conversation.
+pub(super) fn new_message_id() -> String {
+    message_id_at(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64))
+}
+
+fn message_id_at(millis: u64) -> String {
+    static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+    let counter = {
+        let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.0 != millis {
+            *last = (millis, 0);
+        }
+        last.1 += 1;
+        last.1
+    };
+    let time = millis.wrapping_mul(0x1000).wrapping_add(counter) & 0xFFFF_FFFF_FFFF;
+    format!("msg_{time:012x}{}", base62(14))
 }
 fn session_path(record: &Value, suffix: &str) -> String {
     format!("/api/session/{}{suffix}", string(record, "conversation_id"))
@@ -1997,7 +2027,7 @@ fn deliver_offer(
             "OpenCode is waiting for an exact question or permission; no message was sent".into(),
         );
     }
-    let mut offer = json!({"id":new_id("msg_"),"text":text,"delivery":"queue"});
+    let mut offer = json!({"id":new_message_id(),"text":text,"delivery":"queue"});
     let message_id = string(&offer, "id").to_owned();
     let mut receipt = json!({"request_id":request["request_id"],"name":record["name"],"run_id":record["run_id"],"conversation_id":record["conversation_id"],"digest":digest,"native_message_id":message_id,"text":text,"submitted_text":text,"submitted_at":now(),"at":now(),"status":"pending","attachments":[],"transport":"native_opencode"});
     delivery::bind_sender(&mut receipt);
@@ -3102,6 +3132,13 @@ mod tests {
             assert!(native_id(&id, prefix));
         }
         assert_ne!(new_id("ses_"), new_id("ses_"));
+        // Messages sort by the time they were sent, as OpenCode's own do.
+        let first = message_id_at(1_766_350_000_000);
+        let same = message_id_at(1_766_350_000_000);
+        let later = message_id_at(1_766_350_000_001);
+        assert_eq!((first.len(), &first[..16]), (30, "msg_b42aa0f80001"));
+        assert!(first < same && same < later, "{first} {same} {later}");
+        assert!(native_id(&new_message_id(), "msg_"));
         // OpenCode 1 bindings used ses_ plus 32 hex characters; they stay valid.
         assert!(native_id("ses_0123456789abcdef0123456789abcdef", "ses_"));
         assert!(native_id("ses_eb44cc196ffeOcEUMCZm4t66t7", "ses_"));

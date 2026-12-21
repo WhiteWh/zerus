@@ -142,6 +142,26 @@ pub enum NativeError {
     /// The CLI refused the call's `--session-id` before any effect
     /// ([`crate::session_selector::refused`]): a definite failure.
     SessionChanged,
+    /// WhiteWh fork: hgs's mobile peer entry refused the request before it
+    /// ran anything ([`refused_before_run`]): a definite failure with its reason.
+    Refused(String),
+}
+
+/// hgs's exit code and prefix for a mobile request it refused before it
+/// ran (`src/mobile_peers.rs`, `REFUSED_CODE`).
+const REFUSED_CODE: i32 = 9;
+const REFUSED_PREFIX: &str = "hgs: mobile request refused before it ran: ";
+
+/// The reason, when a mobile peer call ended with hgs's refusal before it ran.
+pub fn refused_before_run(argv: &[String], code: Option<i32>, stderr: &[u8]) -> Option<String> {
+    if !peer_call(argv) || code != Some(REFUSED_CODE) {
+        return None;
+    }
+    let text = std::str::from_utf8(stderr).ok()?;
+    let line = text.strip_suffix('\n').map(|line| line.strip_suffix('\r').unwrap_or(line))?;
+    let reason = line.strip_prefix(REFUSED_PREFIX)?;
+    (!reason.is_empty() && !reason.contains(['\n', '\r']) && !reason.to_lowercase().contains("uncertain"))
+        .then(|| reason.chars().take(400).collect())
 }
 
 pub type NativeResult = Result<Output, NativeError>;
@@ -174,6 +194,14 @@ pub fn stdin_bytes(payload: &Value) -> Result<Vec<u8>, NativeError> {
     json::python_default_encode(payload, false, &mut out)
         .map_err(|_| NativeError::Failed(COULD_NOT_START))?;
     Ok(out)
+}
+
+/// A peer envelope, also behind the encrypted runtime's `--expect-machine ID`.
+fn peer_call(argv: &[String]) -> bool {
+    match argv {
+        [flag, _, rest @ ..] if flag == "--expect-machine" => peer_envelope(rest),
+        _ => peer_envelope(argv),
+    }
 }
 
 fn peer_envelope(argv: &[String]) -> bool {
@@ -423,7 +451,8 @@ impl Native for Process {
                     None => Ok(Read::Done(Vec::new())),
                 }
             };
-            let keep_stderr = call.selected.is_some();
+            // WhiteWh fork: a peer call keeps it for hgs's refusal before it ran.
+            let keep_stderr = call.selected.is_some() || peer_call(&call.argv);
             let stderr_read = async {
                 match stderr_pipe.as_mut() {
                     Some(pipe) => read_capped(pipe, cap, mobile_create, keep_stderr).await,
@@ -475,6 +504,11 @@ impl Native for Process {
                 if refused {
                     return Err(NativeError::SessionChanged);
                 }
+                if !status.success() {
+                    if let Some(reason) = refused_before_run(&call.argv, status.code(), &stderr) {
+                        return Err(NativeError::Refused(reason));
+                    }
+                }
                 interpret(&call, status.success(), stdout)
             }
             Err(Ended::TimedOut) => Err(NativeError::Failed(TIMED_OUT)),
@@ -517,6 +551,22 @@ async fn run_call(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_refusal_before_the_peer_entry_ran_is_definite() {
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let local = argv(&["swarm", "__mobile-peer-local", "--json"]);
+        let expect = argv(&["--expect-machine", "m", "swarm", "__mobile-peer-local", "--json"]);
+        let line = b"hgs: mobile request refused before it ran: native launch shape is not allowed\n";
+        assert_eq!(refused_before_run(&local, Some(9), line).as_deref(), Some("native launch shape is not allowed"));
+        assert_eq!(refused_before_run(&expect, Some(9), line).as_deref(), Some("native launch shape is not allowed"));
+        // Any other code, entry, text or a second line stays as before.
+        assert_eq!(refused_before_run(&local, Some(1), line), None);
+        assert_eq!(refused_before_run(&argv(&["ls", "--json"]), Some(9), line), None);
+        assert_eq!(refused_before_run(&local, Some(9), b"hgs: native launch failed\n"), None);
+        assert_eq!(refused_before_run(&local, Some(9), b"hgs: mobile request refused before it ran: a\nb\n"), None);
+        assert_eq!(refused_before_run(&local, Some(9), b"hgs: mobile request refused before it ran: uncertain\n"), None);
+    }
 
     #[test]
     fn exit_status_and_json_rules_follow_python() {

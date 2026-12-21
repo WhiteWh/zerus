@@ -318,7 +318,7 @@ pub(in crate::state) fn submit(name: &str, request: &compact_context::Request) -
 
     ensure_session_id(&mut record);
     let reserved = json!({"request_id":request.request_id,"name":name,"session_id":record["session_id"],
-        "run_id":record["run_id"],"conversation_id":record["conversation_id"],"native_message_id":new_id("msg_"),
+        "run_id":record["run_id"],"conversation_id":record["conversation_id"],"native_message_id":super::new_message_id(),
         "at":now(),"status":"uncertain","error":UNCERTAIN});
     atomic(&path, &reserved.to_string())?;
     record[FIELD] = reserved.clone();
