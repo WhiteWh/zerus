@@ -439,7 +439,7 @@ function gitDetails(s: Session, { fresh, verified }: ReturnType<typeof gitFreshn
   ].filter(Boolean).join("\n");
 }
 
-/** Keep the file and publication slots independent. A missing observation
+/** Keep file and publication indicators independent. A missing observation
  * for a known checkout must not look like a verified, clean branch. */
 function CompactGitMarks(props: { session: Session }) {
   const git = () => props.session.git;
@@ -449,15 +449,18 @@ function CompactGitMarks(props: { session: Session }) {
   }, undefined, { equals: (a, b) => a?.fresh === b.fresh && a.verified === b.verified });
   const details = createMemo(() => git() ? gitDetails(props.session, freshness()) : tr("Git status is unavailable or out of date."));
   const tip = steadyTitle(details);
+  const local = () => !!(git()?.changed || git()?.conflicts);
+  const remote = () => !freshness().verified ? "git-unknown" : git()?.ahead ? "git-push" : undefined;
   return (
-    <span class="cc-git" role="img" aria-label={tip.title()} title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave}>
-      <Show when={git()?.changed || git()?.conflicts}>
+    <span class="cc-git" data-icons={Number(local()) + Number(!!remote())} role="img" aria-label={tip.title()}
+      title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave}>
+      <Show when={local()}>
         <Icon name={git()?.conflicts ? "git-conflict" : "git-diff"} size={16} stroke={2}
           class={!freshness().fresh ? "unverified" : git()?.conflicts ? "conflict" : undefined} />
       </Show>
-      <Show when={freshness().verified} fallback={<Icon name="git-unknown" class="remote unverified" size={16} stroke={2} />}>
-        <Show when={git()?.ahead}><Icon name="git-push" class="remote" size={16} stroke={2} /></Show>
-      </Show>
+      <Show when={remote()}>{(name) =>
+        <Icon name={name()} class={freshness().verified ? "remote" : "remote unverified"} size={16} stroke={2} />
+      }</Show>
     </span>
   );
 }
@@ -506,7 +509,7 @@ export function AgentsCounter(props: { label: string; expandable: boolean; expan
 // Qt keeps min(72, natural width) of the title before badges shrink (60 on
 // compact rows). CSS cannot read the natural width, so estimate it from the
 // 14px DemiBold average advance.
-const titleReserve = (name: string, max: number) => ({ "min-width": `min(${Math.ceil(name.length * 7.6)}px, var(--sc-title-limit, ${max}px))` });
+const titleReserve = (name: string, max: number) => ({ "min-width": `${Math.min(max, Math.ceil(name.length * 7.6))}px` });
 
 function detailText(s: Session): string {
   if (s.discovered) return "";
@@ -822,10 +825,12 @@ export function CompactCard(props: { session: Session; agentTeamRole?: string; a
       <span class="cc-tile"><AgentTile agent={s().agent} size={22} /></span>
       <Show when={sessionMark(s())}>{(m) => <span class="cc-mark" title={markTooltip(s(), m())}><AccountGlyph mark={m()} size={14} /></span>}</Show>
       <Show when={!s().discovered && s().parent?.state === "live"}><SupervisedMark session={s()} /></Show>
-      <span class="sc-title ell" style={titleReserve(sessionTitle(s()), 60)} title={described.title()} onPointerEnter={described.enter} onPointerLeave={described.leave}>{sessionTitle(s())}</span>
-      <FavoriteMark session={s()} />
-      <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
-      <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
+      <span class="sc-title ell" title={described.title()} onPointerEnter={described.enter} onPointerLeave={described.leave}>{sessionTitle(s())}</span>
+      <span class="cc-title-marks">
+        <FavoriteMark session={s()} />
+        <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
+        <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
+      </span>
       <Show when={props.agentTeamName}>{(name) => <span class="sc-team-role">{tr("Team: %1", name())}</span>}</Show>
       <Show when={props.agentTeamRole}>{(role) => <span class="sc-team-role">{role()}</span>}</Show>
       <Show when={s().status !== "ended" && s().state !== "archived" && s().gitMetadataState !== "not_repo"

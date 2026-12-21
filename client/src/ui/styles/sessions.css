@@ -265,18 +265,28 @@
   .team-tree.compact::after { top: 17px; }
   :root[data-tree-lines="indent"] .team-tree { display: none; }
 
-  /* Compact (collapsed) row: 40 px row, 30 px card; status, provider, mute and expand at the right. */
+  /* Compact (collapsed) row: 40 px row, 30 px card. */
   .scard.tiled, .scard.compact { container: session-row / inline-size; }
   .scard.compact { display: flex; align-items: center; padding: 2px 3px 0 11px; bottom: 6px; }
   .scard.compact .sc-title { flex: 1 1 auto; line-height: 22px; }
-  /* Keep the same columns through edits, commits, pushes and verification. */
-  .cc-git { flex: none; display: grid; grid-template-columns: repeat(2, 16px); gap: 4px; height: 16px; margin-left: 6px; color: var(--z-list-git-attention); }
-  .cc-git .remote { grid-column: 2; }
+  /* The title stops at its text. Everything after its marks aligns right. */
+  .scard.compact .sc-title:has(+ .cc-title-marks) {
+    flex: 1 0 calc(var(--sc-title-limit, 60px) + var(--git-spare, 0px));
+    max-width: max-content;
+  }
+  .cc-title-marks { flex: none; display: inline-flex; align-items: center; margin-inline-end: auto; }
+  /* Return unused icon space to long titles, keeping the same status budget
+     through edits, commits and pushes even when the status has to shrink. */
+  .cc-line { --git-size: 16px; --git-gap: 4px; --git-margin: 6px; }
+  .cc-line:has(.cc-git[data-icons="1"]) { --git-spare: calc(var(--git-size) + var(--git-gap)); }
+  .cc-line:has(.cc-git[data-icons="0"]) { --git-spare: calc(2 * var(--git-size) + var(--git-gap) + var(--git-margin)); }
+  .cc-git { flex: none; display: inline-flex; align-items: center; gap: var(--git-gap); height: 16px; color: var(--z-list-git-attention); }
+  .cc-git:not(:empty) { margin-left: var(--git-margin); }
+  .cc-git svg { width: var(--git-size); height: var(--git-size); }
   .cc-git .unverified { color: var(--z-list-git-muted); }
   .cc-git .conflict { color: var(--z-list-git-conflict); }
   @container session-row (max-width: 330px) {
-    .cc-git { grid-template-columns: repeat(2, 14px); gap: 1px; margin-left: 3px; align-items: center; }
-    .cc-git svg { width: 14px; height: 14px; }
+    .cc-line { --git-size: 14px; --git-gap: 1px; --git-margin: 3px; }
     .scard.compact:has(.cc-git) .sc-title { --sc-title-limit: 36px; }
     .scard.compact:has(.cc-git) :is(.cc-expand, .sbadge, .sc-mute, .sc-advisor, .qchip) { margin-left: 3px; }
   }
@@ -290,13 +300,6 @@
   .scard.ended-parent .cc-tile, .scard.ended-parent .cc-line > .sbadge { opacity: .62; }
   .scard.compact .sbadge { flex-shrink: .001; }
   .scard.compact .sbadge, .scard.compact .agent-badge, .scard.compact .sc-mute { margin-left: 6px; margin-right: 0; }
-  /* A muted row: the name keeps its width and the bell after it takes the rest. */
-  .scard.compact .sc-title:has(+ .sc-mute) { flex: 0 1 auto; }
-  .scard.compact .sc-title + .sc-mute { margin-right: auto; }
-  /* Fit status and actions first. Cap muted names at their natural width so
-     the crossed bell stays next to the text. */
-  .scard.compact:has(.cc-git) .sc-title { flex: 1 1 0; }
-  .scard.compact:has(.cc-git) .sc-title:has(+ .sc-mute) { max-width: max-content; }
   .scard.compact .cc-git + .sbadge { flex-shrink: 1; }
   /* A compact parent (zerus-sa9qn): a second line sums up its child sessions. */
   .scard.compact .cc-line { display: contents; }

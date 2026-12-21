@@ -2104,12 +2104,13 @@ Hover over the badges for the checkout, branch, upstream, counts and remote chec
 time. These describe the current checkout shared by sessions in the same folder,
 not ownership of an individual feature or an archived conversation.
 
-Compact Git rows reserve two icon positions before the session status, including
-on stopped sessions. A file means uncommitted changes. A red warning triangle
+In compact rows, the favorite, advisor and mute icons follow the session name.
+Git icons sit together immediately before the status, including on stopped
+sessions. A file means uncommitted changes. A red warning triangle
 replaces it for merge conflicts. An upload arrow means outgoing commits to a
 verified upstream. A muted cloud with a question mark means publication is
 unverified. After verification, a clean checkout with no outgoing commits shows
-neither icon, even if incoming commits are available. Hover over the Git area
+neither icon, even if incoming commits are available. Hover over a Git icon
 or expand the row for counts and upstream details.
 
 Git reads run separately from agent polling. The desktop follows up to 48
