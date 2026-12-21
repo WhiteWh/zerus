@@ -233,6 +233,26 @@ with the expected UUID, rather than bypassing its guard. Copying a gateway
 configuration or resetting native machine identity must not execute a previously
 bound request on a different machine. Discovery may use a fixed private
 `swarm __mobile-peer-identity --json` helper returning only native UUID and name.
+
+On Unix gateways, discovery still probes the shell, checks the CLI and reads
+the identity on every sweep. An online row may also have `posix_ready: true`
+when the login shell is POSIX and the CLI advertises the exact
+`mobile-peer-read-ready-v1` line. The Rust connector keeps this hint in the
+current route only. It never writes it to remembered identities or forwards it
+to the relay. Older connectors ignore the field.
+
+For listing, archive, inspection, account, bundled catalog and help reads, the
+connector can then request `swarm mobile-peer --json --ready`. One SSH command
+runs the fixed `~/.local/bin/hgs swarm __mobile-peer-local --json --ready`.
+The helper sends `mobile-peer-read-ready-v1`, one space, its existing canonical
+machine UUID and LF on stdout. The supervisor withholds stdin until that
+entire line matches the requested machine, checks the enabled route and SSH
+options again, then sends the usual envelope. The helper validates the read
+and checks its machine again at dispatch. The line is removed from the native
+result. A missing or mismatched line, a route change or a timeout aborts that
+request without a second attempt. The next inventory negotiates afresh.
+Mutations, older peers and Windows use the original transport.
+
 Windows provides these target identity/local helpers with the same closed argv
 and native UUID checks. Its gateway discovery, peer forwarding and transport
 supervisor remain unsupported. After consuming the bounded JSON envelope to EOF,

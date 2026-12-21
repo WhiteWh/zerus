@@ -1408,7 +1408,9 @@ mod tests {
         async fn call(&self, call: Call) -> NativeResult {
             self.calls.borrow_mut().push(call.argv.clone());
             self.payloads.borrow_mut().push(call.payload.clone());
-            if call.argv == ["swarm", "mobile-peer", "--json"] {
+            if call.argv == ["swarm", "mobile-peer", "--json"]
+                || call.argv == ["swarm", "mobile-peer", "--json", "--ready"]
+            {
                 let body = call.payload.unwrap();
                 let projects = json!({"schema":1,"initialized":true,"node_id":"peer","swarm_id":"fixture",
                     "organization":{"projects":[{"id":"project","name":"Project","folders":[],"sessions":[]}]}});

@@ -1331,6 +1331,53 @@ async fn snapshot_sync_is_opted_in_per_reader_and_recovers_without_native_replay
 
 #[cfg(unix)]
 #[tokio::test]
+async fn ready_reads_follow_the_current_discovery_and_leave_mutations_alone() {
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    receiver.bind(&mut f);
+    let native = &f.connector.native;
+    let engine = f.engine();
+    engine.observe_local(MACHINE).await.unwrap();
+    for hint in [json!(true), json!(false), json!("true"), Value::Null] {
+        *native.peers.borrow_mut() = vec![json!({"via":"fixture","online":true,"machine_id":
+            "00000000-0000-4000-8000-000000000099","name":"Peer","posix_ready":hint})];
+        engine.discover_peers(MACHINE).await;
+        let fleet = f.connector.fleet.as_ref().unwrap();
+        let peer = fleet.contexts.borrow().values().next().unwrap().clone();
+        let route = fleet.routes.borrow().values().next().unwrap().clone();
+        assert!(route.manifest().get("posix_ready").is_none());
+        for op in [
+            "ls",
+            "archives",
+            "inspect",
+            "account",
+            "__mobile-catalog",
+            "--help",
+            "send",
+            "task",
+            "answer",
+            "repository",
+            "swarm",
+        ] {
+            let _ = peer.native(crate::native::Call::new([op])).await;
+            let calls = native.calls.borrow();
+            let argv = calls.last().unwrap();
+            let read = matches!(
+                op,
+                "ls" | "archives" | "inspect" | "account" | "__mobile-catalog" | "--help"
+            );
+            if read && hint == true {
+                assert_eq!(argv, &["swarm", "mobile-peer", "--json", "--ready"]);
+            } else {
+                assert_eq!(argv, &["swarm", "mobile-peer", "--json"]);
+            }
+        }
+    }
+    receiver.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn snapshot_sync_peer_batch_requires_both_markers_and_reuses_all_three_reads() {
     for gateway in [false, true] {
         let mut f = Fixture::new();

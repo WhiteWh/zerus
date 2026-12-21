@@ -137,6 +137,7 @@ impl Harness {
                 via: "fixture-peer".into(),
                 name: "Peer".into(),
                 online: true,
+                posix_ready: false,
             },
         );
         let peer = Rc::new(connector.peer_context(

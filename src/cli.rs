@@ -687,7 +687,11 @@ fn unix_only(command: &str, unix: bool) -> Result<()> {
 fn help_text() -> Cow<'static, str> {
     let usage = advertised(usage_text(cfg!(unix)), std::env::consts::OS);
     let usage = if cfg!(any(target_os = "linux", target_os = "macos")) {
-        Cow::Owned(format!("{usage}\n{}\n", state::LISTING_METADATA_MARKER))
+        Cow::Owned(format!(
+            "{usage}\n{}\n{}\n",
+            state::LISTING_METADATA_MARKER,
+            crate::mobile_peers::READY_MARKER,
+        ))
     } else {
         usage
     };

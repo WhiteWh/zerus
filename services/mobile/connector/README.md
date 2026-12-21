@@ -48,11 +48,14 @@ interval after polling peers, then uses the next successful local refresh.
 It never queues missed polls or sends a partial manifest that would withdraw
 the other routes.
 
-On Unix, the capability check and the guarded remote command share one
-short-lived SSH supervisor. Its shell detection lasts only for that call.
-The supervisor reloads the enabled route and checks the connection options
-after the capability check. A changed route receives no request. The remote
-helper still verifies the exact target machine before native dispatch.
+On Unix, each inventory checks the login shell, CLI and machine identity.
+On compatible POSIX routes the connector can use a [single SSH command for
+frequent reads](../../../docs/mobile-architecture.md#one-hop-implementation-contract).
+The remote helper must first return its protocol version and the expected
+machine UUID on that connection. Other calls keep the separate capability
+probe. Both paths reload the enabled route and compare connection options
+before sending input. The remote helper verifies the machine at dispatch.
+No failed handshake retries the operation.
 
 When both CLIs advertise `mobile-peer-catalog-v1` and the peer supports task
 exchange, one guarded read collects projects, task digests and, when due,
