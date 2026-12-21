@@ -1481,6 +1481,7 @@ it("keeps normal recorded archive browsing outside the live catalog", async () =
   expect(host.querySelector(".detail-head h1")!.textContent).toContain("archived");
   expect(host.querySelector(".dh-actions .primary")?.textContent).toContain("Restore");
   expect(host.querySelector('.dh-actions [aria-label="Resume session"]')).toBeNull();
+  expect(host.querySelector('.dh-actions [aria-label="Start fresh…"], .dh-actions [aria-label="Clear session"]')).toBeNull();
   expect(host.querySelector(".inspector")).not.toBeNull();
   expect(host.querySelector(".detail-empty")).toBeNull();
   expect(host.querySelector(".detail-head")!.parentElement).toBe(originalFrame);
@@ -1494,6 +1495,17 @@ it("keeps normal recorded archive browsing outside the live catalog", async () =
 });
 
 
+function recordSessionActions() {
+  const writes: unknown[] = [];
+  transport.composer = (command, args) => {
+    if (command === "run_action") {
+      writes.push(args);
+      return { outcome: "done", receipt: null, cleanup: null };
+    }
+  };
+  return writes;
+}
+
 it.each([
   ["stopped", "en", "Resume session"],
   ["paused", "ru", "Возобновить сессию"],
@@ -1505,22 +1517,49 @@ it.each([
   expect(resume?.dataset.tip).toBe(label);
   const more = host.querySelector<HTMLButtonElement>(".dh-actions button:last-child")!;
   expect(resume.previousElementSibling).toBe(host.querySelector(".dh-actions .hbadge"));
+  const freshLabel = language === "ru" ? "Начать заново…" : "Start fresh…";
+  expect(more.previousElementSibling?.getAttribute("aria-label")).toBe(freshLabel);
+  expect(more.previousElementSibling?.getAttribute("data-tip")).toBe(freshLabel);
   more.click();
   expect(menu()!.items.some(item => "label" in item && item.label === label)).toBe(false);
+  expect(menu()!.items.some(item => "label" in item && item.label === freshLabel)).toBe(true);
   setMenu(undefined);
-  const writes: unknown[] = [];
-  transport.composer = (command, args) => {
-    if (command === "run_action") {
-      writes.push(args);
-      return { outcome: "done", receipt: null, cleanup: null };
-    }
-  };
+  const writes = recordSessionActions();
   resume.click();
   await flush();
   expect(writes).toEqual([expect.objectContaining({
     target: { computer: "", name: row.name, run_id: row.run_id, conversation_id: row.conversation_id },
     action: { kind: "resume" },
   })]);
+});
+
+it("keeps the context button in place and confirms Start fresh for the selected stopped session", async () => {
+  const row = fixtureRow();
+  await open(row);
+  const button = host.querySelector<HTMLButtonElement>('.dh-actions [aria-label="Clear session"]')!;
+  put({ ...row, state: "stopped", status: "paused", resumable: false });
+  expect(host.querySelector('.dh-actions [aria-label="Start fresh…"]')).toBe(button);
+  expect(button.disabled).toBe(false);
+  receive({ ...emptyBatch(), computers: [{ computer: "", status: "reconnecting", attempt: 1 }] });
+  expect(button.disabled).toBe(true);
+  put({ ...row, state: "paused", status: "paused", resumable: true, allowed_actions: ["resume"] });
+  expect(button.disabled).toBe(false);
+  const writes = recordSessionActions();
+  button.click();
+  await flush();
+  expect(host.querySelector("#action-dlg-title")?.textContent).toBe("Start fresh?");
+  expect(host.querySelector("#action-dlg-body")?.textContent).toContain(row.name);
+  expect(writes).toEqual([]);
+  const confirm = host.querySelector<HTMLButtonElement>('dialog[aria-labelledby="action-dlg-title"] button.solid-danger')!;
+  expect(confirm.textContent).toBe("Start fresh");
+  confirm.click();
+  await flush();
+  expect(writes).toEqual([expect.objectContaining({
+    target: { computer: "", name: row.name, run_id: row.run_id, conversation_id: row.conversation_id },
+    action: { kind: "start_fresh" },
+  })]);
+  put(row);
+  expect(host.querySelector('.dh-actions [aria-label="Clear session"]')).toBe(button);
 });
 
 it("keeps Resume scoped to the selected resumable session and never promotes Pause or Stop", async () => {
@@ -1539,6 +1578,7 @@ it("keeps Resume scoped to the selected resumable session and never promotes Pau
   expect(resume()).not.toBeNull();
   setSubagentOpen("child");
   expect(resume()).toBeNull();
+  expect(host.querySelector('.dh-actions [aria-label="Start fresh…"]')).toBeNull();
   setSubagentOpen(undefined);
   expect(resume()).not.toBeNull();
   put({ ...row, state: "running", status: "ready", activity: "idle", allowed_actions: ["pause", "stop_saved"] });
