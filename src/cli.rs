@@ -3099,6 +3099,7 @@ pub(crate) struct IndexedListing {
     pub listing: Value,
     pub cut: state::WatchCut,
     pub changes: Vec<(String, Value)>,
+    pub saved_checks: state::SavedChecks,
 }
 
 pub(crate) fn local_indexed_listing(
@@ -3248,6 +3249,7 @@ pub(crate) fn local_indexed_listing(
                 if sessions.iter().any(|row| row["parent"].is_object()) {
                     state::parent_link::decorate(&mut sessions);
                 }
+                let saved_checks = walk.saved_checks.take();
                 let (cut, changes) = walk.finish(&root)?;
                 let ended = launches.ended(&sessions);
                 if !ended.is_empty() {
@@ -3263,6 +3265,7 @@ pub(crate) fn local_indexed_listing(
                 return Ok(IndexedListing {
                     listing: result,
                     cut,
+                    saved_checks,
                     changes: changes.into_iter().map(|r| (r.source, r.row)).collect(),
                 });
             }

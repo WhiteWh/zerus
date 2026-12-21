@@ -29,6 +29,7 @@ pub(super) type PageWires = Vec<Option<Box<serde_json::value::RawValue>>>;
 
 pub(crate) struct WatchWalk {
     pub(super) wires: std::cell::RefCell<PageWires>,
+    pub(crate) saved_checks: std::cell::RefCell<listing::SavedChecks>,
     original: WatchCut,
     pub(super) reader: pages::Reader,
     witnesses: std::cell::RefCell<listing::SourceWitnesses>,
@@ -162,6 +163,7 @@ impl WatchWalk {
             witnesses: Default::default(),
             row_bytes: Default::default(),
             wires: Default::default(),
+            saved_checks: Default::default(),
         })
     }
 

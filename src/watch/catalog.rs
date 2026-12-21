@@ -245,20 +245,21 @@ pub(super) fn refreshable(row: &Value) -> bool {
 #[derive(Debug, PartialEq)]
 pub(super) enum LiveSubset {
     Complete(Vec<usize>),
+    Checked(Vec<usize>, std::sync::Arc<crate::state::SavedChecks>),
     Mixed(Vec<usize>),
 }
 
 impl LiveSubset {
     pub(super) fn indices(&self) -> &[usize] {
         match self {
-            Self::Complete(indices) | Self::Mixed(indices) => indices,
+            Self::Complete(indices) | Self::Mixed(indices) | Self::Checked(indices, _) => indices,
         }
     }
 
     pub(super) fn complete(&self) -> Option<&[usize]> {
         match self {
             Self::Complete(indices) => Some(indices),
-            Self::Mixed(_) => None,
+            Self::Mixed(_) | Self::Checked(..) => None,
         }
     }
 }
@@ -267,9 +268,11 @@ pub(super) fn live_subset(
     rows: &[(String, Value)],
     slots: &BTreeMap<String, Slot>,
     by_name: &BTreeMap<String, Vec<usize>>,
+    mut checks: crate::state::SavedChecks,
 ) -> Option<LiveSubset> {
     let mut live = Vec::new();
     let mut mixed = false;
+    let mut checked = false;
     if !slots.values().any(|slot| slot.saved_source.is_some()) {
         return None;
     }
@@ -280,6 +283,13 @@ pub(super) fn live_subset(
         let name = row["name"].as_str()?;
         if name.is_empty() || by_name.get(name)?.len() != 1 {
             return None;
+        }
+        if row["cwd_source"] == "saved" {
+            if !checks.bind(key, row, index) {
+                return None;
+            }
+            checked = true;
+            continue;
         }
         // A plain terminal has no binding to refresh. Never publish it
         // from the live read. The full structure check still includes it.
@@ -293,6 +303,9 @@ pub(super) fn live_subset(
             return None;
         }
         live.push(index);
+    }
+    if checked {
+        return (!mixed && checks.complete()).then(|| LiveSubset::Checked(live, checks.into()));
     }
     if mixed {
         (1..=super::LIVE_REFRESH_LIMIT).contains(&live.len()).then_some(LiveSubset::Mixed(live))
@@ -469,21 +482,21 @@ mod tests {
         ]}));
         let slots = slots(&mut rows);
         let mut names = BTreeMap::from([("codex/p/live".to_owned(), vec![0])]);
-        assert_eq!(live_subset(&rows, &slots, &names), Some(LiveSubset::Complete(vec![0])));
+        assert_eq!(live_subset(&rows, &slots, &names, Default::default()), Some(LiveSubset::Complete(vec![0])));
         rows[0].1.as_object_mut().unwrap().remove("state");
-        assert!(live_subset(&rows, &slots, &names).is_none());
+        assert!(live_subset(&rows, &slots, &names, Default::default()).is_none());
         rows[0].1["cwd_source"] = json!("tmux");
-        assert_eq!(live_subset(&rows, &slots, &names), Some(LiveSubset::Complete(vec![0])));
+        assert_eq!(live_subset(&rows, &slots, &names, Default::default()), Some(LiveSubset::Complete(vec![0])));
         for state in [Value::Null, json!("paused"), json!("stopped")] {
             rows[0].1["state"] = state;
-            assert!(live_subset(&rows, &slots, &names).is_none());
+            assert!(live_subset(&rows, &slots, &names, Default::default()).is_none());
         }
         rows[0].1.as_object_mut().unwrap().remove("state");
         names.get_mut("codex/p/live").unwrap().push(1);
-        assert!(live_subset(&rows, &slots, &names).is_none());
+        assert!(live_subset(&rows, &slots, &names, Default::default()).is_none());
         names.get_mut("codex/p/live").unwrap().pop();
         rows[0].1["tracked"] = false.into();
-        assert!(live_subset(&rows, &slots, &names).is_none());
+        assert!(live_subset(&rows, &slots, &names, Default::default()).is_none());
     }
 
     #[test]
@@ -503,7 +516,7 @@ mod tests {
             for (i, (_, row)) in rows.iter().enumerate() {
                 names.entry(row["name"].as_str().unwrap().to_owned()).or_default().push(i);
             }
-            live_subset(&rows, &slots, &names)
+            live_subset(&rows, &slots, &names, Default::default())
         };
         let plain = json!({"name":"shell","cwd_source":"tmux"});
         assert_eq!(selection(2, plain.clone(), true), Some(LiveSubset::Mixed(vec![1, 2])));

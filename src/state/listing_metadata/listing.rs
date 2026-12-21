@@ -3,8 +3,11 @@ use super::*;
 use zerus_client_core::source;
 
 mod compact;
+mod recheck;
 mod saved;
 mod verify;
+
+pub(crate) use recheck::SavedChecks;
 
 const COMPAT_ENTRIES: usize = 256;
 const COMPAT_BYTES: u64 = 16 << 20;
@@ -1123,6 +1126,13 @@ pub(in crate::state) fn merge(
                 let mut row = saved_row(&record, &saved, query.counts);
                 if indexed_saved {
                     row[WATCH_SAVED_SOURCE] = json!(source);
+                } else if let (Some(walk), Some(index)) = (query.watch, witness) {
+                    let witness = &witnesses.rows[index];
+                    if witness.identity.is_some() && seed["record"]["_listing"]["requires_canonical"] == true
+                        && seed["native_stamp"].as_str() == Some(&witness.stamp)
+                    {
+                        walk.saved_checks.borrow_mut().remember(source, &witness.stamp, &record);
+                    }
                 }
                 push_row(&mut rows, &mut counts, query, row);
             }

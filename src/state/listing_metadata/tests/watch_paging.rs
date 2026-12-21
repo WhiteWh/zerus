@@ -1078,6 +1078,40 @@ fn cache_creation_during_settling_keeps_the_verified_generation() {
 }
 
 #[test]
+fn canonical_saved_probe_checks_only_the_exception_without_a_safety_walk() {
+    let mut fixture = Fixture::new(4);
+    let file = fixture.binding(fixture.names.first().unwrap());
+    let mut row: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    row["pausing"] = json!(false);
+    storage::atomic(&file, &row.to_string()).unwrap();
+    fixture.publish(0);
+    fixture.write_gate("profile", "");
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("refresh");
+    stream.snapshot(&fixture.names);
+    fixture.held("refresh", &mut stream);
+    stream.ping();
+    stream.quiescent_through_pong();
+    fixture.write_gate("refresh-release", "");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        std::thread::sleep(Duration::from_millis(25));
+        stream.ping();
+        stream.quiescent_through_pong();
+        let log = fs::read_to_string(fixture.root.path().join("profile")).unwrap();
+        let counters = log.lines().rev().find_map(|s| s.strip_prefix("ZERUS_WATCH_COUNTERS=")).unwrap();
+        let report: Value = serde_json::from_str(counters).unwrap();
+        if report["last_refresh"]["finish_us"].as_u64().unwrap() != 0 {
+            assert_eq!(report["counts"]["saved_sources"], 3);
+            assert_eq!(report["counts"]["full_walks"], 1);
+            assert_eq!(report["counts"]["scheduled"], json!({}));
+            break;
+        }
+        assert!(Instant::now() < deadline, "canonical probe did not finish");
+    }
+}
+
+#[test]
 fn probe_worker_leaves_the_control_loop_available() {
     let mut fixture = Fixture::new(1);
     fixture.publish(0);

@@ -132,7 +132,7 @@ pub(crate) use listing_metadata::pause_watch_paging;
 pub(crate) use listing_metadata::listing::retry as retry_ordinary_listing;
 pub(crate) use listing_metadata::public_index_error as listing_public_error;
 pub(crate) use listing_metadata::listing::Query as ListingQuery;
-pub(crate) use listing_metadata::listing::WATCH_SAVED_SOURCE;
+pub(crate) use listing_metadata::listing::{SavedChecks, WATCH_SAVED_SOURCE};
 #[cfg(target_os = "linux")]
 pub(crate) use listing_metadata::SavedProgress;
 pub(crate) use listing_metadata::SavedChange as WatchSavedChange;

@@ -664,7 +664,14 @@ pub(super) fn version_and_length(file: &File) -> anyhow::Result<(String, u64)> {
 type NativeStamp = (u64, u64, i64, i64, u64, (i64, i64));
 
 pub(super) fn valid_version(stamp: &str) -> bool {
-    stamp.len() <= 1024 && serde_json::from_str::<NativeStamp>(stamp).is_ok()
+    version_length(stamp).is_some()
+}
+
+pub(super) fn version_length(stamp: &str) -> Option<u64> {
+    if stamp.len() > 1024 {
+        return None;
+    }
+    serde_json::from_str::<NativeStamp>(stamp).ok().map(|version| version.4)
 }
 
 pub(super) fn publication_version(file: &File) -> anyhow::Result<(String, String)> {
