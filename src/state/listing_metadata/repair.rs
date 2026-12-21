@@ -23,9 +23,26 @@ struct LiveProof {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointPass {
+    Initial,
+    Redrain,
+    #[cfg(target_os = "macos")]
+    Restage,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Prepared {
     batch: changes::Batch,
-    continued: bool,
+    pass: PointPass,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum PointResult {
+    Published,
+    Rejected,
+    #[cfg(target_os = "macos")]
+    Interrupted,
 }
 
 // On Darwin an unrelated cache write can change the root timestamp
@@ -1112,20 +1129,20 @@ fn try_point(
     live_proof: &mut Option<LiveProof>,
     #[cfg(test)] before_commit: &mut Option<PointCommitHook>,
     until: Instant,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<PointResult> {
     let batch = &mut candidate.batch;
     if store.index != store::Index::Certified || !batch.caught_up || batch.restart || batch.keys.is_empty()
         || batch.keys.len() > point::PROOF_ROWS as usize {
-        return Ok(false);
+        return Ok(PointResult::Rejected);
     }
-    let Some(cut) = store.active_cut()? else { return Ok(false) };
+    let Some(cut) = store.active_cut()? else { return Ok(PointResult::Rejected) };
     let (ready, revision, old_dirs, old_gap): (bool, i64, String, String) = store.db.query_row(
         "SELECT m.ready,m.revision,g.dirs,g.gap FROM meta m JOIN generations g ON g.generation=m.generation WHERE m.id=1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     if !ready || revision != cut.high_water || !store.matches_certificate(&cut) {
-        return Ok(false);
+        return Ok(PointResult::Rejected);
     }
     let dirs = directories(store)?;
     let gap = gap_stamp(store)?;
@@ -1136,7 +1153,7 @@ fn try_point(
     let mut kind = None;
     for key in &batch.keys {
         if Instant::now() >= until || gap != old_gap || !same_point_namespace(&old_dirs, &dirs, key)? {
-            return Ok(false);
+            return Ok(PointResult::Rejected);
         }
         let Some((old_seed, old_stamp, from_revision)): Option<(String, String, i64)> = store.db.query_row(
             "SELECT p.seed,p.stamp,s.revision FROM snapshots p JOIN sources s ON s.source=p.source
@@ -1145,20 +1162,20 @@ fn try_point(
                AND length(CAST(p.seed AS BLOB))<=262144 AND length(CAST(p.stamp AS BLOB))<=1024",
             params![cut.generation, key.0, revision],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()? else { return Ok(false) };
+        ).optional()? else { return Ok(PointResult::Rejected) };
         let Ok(Observation::Known { seed: Some(seed), stamp: Some(stamp), .. }) = observe(store, key, stats, None) else {
-            return Ok(false);
+            return Ok(PointResult::Rejected);
         };
-        let Ok(Some(change)) = point_change(key, &old_seed, &seed) else { return Ok(false) };
+        let Ok(Some(change)) = point_change(key, &old_seed, &seed) else { return Ok(PointResult::Rejected) };
         if stamp == old_stamp || kind.replace(change).is_some_and(|previous| previous != change) {
-            return Ok(false);
+            return Ok(PointResult::Rejected);
         }
         let charge = (key.0.len() + old_seed.len() + old_stamp.len() + 64) as i64;
         retained_charge += charge;
         replacement_charge += (key.0.len() + seed.len() + stamp.len() + 64) as i64;
         seed_bytes += seed.len() + old_seed.len();
         if seed_bytes > 512 << 10 || retained_charge > point::PROOF_BYTES || replacement_charge > point::PROOF_BYTES {
-            return Ok(false);
+            return Ok(PointResult::Rejected);
         }
         replacements.push((key.clone(), old_seed, old_stamp, from_revision, seed, stamp, charge));
     }
@@ -1173,9 +1190,9 @@ fn try_point(
         #[cfg(target_os = "macos")]
         {
             batch.caught_up = false;
-            batch.restart = candidate.continued;
+            batch.restart = candidate.pass != PointPass::Initial;
         }
-        return Ok(false);
+        return Ok(PointResult::Rejected);
     };
     // A second burst can replace a file before the old interval needs
     // renewal. Only this worker's prior commit proves that old file. The
@@ -1196,7 +1213,7 @@ fn try_point(
     let count = replacements.len() as i64;
     if !point::reserve_proof(store, &cut, replacement_charge, count, &rewritten, until)?
         || !point::reserve(store, retained_charge, count)? {
-        return Ok(false);
+        return Ok(PointResult::Rejected);
     }
     let frontier = if kind == Some(PointChange::Live) {
         Some(tx.query_row(
@@ -1209,7 +1226,7 @@ fn try_point(
     let mut next = revision;
     for (key, old_seed, old_stamp, from_revision, seed, stamp, charge) in &replacements {
         if Instant::now() >= until {
-            return Ok(false);
+            return Ok(PointResult::Rejected);
         }
         next = next.checked_add(1).ok_or_else(|| anyhow::anyhow!("Display revision is exhausted"))?;
         tx.execute(
@@ -1257,21 +1274,34 @@ fn try_point(
     // The certificate is staged, but neither cut metadata nor closed
     // versions are visible until the source, fence and namespace recheck.
     store.verify()?;
+    #[cfg(target_os = "macos")]
+    if !stable && !batch.restart {
+        return Ok(PointResult::Interrupted);
+    }
     if !stable || watch::WatchIndexDisabled::observed(&store.root.path) {
-        return Ok(false);
+        return Ok(PointResult::Rejected);
     }
     if directories(store)? != dirs {
         // Just as at idle, a replacement can land between the empty drain
         // and the directory check. Only queued evidence permits a retry.
-        extend_batch(batch, changes.drain(STEP_ENTRIES - batch.entries)?);
-        return Ok(false);
+        let late = changes.drain(STEP_ENTRIES - batch.entries)?;
+        #[cfg(target_os = "macos")]
+        let interrupted = !late.keys.is_empty();
+        extend_batch(batch, late);
+        #[cfg(target_os = "macos")]
+        if interrupted {
+            // Require a fresh marker even if this delivery finished a drain.
+            batch.caught_up = false;
+            return Ok(PointResult::Interrupted);
+        }
+        return Ok(PointResult::Rejected);
     }
     if gap_stamp(store)? != gap || !store.covers(&published) {
-        return Ok(false);
+        return Ok(PointResult::Rejected);
     }
     for (key, _, _, _, _, stamp, _) in &replacements {
         if store.source_stamp(key)?.as_deref() != Some(stamp.as_str()) {
-            return Ok(false);
+            return Ok(PointResult::Rejected);
         }
     }
     tx.commit()?;
@@ -1292,7 +1322,7 @@ fn try_point(
     stats.complete = true;
     stats.done = true;
     stats.published_cut = Some(published);
-    Ok(true)
+    Ok(PointResult::Published)
 }
 
 impl Background {
@@ -1302,12 +1332,21 @@ impl Background {
         let batch = self.changes.as_mut().unwrap().point_barrier(STEP_ENTRIES, until).unwrap();
         assert!(batch.caught_up && !batch.restart && batch.keys.len() == count);
         self.next_point_budget = Some(Duration::from_secs(2));
-        &mut self.prepared.insert(Prepared { batch, continued: false }).batch.keys
+        &mut self.prepared.insert(Prepared { batch, pass: PointPass::Initial }).batch.keys
     }
 
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn deliver_key(&self, key: &Key) {
         self.changes.as_ref().unwrap().inject_at(&self.root.join(&key.0), 0);
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn repeat_after_staging(&mut self, key: &Key) {
+        let deliver = self.changes.as_ref().unwrap().injector(&self.root.join(&key.0), 0);
+        self.before_point_commit = Some(Box::new(move || {
+            deliver();
+            Ok(())
+        }));
     }
 
     #[cfg(target_os = "macos")]
@@ -1400,7 +1439,7 @@ impl Background {
         if self.prepared.is_some() {
             #[cfg(target_os = "macos")]
             if let Some(p) = self.prepared.as_mut().filter(|p| {
-                (p.continued || self.membership.is_some()) && p.batch.entries == 0
+                (p.pass != PointPass::Initial || self.membership.is_some()) && p.batch.entries == 0
             }) {
                 let until = Instant::now() + Duration::from_millis(40);
                 extend_batch(&mut p.batch, changes.point_barrier(STEP_ENTRIES, until)?);
@@ -1435,7 +1474,7 @@ impl Background {
                     }
                 }
             }
-            self.prepared = Some(Prepared { batch, continued: false });
+            self.prepared = Some(Prepared { batch, pass: PointPass::Initial });
         }
         Ok(())
     }
@@ -1595,7 +1634,11 @@ impl Background {
         let membership = self.membership.take();
         let idle = if !pending_scan && self.covered_cut.is_some() {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let continued = self.prepared.as_ref().is_some_and(|p| p.continued);
+            let pass = self.prepared.as_ref().map_or(PointPass::Initial, |p| p.pass);
+            #[cfg(target_os = "macos")]
+            let continued = pass != PointPass::Initial;
+            #[cfg(target_os = "macos")]
+            let mut interrupted = false;
             #[allow(unused_mut)]
             let mut batch = self.drain(STEP_ENTRIES)?;
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1651,17 +1694,25 @@ impl Background {
                 // A late event invalidates the staged certificate. Roll back
                 // and re-read the entire union, sharing one time, raw input
                 // and native event budget across at most three attempts.
-                let mut candidate = Prepared { batch, continued };
+                let mut candidate = Prepared { batch, pass };
                 for _ in 0..3 {
                     let entries = candidate.batch.entries;
-                    if try_point(
+                    match try_point(
                         &store, &coverage, changes, &mut candidate, &mut point_stats, &mut self.live_proof,
                         #[cfg(test)]
                         &mut self.before_point_commit,
                         until,
                     )? {
-                        self.covered_cut = point_stats.published_cut.clone();
-                        return Ok(point_stats);
+                        PointResult::Published => {
+                            self.covered_cut = point_stats.published_cut.clone();
+                            return Ok(point_stats);
+                        }
+                        #[cfg(target_os = "macos")]
+                        PointResult::Interrupted => {
+                            interrupted = true;
+                            break;
+                        }
+                        PointResult::Rejected => {}
                     }
                     if candidate.batch.entries == entries || candidate.batch.restart || !candidate.batch.caught_up
                         || Instant::now() >= until || watch::WatchIndexDisabled::observed(&self.root)
@@ -1693,26 +1744,38 @@ impl Background {
                 return self.control_step(&store, batch);
             }
             // One burst can exceed a raw event page even for a handful of
-            // bindings. Carry only the candidate keys across one yield.
+            // bindings. Carry only the candidate keys across a yield.
             // Neither the earlier proof nor any staged versions survive.
             // The next slice must reacquire the gate, drain the same feed
             // through its barrier and validate the full union from scratch.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if !continued && (missing_keys || (!batch.caught_up && !batch.keys.is_empty()))
-                && batch.keys.len() <= point::PROOF_ROWS as usize && store.index == store::Index::Certified
-            {
+            let next_pass = match pass {
+                PointPass::Initial if missing_keys || (!batch.caught_up && !batch.keys.is_empty()) => {
+                    Some(PointPass::Redrain)
+                }
+                // A proven writer interval can be invalidated while the
+                // certificate is staged. Only this race gets a final pass.
+                // A second settlement mismatch still requires a census.
+                #[cfg(target_os = "macos")]
+                PointPass::Redrain if interrupted => Some(PointPass::Restage),
+                _ => None,
+            };
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(pass) = next_pass.filter(|_| {
+                batch.keys.len() <= point::PROOF_ROWS as usize && store.index == store::Index::Certified
+            }) {
                 point_stats.entries = batch.entries;
                 point_stats.continuing = true;
                 batch.entries = 0;
                 #[cfg(target_os = "macos")]
                 if batch.keys.len() > 1 {
                     // A second wave of hooks can still be writing. Let
-                    // them reserve their bindings before the final drain.
+                    // them reserve their bindings before the next drain.
                     // Wait only on this yield, never on a busy reopen.
                     drop(store);
                     changes.finish_burst();
                 }
-                self.prepared = Some(Prepared { batch, continued: true });
+                self.prepared = Some(Prepared { batch, pass });
                 return Ok(point_stats);
             }
             if let (true, Some((true, dirs, gap))) = (idle_cut, current.as_ref()) {
@@ -1734,7 +1797,7 @@ impl Background {
                     point_stats.continuing = true;
                     batch.entries = 0;
                     batch.caught_up = false;
-                    self.prepared = Some(Prepared { batch, continued });
+                    self.prepared = Some(Prepared { batch, pass });
                     return Ok(point_stats);
                 }
                 if let Some(observed) = observed.filter(|observed| {

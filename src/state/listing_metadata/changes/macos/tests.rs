@@ -6,8 +6,8 @@ fn only_distinct_keys_can_extend_an_initial_wait_once() {
     let at = |ms| start + Duration::from_millis(ms);
     let key = |n| Key(format!("bindings/{n:064x}.json"));
     let mut wait = BindingWait::Idle;
-    for ms in (0..=240).step_by(60) {
-        assert_eq!(wait.observe(key(1), at(ms)), at(ms + 70));
+    for ms in (0..=280).step_by(20) {
+        assert_eq!(wait.observe(key(1), at(ms)), at(ms + 32));
     }
     assert_eq!(wait.observe(key(1), at(300)), at(320));
     assert_eq!(wait.observe(key(2), at(301)), at(371));

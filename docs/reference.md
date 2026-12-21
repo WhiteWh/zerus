@@ -11985,11 +11985,11 @@ of requested delay. A busy open or a pinned WAL keeps the collected
 events. The worker drains again after acquiring the gate. Resetting the
 feed discards the batch and requires a fresh census.
 
-On macOS a native binding event starts a 70 ms quiet period outside the
+On macOS a native binding event starts a 32 ms quiet period outside the
 writer gate. Repeated events for one key can extend this wait up to
 320 ms from the first observation. A second distinct key within that
-window raises the limit once to 640 ms from the same observation.
-Each quiet interval still ends after 70 ms without another binding.
+window switches to a 70 ms quiet period and raises the limit once to
+640 ms from the same observation.
 Loss, a half-full queue or a change that requires a new census ends the
 wait immediately. The native queue skips the advisory `process-index`
 tree and the root Activity database `events.sqlite3` and its SQLite
@@ -12030,13 +12030,19 @@ Up to three attempts share one cooperative point publication budget of
 candidate keys can continue once after releasing the gate. Only the keys
 carry over. The next slice reopens the store, drains the same native feed
 and checks every source again before publishing the union. A second
-incomplete drain falls back to ordinary reconciliation. On macOS, when
-two or more keys need this continuation, the worker releases the gate
+incomplete drain before staging falls back to ordinary reconciliation.
+On macOS a redrain that reaches certificate staging can still lose its
+delivery barrier or see a late binding during the directory check.
+In [this race](benchmarks/2026-12-21-watch-redrain.md) the transaction
+rolls back and the worker gets one final slice to recheck the full union.
+Neither a timeout before staging nor a second unmatched settlement
+qualifies. The final slice cannot extend the retry chain.
+On macOS, when two or more keys need a continuation, the worker releases the gate
 and lets the burst settle for 70 ms after the last binding event, up
 to 200 ms in total. Feed loss and a half-full queue end this wait early.
 The wait runs once per continuation and provides no evidence of delivery.
 See the [writer measurements](benchmarks/2026-12-20-index-writer-gate.md).
-The same single continuation is available on macOS for an empty drain
+One redrain is also available on macOS for an empty drain
 that no longer covers shared writer state or an incomplete match against
 the settlement journal. If the mismatch persists after redelivery the
 worker starts a fresh census. See the [burst measurements](benchmarks/2026-12-20-mac-publication.md)

@@ -174,6 +174,64 @@ fn idle_membership_releases_the_writer_and_rechecks_late_bindings() {
 }
 
 #[test]
+fn interrupted_redrain_rechecks_the_latest_file_and_cannot_loop() {
+    for interrupt_final in [false, true] {
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let file = path(&root);
+        let replace = |prompt: &str| {
+            let mut row = live_record();
+            row["prompt"] = json!(prompt);
+            write_at(&root, &file, &row, |publication| {
+                storage::atomic_observed(&file, &row.to_string(), publication)
+            }).unwrap();
+        };
+        replace("Before");
+        let mut work = None;
+        let original = publish(&root, &mut work);
+        replace("Staged");
+        let key = work.as_mut().unwrap().await_points(1)[0].clone();
+        for _ in 0..2 {
+            let background = work.as_mut().unwrap();
+            background.next_point_budget = Some(Duration::from_secs(2));
+            background.repeat_after_staging(&key);
+            let step = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
+            assert!(step.continuing && !step.complete && step.published_cut.is_none());
+            assert_eq!(step.cloned_rows, 0);
+            let reader = Store::read_listing(&root, store::Index::Certified).unwrap();
+            assert_eq!(reader.active_cut().unwrap().unwrap(), original);
+            assert!(!reader.covers(&original));
+        }
+
+        // A writer can enter between slices. A staged row cannot survive
+        // the yield, even for the same key with the same owner.
+        replace("Latest");
+        let background = work.as_mut().unwrap();
+        background.next_point_budget = Some(Duration::from_secs(2));
+        if interrupt_final {
+            background.repeat_after_staging(&key);
+        }
+        let step = repair::background_for(&root, store::Index::Certified, &mut work).unwrap();
+        assert!(!step.continuing);
+        let cut = step.published_cut.unwrap_or_else(|| publish(&root, &mut work));
+        if interrupt_final {
+            assert!(cut.generation > original.generation);
+        } else {
+            assert_eq!(cut.generation, original.generation);
+            assert_eq!(cut.high_water, original.high_water + 1);
+            assert_eq!(step.cloned_rows, 0);
+        }
+        let reader = Store::read_listing(&root, store::Index::Certified).unwrap();
+        assert!(reader.covers(&cut));
+        let prompt: String = reader.db.query_row(
+            "SELECT json_extract(seed,'$.record.prompt') FROM snapshots WHERE generation=?1 AND source=?2",
+            params![cut.generation, key.0], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(prompt, "Latest");
+    }
+}
+
+#[test]
 fn late_native_keys_get_one_more_delivery_cut_without_publishing_a_subset() {
     for (count, deliver) in [(1, true), (2, true), (1, false), (2, false)] {
         let dir = fixture();
