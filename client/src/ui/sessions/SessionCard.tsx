@@ -402,7 +402,7 @@ interface GitMark { icon: string; count?: string; tone: "muted" | "attention" | 
 function gitFreshness(g: Git, at = Date.now()) {
   const age = g.receivedAt === undefined ? 0 : at - g.receivedAt;
   const fresh = (g.localFresh ?? g.state !== "unknown") && age >= 0 && (g.streamed === true || age < 30_000);
-  const verified = fresh && (g.remoteVerified ?? g.state !== "unknown")
+  const verified = fresh && !g.detached && !g.unborn && (g.remoteVerified ?? g.state !== "unknown")
     && (g.remoteAge ?? 0) + age / 1000 < 60 && g.countsKnown !== false;
   return { fresh, verified };
 }
@@ -419,8 +419,11 @@ export function gitMarks(g: Git, at = Date.now()): GitMark[] {
 }
 
 export function gitTooltip(s: Session, at = Date.now()): string {
+  return gitDetails(s, gitFreshness(s.git!, at));
+}
+
+function gitDetails(s: Session, { fresh, verified }: ReturnType<typeof gitFreshness>): string {
   const g = s.git!;
-  const { fresh, verified } = gitFreshness(g, at);
   const ref = verified ? tr("verified upstream") : tr("last known upstream; remote unverified");
   return [
     tr("Git status (current checkout)"),
@@ -434,6 +437,29 @@ export function gitTooltip(s: Session, at = Date.now()): string {
     !fresh ? tr("Git status is unavailable or out of date.") : "",
     !verified ? tr("Remote publication has not been verified recently.") : !g.changed && !g.ahead && !g.behind ? tr("Clean checkout. Branch matches the verified remote.") : "",
   ].filter(Boolean).join("\n");
+}
+
+/** Keep the file and publication slots independent. A missing observation
+ * for a known checkout must not look like a verified, clean branch. */
+function CompactGitMarks(props: { session: Session }) {
+  const git = () => props.session.git;
+  const freshness = createMemo(() => {
+    const g = git();
+    return g ? gitFreshness(g, Math.max(now() * 1000, Date.now())) : { fresh: false, verified: false };
+  }, undefined, { equals: (a, b) => a?.fresh === b.fresh && a.verified === b.verified });
+  const details = createMemo(() => git() ? gitDetails(props.session, freshness()) : tr("Git status is unavailable or out of date."));
+  const tip = steadyTitle(details);
+  return (
+    <span class="cc-git" role="img" aria-label={tip.title()} title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave}>
+      <Show when={git()?.changed || git()?.conflicts}>
+        <Icon name={git()?.conflicts ? "git-conflict" : "git-diff"} size={16} stroke={2}
+          class={!freshness().fresh ? "unverified" : git()?.conflicts ? "conflict" : undefined} />
+      </Show>
+      <Show when={freshness().verified} fallback={<Icon name="git-unknown" class="remote unverified" size={16} stroke={2} />}>
+        <Show when={git()?.ahead}><Icon name="git-push" class="remote" size={16} stroke={2} /></Show>
+      </Show>
+    </span>
+  );
 }
 
 export function GitMarks(props: { session: Session }) {
@@ -480,7 +506,7 @@ export function AgentsCounter(props: { label: string; expandable: boolean; expan
 // Qt keeps min(72, natural width) of the title before badges shrink (60 on
 // compact rows). CSS cannot read the natural width, so estimate it from the
 // 14px DemiBold average advance.
-const titleReserve = (name: string, max: number) => ({ "min-width": `${Math.min(max, Math.ceil(name.length * 7.6))}px` });
+const titleReserve = (name: string, max: number) => ({ "min-width": `min(${Math.ceil(name.length * 7.6)}px, var(--sc-title-limit, ${max}px))` });
 
 function detailText(s: Session): string {
   if (s.discovered) return "";
@@ -801,7 +827,11 @@ export function CompactCard(props: { session: Session; agentTeamRole?: string; a
       <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
       <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
       <Show when={props.agentTeamName}>{(name) => <span class="sc-team-role">{tr("Team: %1", name())}</span>}</Show>
-        <Show when={props.agentTeamRole}>{(role) => <span class="sc-team-role">{role()}</span>}</Show>
+      <Show when={props.agentTeamRole}>{(role) => <span class="sc-team-role">{role()}</span>}</Show>
+      <Show when={s().status !== "ended" && s().state !== "archived" && s().gitMetadataState !== "not_repo"
+          && (s().git || s().gitRoot || s().branch || s().gitMetadataState === "ok" || s().gitMetadataState === "unavailable")}>
+        <CompactGitMarks session={s()} />
+      </Show>
       <SessionStatus kind={badgeKind(s())} session={s()} />
       <OptionalQuestionsChip session={s()} />
       <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} compact live={!s().discovered && s().parent?.state === "live"} onOpen={props.onOpenParent} />}</Show>

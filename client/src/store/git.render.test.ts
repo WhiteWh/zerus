@@ -6,7 +6,8 @@ import { createCatalog } from "./catalog";
 import { createGitProjection, gitHint, GIT_ROWS } from "./git";
 import { emptyBatch, isEmptyBatch, type Batch, type GitOut, type RowOut } from "../types";
 import { normalize } from "../bridge";
-import { SessionCard, gitMarks, gitTooltip } from "../ui/sessions/SessionCard";
+import { CompactCard, SessionCard, gitMarks, gitTooltip } from "../ui/sessions/SessionCard";
+import { QT_ICONS } from "../ui/lib/qt-icons";
 import { now, setNow } from "./ui";
 
 const row = (key: string, computer = "", path = "/fixture/project"): RowOut => ({ computer, key,
@@ -21,6 +22,66 @@ let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); dispose = undefined; document.body.replaceChildren(); });
 
 describe("visible Git watch projection", () => {
+  it("keeps two compact slots through edit, commit, push and expiry, with exact details only on hover", () => {
+    const c = createCatalog(), id = "\nrun:a", stopped = row("run:a");
+    Object.assign(stopped.row, { state: "stopped", status: "paused", caption: "Stopped" });
+    c.applyBatch(batch({ upserts: [stopped], computers: [{ computer: "", status: "live", attempt: 0 }] }));
+    c.gitInterests([id]);
+    const host = document.createElement("div"); document.body.append(host);
+    dispose = render(() => createComponent(CompactCard, {
+      get session() { return c.catalog.rows[id]; }, selected: false, onExpand() {},
+    }), host);
+    const slots = host.querySelector<HTMLElement>(".cc-git")!;
+    const icons = (...names: string[]) => {
+      expect(host.querySelector(".cc-git")).toBe(slots);
+      expect(slots.nextElementSibling?.classList.contains("sbadge")).toBe(true);
+      expect(slots.textContent).toBe("");
+      expect([...slots.querySelectorAll("svg")].map(svg => svg.innerHTML)).toEqual(
+        names.map(name => QT_ICONS["git-" + name].body.replaceAll("/>", "></path>")));
+    };
+    const observe = (changed: number, ahead: number, extra: Record<string, unknown> = {}) =>
+      c.applyBatch(batch({ git: [update("", undefined, { changed_files: changed, conflicts: 0, ahead, behind: 0, ...extra })] }));
+    const tick = now();
+    try {
+      icons("unknown");
+      observe(125, 0);
+      icons("diff");
+      expect(slots.title).toContain("125 changed or new files");
+      expect(slots.getAttribute("aria-label")).toBe(slots.title);
+      const file = slots.querySelector("svg");
+      slots.dispatchEvent(new Event("pointerenter"));
+      observe(2, 3, { behind: 5 });
+      icons("diff", "push");
+      expect(slots.querySelector("svg")).toBe(file);
+      expect(slots.title).toContain("125 changed or new files");
+      slots.dispatchEvent(new Event("pointerleave"));
+      expect(slots.title).toContain("3 outgoing commits");
+      expect(slots.title).toContain("5 incoming commits");
+      const push = slots.querySelector(".remote");
+      observe(1, 3, { conflicts: 1 });
+      icons("conflict", "push");
+      expect(slots.querySelector(".conflict")).not.toBeNull();
+      observe(0, 4);
+      icons("push");
+      expect(slots.querySelector(".remote")).toBe(push);
+      observe(0, 0);
+      icons();
+      observe(0, 0, { behind: 5 });
+      icons();
+      expect(slots.title).toContain("5 incoming commits");
+      observe(2, 1, { upstream: "" });
+      icons("diff", "unknown");
+      observe(2, 1, { remote_age_seconds: 55 });
+      icons("diff", "push");
+      setNow(c.catalog.rows[id].git!.receivedAt! / 1000 + 6);
+      icons("diff", "unknown");
+      expect(slots.querySelector(".remote.unverified")).not.toBeNull();
+      expect(slots.title).toContain("Remote publication has not been verified recently.");
+      c.applyBatch(batch({ computers: [{ computer: "", status: "reconnecting", attempt: 1 }] }));
+      icons("unknown");
+    } finally { setNow(tick); }
+  });
+
   it("keeps a subfolder count while the subscription moves to the verified root", () => {
     const id = "\nrun:a", folder = "/fixture/project/src";
     const pending = row("run:a", "", folder);
