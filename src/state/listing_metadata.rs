@@ -7,6 +7,7 @@ use std::{
     fs::File,
     time::{Duration, Instant},
 };
+mod accounting;
 mod changes;
 pub(super) mod control;
 mod coverage;

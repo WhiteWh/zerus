@@ -32,12 +32,32 @@ def seed_aggregate(state,generation):
         return db.execute('SELECT count(*),sum(length(CAST(seed AS BLOB))),max(length(CAST(seed AS BLOB))) FROM snapshots WHERE generation=?',(generation,)).fetchone()
 
 
-def resident_body_after(test,state,previous):
+def binding_revision(state, generation, path):
+    """Match the actual hook output even when a point keeps the generation."""
+    from contextlib import closing
+    import sqlite3
+    with closing(sqlite3.connect(f'file:{state}/listing-metadata/certified/index.sqlite3?mode=ro', uri=True)) as db:
+        row = db.execute("""SELECT s.revision,p.stamp FROM snapshots p
+            JOIN generations g ON g.generation=p.generation AND g.complete=1
+            JOIN meta m ON m.generation=g.generation AND m.ready=1
+            JOIN sources s ON s.source=p.source AND s.seed=p.seed AND s.stamp=p.stamp
+            WHERE p.generation=? AND p.source=? AND s.revision<=g.high_water""",
+            (generation, path.name)).fetchone()
+    stat = path.stat()
+    stamp = [stat.st_dev, stat.st_ino, *divmod(stat.st_mtime_ns, 10**9),
+             stat.st_size, list(divmod(stat.st_ctime_ns, 10**9))]
+    return row[0] if row and json.loads(row[1]) == stamp else 0
+
+
+def resident_body_after(test,state,previous,*,binding=None):
     deadline=time.monotonic()+8;attempts=[]
     while time.monotonic()<deadline:
         status=subprocess.run([str(HGS),'listing-index','status','--json'],env=test.env,capture_output=True,text=True,timeout=12)
         test.assertEqual(status.returncode,0,status.stderr);status=json.loads(status.stdout)
-        if status.get('state')!='ready' or status.get('generation',0)<=previous:
+        if status.get('state')!='ready':
+            time.sleep(.02);continue
+        position = status['generation'] if binding is None else binding_revision(state, status['generation'], binding)
+        if position <= previous:
             time.sleep(.02);continue
         test.assertTrue(worker_leased(state),'resident worker lost its lease before ls')
         result=subprocess.run([str(HGS),'ls','--json','--local','--no-archives'],env=test.env,capture_output=True,text=True,timeout=12)
@@ -199,6 +219,40 @@ class ListingIndex(unittest.TestCase):
             rows.extend(frame['items'])
             if frame['last']:break
         return frames,rows
+
+    def test_worker_accounting_is_advisory_bounded_and_label_only(self):
+        self.saved(1)
+        generation = self.ready()
+
+        def sample():
+            reply = self.call('listing-index', 'status', '--json')
+            self.assertEqual(reply.returncode, 0, reply.stderr)
+            status = json.loads(reply.stdout)
+            self.assertEqual((status['state'], status['generation']), ('ready', generation))
+            return status.get('accounting')
+
+        deadline = time.monotonic() + 5
+        # Darwin can restart the native feed during the initial census.
+        # The abandoned committed start counts too. The ready status file
+        # can trail the SQLite commit by one sample.
+        while time.monotonic() < deadline:
+            counts = sample()
+            if counts and sum(counts['censuses'].values()) == generation:
+                break
+            time.sleep(.02)
+        self.assertIsNotNone(counts)
+        self.assertEqual(counts['censuses']['stream_start'], 1)
+        self.assertLessEqual(counts['censuses'].keys(), {'stream_start', 'feed_restart'})
+        self.assertEqual(sum(counts['censuses'].values()), generation)
+        self.assertEqual((counts['clones'], counts['cloned_rows']), ({}, 0))
+        self.assertLessEqual(counts['worker_started_at'], counts['sampled_at'])
+        path = self.state / 'listing-metadata/certified/worker-status.json'
+        self.assertLessEqual(path.stat().st_size, 4096)
+        self.assertNotIn('codex/example', path.read_text())
+        for data in ['{', ' ' * 4097, '{"version":1,"state":"unavailable"}',
+                     json.dumps(dict(at=1, accounting=dict(counts, clones={"untrusted": 1})))]:
+            path.write_text(data)
+            self.assertIsNone(sample())
 
     def test_watch_updates_only_workspace_fields_and_retires_a_removed_checkout(self):
         from test_watch import Stream
@@ -1832,6 +1886,7 @@ class MacListingIndex(ListingIndex):
     for _case in dir(ListingIndex):
         if _case.startswith("test_") and _case not in {
             "test_worker_coalesces_releases_native_fds_and_resumes_after_crash",
+            "test_worker_accounting_is_advisory_bounded_and_label_only",
             "test_watch_updates_only_workspace_fields_and_retires_a_removed_checkout",
             "test_indexed_watch_retains_bounded_damage_across_pages",
             "test_explicit_disable_before_first_listing_persists_on_qualified_linux",
@@ -2274,11 +2329,17 @@ class LiveListingIndex(test_pause.Harness):
         self.wait(lambda:status()['state']=='ready')
         previous=status()['generation'];aggregate=seed_aggregate(self.state,previous)
         self.assertEqual(aggregate[0],213);self.assertGreater(aggregate[1],512<<10)
+        live_path = sources[0][1]
+        previous = binding_revision(self.state, previous, live_path)
+        self.assertGreater(previous, 0)
         accepted=[]
         for event,fields in [('UserPromptSubmit',dict(prompt='Private current writer')),('PreToolUse',dict(tool_name='Bash',tool_use_id='incremental-private',tool_input={'command':'printf fixture'})),('Stop',dict(last_assistant_message='Private settled reply'))]:
             self.send_event(name,event,**fields) # genuine native-producer ancestry
-            current,body,raw,attempts=resident_body_after(self,self.state,previous)
-            previous=current['generation'];rows=body['sessions']
+            current,body,raw,attempts=resident_body_after(self,self.state,previous,binding=live_path)
+            revision = binding_revision(self.state, current['generation'], live_path)
+            self.assertGreater(revision, previous)
+            previous = revision
+            rows=body['sessions']
             expected={str(path):path.read_bytes() for _,path in sources}
             self.assertEqual(len(rows),213);self.assertEqual({row['name'] for row in rows},{record['name'] for record,_ in sources})
             native=self.binding(name);row=next(row for row in rows if row['name']==name)
@@ -2287,7 +2348,7 @@ class LiveListingIndex(test_pause.Harness):
             self.assertEqual(oracle.returncode,0,oracle.stderr);self.assert_rows(json.loads(oracle.stdout)['sessions'],rows)
             self.assertEqual({str(path):path.read_bytes() for _,path in sources},expected,'readiness replayed a canonical write')
             self.assertTrue(worker_leased(self.state),'worker died after the full listing')
-            accepted.append(dict(generation=current['generation'],body_bytes=len(raw.encode()),attempts=attempts))
+            accepted.append(dict(generation=current['generation'],revision=revision,body_bytes=len(raw.encode()),attempts=attempts))
         print(json.dumps(dict(control='resident-current-hook-writer',sessions=213,seed_aggregate=aggregate,cuts=accepted)),flush=True)
 
     def test_idle_claude_native_limit_panel_keeps_the_canonical_full_row(self):

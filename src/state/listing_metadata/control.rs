@@ -63,6 +63,17 @@ fn remove_marker(dir: &Directory, name: &str) -> anyhow::Result<()> {
     crate::platform::sync_dir(&dir.path)?;
     Ok(())
 }
+fn read_worker_status(root: &Path) -> anyhow::Result<Value> {
+    let dir = store::Index::Certified.directory(directory(root)?)?;
+    let Some(file) = checked(dir.read_private_optional("worker-status.json"))? else {
+        return Ok(Value::Null);
+    };
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= 4096, "Oversize worker status");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 pub(super) fn status_at(root: &Path) -> Value {
     let active = enabled(root);
     let qualified = changes::qualified();
@@ -77,6 +88,16 @@ pub(super) fn status_at(root: &Path) -> Value {
     if !worker::running(root) {
         value["reason"] = json!("The metadata worker is starting or unavailable");
         return value;
+    }
+    // A previous worker may have left an old or partial sample. Diagnostics
+    // are advisory and must never establish readiness or break its checks.
+    let worker_status = read_worker_status(root).unwrap_or(Value::Null);
+    if let (Ok(counts), Some(at)) = (
+        serde_json::from_value::<accounting::Accounting>(worker_status["accounting"].clone()),
+        worker_status["at"].as_f64(),
+    ) {
+        value["accounting"] = json!(counts);
+        value["accounting"]["sampled_at"] = json!(at);
     }
     let read = || -> anyhow::Result<Value> {
         let index = store::Index::Certified;
@@ -97,16 +118,8 @@ pub(super) fn status_at(root: &Path) -> Value {
                 return Ok(json!({"state":"ready","generation":generation}));
             }
         }
-        let dir = index.directory(directory(root)?)?;
-        if let Some(file) = checked(dir.read_private_optional("worker-status.json"))? {
-            let mut bytes = Vec::new();
-            file.take(4097).read_to_end(&mut bytes)?;
-            if bytes.len() <= 4096 {
-                let status: Value = serde_json::from_slice(&bytes)?;
-                if status["state"] == "unavailable" {
-                    return Ok(json!({"state":"unavailable","reason":status["reason"]}));
-                }
-            }
+        if worker_status["state"] == "unavailable" {
+            return Ok(json!({"state":"unavailable","reason":worker_status["reason"]}));
         }
         Ok(json!({"state":"building"}))
     };
