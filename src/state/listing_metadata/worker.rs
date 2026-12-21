@@ -105,13 +105,31 @@ pub(in crate::state) fn request(root: &Path) {
 /// Keep the common mutation fence usable when no older publisher is present.
 /// Legacy discovery is only needed to settle abandoned advisory intents.
 /// A verified empty cache can also spare the census a second open.
-fn maintain_shared(root: &Path, work: &mut Option<repair::Background>) -> anyhow::Result<bool> {
+fn maintain_shared(
+    root: &Path,
+    work: &mut Option<repair::Background>,
+    #[cfg(target_os = "macos")] idle: &mut Option<Connection>,
+) -> anyhow::Result<bool> {
     let read = Store::read(root).and_then(|store| {
-        Ok(store.db.query_row(
+        let flags = store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM intents), NOT EXISTS(SELECT 1 FROM sources)",
             [], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
-        )?)
+        )?;
+        // On Darwin, closing the last connection between hooks repeatedly
+        // checkpoints and recreates the shared WAL under the writer gate.
+        // Hand off to each fresh verified reader only after ending its
+        // transaction. Never reuse this handle for reads or hold a snapshot.
+        #[cfg(target_os = "macos")]
+        {
+            *idle = (store.db.execute_batch("ROLLBACK").is_ok() && store.db.is_autocommit())
+                .then_some(store.db);
+        }
+        Ok(flags)
     });
+    #[cfg(target_os = "macos")]
+    if read.is_err() {
+        *idle = None;
+    }
     if let Ok((false, empty)) = read {
         *work = None;
         return Ok(empty);
@@ -176,6 +194,8 @@ pub(in crate::state) fn entry() -> Result<i32> {
         #[cfg(target_os = "macos")]
         let mut active = Instant::now();
         let mut compatibility = None;
+        #[cfg(target_os = "macos")]
+        let mut shared_reader = None;
         let mut reconciliation = reconcile::Reconcile::default();
         let mut census_pause = Instant::now();
         let mut empty_cache = false;
@@ -202,7 +222,11 @@ pub(in crate::state) fn entry() -> Result<i32> {
             let shared = if empty_cache && census_pause.elapsed() < CENSUS_BURST {
                 Ok(true)
             } else {
-                maintain_shared(&root.path, &mut compatibility)
+                maintain_shared(
+                    &root.path, &mut compatibility,
+                    #[cfg(target_os = "macos")]
+                    &mut shared_reader,
+                )
             };
             #[cfg(target_os = "macos")]
             let observation = {
@@ -313,6 +337,33 @@ pub(in crate::state) fn entry() -> Result<i32> {
         }
     };
     run().map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shared_reader_keeps_the_wal_without_pinning_a_snapshot_or_writer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dir = checked(Directory::open(&root)).unwrap();
+    let cache = checked(dir.ensure_child("listing-metadata")).unwrap();
+    cache.replace_file("enabled", b"1\n").unwrap();
+    drop(Store::open(&root).unwrap());
+    let mut work = None;
+    let mut idle = None;
+    for _ in 0..2 {
+        assert!(maintain_shared(&root, &mut work, &mut idle).unwrap());
+        assert!(idle.as_ref().unwrap().is_autocommit());
+        let writer = Store::open(&root).unwrap();
+        assert!(writer.checkpoint().unwrap());
+        writer.db.execute("UPDATE meta SET serial=serial+1 WHERE id=1", []).unwrap();
+        drop(writer);
+        assert!(cache.path.join("index.sqlite3-wal").metadata().unwrap().len() > 0);
+    }
+    // Refuse the next read while another worker owns recovery.
+    let _legacy = take(&cache, LEGACY_LEASE).unwrap().unwrap();
+    cache.replace_file("disabled", b"1\n").unwrap();
+    assert!(!maintain_shared(&root, &mut work, &mut idle).unwrap());
+    assert!(idle.is_none());
 }
 
 #[cfg(all(test, target_os = "linux"))]

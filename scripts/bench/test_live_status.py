@@ -4,6 +4,7 @@ from pathlib import Path
 import runpy
 import sqlite3
 import tempfile
+import threading
 import unittest
 import uuid
 from unittest import mock
@@ -226,6 +227,74 @@ class LiveStatusStages(unittest.TestCase):
                 event("r", "Stop", 11)
                 with self.assertRaises(RuntimeError):
                     journal.check("idle", 7500)
+
+    def test_paced_hooks_cross_pages_and_never_advance_the_foreground_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.sqlite3"
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, payload TEXT)")
+                journal = bench["HookJournal"](path, {"selected": {"run_id": "r"}}, True)
+                journal.background = {"bg": 0}
+
+                def add(run, kinds):
+                    db.executemany("INSERT INTO events(payload) VALUES (?)",
+                                   [(json.dumps(dict(run_id=run, type=k, at=2)),) for k in kinds])
+                    db.commit()
+
+                cycle = ["PreToolUse", "PostToolUse", "Stop"]
+                add("bg", cycle * 86)
+                add("r", cycle[:1])
+                add("bg", cycle[:1])
+                journal.check("busy", 1500)
+                self.assertEqual(journal.last_by_run, {"r": (259, 500)})
+                self.assertEqual(journal.cursor, 260)
+                add("bg", cycle[1:2])
+                add("r", cycle[1:])
+                journal.check("idle", 1500)
+                add("bg", cycle[2:])
+                self.assertEqual(journal.read(0)[2], {"bg": 261})
+                add("bg", ["Stop"])
+                with self.assertRaises(RuntimeError):
+                    journal.read(0)
+                self.assertEqual(journal.background, {"bg": 260})
+
+    def test_paced_hooks_require_a_final_receipt_and_matching_history(self):
+        run = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.sqlite3"
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY, payload TEXT)")
+            journal = bench["HookJournal"](path, {}, True)
+            sent = threading.Event()
+            fixture = mock.Mock(root=Path(tmp))
+            fixture.t.side_effect = lambda *args: sent.set()
+            with self.assertRaisesRegex(RuntimeError, "Missing background tool cycles"):
+                with bench["background_load"](fixture, {"peer": {"run_id": run}}, journal, 5000):
+                    self.assertTrue(sent.wait(timeout=2))
+                    (fixture.root / ("tool-exits-" + run)).touch()
+            fixture.t.assert_called_once_with("send-keys", "-t", "=peer:", "bench-tool-start", "Enter",
+                                              "bench-tool-stop-timed", "Enter")
+
+    def test_final_idle_cut_must_include_the_last_background_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = mock.Mock(root=Path(tmp))
+            path = fixture.root / "state/listing-metadata/certified/index.sqlite3"
+            path.parent.mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    CREATE TABLE meta AS SELECT 1 id, 1 ready, 2 generation, 3 revision, 'e' epoch;
+                    CREATE TABLE generations AS SELECT 2 generation, 1 complete, 3 high_water;
+                    CREATE TABLE snapshots(generation INTEGER, seed TEXT, stamp TEXT);
+                    CREATE INDEX snapshots_session ON snapshots(generation);
+                """)
+                seed = json.dumps(dict(record=dict(session_id="s", run_id="r", activity="idle")))
+                db.execute("INSERT INTO snapshots VALUES (2, ?, '[1]')", (seed,))
+                db.commit()
+                position = bench["index_position"]
+                runs = {"peer": dict(session_id="s", run_id="r")}
+                with mock.patch.dict(position.__globals__, wait_for=lambda read, children: read()):
+                    self.assertIsNone(position(fixture, runs, "idle", stamps={"r": [2]}))
+                    self.assertEqual(position(fixture, runs, "idle", stamps={"r": [1]}), (2, 3, None))
 
     def test_receipt_precedes_queue_and_commit(self):
         event = dict(cursor=8, busy=True, end_us=120_000, queue_us=500, write_us=1_500)
