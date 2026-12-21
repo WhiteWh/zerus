@@ -9365,6 +9365,9 @@ Small jitter is applied. Class counters persist within an episode when errors ch
 Temporary overload covers HTTP 500, 502–504 and 529, model capacity errors and the
 520–524 gateway failures that Cloudflare reports for an unreachable or timed-out
 provider, often without a response body.
+Network failures include a Claude turn that stops with
+`Claude CLI stream ended before message_stop`. Once Claude stops, the worker
+uses the network schedule to continue the same conversation.
 Kimi's explicit HTTP 429 message about its rolling 5-hour window uses the
 **Rate limit** schedule, including when the message calls it a quota and offers
 an upgrade. It provides no reset timestamp, so recovery does not invent one.
