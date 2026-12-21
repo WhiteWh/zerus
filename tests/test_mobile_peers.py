@@ -23,6 +23,8 @@ root = pathlib.Path(os.environ['MOBILE_PEERS_TEST_ROOT'])
 alias = sys.argv[-2]
 windows = (root / ('windows-' + alias)).exists()
 if sys.argv[-1].startswith('echo "hgs-remote-v2|'):
+    with (root / 'probes').open('a') as file:
+        file.write(alias + '\n')
     print(r'hgs-remote-v2|%OS%|%SystemRoot%|Windows_NT|C:\Windows' if windows else 'hgs-remote-v2|%OS%|%SystemRoot%|:OS|:SystemRoot'); sys.exit(0)
 if windows:
     # Exercise the real Linux gateway's Windows argv encoding and stdin frames.
@@ -51,6 +53,11 @@ else:
     args = shlex.split(sys.argv[-1])[1:]
 with (root / 'calls').open('a') as file:
     file.write(json.dumps([alias, args]) + '\n')
+if args == ['--help'] and (root / 'reconfigure').exists():
+    path = root / 'a/machines.local.json'
+    machines = json.loads(path.read_text())
+    machines['machines'][alias].update(json.loads((root / 'reconfigure').read_text()))
+    path.write_text(json.dumps(machines))
 if (root / ('offline-' + alias)).exists():
     print('synthetic private error', file=sys.stderr); sys.exit(255)
 if (root / ('old-' + alias)).exists() or (root / ('flip-' + alias)).exists():
@@ -179,6 +186,24 @@ class PeerFixture(unittest.TestCase):
 
 
 class MobilePeers(PeerFixture):
+    def test_shell_probe_is_shared_only_within_one_verified_call(self):
+        for windows in (False, True):
+            if windows:
+                (self.root / 'windows-b').touch()
+            self.assertTrue(self.call('a', 'mobile-peers', '--json').json()['peers'][0]['online'])
+            self.call('a', 'mobile-peer', '--json', data=self.request())
+            self.assertEqual(self.calls()[-4:], [
+                ['b', ['--help']], ['b', ['swarm', '__mobile-peer-identity', '--json']],
+                ['b', ['--help']], ['b', ['swarm', '__mobile-peer-local', '--json']]])
+        self.assertEqual((self.root / 'probes').read_text().splitlines(), ['b'] * 4)
+
+    def test_route_changed_during_help_never_receives_native_input(self):
+        for change in (dict(port=2200), dict(enabled=False)):
+            (self.root / 'reconfigure').write_text(json.dumps(change))
+            result = self.call('a', 'mobile-peer', '--json', data=self.request(), ok=False)
+            self.assertIn('route changed', result.stderr)
+        self.assertEqual(self.calls(), [['b', ['--help']]] * 2)
+
     def test_windows_target_is_projected_with_another_direct_peer_and_keeps_its_own_identity(self):
         (self.root / 'windows-b').touch()
         path = self.root / 'a/machines.local.json'

@@ -46,6 +46,8 @@ const MAX_PEERS: usize = 32;
 #[cfg(unix)]
 const CAPABILITY: &str = "mobile-peer ABI 1";
 #[cfg(unix)]
+const HELP: &str = "~/.local/bin/hgs --help";
+#[cfg(unix)]
 const IDENTITY_HELPER: &str = "~/.local/bin/hgs swarm __mobile-peer-identity --json";
 #[cfg(unix)]
 const LOCAL_HELPER: &str = "~/.local/bin/hgs swarm __mobile-peer-local --json";
@@ -1075,8 +1077,8 @@ fn transport(
 
 #[cfg(unix)]
 fn supervise() -> Result<i32> {
-    // This helper performs no native operations itself. It owns exactly one
-    // SSH/identity child and survives cancellation of the gateway wrapper.
+    // Own at most one child at a time, including the capability check.
+    // The supervisor survives cancellation of the gateway wrapper.
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -1102,44 +1104,66 @@ fn supervise() -> Result<i32> {
     // The wire clock is rounded down to milliseconds. Discard that partial
     // millisecond so converting back to Instant cannot extend the wire budget.
     let remaining = (envelope.deadline_ms - now).saturating_sub(1);
-    let deadline = started + Duration::from_millis(remaining);
+    let mut deadline = started + Duration::from_millis(remaining);
     let config = Config::load()?;
+    let via = &envelope.via;
+    let owned = || CaptureMode::OwnedSsh {
+        parent_pid: envelope.parent_pid,
+        deadline_ms: envelope.deadline_ms,
+    };
     let (command, bytes, cap) = match envelope.helper {
         Helper::OwnIdentity => {
             ensure!(
-                envelope.via.is_empty() && envelope.request.is_none(),
+                via.is_empty() && envelope.request.is_none(),
                 "invalid local identity transport"
             );
             let mut command = Command::new(crate::self_exec::current()?);
             command.args(["swarm", "__mobile-peer-identity", "--json"]);
             (command, vec![], 4096)
         }
-        Helper::Help | Helper::Identity => {
+        Helper::Help => {
             ensure!(
-                direct(&config, &envelope.via) && envelope.request.is_none(),
+                direct(&config, via) && envelope.request.is_none(),
                 "invalid mobile transport route"
             );
-            let (helper, cap) = if matches!(envelope.helper, Helper::Help) {
-                ("~/.local/bin/hgs --help", 256 * 1024)
-            } else {
-                (IDENTITY_HELPER, 4096)
-            };
-            (ssh(&config, &envelope.via, helper, deadline)?, vec![], cap)
+            (ssh(&config, via, HELP, deadline)?, vec![], 256 * 1024)
         }
-        Helper::Local => {
+        Helper::Identity | Helper::Local => {
+            ensure!(direct(&config, via), "invalid mobile transport route");
+            let (helper, bytes, cap) = match (envelope.helper, envelope.request) {
+                (Helper::Identity, None) => (IDENTITY_HELPER, vec![], 4096),
+                (Helper::Local, Some(request)) => {
+                    ensure!(!crate::cli::agent_caller(), AGENT_REFUSED);
+                    validate(&request)?;
+                    (LOCAL_HELPER, serde_json::to_vec(&request)?, MAX_BYTES)
+                }
+                _ => bail!("invalid mobile transport request"),
+            };
+            // Share only remote_shell's process-local shell discovery. Always
+            // probe the ABI anew, without sending any of the request bytes.
+            let probe = deadline.min(Instant::now() + Duration::from_secs(3));
+            let output = capture_control(
+                ssh(&config, via, HELP, probe)?,
+                &[],
+                probe,
+                256 * 1024,
+                owned(),
+            )?;
             ensure!(
-                direct(&config, &envelope.via),
-                "invalid mobile transport route"
+                output.code == 0 && String::from_utf8_lossy(&output.stdout).contains(CAPABILITY),
+                "mobile peer upgrade required"
             );
-            let request = envelope
-                .request
-                .context("missing mobile transport request")?;
-            validate(&request)?;
-            (
-                ssh(&config, &envelope.via, LOCAL_HELPER, deadline)?,
-                serde_json::to_vec(&request)?,
-                MAX_BYTES,
-            )
+            // Never use a capability check made against a previous connection.
+            let current = Config::load()?;
+            ensure!(
+                direct(&current, via)
+                    && machines::ssh_options(&current, via) == machines::ssh_options(&config, via),
+                "mobile route changed during capability check"
+            );
+            if matches!(envelope.helper, Helper::Identity) {
+                deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+            }
+            (ssh(&current, via, helper, deadline)?, bytes, cap)
         }
     };
     ensure!(
@@ -1147,16 +1171,7 @@ fn supervise() -> Result<i32> {
             && !TRANSPORT_STOP.load(Ordering::Relaxed),
         "mobile transport parent changed"
     );
-    let output = capture_control(
-        command,
-        &bytes,
-        deadline,
-        cap,
-        CaptureMode::OwnedSsh {
-            parent_pid: envelope.parent_pid,
-            deadline_ms: envelope.deadline_ms,
-        },
-    )?;
+    let output = capture_control(command, &bytes, deadline, cap, owned())?;
     std::io::stdout().write_all(&output.stdout)?;
     std::io::stderr().write_all(&output.stderr)?;
     Ok(output.code)
@@ -1182,22 +1197,6 @@ fn ssh(config: &Config, via: &str, helper: &str, deadline: Instant) -> Result<Co
     command.args(machines::ssh_options(config, via));
     command.arg(via).arg(helper);
     Ok(command)
-}
-
-#[cfg(unix)]
-fn supported(via: &str, deadline: Instant) -> Result<()> {
-    let output = transport(
-        via,
-        Helper::Help,
-        None,
-        deadline.min(Instant::now() + Duration::from_secs(3)),
-        256 * 1024,
-    )?;
-    ensure!(
-        output.code == 0 && String::from_utf8_lossy(&output.stdout).contains(CAPABILITY),
-        "mobile peer upgrade required"
-    );
-    Ok(())
 }
 
 fn own_identity(config: &Config) -> Result<Identity> {
@@ -1340,10 +1339,14 @@ fn discovery(config: &Config) -> Result<Value> {
             let peers = &peers;
             scope.spawn(move || {
                 for via in peers.iter().skip(worker).step_by(4) {
-                    let outcome = (|| {
-                        supported(via, deadline)?;
-                        identity(transport(via, Helper::Identity, None, deadline.min(Instant::now() + Duration::from_secs(3)), 4096)?)
-                    })();
+                    let outcome = transport(
+                        via,
+                        Helper::Identity,
+                        None,
+                        deadline,
+                        4096,
+                    )
+                    .and_then(identity);
                     if sender.send((via.clone(), outcome.ok())).is_err() { return; }
                 }
             });
@@ -1490,14 +1493,6 @@ fn execute(config: &Config, args: &[String]) -> Result<i32> {
             // Only acquisition uses the extended bounded route. Its connector
             // wrapper ends at 75 seconds, before the ordinary 90-second stop.
             let deadline = Instant::now() + peer_budget(&local.argv);
-            supported(&request.via, deadline)?;
-            // A capability probe may take seconds; a disabled/reconfigured route
-            // must not be authorized by the earlier snapshot of local settings.
-            let config = &Config::load()?;
-            ensure!(
-                direct(config, &request.via),
-                "mobile route is not an enabled direct peer"
-            );
             let max_output = if local.argv.first().is_some_and(|op| op == "analytics" || op == "history-projection") {
                 1024 * 1024
             } else { MAX_BYTES };
