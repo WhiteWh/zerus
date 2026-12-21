@@ -13,6 +13,7 @@ mod catalog;
 mod dashboard;
 mod git;
 mod live_walk;
+mod live_profile;
 mod processes;
 mod stamps;
 mod startup;
@@ -500,6 +501,8 @@ struct ListingCounters {
     #[serde(skip)]
     last: RefreshProfile,
     #[serde(skip)]
+    focus: Option<Box<live_profile::Focus>>,
+    #[serde(skip)]
     queued: Option<WalkProfile>,
     #[serde(skip)]
     walk: WalkProfile,
@@ -945,8 +948,10 @@ impl<'a> Watch<'a> {
             listing_pace: ListingPace::default(),
             full_emit_pending: false,
             full_observed_at: None,
-            listing_counters: std::env::var_os("ZERUS_WATCH_PROFILE")
-                .map(|_| ListingCounters::default()),
+            listing_counters: std::env::var_os("ZERUS_WATCH_PROFILE").map(|_| ListingCounters {
+                focus: live_profile::Focus::configured(),
+                ..Default::default()
+            }),
             applied_cut: None,
             point_clean: false,
             point_pending_since: None,
@@ -1309,6 +1314,9 @@ impl<'a> Watch<'a> {
         };
         if let Some(counters) = &mut self.listing_counters {
             counters.last.finish_us = profile_micros();
+            if let Some(focus) = &mut counters.focus {
+                focus.finished(counters.row_refreshes, &counters.last, wait);
+            }
         }
         self.record_refresh_cost(started, started.elapsed(), wait);
     }
@@ -1341,6 +1349,11 @@ impl<'a> Watch<'a> {
         let roster = Arc::get_mut(&mut self.rows).expect("catalog worker has finished");
         let mut updated = BTreeSet::new();
         for (index, row) in updates {
+            if let Some(counters) = &mut self.listing_counters {
+                if let Some(focus) = &mut counters.focus {
+                    focus.applied(counters.row_refreshes, &roster[index].1, &row);
+                }
+            }
             self.workspaces.plan.replace(index, &roster[index].1, &row, requests);
             self.packed[index] = None;
             roster[index].1 = row;
@@ -2042,12 +2055,16 @@ impl<'a> Watch<'a> {
             }
             return;
         }
+        let previous = self.journal_max;
         let journal = self.poll_journal();
         if let Some(counters) = &mut self.listing_counters {
             if matches!(&journal, Journal::Names(names) if !names.is_empty()) {
                 counters.last.observations = counters.last.observations.saturating_add(1);
                 counters.last.journal_seq = self.journal_max;
                 counters.last.seen_us = profile_micros();
+                if let Some(focus) = &mut counters.focus {
+                    focus.polled(previous, self.journal_max, counters.last.seen_us);
+                }
             }
         }
         // Until the first successful listing there is no revision to
@@ -3035,7 +3052,8 @@ impl<'a> Watch<'a> {
                 if let Some(counters) = &self.listing_counters {
                     let cut = self.applied_cut.as_ref().map(crate::state::WatchCut::profile);
                     eprintln!("ZERUS_WATCH_COUNTERS={}", json!({"indexed": self.indexed, "counts": counters, "cut": cut,
-                        "timing_us": counters.timing, "last_refresh": counters.last, "walk": counters.walk}));
+                        "timing_us": counters.timing, "last_refresh": counters.last, "walk": counters.walk,
+                        "focus": counters.focus}));
                 }
                 self.out.put(&Body::Pong(protocol::Pong { id: ping.id }));
             }

@@ -13,6 +13,26 @@ bench = runpy.run_path(str(Path(__file__).with_name("live-status.py")))
 
 
 class LiveStatusStages(unittest.TestCase):
+    def test_one_run_can_match_across_split_polls_and_reads(self):
+        classify = bench["focus_times"]
+        before = dict(focus=dict(changes=2), counts=dict(row_refreshes=5))
+        focus = dict(polls=[[90, 100, 2000], [100, 104, 6000], [104, 120, 11000]],
+                     changes=3, refresh=7, busy=False, start_us=8000, finish_us=12000, wait_us=1500)
+        after = dict(focus=focus, counts=dict(row_refreshes=8))
+        args = ("idle", 3, 13, 104, 4)
+        stages = dict(focus_dispatch=5, focus_read=4, focus_lock=1.5, focus_delivery=1)
+        self.assertEqual(classify(before, after, *args),
+                         dict(stages, focus_journal_to_poll=2, focus_poll_to_read=2))
+        # A read can beat its own poll. Never borrow another event's time.
+        self.assertEqual(classify(before, after, "idle", 3, 13, 105, 7), stages)
+        self.assertEqual(classify(before, after, "idle", 3, 13, 121, 7), stages)
+        no_lock_clock = dict(after, focus=dict(focus, wait_us=None))
+        self.assertNotIn("focus_lock", classify(before, no_lock_clock, *args))
+        self.assertIsNone(classify({}, {}, *args))
+        for change in (dict(changes=2), dict(changes=4), dict(refresh=5), dict(refresh=9),
+                       dict(busy=True), dict(start_us=2000), dict(finish_us=14000), dict(wait_us=5000)):
+            self.assertIsNone(classify(before, dict(after, focus=focus | change), *args))
+
     def test_exit_times_wait_for_every_current_run_and_separate_each_hook(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
