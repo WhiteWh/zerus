@@ -1504,7 +1504,7 @@ it.each([
   const resume = host.querySelector<HTMLButtonElement>(`.dh-actions button[aria-label="${label}"]`)!;
   expect(resume?.dataset.tip).toBe(label);
   const more = host.querySelector<HTMLButtonElement>(".dh-actions button:last-child")!;
-  expect(resume.nextElementSibling).toBe(more);
+  expect(resume.previousElementSibling).toBe(host.querySelector(".dh-actions .hbadge"));
   more.click();
   expect(menu()!.items.some(item => "label" in item && item.label === label)).toBe(false);
   setMenu(undefined);
@@ -1528,6 +1528,7 @@ it("keeps Resume scoped to the selected resumable session and never promotes Pau
   await open(row);
   const resume = () => host.querySelector('.dh-actions [aria-label="Resume session"]');
   expect(resume()).not.toBeNull();
+  expect(host.querySelector('.dh-actions [aria-label="Clear session"]')).toBeNull();
   receive({ ...emptyBatch(), computers: [{ computer: "", status: "reconnecting", attempt: 1 }] });
   expect(resume()).toBeNull();
   put({ ...row, allowed_actions: ["forget"] });
@@ -1542,7 +1543,7 @@ it("keeps Resume scoped to the selected resumable session and never promotes Pau
   expect(resume()).not.toBeNull();
   put({ ...row, state: "running", status: "ready", activity: "idle", allowed_actions: ["pause", "stop_saved"] });
   expect(resume()).toBeNull();
-  expect(host.querySelector('.dh-actions [aria-label="Clear session"]')).not.toBeNull();
+  expect(host.querySelector('.dh-actions [aria-label="Clear session"] + [aria-label="Session actions"]')).not.toBeNull();
   expect(host.querySelector('.dh-actions [aria-label^="Pause"], .dh-actions [aria-label^="Stop"]')).toBeNull();
 });
 
