@@ -2877,7 +2877,7 @@ exec "{original}" "$@"
 
 import test_process_control
 
-@unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('tmux'), 'private native process tree')
+@unittest.skipUnless(sys.platform in ('linux', 'darwin') and shutil.which('tmux'), 'private native process tree')
 class BackgroundListingIndex(unittest.TestCase):
     script=test_process_control.ProcessControl.script
     write_record=test_process_control.ProcessControl.write_record

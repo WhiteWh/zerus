@@ -34,9 +34,11 @@ fn main() {
     // Register the spelling without enabling it for the CLI or tests.
     println!("cargo:rustc-check-cfg=cfg(zerus_tab_fixture)");
     println!("cargo:rerun-if-changed=src/macos_session.c");
+    println!("cargo:rerun-if-changed=src/platform/unix/macos_watch.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
             .file("src/macos_session.c")
+            .file("src/platform/unix/macos_watch.c")
             .flag_if_supported("-Wno-deprecated-declarations")
             .compile("hgs_macos_session");
         for library in ["framework=Security", "framework=CoreFoundation", "bsm"] {

@@ -186,14 +186,14 @@ impl ProcessTree {
 #[derive(Default)]
 pub(crate) struct WorkSample {
     rows: Option<Result<ProcessTree>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     watch: bool,
 }
 impl WorkSample {
     pub(crate) fn watch() -> Self {
         Self {
             rows: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             watch: true,
         }
     }
@@ -205,7 +205,7 @@ impl WorkSample {
             return unavailable();
         }
         let Ok(tree) = self.rows.get_or_insert_with(|| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if self.watch {
                 if let Some(rows) = crate::platform::watch_process_table() {
                     return Ok(ProcessTree::new(rows));
