@@ -84,6 +84,23 @@ const row = (extra: Partial<Session> = {}): Session => ({
 const chip = (html: string) => html.match(/<span\b[^>]*\bclass="qchip[^"]*"[^>]*>[\s\S]*?<\/span>/)?.[0];
 const text = (html: string) => html.replace(/<[^>]*>/g, "");
 
+describe("compact checkout status", () => {
+  const git = { state: "synced", changed: 0, ahead: 0, behind: 0, root: "/fixture/project" } as const;
+  it("omits Git for plain folders, archived conversations and ended sessions", () => {
+    for (const extra of [{ gitMetadataState: "not_repo" }, { state: "archived" }, { status: "ended" }] as const) {
+      expect(render(true, row({ git, ...extra }))).not.toContain('class="cc-git"');
+    }
+    expect(render(true, row())).not.toContain('class="cc-git"');
+  });
+  it("distinguishes a missing or incomplete observation from a clean checkout", () => {
+    for (const sample of [undefined, { ...git, detached: true }, { ...git, unborn: true }, { ...git, countsKnown: false }]) {
+      const html = render(true, row({ gitRoot: git.root, git: sample }), true, undefined, "ru");
+      expect(html).toContain(QT_ICONS["git-unknown"].body);
+      expect(html).toContain(sample ? russian["Remote publication has not been verified recently."] : russian["Git status is unavailable or out of date."]);
+    }
+  });
+});
+
 describe("the compact row's tooltip (Qt SessionCardDelegate.h:125-138, SessionList.cpp:189-196)", () => {
   const attribute = (html: string, cls: string, name: string) =>
     html.match(new RegExp(`<[^>]*class="${cls}[^"]*"[^>]*>`))?.[0].match(new RegExp(`\\b${name}="([^"]*)"`))?.[1]?.replace(/&#10;|&#x0?a;/gi, "\n");

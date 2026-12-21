@@ -2101,6 +2101,14 @@ Hover over the badges for the checkout, branch, upstream, counts and remote chec
 time. These describe the current checkout shared by sessions in the same folder,
 not ownership of an individual feature or an archived conversation.
 
+Compact Git rows reserve two icon positions before the session status, including
+on stopped sessions. A file means uncommitted changes. A red warning triangle
+replaces it for merge conflicts. An upload arrow means outgoing commits to a
+verified upstream. A muted cloud with a question mark means publication is
+unverified. After verification, a clean checkout with no outgoing commits shows
+neither icon, even if incoming commits are available. Hover over the Git area
+or expand the row for counts and upstream details.
+
 Git reads run separately from agent polling. The desktop follows up to 48
 selected and visible rows, sharing one result per computer and checkout.
 Watch uses two Git workers per stream. Local edits and Git metadata changes

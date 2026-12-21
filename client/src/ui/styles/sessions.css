@@ -269,6 +269,22 @@
   .scard.tiled, .scard.compact { container: session-row / inline-size; }
   .scard.compact { display: flex; align-items: center; padding: 2px 3px 0 11px; bottom: 6px; }
   .scard.compact .sc-title { flex: 1 1 auto; line-height: 22px; }
+  /* Keep the same columns through edits, commits, pushes and verification. */
+  .cc-git { flex: none; display: grid; grid-template-columns: repeat(2, 16px); gap: 4px; height: 16px; margin-left: 6px; color: var(--z-list-git-attention); }
+  .cc-git .remote { grid-column: 2; }
+  .cc-git .unverified { color: var(--z-list-git-muted); }
+  .cc-git .conflict { color: var(--z-list-git-conflict); }
+  @container session-row (max-width: 330px) {
+    .cc-git { grid-template-columns: repeat(2, 14px); gap: 1px; margin-left: 3px; align-items: center; }
+    .cc-git svg { width: 14px; height: 14px; }
+    .scard.compact:has(.cc-git) .sc-title { --sc-title-limit: 36px; }
+    .scard.compact:has(.cc-git) :is(.cc-expand, .sbadge, .sc-mute, .sc-advisor, .qchip) { margin-left: 3px; }
+  }
+  @container session-row (max-width: 260px) {
+    .scard.compact:has(.cc-git) .sc-title { --sc-title-limit: 27px; }
+    .scard.compact:has(.cc-git) :is(.cc-tile, .cc-mark, .sc-supervised) { margin-right: 3px; }
+    .scard.compact:has(.cc-git) .sbadge { padding-right: 4px; }
+  }
   /* An ended parent kept for its live child sessions (zerus-sa9qn.17): dimmed, never a session's live marks. */
   .scard.ended-parent .cc-line, .scard.ended-parent .sc-title { color: var(--z-list-muted); }
   .scard.ended-parent .cc-tile, .scard.ended-parent .cc-line > .sbadge { opacity: .62; }
@@ -277,6 +293,11 @@
   /* A muted row: the name keeps its width and the bell after it takes the rest. */
   .scard.compact .sc-title:has(+ .sc-mute) { flex: 0 1 auto; }
   .scard.compact .sc-title + .sc-mute { margin-right: auto; }
+  /* Fit status and actions first. Cap muted names at their natural width so
+     the crossed bell stays next to the text. */
+  .scard.compact:has(.cc-git) .sc-title { flex: 1 1 0; }
+  .scard.compact:has(.cc-git) .sc-title:has(+ .sc-mute) { max-width: max-content; }
+  .scard.compact .cc-git + .sbadge { flex-shrink: 1; }
   /* A compact parent (zerus-sa9qn): a second line sums up its child sessions. */
   .scard.compact .cc-line { display: contents; }
   .scard.compact.two { flex-direction: column; align-items: stretch; padding-top: 3px; padding-bottom: 3px; }
