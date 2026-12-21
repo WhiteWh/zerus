@@ -142,3 +142,6 @@ The remaining Mac tail is long enough to investigate. Repeat with
 sustained traffic, several unrelated real windows and a visible desktop
 badge before estimating interactive latency. Measure generation churn
 and the fallback cost above the 20-run sampling limit separately.
+
+The [continuous load study](2026-12-21-live-load.md) adds an independent
+background schedule and times the visible selected row on both hosts.

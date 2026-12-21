@@ -119,20 +119,45 @@ class HookJournal:
         self.uri = path.as_uri() + "?mode=ro"
         self.runs = {row["run_id"] for row in runs.values()}
         self.tools = tools
+        self.background = {}
         self.times = {"journal_first": [], "journal_last": [], "journal_span": []}
         with contextlib.closing(sqlite3.connect(self.uri, uri=True)) as db:
             self.cursor = db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
+
+    def read(self, limit):
+        """Check interleaved background hooks without keeping their history."""
+        selected = []
+        cursor = self.cursor
+        background = self.background.copy()
+        with contextlib.closing(sqlite3.connect(self.uri, uri=True)) as db:
+            end = db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
+            while cursor < end:
+                page = db.execute("""SELECT seq, json_extract(payload,'$.run_id'),
+                        json_extract(payload,'$.type'), json_extract(payload,'$.at')
+                    FROM events WHERE seq>? AND seq<=? ORDER BY seq LIMIT 256""", (cursor, end)).fetchall()
+                if not page:
+                    raise RuntimeError("Missing benchmark journal interval")
+                for row in page:
+                    if row[0] != cursor + 1:
+                        raise RuntimeError("Gap in synthetic journal")
+                    cursor, run, kind, _ = row
+                    if run in background:
+                        index = background[run]
+                        if kind != ("PreToolUse", "PostToolUse", "Stop")[index % 3]:
+                            raise RuntimeError("Unexpected background hook sequence")
+                        background[run] += 1
+                    else:
+                        if len(selected) >= limit:
+                            raise RuntimeError("Unexpected extra foreground hook")
+                        selected.append(row)
+        return selected, cursor, background
 
     def check(self, activity, start):
         if self.tools:
             expected = ["PreToolUse"] if activity == "busy" else ["PostToolUse", "Stop"]
         else:
             expected = ["UserPromptSubmit"] if activity == "busy" else ["Stop"]
-        with contextlib.closing(sqlite3.connect(self.uri, uri=True)) as db:
-            rows = db.execute("""SELECT seq, json_extract(payload,'$.run_id'),
-                    json_extract(payload,'$.type'), json_extract(payload,'$.at')
-                FROM events WHERE seq>? ORDER BY seq LIMIT ?""",
-                              (self.cursor, len(expected) * len(self.runs) + 1)).fetchall()
+        rows, cursor, background = self.read(len(expected) * len(self.runs))
         observed = {run: [] for run in self.runs}
         for _, run, kind, _ in rows:
             observed.setdefault(run, []).append(kind)
@@ -141,7 +166,7 @@ class HookJournal:
         first, last = rows[0][3] * 1000, rows[-1][3] * 1000
         if not start <= first <= last:
             raise RuntimeError("Unexpected hook timestamps")
-        self.cursor = rows[-1][0]
+        self.cursor, self.background = cursor, background
         self.last_by_run = {run: (seq, at * 1000 - start) for seq, run, _, at in rows}
         self.times["journal_first"].append(first - start)
         self.times["journal_last"].append(last - start)
@@ -224,11 +249,62 @@ def verify_tools(paths, activity, i):
             raise RuntimeError(f"Unexpected active tools in group {i}")
 
 
-def transitions(args, fixture, names, times, after_group=None, before_group=None):
-    journal = None
+@contextlib.contextmanager
+def background_load(fixture, runs, journal, interval_ms):
+    """Schedule round-robin tool cycles independently of the foreground display."""
+    peers = [(name, binding["run_id"]) for name, binding in runs.items()]
+    journal.background = {run: 0 for _, run in peers}
+    sent = journal.background.copy()
+    receipts = {run: fixture.root / ("tool-exits-" + str(uuid.UUID(run))) for _, run in peers}
+    stop = threading.Event()
+    errors = []
+    stats = dict(interval_ms=interval_ms, skipped=0)
+    start = time.monotonic()
+
+    def drive():
+        slot = 0
+        period = interval_ms / 1000
+        try:
+            while not stop.wait(max(0, start + slot * period - time.monotonic())):
+                current = max(slot, int((time.monotonic() - start) / period))
+                stats["skipped"] += current - slot
+                slot = current + 1
+                name, run = peers[current % len(peers)]
+                # Never queue a second cycle behind a slow agent.
+                if sent[run]:
+                    try:
+                        receipts[run].unlink()
+                    except FileNotFoundError:
+                        stats["skipped"] += 1
+                        continue
+                fixture.t("send-keys", "-t", "=" + name + ":", "bench-tool-start", "Enter",
+                          "bench-tool-stop-timed", "Enter")
+                sent[run] += 1
+        except Exception as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=drive, daemon=True)
+    worker.start()
+    try:
+        yield stats
+    finally:
+        stop.set()
+        worker.join(timeout=10)
+        if worker.is_alive():
+            raise RuntimeError("Background load did not stop")
+    if errors:
+        raise errors[0]
+    stats.update(cycles=sum(sent.values()), seconds=round(time.monotonic() - start, 3))
+    wait_for(lambda: all(not sent[run] or path.exists() for run, path in receipts.items()), [])
+    _, _, observed = journal.read(0)
+    if not stats["cycles"] or observed != {run: count * 3 for run, count in sent.items()}:
+        raise RuntimeError("Missing background tool cycles")
+
+
+def transitions(args, fixture, names, times, after_group=None, before_group=None, journal=None):
     tool_paths = [(binding_file(fixture.root / "state", name, row), row["run_id"])
                   for name, row in names.items()] if args.tool_events else []
-    if args.journal:
+    if args.journal and journal is None:
         journal = HookJournal(fixture.root / "state/events.sqlite3", names, args.tool_events)
     for i in range(args.events):
         activity, status = ("busy", "working") if i % 2 == 0 else ("idle", "ready")
@@ -262,13 +338,18 @@ def transitions(args, fixture, names, times, after_group=None, before_group=None
         times.update({key: distribution(values) for key, values in journal.times.items()})
 
 
-def index_position(fixture, runs, activity, accounting=None):
+def binding_stamp(stat):
+    return [stat.st_dev, stat.st_ino, *divmod(stat.st_mtime_ns, 10**9),
+            stat.st_size, list(divmod(stat.st_ctime_ns, 10**9))]
+
+
+def index_position(fixture, runs, activity, accounting=None, stamps=None):
     """Wait outside the measured interval for the matching published snapshot."""
     path = fixture.root / "state/listing-metadata/certified/index.sqlite3"
     with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         def published():
             rows = db.execute(f"""SELECT m.generation,m.revision,json_extract(s.seed,'$.record.run_id'),
-                    json_extract(s.seed,'$.record.activity'), m.epoch, g.high_water
+                    json_extract(s.seed,'$.record.activity'), m.epoch, g.high_water, s.stamp
                 FROM meta m JOIN generations g ON g.generation=m.generation AND g.complete=1
                 CROSS JOIN snapshots s INDEXED BY snapshots_session
                 WHERE m.id=1 AND m.ready=1 AND s.generation=m.generation
@@ -276,7 +357,11 @@ def index_position(fixture, runs, activity, accounting=None):
                               [binding["session_id"] for binding in runs.values()]).fetchall()
             if len(rows) == len(runs) and {row[2:4] for row in rows} == {
                     (binding["run_id"], activity) for binding in runs.values()}:
-                generation, revision, _, _, epoch, high_water = rows[0]
+                # All peers can be idle in an older cut while their last
+                # start/finish cycle is still waiting for publication.
+                if stamps and any(not row[6] or json.loads(row[6]) != stamps[row[2]] for row in rows):
+                    return
+                generation, revision, _, _, epoch, high_water, _ = rows[0]
                 if accounting is None:
                     return generation, revision, None
                 file = path.stat()
@@ -287,8 +372,8 @@ def index_position(fixture, runs, activity, accounting=None):
         return wait_for(published, [])
 
 
-def advances(fixture, runs, activity, initial, accounting=None):
-    generation, revision, clones = index_position(fixture, runs, activity, accounting)
+def advances(fixture, runs, activity, initial, accounting=None, stamps=None):
+    generation, revision, clones = index_position(fixture, runs, activity, accounting, stamps)
     change = dict(generations=generation - initial[0], revisions=revision - initial[1])
     if accounting is not None:
         change["cloned_rows"] = clones - initial[2]
@@ -696,14 +781,14 @@ def frame_times(event, seq, expected, status, start, catalog):
     return sample
 
 
-def measure(args, fixture, runs, db, service, reports):
+def measure(args, fixture, runs, db, service, reports, accounting):
     # Keep one fixed badge for frame timing. Check every other live key
     # independently in the service, even when it is outside the viewport.
     name = next(reversed(runs))
     binding = runs[name]
     key = "run:" + binding["run_id"]
     keys = ["run:" + row["run_id"] for row in runs.values()]
-    expected = args.saved + len(keys)
+    expected = args.saved + len(keys) + args.other_terminals
 
     def complete(activity):
         rows = db.execute(f"""SELECT r.key, json_extract(r.json, '$.activity') FROM desktop_catalog_sources s
@@ -758,7 +843,9 @@ def measure(args, fixture, runs, db, service, reports):
             seq = initial["seq"]
         samples = []
         time.sleep(1)
-        baseline = index_position(fixture, runs, "idle")
+        baseline = index_position(fixture, runs, "idle", accounting)
+        active = stack.enter_context(contextlib.ExitStack())
+        publishers = active.enter_context(publisher_trace(fixture)) if args.trace_publishers else None
         times = {}
         def finish(i, status, start, journal):
             sample = samples[-1]
@@ -771,7 +858,15 @@ def measure(args, fixture, runs, db, service, reports):
             if args.verbose:
                 print(i, status, {k: round(v, 1) for k, v in sample.items()}, flush=True)
 
-        for i, activity, status, start in transitions(args, fixture, runs, times, finish):
+        foreground = runs
+        load_stats = None
+        journal = None
+        if args.background_ms:
+            foreground = {name: binding}
+            peers = {k: v for k, v in runs.items() if k != name}
+            journal = HookJournal(state / "events.sqlite3", foreground, True)
+            load_stats = active.enter_context(background_load(fixture, peers, journal, args.background_ms))
+        for i, activity, status, start in transitions(args, fixture, foreground, times, finish, journal=journal):
             def recorded():
                 with binding_path.open("rb") as stream:
                     record = json.load(stream)
@@ -785,8 +880,7 @@ def measure(args, fixture, runs, db, service, reports):
             if args.stages:
                 # Match the actual file read above, even if a probe overtook
                 # the previous publication and the activity has cycled back.
-                stamp = [stat.st_dev, stat.st_ino, *divmod(stat.st_mtime_ns, 10**9),
-                         stat.st_size, list(divmod(stat.st_ctime_ns, 10**9))]
+                stamp = binding_stamp(stat)
 
             def committed():
                 nonlocal published
@@ -797,7 +891,7 @@ def measure(args, fixture, runs, db, service, reports):
             wait_for(committed, children)
             catalog = now()
             sample = dict(hook=hook - start, catalog=catalog - start)
-            if len(keys) > 1:
+            if len(foreground) > 1:
                 wait_for(lambda: complete(activity), children)
                 sample["all_catalog"] = now() - start
             if args.stages:
@@ -813,15 +907,36 @@ def measure(args, fixture, runs, db, service, reports):
                 seq += 1
                 sample.update(frame_times(event, seq, expected, status, start, catalog))
             samples.append(sample)
+        active.close()
+        stamps = None
+        if args.background_ms:
+            wait_for(lambda: complete("idle"), children)
+            paths = [(binding_file(state, k, v), v["run_id"]) for k, v in runs.items()]
+            verify_tools(paths, "idle", args.events)
+            stamps = {run: binding_stamp(path.stat()) for path, run in paths}
         fields = sorted({key for sample in samples for key in sample})
         times.update({k: distribution([s[k] for s in samples if k in s]) for k in fields})
         observed = sum("hook_to_index" in sample for sample in samples) if args.stages else None
-        print(json.dumps(dict(platform=sys.platform, gui=bool(gui), jitter=args.jitter, live=len(keys), saved=args.saved, events=len(samples),
-                              tool_events=args.tool_events, tool_exits=args.tool_exits,
+        print(json.dumps(dict(platform=sys.platform, gui=bool(gui), jitter=args.jitter, live=len(keys), saved=args.saved,
+                              other_terminals=args.other_terminals, events=len(samples), background=load_stats,
+                              tool_events=args.tool_events, tool_exits=args.tool_exits, hook_locks=args.hook_locks,
                               selected=args.select, batch_samples=sum("decode" in sample for sample in samples),
                               history_events=args.history_events,
-                              index=advances(fixture, runs, activity, baseline), index_samples=observed,
+                              index=advances(fixture, runs, activity, baseline, accounting, stamps), index_samples=observed,
+                              publishers=publishers,
                               ms=times)), flush=True)
+
+
+def desktop(args, fixture, runs, accounting=None):
+    profile = {"ZERUS_DESKTOP_LIVE_PROFILE": runs[next(reversed(runs))]["run_id"]} if args.stages else {}
+    with process(fixture, [args.hgs, "desktop", "serve", "--background"], **profile) as (service, reports):
+        def ready():
+            return json.loads(fixture.hgs("desktop", "status", "--json"))["running"]
+
+        wait_for(ready, [service])
+        path = fixture.root / "state/desktop/state.sqlite3"
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            measure(args, fixture, runs, db, service, reports, accounting)
 
 
 def main():
@@ -834,7 +949,9 @@ def main():
     parser.add_argument("--events", type=int, default=40)
     parser.add_argument("--live", type=int, default=1, help="Switch this many agents together. For GUI timing keep the last agent visible.")
     parser.add_argument("--other-terminals", type=int, default=0,
-                        help="Add up to 1000 unrelated tmux sessions sharing one window to the Watch fixture.")
+                        help="Add up to 1000 unrelated tmux sessions sharing one window to the fixture.")
+    parser.add_argument("--background-ms", type=int, default=0,
+                        help="Schedule one background tool cycle every 40–5000 ms across all other agents.")
     parser.add_argument("--saved", type=int, default=0)
     parser.add_argument("--history-events", type=int, default=0, help="Preload up to 50,000 synthetic Activity events.")
     parser.add_argument("--verbose", action="store_true")
@@ -849,7 +966,7 @@ def main():
     parser.add_argument("--select", action="store_true", help="Open the timed session before measuring the GUI.")
     parser.add_argument("--tool-events", action="store_true", help="Alternate tool start and completion.")
     parser.add_argument("--tool-exits", action="store_true", help="Measure the actual completion of both tool hooks.")
-    parser.add_argument("--hook-locks", action="store_true", help="Time hook state lock waits and holds against Watch.")
+    parser.add_argument("--hook-locks", action="store_true", help="Time foreground hook state lock waits and holds.")
     parser.add_argument("--count-clones", action="store_true", help="Count rows copied between certified Watch generations.")
     parser.add_argument("--trace-publishers", action="store_true", help="Count publisher retries and gaps.")
     parser.add_argument("--hold-publisher-ms", type=int, default=0,
@@ -861,14 +978,17 @@ def main():
     args = parser.parse_args()
     if args.events < 1 or args.saved < 0:
         parser.error("Expected positive events and nonnegative saved sessions")
-    if not 0 <= args.other_terminals <= 1000 or (args.other_terminals and not args.watch_only):
-        parser.error("--other-terminals requires --watch-only and 0–1000 sessions")
+    if not 0 <= args.other_terminals <= 1000:
+        parser.error("Expected 0–1000 unrelated terminal sessions")
+    if args.background_ms and (not 40 <= args.background_ms <= 5000 or args.watch_only or args.live < 2
+                               or not args.tool_exits or not args.stages or args.events % 2):
+        parser.error("--background-ms requires 40–5000, desktop, --live >= 2, --tool-exits, --stages and even groups")
     if not 0 <= args.history_events <= 50000:
         parser.error("Expected 0–50,000 history events.")
     if args.select and not args.gui:
         parser.error("--select requires --gui")
-    if args.hook_locks and not (args.tool_exits and args.watch_only and args.stages):
-        parser.error("--hook-locks requires --watch-only --stages --tool-exits")
+    if args.hook_locks and not (args.tool_exits and args.stages):
+        parser.error("--hook-locks requires --stages --tool-exits")
     if args.tool_exits and not (args.tool_events and args.journal and args.events >= 2):
         parser.error("--tool-exits requires --tool-events --journal and at least two groups")
     if args.stages and args.watch_only and not args.journal:
@@ -879,10 +999,8 @@ def main():
         parser.error("--start-during-walk requires --watch-only --stages --journal --idle-after")
     if args.revision_gap and not (args.start_during_walk and args.events >= 2):
         parser.error("--revision-gap requires --start-during-walk and at least two groups")
-    if args.count_clones and not args.watch_only:
-        parser.error("--count-clones requires --watch-only")
-    if args.trace_publishers and (not args.watch_only or sys.platform not in ("linux", "darwin")):
-        parser.error("--trace-publishers requires --watch-only on Linux or macOS")
+    if args.trace_publishers and sys.platform not in ("linux", "darwin"):
+        parser.error("--trace-publishers requires Linux or macOS")
     if args.hold_publisher_ms and (not args.trace_publishers or args.events < 3 or not 1 <= args.hold_publisher_ms <= 1000):
         parser.error("--hold-publisher-ms requires --trace-publishers, at least 3 events and 1–1000 ms")
     if args.idle_before and (not args.watch_only or args.idle_before < 0):
@@ -957,19 +1075,13 @@ def main():
                 def clones(cut):
                     return scale["worker_accounting"](worker, log, cut, 10)["cloned_rows"]
 
-                return watch_only(args, fixture, runs, clones, worker)
+                if args.watch_only:
+                    return watch_only(args, fixture, runs, clones, worker)
+                return desktop(args, fixture, runs, clones)
         fixture.hgs("listing-index", "enable", "--json")
         if args.watch_only:
             return watch_only(args, fixture, runs)
-        profile = {"ZERUS_DESKTOP_LIVE_PROFILE": runs[next(reversed(runs))]["run_id"]} if args.stages else {}
-        with process(fixture, [args.hgs, "desktop", "serve", "--background"], **profile) as (service, reports):
-            def ready():
-                return json.loads(fixture.hgs("desktop", "status", "--json"))["running"]
-
-            wait_for(ready, [service])
-            path = root / "state/desktop/state.sqlite3"
-            with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                measure(args, fixture, runs, db, service, reports)
+        return desktop(args, fixture, runs)
     finally:
         fixture.tearDown()
 
