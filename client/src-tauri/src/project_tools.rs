@@ -225,10 +225,14 @@ pub async fn project_tools_request(
                 .ok_or_else(|| diagnostic("rule_grant", "invalid_request", "session"))?;
             let field = |name: &str| selection.get(name).and_then(Value::as_str);
             let alias = field("alias").ok_or_else(|| diagnostic("rule_grant", "invalid_request", "peer"))?;
-            let project = binding["project_id"].as_str().unwrap_or_default();
-            let store = tauri::Manager::state::<crate::settings::Store>(&window);
-            let rules = store.0.get(&format!("{}{project}", zerus_client_core::settings::PROJECT_AGENTS));
-            if !rule_allows(rules.as_str().unwrap_or_default(), alias) {
+            let project = binding["project_id"].as_str().unwrap_or_default().to_owned();
+            let setups = tauri::async_runtime::spawn_blocking(|| setup_invoke(json!({"op":"show"})))
+                .await.map_err(|_| FAILED.to_owned())??;
+            let rules = setups["projects"].as_array().into_iter().flatten()
+                .find(|row| row["project"] == project.as_str())
+                .map(|row| row["routing"].to_string())
+                .unwrap_or_default();
+            if !rule_allows(&rules, alias) {
                 return Err(diagnostic("rule_grant", "tool_not_granted", "session"));
             }
             let exact = organization
@@ -251,6 +255,58 @@ fn rule_allows(rules: &str, alias: &str) -> bool {
     };
     let entry = &rules["pool"][alias];
     !alias.is_empty() && rules["autoGrant"] == true && entry["enabled"] == true && entry["mode"] == "tools"
+}
+
+/// WhiteWh fork (docs/fork-project-panel.md): a project's setup and routing,
+/// read and changed through `hgs project setup` (shared with agents and the CLI).
+#[tauri::command]
+pub async fn project_setup(window: tauri::Webview, action: Value) -> Response<Value> {
+    main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || setup_invoke(action))
+        .await
+        .map_err(|_| FAILED.to_owned())?
+}
+
+fn setup_invoke(action: Value) -> Response<Value> {
+    let text = |key: &str| action[key].as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 1024 && !value.starts_with('-') && !value.chars().any(char::is_control))
+        .map(str::to_owned);
+    let invalid = || Value::String("Invalid project setup request.".into());
+    let (args, stdin, seconds): (Vec<String>, Option<Vec<u8>>, u64) = match action["op"].as_str() {
+        Some("show") => (["project", "setup", "--json"].map(str::to_owned).into(), None, 20),
+        Some("set") => {
+            let mut input = action.clone();
+            input.as_object_mut().ok_or_else(invalid)?.remove("op");
+            let bytes = serde_json::to_vec(&input).map_err(|_| invalid())?;
+            if bytes.len() > LIMIT {
+                return Err(invalid());
+            }
+            (["project", "setup", "set", "--json"].map(str::to_owned).into(), Some(bytes), 20)
+        }
+        Some("connect") => {
+            let mut args: Vec<String> = ["project", "setup", "connect"].map(str::to_owned).into();
+            args.push(text("project").ok_or_else(invalid)?);
+            args.push(text("computer").ok_or_else(invalid)?);
+            if let Some(workspace) = text("workspace") {
+                args.extend(["--workspace".to_owned(), workspace]);
+            }
+            args.push("--json".into());
+            (args, None, 90)
+        }
+        _ => return Err(invalid()),
+    };
+    let invocation = Invocation { args, stdin, timeout: Duration::from_secs(seconds), request_id: None };
+    match run_limited(&zerus_client_core::default_hgs(), &invocation, &[], LIMIT * 4) {
+        // `connect` exits 3 with its reply when the pairing still needs the code.
+        Ok(Exit::Code { code: 0 | 3, stdout, .. }) if !stdout.is_empty() =>
+            serde_json::from_slice(&stdout).map_err(|_| FAILED.into()),
+        // Setup refusals are hgs's own sentences (no paths or keys): show the first line.
+        Ok(Exit::Code { stderr, .. }) => {
+            let line = stderr.trim().strip_prefix("hgs: ").unwrap_or(stderr.trim()).lines().next().unwrap_or_default();
+            Err(Value::String(if line.is_empty() { FAILED.into() } else { line.chars().take(400).collect() }))
+        }
+        _ => Err(FAILED.into()),
+    }
 }
 
 #[tauri::command]

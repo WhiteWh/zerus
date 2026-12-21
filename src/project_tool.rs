@@ -12,6 +12,8 @@ mod mcp;
 mod profile;
 mod providers;
 mod registration;
+// WhiteWh fork: a project's setup and routing (docs/fork-project-panel.md).
+pub(crate) mod setup;
 mod transport;
 
 pub(crate) use mcp::{prepare_native, team_project, team_request};

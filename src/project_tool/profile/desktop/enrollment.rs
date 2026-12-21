@@ -126,9 +126,9 @@ pub(crate) struct Ack {
 
 #[derive(Serialize)]
 pub(super) struct Prompt {
-    attempt: Uuid,
+    pub(super) attempt: Uuid,
     pub(super) verification_code: String,
-    expires_at: u64,
+    pub(super) expires_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -911,7 +911,7 @@ pub(super) fn inbox(config: &Config, request: InboxRequest) -> Decision<Value> {
 #[cfg(all(test, windows))]
 mod tests;
 
-fn resolve(config: &Config, project: &str, attempt: Uuid, input: Option<&str>) -> Decision<Value> {
+pub(super) fn resolve(config: &Config, project: &str, attempt: Uuid, input: Option<&str>) -> Decision<Value> {
     pairing::update(config, |grants| {
         let current_time = now()?;
         let (mut book, receipts) = receiver_state(config, grants, current_time)?;

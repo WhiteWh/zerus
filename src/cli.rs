@@ -337,6 +337,8 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs notify [--bell] <session> [text]   event for the tray (no tray = no-op)
        hgs project ls [--json] | add <name> <dir> | set <name> <dir> | rm <name>
        hgs project config get|set|move|find --json   project memory (RustCodeLore), project-memory-v1 (JSON stdin)
+       hgs project setup [PROJECT] [--json] | set --json | connect PROJECT COMPUTER [--workspace PATH]   where a project's agents run, AI access, pairing (project-setup-v1)
+       hgs project route PROJECT COMPUTER on|off|tools|folder [--workspace PATH]   change where a project's agents run, at once
        hgs project workflow <op> --json   Session Workflow, session-workflow-v1 (JSON stdin): draft, run, designer and template operations; `hgs project workflow` lists them
        hgs task list|get|add|edit|move|stage|target|start|send|handoff|cancel|report|comment|settings …   project tasks (JSON; agents read one line)
        hgs task list --project P --stage S --limit N [--after|--before CURSOR] [--if-revision R]   one indexed page
@@ -4535,6 +4537,9 @@ fn project(config: &Config, args: &[String], dry: bool) -> Result<i32> {
     match subcommand {
         // Task 126: project memory, by the project's stable identity.
         "config" => return crate::state::project_memory::dispatch(args).map_err(|e| Error::new(1, e)),
+        // WhiteWh fork (docs/fork-project-panel.md): a project's setup and routing.
+        "setup" => return crate::project_tool::setup::command(config, false, args),
+        "route" => return crate::project_tool::setup::command(config, true, args),
         // Session Workflow (docs/superpowers/plans/2026-11-28-session-workflow.md).
         "workflow" => return crate::state::workflow::dispatch(args).map_err(|e| Error::new(1, e)),
         "ls" => {

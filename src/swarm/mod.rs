@@ -448,6 +448,55 @@ pub(crate) fn project_tool_peers(config: &Config) -> Result<Vec<(String, String)
         .collect())
 }
 
+/// WhiteWh fork (docs/fork-project-panel.md): this computer's node and a live
+/// project's name and folders (`id`, `machine_id`, `machine`, `path`, `name`).
+pub(crate) fn project_setup_view(config: &Config, project: &str) -> Result<(String, String, Vec<Value>)> {
+    let store = LockedStore::load(config)?;
+    let snapshot = store.snapshot(config);
+    let entry = snapshot["organization"]["projects"].as_array().into_iter().flatten()
+        .find(|entry| entry["id"] == project)
+        .ok_or_else(|| anyhow::anyhow!("no project {project:?} in the catalog"))?;
+    let folders = entry["folders"].as_array().cloned().unwrap_or_default();
+    Ok((store.data.node_id.clone(), entry["name"].as_str().unwrap_or_default().to_owned(), folders))
+}
+
+/// WhiteWh fork: whether two catalog paths name the same folder (drive letters
+/// and separators of Windows paths compare loosely).
+pub(crate) fn same_folder_path(a: &str, b: &str) -> bool {
+    let norm = |p: &str| {
+        let windows = p.as_bytes().get(1) == Some(&b':') || p.contains('\\');
+        let mut p = if windows { p.replace('\\', "/").to_lowercase() } else { p.to_owned() };
+        while p.len() > 1 && p.ends_with('/') && !p.ends_with(":/") { p.pop(); }
+        p
+    };
+    norm(a) == norm(b)
+}
+
+/// WhiteWh fork: adds `machine`'s `path` to a live project as one more
+/// folder, as the desktop's Edit folders does. False when the project already
+/// has that folder on that computer.
+pub(crate) fn add_project_folder(config: &Config, project: &str, machine: &str, path: &str, name: &str) -> Result<bool> {
+    ensure!(!path.is_empty() && path.len() <= 1024 && !path.chars().any(char::is_control), "invalid folder path");
+    ensure!(name.len() <= 256 && !name.chars().any(char::is_control), "invalid folder name");
+    let mut store = LockedStore::load(config)?;
+    ensure!(store.data.imported, "initialize the local project catalog first");
+    let snapshot = store.snapshot(config);
+    let base = snapshot["organization"].clone();
+    let mut desired = base.clone();
+    let entry = desired["projects"].as_array_mut().into_iter().flatten()
+        .find(|entry| entry["id"] == project)
+        .ok_or_else(|| anyhow::anyhow!("no project {project:?} in the catalog"))?;
+    let folders = entry["folders"].as_array_mut().ok_or_else(|| anyhow::anyhow!("the project has no folder list"))?;
+    if folders.iter().any(|f| f["machine_id"] == machine && f["path"].as_str().is_some_and(|p| same_folder_path(p, path))) {
+        return Ok(false);
+    }
+    folders.push(json!({"id":uuid::Uuid::new_v4().to_string(),"machine":machine,"machine_id":machine,"path":path,"name":name}));
+    let versions = serde_json::from_value(snapshot["versions"].clone())?;
+    store.data.apply(model::Patch { base, desired, versions })?;
+    store.save()?;
+    Ok(true)
+}
+
 pub(crate) fn catalog_busy(error: &anyhow::Error) -> bool {
     error.is::<store::CatalogBusy>()
 }

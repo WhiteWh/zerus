@@ -11157,9 +11157,11 @@ requires the current conversation. Qwen continues to support Phase 1 grants.
 WhiteWh fork: a project's agent pool (`docs/fork-project-panel.md`) can start
 sessions on a paired computer in Project tools mode. Its working folder is the
 project's folder on that computer, so the session is assigned as it starts.
-With the project's rule on, the desktop grants that exact run without a review
-once it is listed; `hgs` verifies it as a reviewed grant. A call refused as not
-granted in the MCP server's first 90 seconds waits up to 30 seconds for it.
+With the project's rule on, its first Project tools call grants that exact run
+without a review; `hgs` records it as a reviewed grant. `hgs project setup` and
+`hgs project route` read and change the pool, `hgs project setup connect` pairs
+a computer in one step, and the project's AI access setting decides whether an
+agent may use them or `hgs project-tool profile`.
 [Qwen MCP configuration](https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/)
 [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
 

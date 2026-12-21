@@ -2283,6 +2283,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         organization::overview::worktree_overview_open,
         project_tools::project_tools_request,
         project_tools::project_tools_enrollment,
+        project_tools::project_setup,
         project_tools::project_tools_review_import,
         project_tools::project_tools_confirm,
         project_tools::project_tools_cancel,

@@ -47,6 +47,15 @@ pub(super) enum PeerRequest {
         key_sha256: String,
         selection: Run,
     },
+    /// WhiteWh fork (docs/fork-project-panel.md): the project computer enters
+    /// the pairing code on this computer over the verified SSH connection,
+    /// when the project's setup allows pairing over SSH.
+    Approve {
+        executor: Uuid,
+        project: String,
+        attempt: Uuid,
+        code: String,
+    },
 }
 
 pub(super) fn read(config: &Config) -> Decision<Grants> {
@@ -104,7 +113,7 @@ pub(super) fn write_private(config: &Config, name: &str, value: &impl Serialize)
     platform::sync_dir(&config.dir).map_err(unavailable)
 }
 
-fn configured(config: &Config) -> Decision<Vec<Peer>> {
+pub(super) fn configured(config: &Config) -> Decision<Vec<Peer>> {
     swarm::project_tool_peers(config)
         .map_err(catalog_refusal)?
         .into_iter()
@@ -383,9 +392,33 @@ fn promote(row: &mut Grant) -> Decision<(String, bool)> {
     Ok((fingerprint(&row.key), changed))
 }
 
+/// WhiteWh fork: approves `prompt` on `peer` with its code, over the verified
+/// SSH connection (the person allowed pairing over SSH for this project).
+pub(super) fn approve_remote(config: &Config, peer: &Peer, binding: &Binding, prompt: &enrollment::Prompt) -> Decision<()> {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let answer = remote(config, peer, &PeerRequest::Approve {
+        executor: binding.machine_id,
+        project: binding.project_id.clone(),
+        attempt: prompt.attempt,
+        code: prompt.verification_code.clone(),
+    }, deadline)?;
+    if answer["status"] != "approved" {
+        return Err(Refusal::PairingVerification);
+    }
+    Ok(())
+}
+
 pub(super) fn answer(config: &Config, action: PeerRequest) -> Decision<Value> {
     let machine = local_machine(config)?;
     match action {
+        PeerRequest::Approve { executor, project, attempt, code } => {
+            project_machine(config, &project)?;
+            if executor == machine || !configured(config)?.iter().any(|peer| peer.machine_id == executor) {
+                return Err(Refusal::PeerMismatch);
+            }
+            let status = enrollment::resolve(config, &project, attempt, Some(&code))?;
+            Ok(json!({"machine_id":machine,"project_id":project,"status":status["status"]}))
+        }
         PeerRequest::Pair {
             executor,
             project,

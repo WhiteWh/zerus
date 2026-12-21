@@ -590,7 +590,8 @@ fn owner(config: &Config, request: Operation) -> Result<Value, Diagnostic> {
         Action::Pair { revision, peer } => {
             let stored = selected.ok_or(Refusal::WrongProject)?;
             binding.check_review(config, &checkout, Some(&stored), Some(revision)).map_err(checkout_error)?;
-            let pending = pairing::bind(config, &binding, &checkout, &peer).map_err(|reason| {
+            let ssh = crate::project_tool::setup::ssh_pairing(config, &binding.project_id);
+            let pending = pair(config, &binding, &checkout, &peer, ssh).map_err(|reason| {
                 Diagnostic::from(reason).field(if reason == Refusal::LegacyPairRootConflict { "checkout" } else { "peer" })
             })?;
             let mut result = view(config, &binding, &checkout, Some(&stored))?;
@@ -654,6 +655,60 @@ fn owner(config: &Config, request: Operation) -> Result<Value, Diagnostic> {
         })?,
     };
     Ok(view(config, &binding, &checkout, Some(&updated))?)
+}
+
+/// WhiteWh fork (docs/fork-project-panel.md): pairs with `peer`; over the
+/// verified SSH connection when the project allows it (no code to type).
+fn pair(config: &Config, binding: &Binding, checkout: &DirectoryBinding, peer: &pairing::Peer, ssh: bool)
+    -> Decision<Option<enrollment::Prompt>> {
+    let pending = pairing::bind(config, binding, checkout, peer)?;
+    let prompt = match pending {
+        Some(prompt) if ssh => prompt,
+        other => return Ok(other),
+    };
+    pairing::approve_remote(config, peer, binding, &prompt)?;
+    pairing::bind(config, binding, checkout, peer)
+}
+
+/// WhiteWh fork: `hgs project setup connect`: the project's profile for its
+/// folder here (the whole folder, created when missing) and the pairing with
+/// `alias`. The reply says whether the computers are paired, or carries the
+/// code the person enters on the other desktop.
+pub(in crate::project_tool) fn connect(
+    config: &Config, project: &str, folder_id: &str, machine_id: Uuid, alias: &str, ssh: bool,
+) -> Decision<Value> {
+    let binding = Binding { project_id: project.to_owned(), folder_id: folder_id.to_owned(), machine_id };
+    let checkout = binding.verify(config)?;
+    let mut created = false;
+    if binding.existing(config, &checkout)?.is_none() {
+        change_checked(config, &binding.project_id, |current| {
+            binding.check_review(config, &checkout, current.as_ref(), None).map_err(Diagnostic::from)?;
+            if current.is_some() {
+                return Err(Refusal::FileConflict.into());
+            }
+            let profile: Profile = diagnostic::parse(
+                json!({"project_id":binding.project_id,"checkout":checkout.path,"primary_root":checkout.path}),
+            )?;
+            profile.prepare_checked(binding.machine_id, None)
+        }).map_err(|error| error.reason)?;
+        created = true;
+    }
+    let peer = pairing::configured(config)?.into_iter().find(|peer| peer.alias == alias).ok_or(Refusal::PeerMismatch)?;
+    let paired = pairing::peers(config, &binding, &checkout)?.iter()
+        .any(|row| row["alias"] == alias && row["paired"] == true);
+    let mut result = json!({"profile": if created { "created" } else { "exists" }, "checkout": checkout.path, "paired": paired});
+    if paired {
+        return Ok(result);
+    }
+    match pair(config, &binding, &checkout, &peer, ssh)? {
+        None => result["paired"] = json!(true),
+        Some(prompt) => {
+            result["verification_code"] = json!(prompt.verification_code);
+            result["attempt"] = json!(prompt.attempt);
+            result["expires_at"] = json!(prompt.expires_at);
+        }
+    }
+    Ok(result)
 }
 
 fn owner_reply(

@@ -671,6 +671,11 @@ pub(super) fn execute(config: &Config, call: ApprovedCall<'_>) -> Decision<Value
     if !call.managed {
         return Err(Refusal::ToolNotGranted);
     }
+    if call.operation != Operation::Team && !stored.accesses().any(|(session, _)| session.matches(call.session)) {
+        if let Some(granted) = rule_grant(config, &call)? {
+            stored = granted;
+        }
+    }
     let mut exact = stored.accesses().filter(|(session, _)| session.matches(call.session));
     let (_, worktree) = exact.next().ok_or(Refusal::ToolNotGranted)?;
     if exact.next().is_some() {
@@ -722,6 +727,31 @@ pub(super) fn execute(config: &Config, call: ApprovedCall<'_>) -> Decision<Value
         return Err(Refusal::ToolNotGranted);
     }
     execute_registered(config, &stored, call)
+}
+
+/// WhiteWh fork (docs/fork-project-panel.md): a session of a pool computer in
+/// Project tools mode, with the project's automatic access on, is granted at
+/// its first call, as a reviewed grant of that exact run would be. The call is
+/// already authenticated by the pairing key and its live native run.
+fn rule_grant(config: &Config, call: &ApprovedCall<'_>) -> Decision<Option<Stored>> {
+    let project = &call.project.id;
+    let alias = Grants::load(config)?.inbound.into_iter()
+        .find(|row| row.managed && row.project.id == *project && row.peer_machine_id == call.session.machine_id)
+        .map(|row| row.peer_alias);
+    if !alias.is_some_and(|alias| setup::rule_grants(config, project, &alias)) {
+        return Ok(None);
+    }
+    let session = Access {
+        machine_id: call.session.machine_id,
+        name: call.session.name.clone(),
+        run_id: call.session.run_id.clone(),
+    };
+    change(config, project, |current| {
+        let mut stored = current.ok_or(Refusal::ToolNotGranted)?;
+        apply_access(config, project, &mut stored, session, None)?;
+        Ok(stored)
+    })
+    .map(Some)
 }
 
 fn workspace_mutation(call: &ApprovedCall<'_>) -> bool {
@@ -972,12 +1002,30 @@ pub(super) fn command(config: &Config, args: &[String]) -> cli::Result<i32> {
     if format != "--json" || !matches!(verb.as_str(), "put" | "show" | "grant" | "revoke") {
         return Err(usage());
     }
-    owner_terminal(verb != "show")?;
     let mut input = Vec::new();
     io::stdin()
         .lock()
         .take(MAX_CONFIGURATION + 1)
         .read_to_end(&mut input)?;
+    // WhiteWh fork (docs/fork-project-panel.md): an agent may read and change
+    // the profile of a project whose setup allows AI access (the default).
+    if setup::agent_caller() {
+        let project = serde_json::from_slice::<Value>(state::without_bom(&input)).ok()
+            .and_then(|value| value["project_id"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if project.is_empty() || !setup::ai_allowed(config, &project) {
+            return Err(cli::Error::new(
+                2,
+                "Project profiles require an owner terminal outside the agent, or AI access in the project's setup",
+            ));
+        }
+        #[cfg(windows)]
+        if verb != "show" {
+            crate::host::token::private_creation::prepare()?;
+        }
+    } else {
+        owner_terminal(verb != "show")?;
+    }
     let result = (|| {
         if input.len() as u64 > MAX_CONFIGURATION {
             return Err(Refusal::RequestTooLarge);

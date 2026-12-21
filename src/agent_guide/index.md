@@ -6,13 +6,13 @@ on that peer over SSH (hgs machine ls). Names look like provider/project/tag.
   hgs self --json         your name, run and zerus:// reference
   hgs [@h] ls             sessions here and on peers
   hgs [@h] inspect SESSION --summary   status, activity, usage
-  hgs inspect 'zerus://session?...'   resolve a pasted reference
+  hgs inspect 'zerus://session?...'   a pasted reference
   hgs guide send          message another session and read its reply
   hgs guide wait          wait for a result another session owes you
   hgs guide team          lead or work in an agent team
   hgs guide team-tests    affected tests only
   hgs guide team-lead     plan, decide, ship
-  hgs guide team-custom   models, stages, branches, scale
+  hgs guide team-custom   models, stages, scale
   hgs guide team-draft    plan a draft with the owner
   hgs guide team-input    member shape
   hgs guide team-tree     lead a sub-team
@@ -32,6 +32,7 @@ on that peer over SSH (hgs machine ls). Names look like provider/project/tag.
   hgs guide delegate      another model
   hgs guide stop          interrupt, pause, kill, archive
   hgs guide tasks         project tasks
+  hgs guide project       agent routing
 
 Rules
 - ls --json lists 50 archives; older: hgs archives --json --bounded.
@@ -44,4 +45,4 @@ Rules
   and payment stay theirs.
 - Stop, kill or archive a session you did not start only when the person
   asks; prefer pause. Retire your finished sub-sessions.
-- Older peer: check hgs @alias -h. Contracts: docs/reference.md.
+- Older peer: check hgs @alias -h.

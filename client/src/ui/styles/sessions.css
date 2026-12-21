@@ -850,6 +850,13 @@
   .pp-pair { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--z-color-warning, #d29922); }
   .pp-pair.ok { color: var(--z-color-success, #3fb950); }
   .pp-check { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .pp-browse { display: flex; align-items: center; gap: 6px; }
+  .pp-browse > .field { flex: 1; min-width: 0; }
+  .pp-incoming { padding: 10px 12px; border: 1px solid var(--z-color-accent); border-radius: 8px; }
+  .pp-incoming h2 { font-size: 13px; font-weight: 600; margin: 0; }
+  .pp-incoming-row { display: flex; flex-direction: column; gap: 6px; }
+  .pp-code { flex-basis: 100%; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+  .pp-code code { padding: 2px 6px; border-radius: 4px; background: rgba(127, 127, 127, 0.15); user-select: all; }
   .pp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
   .pp-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--z-list-muted); }
 }

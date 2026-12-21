@@ -36,6 +36,8 @@ const TOPICS: &[(&str, &str)] = &[
     ("delegate", include_str!("agent_guide/delegate.md")),
     ("stop", include_str!("agent_guide/stop.md")),
     ("tasks", include_str!("agent_guide/tasks.md")),
+    // WhiteWh fork: where a project's agents run (docs/fork-project-panel.md).
+    ("project", include_str!("agent_guide/project.md")),
     ("team", include_str!("agent_guide/team.md")),
     ("team-lead", include_str!("agent_guide/team-lead.md")),
     // Upstream's team-rework and team-planning pages describe its own team
@@ -48,7 +50,7 @@ const TOPICS: &[(&str, &str)] = &[
 const LEAD_LIMIT: usize = 6000;
 #[cfg(test)]
 const LEAD_MIN: usize = 4000;
-const USAGE: &str = "usage: hgs guide [send|wait|team|team-tests|team-lead|team-custom|team-draft|team-input|team-tree|team-run|team-safe|team-propose|team-lore|code|team-park|team-broker|team-cpp|run|tests|designer|advisor|launch|delegate|stop|tasks]";
+const USAGE: &str = "usage: hgs guide [send|wait|team|team-tests|team-lead|team-custom|team-draft|team-input|team-tree|team-run|team-safe|team-propose|team-lore|code|team-park|team-broker|team-cpp|run|tests|designer|advisor|launch|delegate|stop|tasks|project]";
 
 pub(crate) fn dispatch(args: &[String]) -> Result<i32> {
     let text = match args {
