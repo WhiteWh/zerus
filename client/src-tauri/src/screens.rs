@@ -332,7 +332,7 @@ enum Run {
     Usage(UsageRef),
     SessionUsage(SessionUsageRef),
     Machines,
-    Resolve(String),
+    Resolve(String, u64),
     Check(String),
 }
 
@@ -677,17 +677,15 @@ impl Screens {
                 hub.dirty.insert(Screen::Machines);
                 Vec::new()
             }
-            Run::Resolve(alias) => {
-                let read = Read::MachineResolve {
-                    alias: alias.clone(),
-                };
+            Run::Resolve(alias, id) => {
+                let read = Read::MachineResolve { alias };
                 let reply = if failed {
                     Err(READ_FAILED.into())
                 } else {
                     message(reads::read(hgs, &local, &read))
                 };
                 let mut hub = self.lock();
-                hub.machines.finish_resolve(&alias, reply);
+                hub.machines.finish_resolve(id, reply);
                 hub.dirty.insert(Screen::Machines);
                 Vec::new()
             }
@@ -1197,9 +1195,11 @@ impl Screens {
 
     /// The selected peer's effective connection, read on selection.
     pub fn resolve(&self, alias: String) -> Revisioned<MachinesView> {
-        let start = self.0.allowed && self.lock().machines.start_resolve(&alias);
-        if start {
-            self.run([Run::Resolve(alias)]);
+        if self.0.allowed {
+            let request = self.lock().machines.start_resolve(&alias);
+            if let Some(id) = request {
+                self.run([Run::Resolve(alias, id)]);
+            }
         }
         self.machines_answer()
     }
