@@ -863,6 +863,7 @@ fn merge_listing_archives_inner(
         .map_or(&[], Vec::as_slice);
     // Archive preparation does not consume the live question-indexing budget.
     let shared = Shared {
+        mobile: false,
         replies,
         marks: &marks,
         preferences: notification_preferences.as_ref(),
@@ -934,6 +935,7 @@ fn merge_listing_archives_inner(
 
 /// What every row of one listing shares besides its process sample.
 struct Shared<'a> {
+    mobile: bool,
     replies: &'a ListingReplies,
     marks: &'a Value,
     preferences: Option<&'a notifications::Store>,
@@ -1031,6 +1033,11 @@ fn live_display_row(
         .as_ref()
         .ok()
         .and_then(|questions| questions.as_deref());
+    if shared.mobile && record["agent"] == "codex" {
+        if let Some(cards) = pending.and_then(|items| read_marks::mobile_attention(session, items)) {
+            session["mobile_attention_v1"] = cards;
+        }
+    }
     let escalated = shared.route_outcomes.is_some_and(|outcomes| outcomes.escalated(session, pending));
     telemetry::pending_input_summary(session, pending.is_some_and(|questions| !questions.is_empty()));
     parent_link::mark_human_request(session, pending, escalated);

@@ -983,6 +983,14 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             }));
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if args[2..] == ["ls", "--json", "--local", "--no-archives", "--mobile-snapshot"] {
+            let query = state::ListingQuery { mobile: true, ..Default::default() };
+            let mut listing = local_json_archives_with(&config, false, Some(&query))?;
+            listing["guarded_snapshot_v1"] = json!(actual);
+            println!("{listing}");
+            return Ok(0);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if args.get(guarded_at).is_some_and(|a|a=="effort"||a=="settings")
             || (args.get(guarded_at).is_some_and(|a|a=="__state")&&args.get(guarded_at+1).is_some_and(|a|a=="effort"||a=="settings")) {
             state::remember_picker_caller_machine(&config,expected);
@@ -1236,6 +1244,8 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             println!("{}", zerus_client_core::desktop::verified_send::FRESH_HELP_MARKER);
             println!("Encrypted workspace ABI: guarded-local-v1");
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            println!("Mobile listing ABI: guarded-snapshot-v1");
             println!("Desktop creation ABI: guarded-create-v1");
             println!("Account transfer ABI: revision-copy-v1");
             #[cfg(windows)]
@@ -3148,6 +3158,7 @@ pub(crate) fn local_indexed_listing(
             cursor: cursor.clone(),
             page_size: 512,
             counts: false,
+            mobile: false,
             watch: Some(&walk),
         };
         let replies = state::ListingReplies::default();
@@ -3330,7 +3341,9 @@ fn local_json_archives_attempt(
     }
     // Before the terminal lists: a launch's session that this listing does not
     // show existed before it began and has ended.
-    let launches = watch_terminal.is_none().then(state::launches::Evidence::read);
+    // The mobile connector never consumes ended launches.
+    let launches = (watch_terminal.is_none() && !ordinary.is_some_and(|q| q.mobile))
+        .then(state::launches::Evidence::read);
     // A listing that fails is an error: no sessions would show live ones as stopped.
     let local_terminal;
     let listing = if let Some(watch_terminal) = watch_terminal {
@@ -3483,6 +3496,9 @@ fn fleet_list<T>(
 }
 
 fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
+    if has(args, "--mobile-snapshot") {
+        return Err(Error::new(2, "Mobile snapshots require a guarded local listing"));
+    }
     let dry = global_dry || has(args, "--dry-run");
     if dry && !platform::local_sessions() {
         return Ok(0); // this machine's listing runs no command
@@ -3525,6 +3541,7 @@ fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
             cursor,
             page_size,
             counts: false,
+            mobile: false,
             watch: None,
         };
         let local = || {

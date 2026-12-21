@@ -406,7 +406,7 @@ One tokio `current_thread` runtime runs two loops, as Python's two tasks do:
   `mobile_projects` (`swarm get` every 15 s, kept stale after a failure),
   `mobile_accounts` (`account ls` every 30 s and one background `account
   inspect` at a time, each account at most every 300 s), `mobile_attention`
-  on two live tracked Codex sessions per heartbeat and `mobile_capabilities`.
+  on live tracked Codex sessions and `mobile_capabilities`.
   Every other listing key is forwarded, as Python forwards it;
   `test_bb_heartbeat` fails on any key nobody reviewed. A heartbeat beyond the
   relay's 1 MiB or JSON limits is not sent. On a computer whose `hgs --help`
@@ -421,6 +421,20 @@ One tokio `current_thread` runtime runs two loops, as Python's two tasks do:
   timer for `away_N`. Before then, after the stream ends (restarted after
   5, 15 and 60 s, then every 5 minutes), for peers and for requests routed to
   this computer, it runs `ls` as before. Windows hosts keep `ls`.
+- **Encrypted local snapshots** use a fresh guarded listing even when watch
+  is available. On Linux and macOS with paged archives and the exact
+  `Mobile listing ABI: guarded-snapshot-v1` help line, the connector reads
+  `mobile identity` on first use and runs
+  `hgs --expect-machine UUID ls --json --local --no-archives --mobile-snapshot`.
+  Each call verifies the UUID and must return it in `guarded_snapshot_v1`.
+  A failed observation triggers a fresh identity check. A changed machine
+  stops the connector generation. Older CLIs keep the separate identity read.
+  The listing skips ended-launch evidence and may include `mobile_attention_v1`
+  from the current question index. Each complete set has at most 64 items
+  containing only question ID and hash (1–256 bytes each) and an optional
+  true flag. An empty set clears cached cards. Missing or invalid sets, peers
+  and older CLIs use the rotating fallback of up to two inspections per
+  heartbeat. Both versioned fields stay local. Answer checks are unchanged.
 - **Requests**: upload undelivered receipts, then long-poll
   (`wait=1` until the first capability probe, else 25) and run each claimed
   request in claim order, then upload again. The probe reads `hgs --help`

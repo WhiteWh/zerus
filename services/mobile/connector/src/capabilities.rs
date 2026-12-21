@@ -368,6 +368,7 @@ pub struct Flags {
     pub windows_speech: bool,
     pub analytics: bool,
     pub archive: bool,
+    pub guarded_snapshot: bool,
     pub lifecycle: bool,
     pub terminal: bool,
     pub recovery: bool,
@@ -426,6 +427,8 @@ pub struct Flags {
     pub current_read: bool,
 }
 
+pub(crate) const GUARDED_SNAPSHOT: &str = "Mobile listing ABI: guarded-snapshot-v1";
+
 impl Flags {
     /// The frozen help markers (`operations.json` `capabilities.markers`).
     pub fn from_help(help: &str) -> Flags {
@@ -449,6 +452,7 @@ impl Flags {
             windows_gateway: help.lines().any(|line| line.trim() == WINDOWS_HELP_MARKER),
             analytics: has("hgs [@host] analytics --json"),
             archive: has("archives --json"),
+            guarded_snapshot: help.lines().any(|line| line.trim() == GUARDED_SNAPSHOT),
             lifecycle: help
                 .lines()
                 .any(|line| line.contains("session-action <session> --json")),

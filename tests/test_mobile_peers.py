@@ -459,6 +459,27 @@ class MobilePeers(PeerFixture):
         local['target_machine_id'] = self.ids['b']
         self.call('a', '__mobile-peer-local', '--json', data=local, ok=False)
 
+    @unittest.skipUnless(sys.platform in ('linux', 'darwin'), 'Unix mobile listing')
+    def test_mobile_snapshot_requires_the_guard_and_exact_local_listing(self):
+        from input_listing_custody import ListingWorker
+        state = self.root / 'a' / 'state'
+        state.mkdir(mode=0o700, exist_ok=True)
+        env = dict(self.env, HGS_CONFIG_DIR=str(state.parent))
+        self.listing_workers.callback(ListingWorker(HGS, state, env).close)
+        self.assertIn('Mobile listing ABI: guarded-snapshot-v1', self.call('a', '--help').stdout.splitlines())
+        args = ['ls', '--json', '--local', '--no-archives']
+        guarded = ['--expect-machine', self.ids['a']]
+        normal = self.call('a', *args).json()
+        self.assertNotIn('guarded_snapshot_v1', normal)
+        mobile = self.call('a', *guarded, *args, '--mobile-snapshot').json()
+        self.assertEqual(mobile['guarded_snapshot_v1'], self.ids['a'])
+        self.assertNotIn('ended_launches', mobile)
+        self.assertEqual(mobile['sessions'], normal['sessions'])
+        self.call('a', *args, '--mobile-snapshot', ok=False)
+        self.call('a', *guarded, *args[:-1], '--mobile-snapshot', ok=False)
+        wrong = self.call('a', '--expect-machine', self.ids['b'], *args, '--mobile-snapshot', ok=False)
+        self.assertIn('identity changed', wrong.stderr)
+
     def test_cli_version_travels_with_the_exact_local_and_peer_snapshot(self):
         # The synthetic SSH peer has its own resident publisher. A pipe
         # inherited by the local CLI cannot account for both workers.

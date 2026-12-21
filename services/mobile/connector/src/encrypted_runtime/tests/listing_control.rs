@@ -1428,3 +1428,122 @@ async fn snapshot_sync_peer_batch_requires_both_markers_and_reuses_all_three_rea
         receiver.finish().await;
     }
 }
+
+fn guarded_fixture() -> Fixture {
+    let f = Fixture::new();
+    let native = &f.connector.native;
+    *native.observation.borrow_mut() = Some(Observation {
+        machine: MACHINE.into(),
+        change_after_listing: false,
+        inventory_reads: 0,
+    });
+    native.guarded_snapshot.set(true);
+    *native.listing.borrow_mut() = Some(json!({
+        "guarded_snapshot_v1": MACHINE, "sessions":[{
+            "name":"codex/fixture/live", "cmd":"codex","tracked":true,
+            "process_state":"running","runtime_state":"live",
+            "run_id":"run","conversation_id":"conversation",
+            "mobile_attention_v1":[{"question_id":"z","question_hash":"q","optional":true},
+                {"question_id":"a","question_hash":"h"}]
+        }]
+    }));
+    f
+}
+
+#[tokio::test]
+async fn guarded_listing_reuses_only_complete_current_attention_and_checks_the_machine() {
+    let f = guarded_fixture();
+    let native = &f.connector.native;
+    let engine = f.engine();
+    engine.machine.replace(None);
+    let count = |word: &str| {
+        native
+            .calls
+            .borrow()
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == word))
+            .count()
+    };
+    let (_, snapshot) = engine.local_observation().await.unwrap();
+    assert!(snapshot.get("guarded_snapshot_v1").is_none());
+    let row = &snapshot["sessions"][0];
+    assert!(row.get("mobile_attention_v1").is_none());
+    assert_eq!(
+        row["mobile_attention"],
+        json!([{"question_id":"a","question_hash":"h"},
+        {"question_id":"z","question_hash":"q","optional":true}])
+    );
+
+    let set = |cards| {
+        native.listing.borrow_mut().as_mut().unwrap()["sessions"][0]["mobile_attention_v1"] = cards
+    };
+    set(json!([]));
+    let (_, snapshot) = engine.local_observation().await.unwrap();
+    assert_eq!(snapshot["sessions"][0]["mobile_attention"], json!([]));
+    assert_eq!(count("identity"), 1);
+    assert_eq!(count("inspect"), 0);
+    assert_eq!(count("--mobile-snapshot"), 2);
+    assert!(native
+        .calls
+        .borrow()
+        .iter()
+        .filter(|call| call.windows(2).any(|a| a == ["ls", "--json"]))
+        .all(|call| call
+            == &[
+                "--expect-machine",
+                MACHINE,
+                "ls",
+                "--json",
+                "--local",
+                "--no-archives",
+                "--mobile-snapshot"
+            ]));
+
+    for invalid in [
+        Value::Null,
+        json!([{"question_id":"a","question_hash":"h","body":"private"}]),
+        json!([{"question_id":"","question_hash":"h"}]),
+        Value::Array(vec![json!({"question_id":"a","question_hash":"h"}); 65]),
+    ] {
+        let before = count("inspect");
+        set(invalid);
+        let (_, snapshot) = engine.local_observation().await.unwrap();
+        let row = &snapshot["sessions"][0];
+        assert!(row.get("mobile_attention_v1").is_none());
+        assert!(row.get("mobile_attention").is_none());
+        assert_eq!(count("inspect"), before + 1);
+    }
+    native.guarded_snapshot.set(false);
+    assert_eq!(engine.local_identity().await.unwrap(), MACHINE);
+    assert_eq!(count("identity"), 2);
+    assert!(!f.connector.flags.get().guarded_snapshot);
+}
+
+#[tokio::test]
+async fn guarded_listing_never_publishes_an_unverified_machine_or_replays_a_failed_listing() {
+    let f = guarded_fixture();
+    let native = &f.connector.native;
+    let engine = f.engine();
+    engine.local_observation().await.unwrap();
+    let other = "00000000-0000-4000-8000-000000000099";
+    for invalid in [
+        json!({"sessions":[]}),
+        json!({"guarded_snapshot_v1":other,"sessions":[]}),
+    ] {
+        *native.listing.borrow_mut() = Some(invalid);
+        assert!(engine.local_observation().await.is_err());
+        assert!(!f.connector.stopping.is_set());
+    }
+    native.observation.borrow_mut().as_mut().unwrap().machine = other.into();
+    assert!(engine.local_observation().await.is_err());
+    assert!(f.connector.stopping.is_set());
+    assert_eq!(
+        native
+            .calls
+            .borrow()
+            .iter()
+            .filter(|argv| argv.windows(2).any(|a| a == ["ls", "--json"]))
+            .count(),
+        4
+    );
+}

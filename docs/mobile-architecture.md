@@ -1550,17 +1550,20 @@ observation. These timestamp checks conservatively filter stale history; they
 cannot prove the historical event's run identity. An unobserved or replaced
 conversation is suppressed.
 
-Optional Codex questions are discovered by a bounded rotating inspection of two
-live sessions per connector heartbeat. Only their IDs and fingerprints are added
-to snapshots, as `mobile_attention` items `{question_id, question_hash}`; an
-optional Codex async question also carries `optional: true`, and blocking items
+The encrypted local connector can reuse Codex questions already observed by
+the CLI for the current listing. A complete empty result clears previous cards.
+For older CLIs, peers and rows without a complete observation, the connector
+rotates through up to two eligible live sessions per heartbeat using `inspect`.
+Only IDs and fingerprints are added to snapshots as `mobile_attention` items
+`{question_id, question_hash}`. An optional Codex async question also carries
+`optional: true`, and blocking items
 never carry the key. The relay treats both alike, so the phone decides whether
 an optional item notifies: Android announces optional-only sessions only with its
 off-by-default Optional questions switch, once per question ID. As on the
 desktop, optional items never count as attention in the status, filters or
-counters of Android and iOS. With many live Codex sessions, these alerts can lag
-by a complete scan cycle; ordinary native attention phases arrive with the next
-heartbeat.
+counters of Android and iOS. Alerts discovered through rotating inspections can
+lag by a complete scan cycle. Ordinary native attention phases arrive with the
+next heartbeat.
 
 Android supports two delivery paths:
 
