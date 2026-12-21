@@ -80,10 +80,44 @@ fn observed(rows: Vec<Value>) -> Sample {
 }
 
 #[test]
+fn checked_saved_rows_keep_their_probe_and_only_defer_a_bounded_live_retry() {
+    held_walk(|watch, _| {
+        let now = Instant::now();
+        let ceiling = now + FULL;
+        let checked = |indices| catalog::LiveSubset::Checked(indices, Default::default());
+        for indices in [Vec::new(), (0..=LIVE_REFRESH_LIMIT).collect()] {
+            watch.live_subset = Some(checked(indices));
+            assert!(!watch.can_defer_publication());
+        }
+        watch.live_subset = Some(checked(vec![0, 1]));
+        assert!(watch.complete_live_subset().is_none());
+        assert_eq!(watch.can_defer_publication(), cfg!(target_os = "macos"));
+
+        watch.listing_due = Some(now);
+        watch.publication_retry_until = Some(ceiling);
+        watch.defer_live_retry(now);
+        if cfg!(target_os = "macos") {
+            assert_eq!(watch.listing_due, Some(now + 3 * PULSE));
+            watch.schedule(now, "revision_unready");
+            watch.defer_live_retry(ceiling - PULSE);
+            assert_eq!(watch.listing_due, Some(ceiling));
+        } else {
+            assert_eq!(watch.listing_due, Some(now));
+        }
+        watch.probe(now);
+        assert!(matches!(watch.probe_due, Some(Probe::Checked(..))));
+        watch.schedule(now, "row_refresh_unavailable");
+        assert!(watch.publication_retry_until.is_none());
+        assert!(watch.listing_due.is_some_and(|due| due < ceiling));
+        assert_eq!((watch.source_revision, watch.journal_max), (51, 72));
+    });
+}
+
+#[test]
 fn mixed_sample_only_updates_its_tracked_slots_and_keeps_full_probes() {
     held_walk(|watch, sink| {
         watch.live_subset = Some(catalog::LiveSubset::Mixed(vec![1]));
-        assert!(watch.small_live_subset().is_none());
+        assert!(!watch.can_defer_publication());
         let before = watch.rows[0].clone();
         let requests = Default::default();
         watch.publish_walk_rows(vec![row(1, "busy")], &requests);

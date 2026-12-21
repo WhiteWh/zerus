@@ -98,3 +98,69 @@ batch, pending probes and walks, sustained slow reads and rearming.
 These are short synthetic service measurements under variable host load.
 They do not measure display frames, remote transport or the frequency of
 slow reads in production.
+
+## macOS publication during bursts
+
+On Dev 6113 the new saved checks removed the five-second safety walks.
+They also left these catalogs outside the existing macOS recovery path.
+A hook can reach the journal while file events are still arriving. With
+a small live roster, Watch can sample it independently and retry the
+same revision interval. In the presence of even one saved exception
+it would give the index only three pulses before requesting a walk.
+That walk can itself fail to acquire a complete published view.
+
+Reproduce with each release binary on the same Mac and a private
+`TMUX_TMPDIR`.
+
+```sh
+python3 -B scripts/bench/live-status.py --hgs "$bin" --watch-only \
+  --stages --jitter --journal --tool-events --tool-exits --hook-locks \
+  --saved 10000 --canonical-saved 5 --live 10 --history-events 50000 \
+  --events 32 --idle-before 7 --count-clones --trace-publishers --verbose
+```
+
+Four Dev 6113 runs with 5, 0, 0 and 5 exceptions started 4, 0, 4 and 8
+extra walks respectively. Both catalog types can encounter a publication
+stall. Each group waits for all ten live sessions to reach the expected
+activity. Timing includes the actual hook processes, with two serialized
+hooks per agent on completion. CPU columns include only the event window.
+
+The candidate lets a checked roster use the same bounded publication
+recovery as a fully indexed one on macOS. This requires 1–20 live slots.
+The retry remains anchored to the first failed observation with a
+five-second maximum. A mismatched revision stamp or pending journal
+identity lookup keeps the three-pulse limit. Gaps still require a walk.
+The independent saved probe can force replacement on any failed check.
+Saved point updates still require their own original evidence.
+
+| Build | Groups | Extra walks | Watch CPU (s) | Worker CPU (s) | Group median / p95 (ms) | Ready median (ms) | Rows copied |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Candidate | 32 | 0 | 3.21 | 1.06 | 567 / 789 | 598 | 0 |
+| Dev 6113 | 32 | 4 | 6.74 | 2.12 | 605 / 892 | 825 | 10,010 |
+| Dev 6113 | 32 | 6 | 5.29 | 4.42 | 550 / 1,028 | 710 | 40,040 |
+| Candidate | 32 | 2 | 4.02 | 6.67 | 555 / 993 | 720 | 50,050 |
+| Dev 6113 | 48 | 11 | 7.36 | 4.18 | 572 / 930 | 658 | 30,030 |
+| Candidate | 48 | 0 | 4.71 | 3.95 | 548 / 854 | 579 | 30,030 |
+
+The first four runs used the command above. The final pair used
+`--events 48`. Across all three pairs (112 groups per arm), extra walks
+fell from 21 to two and Watch CPU from 19.39 to 11.94 s. Worker CPU
+rose from 10.72 to 11.68 s. Both arms copied 80,080 rows. The second
+candidate run advanced six generations with a revision jump of 10,284.
+The copy counter cannot rule out a fresh census.
+
+Pooled group median / p95 moved from 574 / 950 to 553 / 872 ms. The
+Working median moved from 356 to 362 ms and Ready from 728 to 604 ms.
+Four groups took over a second on Dev 6113 and two on the candidate.
+The worst observed group took 1,634 and 1,065 ms respectively. The
+first two pairs alone gave p95 of 950 and 962 ms. Treat the size of
+the latency improvement as uncertain. Keep the change for its consistent
+reduction in Watch CPU and replacement walks. The tradeoff is that a
+new membership observation can wait longer during publication races.
+
+To exercise recovery, replace `--events 32` with `--events 8` and add
+`--start-during-walk --revision-gap --idle-after 12`. The candidate
+observed the forced gap, delivered one group during replacement and
+accepted the final listing. No late rows or activity reversals were
+observed. These measurements end at the local Watch stream and exclude
+the desktop frame, remote link and initial load.
