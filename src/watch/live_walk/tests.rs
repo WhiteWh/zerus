@@ -29,7 +29,7 @@ fn listing(values: Vec<Value>) -> Listing {
         parents: false,
         workspaces: Default::default(),
         packed: (0..rows.len()).map(|_| None).collect(),
-        live_subset: Some((0..rows.len()).collect()),
+        live_subset: Some(catalog::LiveSubset::Complete((0..rows.len()).collect())),
         rows,
     }
 }
@@ -77,6 +77,31 @@ fn observed(rows: Vec<Value>) -> Sample {
         result: Ok(Some((rows, Duration::ZERO))),
         requests: Default::default(),
     }
+}
+
+#[test]
+fn mixed_sample_only_updates_its_tracked_slots_and_keeps_full_probes() {
+    held_walk(|watch, sink| {
+        watch.live_subset = Some(catalog::LiveSubset::Mixed(vec![1]));
+        assert!(watch.small_live_subset().is_none());
+        let before = watch.rows[0].clone();
+        let requests = Default::default();
+        watch.publish_walk_rows(vec![row(1, "busy")], &requests);
+        assert_eq!(watch.revision, 8);
+        watch.publish_walk_rows(vec![row(2, "busy")], &requests);
+        assert!(sink.shows("\"activity\":\"busy\""));
+        assert_eq!(watch.rows[0], before);
+        assert_eq!((watch.revision, watch.source_revision, watch.journal_max), (9, 51, 72));
+        let now = Instant::now();
+        watch.full_observed_at = Some(now - FULL);
+        watch.finish_catalog_pulse(now, None, BTreeSet::new());
+        assert!(matches!(watch.probe_due, Some(Probe::All)));
+        assert!(watch.listing_due.is_some());
+        let mut stopped = row(2, "idle");
+        stopped["state"] = json!("stopped");
+        assert!(watch.apply_refresh(vec![stopped], &requests));
+        assert!(watch.sample_targets().is_none());
+    });
 }
 
 #[test]

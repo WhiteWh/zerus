@@ -72,6 +72,11 @@ fn same_run(key: &str, old: &Value, row: &Value) -> bool {
 }
 
 impl Watch<'_> {
+    pub(super) fn sample_targets(&self) -> Option<&[usize]> {
+        let live = self.live_subset.as_ref()?.indices();
+        (1..=LIVE_REFRESH_LIMIT).contains(&live.len()).then_some(live)
+    }
+
     fn walk_rows_ready(&self) -> bool {
         self.catalog_job == Some(CatalogJob::List)
             && matches!(self.walk_live.window, Window::Open | Window::Sampled(_))
@@ -94,7 +99,7 @@ impl Watch<'_> {
             return;
         }
         let (Some(live), Some(shape), Some(walk)) =
-            (self.small_live_subset(), self.structure, self.listed_at)
+            (self.sample_targets(), self.structure, self.listed_at)
         else {
             return;
         };
@@ -161,7 +166,7 @@ impl Watch<'_> {
     }
 
     fn publish_walk_rows(&mut self, rows: Vec<Value>, requests: &source::deferred::Requests) {
-        let Some(live) = self.small_live_subset() else {
+        let Some(live) = self.sample_targets() else {
             return;
         };
         if rows.len() != live.len() {

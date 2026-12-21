@@ -13,6 +13,49 @@ bench = runpy.run_path(str(Path(__file__).with_name("live-status.py")))
 
 
 class LiveStatusStages(unittest.TestCase):
+    def test_hook_locks_are_paired_to_the_run_and_clipped_to_the_read(self):
+        sample = dict(acquired_us=2000, wait_us=500, held_us=1000, recovery_us=50, terminal_us=250, publish_us=500)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "events.sqlite3"
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY)")
+            a, b = str(uuid.uuid4()), str(uuid.uuid4())
+            journal = bench["HookJournal"](path, {"a": dict(run_id=a), "b": dict(run_id=b)}, True)
+
+            def receipt(run, samples):
+                (root / ("tool-exits-" + run)).write_text(json.dumps([1_000_000, 5_000_000, 9_000_000, samples]))
+
+            stop = dict(sample, acquired_us=6000)
+            receipt(a, [sample, stop])
+            receipt(b, [dict(sample, acquired_us=3000), dict(stop, acquired_us=7000)])
+            journal.exits(root, 1, locks=True)
+            self.assertEqual(journal.times["post_wait"], [.5, .5])
+            self.assertEqual(journal.times["stop_terminal"], [.25, .25])
+            group = bench["group_locks"]
+            metrics = group(journal.locks, b, dict(focus_dispatch=1.5, focus_read=5))
+            self.assertEqual(metrics["focus_stop_acquired"], 6)
+            self.assertEqual(metrics["hooks_held"], 4)
+            self.assertEqual(metrics["hooks_during_read"], 3)
+            self.assertNotIn("hooks_during_read", group(journal.locks, a, None))
+            for samples in ([stop], [sample, stop, stop], [stop, sample], [dict(sample, held_us=799), stop],
+                            [dict(sample, wait_us=1001), stop], [dict(sample, terminal_us=-1), stop]):
+                receipt(a, samples)
+                with self.assertRaises(RuntimeError):
+                    journal.exits(root, 1, locks=True)
+
+    def test_only_declared_untracked_terminals_may_send_late_inventory_updates(self):
+        check = bench["check_late_delta"]
+        row = dict(key="name:unrelated0", row={})
+        frame = dict(t="delta", upsert=[row])
+        check(frame, {"run:a"}, "idle", {"name:unrelated0"})
+        with self.assertRaises(RuntimeError):
+            check(frame, {"run:a"}, "idle")
+        for field in ("run_id", "activity"):
+            row["row"] = {field: "unexpected"}
+            with self.assertRaises(RuntimeError):
+                check(frame, {"run:a"}, "idle", {"name:unrelated0"})
+
     def test_one_run_can_match_across_split_polls_and_reads(self):
         classify = bench["focus_times"]
         before = dict(focus=dict(changes=2), counts=dict(row_refreshes=5))

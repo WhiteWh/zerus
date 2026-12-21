@@ -404,6 +404,11 @@ pub(crate) trait TerminalBackend: Sync {
     fn panes(&self) -> Result<Vec<PaneRow>> {
         Err(UNSUPPORTED.into())
     }
+    /// Include every window of `name`. Backends may return other sessions
+    /// too, so the caller still selects by exact terminal name.
+    fn panes_for(&self, _name: &str) -> Result<Vec<PaneRow>> {
+        self.panes()
+    }
     fn pane_paths(&self) -> Result<Vec<PanePath>> {
         Err(UNSUPPORTED.into())
     }
