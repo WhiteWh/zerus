@@ -174,13 +174,16 @@ identifies its parent conversation.
 Machine, project and state filters still apply. Desktop ID results show the
 matched identifier and expose its complete value in the tooltip.
 
-The desktop session header keeps frequent actions as icons: open the session
-folder, open a shell there, **Copy session ID** and **Clear session**. Its
-**Session actions** menu shares the same checked handlers. A stopped session
-hides the Clear session icon and offers
-**Start fresh…** in the menu; an archived session shows **Restore session** in its
-place. **Restore session** follows the computer's restore decision, as batch
-Restore does; a computer that reports no actions keeps the earlier rule.
+In the desktop session header, **Resume session** appears immediately after
+the status when the session can resume. The next icons open the folder,
+open a shell there and copy the session ID. The last icon before **Session
+actions** offers **Clear session** for a running session and **Start fresh…**
+for a paused or stopped session. It stays in place when disabled. Both
+actions ask for confirmation, just as they do in the menu. **Start fresh…**
+starts a new conversation in the same folder with the same account and model.
+An archived session shows **Restore session** in that position. Restore follows
+the computer's restore decision, as batch Restore does. A computer that reports
+no actions keeps the earlier rule.
 
 [Cursor CLI and Grok Build](cursor-cli.md) share the `hgs cursor` command.
 Use `--account native-cursor` or `--account native-grok` to choose the program.
