@@ -111,6 +111,27 @@ Existing SQL and request deadlines remain in force; the waiting budget does
 not preempt an in-progress acquisition. Sustained pressure still returns busy,
 and disconnect/shutdown releases application-owned acquisition custody.
 
+On PostgreSQL each uncontended shared reservation now updates the lane and
+inserts its lease in one atomic statement. A miss takes the locked path for
+bounded expiry recovery and a fresh capacity check. Release locks the lane
+first and refunds only a lease deleted by that statement. Repeated cleanup
+after a lost acknowledgement is safe. The same control pool, class permits,
+response lifetime and 300-second crash recovery interval apply.
+
+Event and push retention use the locked global and workspace counters. Only a
+standard caller in the reserved capacity band needs a sum across workspaces,
+joined to their current service class. The next local eviction still selects
+the oldest item in that workspace. At fleet capacity a standard caller may
+evict only another standard item.
+
+PostgreSQL workers with the same `maintenance_interval` share one scheduled
+cleanup pass per database time slot. Startup, explicit maintenance and push
+delivery run independently. The additive unlogged `relay_maintenance_tick`
+table holds one scheduling hint. A database restart can clear it and the
+next timer recreates the row. The stage locks still protect overlapping work.
+Older binaries ignore the table. SQLite keeps its exclusive timer. See the
+[relay CPU measurements](../../../docs/benchmarks/2026-12-21-relay-cpu.md).
+
 API v2 transports signed public membership and opaque ciphertext. Devices create
 their own independent signing/encryption keys and service bearer. The invitation
 secret remains solely in copied typed codes and endpoint private storage. The
