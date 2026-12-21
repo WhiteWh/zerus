@@ -74,6 +74,7 @@ pub struct MachinesState {
     pub list_error: Option<String>,
     pub poll: Poll,
     resolve_alias: Option<String>,
+    resolve_id: u64,
     resolve: Option<Result<Value, String>>,
     resolving: bool,
     check_alias: Option<String>,
@@ -205,6 +206,16 @@ impl MachinesState {
         self.poll.finish();
         match reply {
             Ok(value) => {
+                // A reply belongs to the saved connection it was started for.
+                // Drop it before publishing a different configuration, even
+                // when the selected alias is unchanged.
+                if self.list.as_ref().is_none_or(|old| {
+                    old["revision"] != value["revision"] || old["local"] != value["local"]
+                }) {
+                    self.resolve_alias = None;
+                    self.resolve = None;
+                    self.resolving = false;
+                }
                 self.list = Some(value);
                 self.list_error = None;
             }
@@ -212,21 +223,21 @@ impl MachinesState {
         }
     }
 
-    /// The selected peer's effective connection. A new selection replaces an
-    /// older one; false when this alias is already being read.
-    pub fn start_resolve(&mut self, alias: &str) -> bool {
+    /// Alias alone is ambiguous when the user selects A, B, then A again.
+    pub fn start_resolve(&mut self, alias: &str) -> Option<u64> {
         if self.resolving && self.resolve_alias.as_deref() == Some(alias) {
-            return false;
+            return None;
         }
+        self.resolve_id = self.resolve_id.wrapping_add(1);
         self.resolve_alias = Some(alias.to_owned());
         self.resolve = None;
         self.resolving = true;
-        true
+        Some(self.resolve_id)
     }
 
     /// Files a reply; a reply for an older selection is dropped.
-    pub fn finish_resolve(&mut self, alias: &str, reply: Result<Value, String>) {
-        if self.resolve_alias.as_deref() == Some(alias) {
+    pub fn finish_resolve(&mut self, id: u64, reply: Result<Value, String>) {
+        if self.resolving && self.resolve_id == id {
             self.resolving = false;
             self.resolve = Some(reply);
         }
@@ -353,22 +364,19 @@ mod tests {
     #[test]
     fn the_effective_connection_follows_the_latest_selection() {
         let mut state = MachinesState::default();
-        assert!(state.start_resolve("build-01"));
-        assert!(
-            state.start_resolve("studio"),
-            "a new selection replaces the pending one"
-        );
-        assert!(!state.start_resolve("studio"));
+        let first = state.start_resolve("build-01").unwrap();
+        let studio = state.start_resolve("studio").unwrap();
+        assert!(state.start_resolve("studio").is_none());
         assert_eq!(
             state.view().effective.unwrap().text,
             "Reading effective SSH connection…"
         );
-        state.finish_resolve("build-01", Ok(fixture("resolve-studio.json")));
+        state.finish_resolve(first, Ok(fixture("resolve-studio.json")));
         assert!(
             state.view().effective.unwrap().pending,
             "an older selection's reply is dropped"
         );
-        state.finish_resolve("studio", Ok(fixture("resolve-studio.json")));
+        state.finish_resolve(studio, Ok(fixture("resolve-studio.json")));
         let effective = state.view().effective.unwrap();
         assert_eq!(effective.text,
             "Effective connection: person@studio.example, port 2222\nKey paths: /home/example/.ssh/id_ed25519, /home/example/.ssh/id_rsa\nJump host: bastion.example.net");
@@ -386,11 +394,43 @@ mod tests {
                 "/home/example/.ssh/id_ed25519"
             )
         );
-        assert!(state.start_resolve("build-01"));
-        state.finish_resolve("build-01", Err("ssh -G timed out".into()));
+        let build = state.start_resolve("build-01").unwrap();
+        state.finish_resolve(build, Err("ssh -G timed out".into()));
         let failed = state.view().effective.unwrap();
         assert!(failed.error);
         assert_eq!(failed.text, "Could not read effective SSH settings: ssh -G timed out\nYour connection overrides are shown below.");
+    }
+
+    #[test]
+    fn revisiting_an_alias_does_not_accept_its_earlier_reply() {
+        let mut state = MachinesState::default();
+        let old = state.start_resolve("studio").unwrap();
+        let away = state.start_resolve("build-01").unwrap();
+        let current = state.start_resolve("studio").unwrap();
+        state.finish_resolve(old, Err("old failure".into()));
+        assert!(state.view().effective.unwrap().pending);
+        state.finish_resolve(current, Ok(fixture("resolve-studio.json")));
+        state.finish_resolve(away, Err("another machine".into()));
+        state.finish_resolve(old, Err("late failure".into()));
+        assert_eq!(state.view().effective.unwrap().hostname, "studio.example");
+    }
+
+    #[test]
+    fn a_changed_connection_invalidates_both_saved_and_in_flight_details() {
+        let mut state = MachinesState::default();
+        let list = |revision: &str| Ok(serde_json::json!({"revision": revision, "local": "local"}));
+        state.finish_list(list("a"));
+        let first = state.start_resolve("studio").unwrap();
+        state.finish_resolve(first, Ok(fixture("resolve-studio.json")));
+        state.finish_list(list("a"));
+        assert!(state.view().effective.is_some());
+        state.finish_list(list("b"));
+        assert!(state.view().effective.is_none());
+        let second = state.start_resolve("studio").unwrap();
+        state.finish_list(list("c"));
+        state.finish_resolve(second, Ok(fixture("resolve-studio.json")));
+        assert!(state.view().effective.is_none());
+        assert!(state.start_resolve("studio").is_some());
     }
 
     #[test]
