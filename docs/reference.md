@@ -225,8 +225,13 @@ can run `hgs inspect '<reference>'` to read its Activity and recorded messages.
 The CLI verifies the computer UUID, follows a renamed session by its conversation
 ID, and rejects cleared, forgotten or ambiguous bindings. A conversation reference
 survives resume into a new run; an unconfirmed first-message reference requires
-the original run. A configured peer matching the machine name routes through SSH;
-use `hgs @configured-alias inspect '<reference>'` when its alias differs.
+the original run. A configured peer matching the machine name routes through SSH.
+WhiteWh fork: when no alias matches the name, hgs asks each configured peer for
+its computer UUID (`swarm hello`, in parallel, within 12 seconds) and routes to
+the one that is the referenced computer; `hgs @configured-alias inspect
+'<reference>'` still chooses it directly. `hgs inspect --session-id ID` of a
+session this computer does not have looks for the ID in the configured peers'
+listings and reads it on the one peer that has it.
 
 A reference identifies a session; it authorizes nothing. Reading it with
 `hgs inspect` never acts on the session. Any other session command does with it

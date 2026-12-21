@@ -448,6 +448,34 @@ pub(crate) fn project_tool_peers(config: &Config) -> Result<Vec<(String, String)
         .collect())
 }
 
+/// WhiteWh fork: the configured peer that is computer `machine` (a session
+/// reference's UUID), when the reference's host name is not its alias here (a
+/// computer's own name and its alias often differ). A verified catalog
+/// binding answers first; otherwise every configured peer is asked its node
+/// once, in parallel, with `swarm hello`, within `budget`. The caller's hop
+/// stays guarded by the UUID, so a wrong answer is refused, never acted on.
+pub(crate) fn peer_for_machine(config: &Config, machine: &str, budget: std::time::Duration) -> Option<String> {
+    if let Ok(peers) = project_tool_peers(config) {
+        if let Some((alias, _)) = peers.into_iter().find(|(_, node)| node == machine) {
+            return Some(alias);
+        }
+    }
+    let deadline = std::time::Instant::now() + budget;
+    let candidates: Vec<&String> = config.peers.iter().filter(|alias| !config.is_self(alias)).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = candidates.iter().map(|alias| {
+            scope.spawn(move || {
+                transport::remote_until(config, alias, "hello", None, deadline).ok()
+                    .filter(|hello| hello["node_id"] == machine)
+                    .map(|_| (*alias).clone())
+            })
+        }).collect();
+        let found: Vec<String> = workers.into_iter().filter_map(|worker| worker.join().ok().flatten()).collect();
+        // Two aliases of one computer are equally that computer.
+        found.into_iter().next()
+    })
+}
+
 /// WhiteWh fork (docs/fork-project-panel.md): this computer's node and a live
 /// project's name and folders (`id`, `machine_id`, `machine`, `path`, `name`).
 pub(crate) fn project_setup_view(config: &Config, project: &str) -> Result<(String, String, Vec<Value>)> {

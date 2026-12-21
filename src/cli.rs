@@ -1293,12 +1293,16 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             // Exactly one verified hop: the peer runs the command as a call
             // guarded by the reference's machine, so a peer that is not that
             // machine refuses, and the machine that is never forwards it.
+            let found;
             let host = if !target.is_empty() && !config.is_self(&target) {
                 &target
             } else if config.peers.contains(&reference.host) && !config.is_self(&reference.host) {
                 &reference.host
+            } else if let Some(alias) = crate::swarm::peer_for_machine(&config, &reference.machine, REFERENCE_PEER_BUDGET) {
+                found = alias;
+                &found
             } else {
-                return Err(Error::new(1, "The referenced computer is not configured here; choose its configured @host"));
+                return Err(Error::new(1, REFERENCE_PEER_MISSING));
             };
             return remote_via(&config, host, command, args, dry, Some(&reference.machine));
         }
@@ -1342,7 +1346,20 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         && (target.is_empty() || config.is_self(&target))
     {
         local_sessions()?;
-        selected = select_session(command, args)?;
+        selected = match select_session(command, args) {
+            // WhiteWh fork: a read of a session this computer does not have
+            // looks for its ID among the configured computers' sessions.
+            Err(error) if command == "inspect" && target.is_empty() && !guarded
+                && error.message.starts_with("No live or saved session has ID") =>
+            {
+                let (_, id) = session_id_flag(command, args)?.expect("checked above");
+                return match peer_with_session(&config, &id) {
+                    Some(peer) => remote(&config, &peer, command, args, false),
+                    None => Err(Error::new(1, format!("{}, here or on the configured computers (hgs ls)", error.message))),
+                };
+            }
+            other => other?,
+        };
         &selected[..]
     } else {
         args
@@ -1506,7 +1523,11 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             if config.peers.contains(&reference.host) && !config.is_self(&reference.host) {
                 return remote(&config, &reference.host, command, args, false);
             }
-            return Err(Error::new(1, "The referenced computer is not configured here; choose its configured @host"));
+            // WhiteWh fork: the computer's own name need not be its alias here.
+            if let Some(alias) = crate::swarm::peer_for_machine(&config, &reference.machine, REFERENCE_PEER_BUDGET) {
+                return remote(&config, &alias, command, args, false);
+            }
+            return Err(Error::new(1, REFERENCE_PEER_MISSING));
         }
         if !target.is_empty() && !config.is_self(&target) {
             if local_only { return Err(Error::new(1,"A local session reference cannot route to another computer")); }
@@ -2029,6 +2050,21 @@ fn read_peer_json_archives(config: &Config, peer: &str, archives: bool) -> Value
     peer_json_value(peer, peer_listing_output(config, peer, peer_json_words(archives), None))
 }
 
+/// WhiteWh fork: the one configured peer whose listing has a session with
+/// this ID; None when no peer or several answer with it.
+fn peer_with_session(config: &Config, id: &str) -> Option<String> {
+    let (_, peers) = fleet_list(config, peer_json_words(true), || Ok(())).ok()?;
+    let mut found = config.peers.iter().zip(peers).filter_map(|(peer, listing)| match listing {
+        PeerListing::Finished(output) => {
+            let value = peer_json_value(peer, output);
+            value["sessions"].as_array()?.iter().any(|row| row["session_id"] == id).then(|| peer.clone())
+        }
+        PeerListing::TimedOut(_) => None,
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 fn peer_json_words(archives: bool) -> &'static [&'static str] {
     if archives {
         &["ls", "--local", "--json"]
@@ -2232,6 +2268,10 @@ const ARCHIVE_COMMANDS: &[&str] = &["processes", "reference", "fork", "kill", "r
 /// The help line a peer lists once it resolves session references on every
 /// session command (zerus-ucck P1c).
 pub(crate) const REFERENCE_SELECTOR: &str = "session-reference-selector-v1";
+/// WhiteWh fork: how long a reference's computer is looked for among the
+/// configured peers when its host name is not an alias here.
+const REFERENCE_PEER_BUDGET: Duration = Duration::from_secs(12);
+const REFERENCE_PEER_MISSING: &str = "The referenced computer is not among the computers configured here (hgs machine ls); add it, or choose its configured @host";
 
 /// A session command, other than `inspect`, whose session is a reference.
 fn is_reference_call(command: &str, args: &[String]) -> bool {
