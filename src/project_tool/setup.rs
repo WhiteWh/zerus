@@ -550,10 +550,11 @@ fn connect(config: &Config, name: &str, machine: &str, workspace: Option<&str>, 
     let checkout = chosen["path"].as_str().unwrap_or_default();
     let summary = if result["paired"] == true {
         format!("{alias} works on {label} ({checkout} on this computer) through Project tools, in {workspace}. \
-Sessions New session starts for {label} on {alias} get access by the project's rule.")
+Sessions on {alias} in that folder get access at their first Project tools call.")
     } else {
-        format!("{label} is set up; {alias} still needs the pairing. On {alias}'s desktop, open {label} in Projects, \
-choose Incoming Project tools pairings and enter {}. Then run this command again. \
+        format!("{label} is set up; {alias} still needs the pairing. On {alias}, select {label} in Zerus: \
+its panel shows the pairing request (older desktops: Projects, Incoming Project tools pairings). \
+Enter {} there, then run this command again. \
 (The person can allow pairing over SSH without a code in the project's panel.)",
             result["verification_code"].as_str().unwrap_or_default())
     };
