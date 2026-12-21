@@ -436,6 +436,7 @@ async fn projection_peer_context_preserves_bound_scope_and_refuses_a_rebound_rou
             via: "peer.example.test".into(),
             name: "Peer".into(),
             online: true,
+            posix_ready: false,
         },
     );
     let peer = Rc::new(gateway.peer_context(

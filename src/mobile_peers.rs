@@ -51,6 +51,9 @@ const HELP: &str = "~/.local/bin/hgs --help";
 const IDENTITY_HELPER: &str = "~/.local/bin/hgs swarm __mobile-peer-identity --json";
 #[cfg(unix)]
 const LOCAL_HELPER: &str = "~/.local/bin/hgs swarm __mobile-peer-local --json";
+pub(crate) const READY_MARKER: &str = "mobile-peer-read-ready-v1";
+#[cfg(unix)]
+const READY_HELPER: &str = "~/.local/bin/hgs swarm __mobile-peer-local --json --ready";
 #[cfg(unix)]
 const REMEMBERED: &str = "swarm/mobile-peers.json";
 #[cfg(unix)]
@@ -68,6 +71,7 @@ enum Helper {
     Identity,
     Local,
     OwnIdentity,
+    Ready,
 }
 
 #[cfg(unix)]
@@ -941,11 +945,32 @@ fn read_pipe<T: Read>(pipe: &mut Option<T>, bytes: &mut Vec<u8>, cap: usize) -> 
 /// the whole deadline. Only this owned helper/SSH child is stopped on failure.
 #[cfg(unix)]
 fn capture_control(
+    command: Command,
+    input: &[u8],
+    deadline: Instant,
+    cap: usize,
+    mode: CaptureMode,
+) -> Result<Output> {
+    capture_after_ready(command, input, deadline, cap, mode, None)
+}
+
+/// Keep stdin open but empty until this exact SSH process proves that it
+/// speaks the read protocol and is serving the expected machine.
+#[cfg(unix)]
+struct Ready<'a> {
+    expected: Vec<u8>,
+    config: &'a Config,
+    via: &'a str,
+}
+
+#[cfg(unix)]
+fn capture_after_ready(
     mut command: Command,
     input: &[u8],
     deadline: Instant,
     cap: usize,
     mode: CaptureMode,
+    mut ready: Option<Ready<'_>>,
 ) -> Result<Output> {
     ensure!(Instant::now() < deadline, "mobile helper timed out");
     if let CaptureMode::OwnedSsh {
@@ -978,6 +1003,7 @@ fn capture_control(
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut status = None;
+        let probe = deadline.min(Instant::now() + Duration::from_secs(3));
         loop {
             if let CaptureMode::OwnedSsh {
                 parent_pid,
@@ -998,6 +1024,24 @@ fn capture_control(
                 Instant::now() < deadline,
                 "mobile helper timed out; delivery may be uncertain"
             );
+            if let Some(gate) = &ready {
+                ensure!(Instant::now() < probe, "mobile peer readiness timed out");
+                read_pipe(&mut stdout, &mut out, gate.expected.len())?;
+                read_pipe(&mut stderr, &mut err, MAX_ERROR)?;
+                ensure!(
+                    stdout.is_some() && gate.expected.starts_with(&out),
+                    "mobile peer protocol or identity changed"
+                );
+                if out == gate.expected {
+                    recheck_route(gate.config, gate.via)?;
+                    out.clear();
+                    ready = None;
+                    // Recheck parent and deadline before the first write.
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
             if sent == input.len() {
                 stdin = None;
             }
@@ -1118,6 +1162,8 @@ fn supervise() -> Result<i32> {
         parent_pid: envelope.parent_pid,
         deadline_ms: envelope.deadline_ms,
     };
+    let mut ready = None;
+    let mut posix_ready = false;
     let (command, bytes, cap) = match envelope.helper {
         Helper::OwnIdentity => {
             ensure!(
@@ -1134,6 +1180,18 @@ fn supervise() -> Result<i32> {
                 "invalid mobile transport route"
             );
             (ssh(&config, via, HELP, deadline)?, vec![], 256 * 1024)
+        }
+        Helper::Ready => {
+            ensure!(!crate::cli::agent_caller(), AGENT_REFUSED);
+            ensure!(direct(&config, via), "invalid mobile transport route");
+            let request = envelope.request.context("missing peer read")?;
+            validate_read(&request)?;
+            ready = Some(Ready {
+                expected: ready_line(&request.target_machine_id).into_bytes(),
+                config: &config,
+                via,
+            });
+            (ssh_command(&config, via, READY_HELPER)?, serde_json::to_vec(&request)?, MAX_BYTES)
         }
         Helper::Identity | Helper::Local => {
             ensure!(direct(&config, via), "invalid mobile transport route");
@@ -1161,13 +1219,14 @@ fn supervise() -> Result<i32> {
                 "mobile peer upgrade required"
             );
             // Never use a capability check made against a previous connection.
-            let current = Config::load()?;
-            ensure!(
-                direct(&current, via)
-                    && machines::ssh_options(&current, via) == machines::ssh_options(&config, via),
-                "mobile route changed during capability check"
-            );
+            let current = recheck_route(&config, via)?;
             if matches!(envelope.helper, Helper::Identity) {
+                // Same supervisor and connection options as the shell probe.
+                // Only pass the hint alongside a freshly verified identity.
+                posix_ready = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.trim() == READY_MARKER)
+                    && !crate::remote_shell::windows(&current, via)?;
                 deadline = deadline.min(Instant::now() + Duration::from_secs(3));
             }
             (ssh(&current, via, helper, deadline)?, bytes, cap)
@@ -1178,10 +1237,27 @@ fn supervise() -> Result<i32> {
             && !TRANSPORT_STOP.load(Ordering::Relaxed),
         "mobile transport parent changed"
     );
-    let output = capture_control(command, &bytes, deadline, cap, owned())?;
+    let output = capture_after_ready(command, &bytes, deadline, cap, owned(), ready)?;
+    if matches!(envelope.helper, Helper::Identity) {
+        // Private supervisor response. The peer's identity JSON alone cannot
+        // supply the gateway's transport hint.
+        println!("{}", serde_json::to_string(&(identity(output)?, posix_ready))?);
+        return Ok(0);
+    }
     std::io::stdout().write_all(&output.stdout)?;
     std::io::stderr().write_all(&output.stderr)?;
     Ok(output.code)
+}
+
+#[cfg(unix)]
+fn recheck_route(config: &Config, via: &str) -> Result<Config> {
+    let current = Config::load()?;
+    ensure!(
+        direct(&current, via)
+            && machines::ssh_options(&current, via) == machines::ssh_options(config, via),
+        "mobile route changed during capability check"
+    );
+    Ok(current)
 }
 
 #[cfg(unix)]
@@ -1189,7 +1265,12 @@ fn ssh(config: &Config, via: &str, helper: &str, deadline: Instant) -> Result<Co
     // Each helper is a fixed source constant; request bytes stay on stdin.
     let words: Vec<_> = helper.strip_prefix("~/.local/bin/hgs ").context("invalid fixed peer helper")?.split_whitespace().collect();
     let helper = crate::remote_shell::hgs_within(config, via, &words, deadline)?;
-    let mut command = crate::ssh_bytes::command(&helper)?;
+    ssh_command(config, via, &helper)
+}
+
+#[cfg(unix)]
+fn ssh_command(config: &Config, via: &str, helper: &str) -> Result<Command> {
+    let mut command = crate::ssh_bytes::command(helper)?;
     command.args([
         "-T",
         "-o",
@@ -1353,7 +1434,10 @@ fn discovery(config: &Config) -> Result<Value> {
                         deadline,
                         4096,
                     )
-                    .and_then(identity);
+                    .and_then(|output| {
+                        ensure!(output.code == 0, "mobile peer unavailable");
+                        Ok(serde_json::from_slice::<(Identity, bool)>(&output.stdout)?)
+                    });
                     if sender.send((via.clone(), outcome.ok())).is_err() { return; }
                 }
             });
@@ -1365,7 +1449,7 @@ fn discovery(config: &Config) -> Result<Value> {
     let now: BTreeMap<_, _> = outcomes
         .iter()
         .filter_map(|(via, id)| {
-            let id = id.as_ref()?;
+            let (id, _) = id.as_ref()?;
             Some((
                 via.clone(),
                 Verified {
@@ -1387,7 +1471,13 @@ fn discovery(config: &Config) -> Result<Value> {
     let rows: Vec<_> = outcomes
         .into_iter()
         .map(|(via, outcome)| match outcome {
-            Some(id) => json!({"via":via,"machine_id":id.machine_id,"name":id.name,"online":true,"error":null,"identity":"verified"}),
+            Some((id, ready)) => {
+                let mut row = json!({"via":via,"machine_id":id.machine_id,"name":id.name,"online":true,"error":null,"identity":"verified"});
+                if ready {
+                    row["posix_ready"] = Value::Bool(true);
+                }
+                row
+            }
             None => {
                 let last = previous.get(&via).cloned().or_else(|| {
                     bindings
@@ -1473,12 +1563,43 @@ fn transport_budget(helper: Helper, request: Option<&LocalRequest>) -> Duration 
 #[cfg(unix)]
 const AGENT_REFUSED: &str = "hgs mobile-peer forwards a phone's request, which the other computer runs as the person; an agent never forwards one";
 
-fn execute(config: &Config, args: &[String]) -> Result<i32> {
+#[cfg(unix)]
+fn ready_line(machine: &str) -> String {
+    format!("{READY_MARKER} {machine}\n")
+}
+
+#[cfg(unix)]
+fn validate_read(request: &LocalRequest) -> Result<()> {
+    validate(request)?;
     ensure!(
-        args.len() == 2 && args[1] == "--json",
+        matches!(request.argv[0].as_str(), "ls" | "archives" | "inspect" | "account" | "__mobile-catalog" | "--help"),
+        "read-only mobile peer transport"
+    );
+    Ok(())
+}
+
+fn execute(config: &Config, args: &[String]) -> Result<i32> {
+    #[cfg(unix)]
+    let ready = matches!(args, [op, json, flag] if matches!(op.as_str(), "mobile-peer" | "__mobile-peer-local")
+        && json == "--json" && flag == "--ready");
+    #[cfg(not(unix))]
+    let ready = false;
+    ensure!(
+        ready || (args.len() == 2 && args[1] == "--json"),
         "mobile commands require --json"
     );
     match args[0].as_str() {
+        #[cfg(unix)]
+        "__mobile-peer-local" if ready => {
+            // No catalog creation, private input or dispatch before readiness.
+            let machine = swarm::existing_local_node_id(config).context("mobile identity unavailable")?;
+            std::io::stdout().write_all(ready_line(&machine).as_bytes())?;
+            std::io::stdout().flush()?;
+            let request: LocalRequest = input()?;
+            validate_read(&request)?;
+            // The final local guard reads the machine identity again.
+            local(config, request)
+        }
         "__mobile-peer-identity" => {
             println!("{}", serde_json::to_string(&own_identity(config)?)?);
             Ok(0)
@@ -1509,7 +1630,13 @@ fn execute(config: &Config, args: &[String]) -> Result<i32> {
                 argv: request.argv,
                 payload: request.payload,
             };
-            validate(&local)?;
+            let helper = if ready {
+                validate_read(&local)?;
+                Helper::Ready
+            } else {
+                validate(&local)?;
+                Helper::Local
+            };
             // Only acquisition uses the extended bounded route. Its connector
             // wrapper ends at 75 seconds, before the ordinary 90-second stop.
             let deadline = Instant::now() + peer_budget(&local.argv);
@@ -1518,7 +1645,7 @@ fn execute(config: &Config, args: &[String]) -> Result<i32> {
             } else { MAX_BYTES };
             let output = transport(
                 &request.via,
-                Helper::Local,
+                helper,
                 Some(local),
                 deadline,
                 max_output,
