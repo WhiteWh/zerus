@@ -127,39 +127,51 @@ impl<'a> From<&'a Value> for Arg<'a> {
 macro_rules! args {($($x:expr),* $(,)?)=>{&[$($crate::db::Arg::from($x)),*]};}
 
 fn dialect(sql: &str, pg: bool) -> String {
-    let mut s = if pg {
-        sql.replace("BYTES(", "octet_length(")
-            .replace(" AS_BYTES)", ")")
-    } else {
-        sql.replace("BYTES(", "length(CAST(")
+    if !pg {
+        return sql
+            .replace("BYTES(", "length(CAST(")
             .replace(" AS_BYTES)", " AS BLOB))")
             .replace(" FOR UPDATE SKIP LOCKED", "")
             .replace(" FOR UPDATE", "")
-            .replace(" FOR SHARE", "")
-    };
-    if pg {
-        let mut n = 0;
-        s = s
-            .chars()
-            .map(|c| {
-                if c == '?' {
-                    n += 1;
-                    format!("${n}")
-                } else {
-                    c.to_string()
-                }
-            })
-            .collect();
+            .replace(" FOR SHARE", "");
     }
-    s
+    // Copy whole SQL spans. Most statements have only a handful of binds.
+    use std::fmt::Write;
+    let mut sql_parts = sql.split('?');
+    let mut out = String::with_capacity(sql.len() + 8);
+    out.push_str(sql_parts.next().unwrap_or_default());
+    for (n, part) in sql_parts.enumerate() {
+        write!(out, "${}{part}", n + 1).expect("writing to a String");
+    }
+    if out.contains("BYTES(") {
+        out = out
+            .replace("BYTES(", "octet_length(")
+            .replace(" AS_BYTES)", ")");
+    }
+    out
 }
 fn bind<'q>(
-    s: String,
+    mut s: String,
     args: &'q [Arg<'q>],
+    postgres: bool,
 ) -> sqlx::query::Query<'q, Any, sqlx::any::AnyArguments> {
     // The dialect rewrite produces SQL from application statements.
     // Request values stay separate and are bound below.
-    let mut q = sqlx::query(sqlx::AssertSqlSafe(s)).persistent(false);
+    // SQLx keys its per-connection prepared statements by SQL alone. Any
+    // can bind different wire types to the same SQL (notably a text NULL
+    // and a float expiry). Distinguish those shapes without including values.
+    if postgres && !args.is_empty() {
+        s.push_str(" /*");
+        for arg in args {
+            s.push(match arg {
+                Arg::Text(_) | Arg::Null => 't',
+                Arg::Int(_) => 'i',
+                Arg::Float(_) => 'f',
+            });
+        }
+        s.push_str("*/");
+    }
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(s)).persistent(postgres);
     for a in args {
         q = match a {
             Arg::Text(x) => q.bind(*x),
@@ -197,7 +209,7 @@ fn row(r: sqlx::any::AnyRow) -> Result<RowValue> {
 impl Tx {
     pub async fn all(&mut self, s: &str, a: &[Arg<'_>]) -> Result<Vec<RowValue>> {
         let s = dialect(s, self.postgres);
-        bind(s, a)
+        bind(s, a, self.postgres)
             .fetch_all(&mut *self.inner)
             .await?
             .into_iter()
@@ -206,7 +218,7 @@ impl Tx {
     }
     pub async fn one(&mut self, s: &str, a: &[Arg<'_>]) -> Result<Option<RowValue>> {
         let s = dialect(s, self.postgres);
-        bind(s, a)
+        bind(s, a, self.postgres)
             .fetch_optional(&mut *self.inner)
             .await?
             .map(row)
@@ -214,7 +226,10 @@ impl Tx {
     }
     pub async fn exec(&mut self, s: &str, a: &[Arg<'_>]) -> Result<u64> {
         let s = dialect(s, self.postgres);
-        Ok(bind(s, a).execute(&mut *self.inner).await?.rows_affected())
+        Ok(bind(s, a, self.postgres)
+            .execute(&mut *self.inner)
+            .await?
+            .rows_affected())
     }
     pub async fn commit(self) -> Result<()> {
         Ok(self.inner.commit().await?)
@@ -348,52 +363,64 @@ impl Db {
             crate::store::ServiceClass::Standard
         }
     }
-    pub async fn control(&self, class: crate::store::ServiceClass) -> Result<Tx> {
-        let pool = if class == crate::store::ServiceClass::Team {
-            self.auth_team.as_ref()
+    async fn control_slot(
+        &self,
+        class: crate::store::ServiceClass,
+        cleanup: bool,
+    ) -> Result<(&AnyPool, OwnedSemaphorePermit)> {
+        let team = class == crate::store::ServiceClass::Team;
+        let pool = if team {
+            &self.auth_team
         } else {
-            self.auth_standard.as_ref()
-        }
-        .unwrap_or(&self.pool);
+            &self.auth_standard
+        };
         let permits = if self.cfg.public_enrollment {
-            &self.control_slots[usize::from(class == crate::store::ServiceClass::Team)]
+            &self.control_slots[usize::from(team)]
         } else {
             &self.slots
         };
-        let permit = permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::BUSY)?;
-        let inner = pool
-            .begin_with(if self.postgres {
-                "BEGIN"
-            } else {
-                "BEGIN IMMEDIATE"
-            })
-            .await?;
-        Ok(Tx {
-            inner,
-            postgres: self.postgres,
-            _permit: permit,
-        })
-    }
-    /// Public lease cleanup waits for its own class's existing control slot.
-    /// Ordinary admission remains fail-fast and cannot borrow another class.
-    pub(crate) async fn cleanup_control(&self, class: crate::store::ServiceClass) -> Result<Tx> {
-        if !self.cfg.public_enrollment {
-            return self.control(class).await;
-        }
-        let pool = if class == crate::store::ServiceClass::Team {
-            self.auth_team.as_ref()
+        // Public cleanup waits for its own class. Admission remains fail-fast.
+        let permit = if cleanup && self.cfg.public_enrollment {
+            permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::UNAVAILABLE)?
         } else {
-            self.auth_standard.as_ref()
-        }
-        .unwrap_or(&self.pool);
-        let permit = self.control_slots[usize::from(class == crate::store::ServiceClass::Team)]
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::UNAVAILABLE)?;
+            permits
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::BUSY)?
+        };
+        Ok((pool.as_ref().unwrap_or(&self.pool), permit))
+    }
+
+    /// One atomic PostgreSQL statement, with the same class and cancellation
+    /// boundaries as a control transaction. Wait for SQL completion, including
+    /// the implicit commit, before handing out a permit.
+    pub(crate) async fn pg_control_exec(
+        &self,
+        class: crate::store::ServiceClass,
+        cleanup: bool,
+        sql: &'static str,
+        args: &[Arg<'_>],
+    ) -> Result<u64> {
+        debug_assert!(self.postgres);
+        let (pool, _permit) = self.control_slot(class, cleanup).await?;
+        Ok(bind(sql.to_owned(), args, true)
+            .execute(pool)
+            .await?
+            .rows_affected())
+    }
+
+    pub async fn control(&self, class: crate::store::ServiceClass) -> Result<Tx> {
+        self.control_tx(class, false).await
+    }
+    pub(crate) async fn cleanup_control(&self, class: crate::store::ServiceClass) -> Result<Tx> {
+        self.control_tx(class, true).await
+    }
+    async fn control_tx(&self, class: crate::store::ServiceClass, cleanup: bool) -> Result<Tx> {
+        let (pool, permit) = self.control_slot(class, cleanup).await?;
         let inner = pool
             .begin_with(if self.postgres {
                 "BEGIN"

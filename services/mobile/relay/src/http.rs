@@ -1113,6 +1113,12 @@ impl App {
                     _=app.stop.cancelled()=>break,
                     _=tokio::time::sleep(Duration::from_secs_f64(app.cfg.maintenance_interval))=>{
                         crate::db::ordinary_control(async {
+                            match app.store.periodic_turn().await {
+                                Ok(false) => return,
+                                Ok(true) => {}
+                                // The original per-stage locks still apply if coordination fails.
+                                Err(_) => eprintln!("relay maintenance scheduler unavailable"),
+                            }
                             if app.store.maintain(false).await.is_err(){eprintln!("relay maintenance deferred");}
                             if app.cfg.public_enrollment {
                                 if app.store.maintain_encrypted().await.is_err(){eprintln!("encrypted relay maintenance deferred");}

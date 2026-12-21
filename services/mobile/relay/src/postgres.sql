@@ -168,3 +168,8 @@ CREATE INDEX IF NOT EXISTS send_receipt_reads_v1 ON requests(updated,id) WHERE o
 
 CREATE INDEX IF NOT EXISTS question_route_person_status_reads_v1 ON requests(updated,id) WHERE operation='session_question_route_person_status' AND state IN ('completed','failed','uncertain');
 CREATE INDEX IF NOT EXISTS send_outcome_reads_v2 ON requests(updated,id) WHERE operation='send_outcome_receipt' AND state IN ('completed','failed','uncertain');
+
+-- A disposable scheduling hint. No receipt, lease or application data.
+CREATE UNLOGGED TABLE IF NOT EXISTS relay_maintenance_tick(
+    singleton integer PRIMARY KEY CHECK(singleton=1), tick bigint NOT NULL
+);

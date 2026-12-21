@@ -241,6 +241,28 @@ impl Store {
         }
         Ok(())
     }
+    /// Stage elections protect overlapping transactions. This additional gate
+    /// coalesces staggered timers on different workers in the same DB time slot.
+    /// No session lock survives the call. A crash costs at most this slot.
+    pub(crate) async fn periodic_turn(&self) -> Result<bool> {
+        if !self.db.postgres {
+            return Ok(true);
+        }
+        let rows = self
+            .db
+            .pg_control_exec(
+                ServiceClass::Standard,
+                false,
+                "INSERT INTO relay_maintenance_tick(singleton,tick)
+                VALUES (1,floor(extract(epoch FROM statement_timestamp())::float8 / $1)::bigint)
+             ON CONFLICT(singleton) DO UPDATE SET tick=excluded.tick
+                WHERE relay_maintenance_tick.tick<>excluded.tick",
+                args![self.db.cfg.maintenance_interval],
+            )
+            .await?;
+        Ok(rows == 1)
+    }
+
     pub async fn maintain(&self, restart: bool) -> Result<()> {
         let at = now();
         if self.maintain_records(restart, at).await? {
@@ -301,10 +323,22 @@ impl Store {
             }
             t.commit().await?;
         }
-        {
+        'history: {
             let mut t = self.db.begin().await?;
             if !Self::elected(&mut t, 735628111).await? {
                 return Ok(false);
+            }
+            // v2 uses encrypted_requests. A v1 read increments workspace_usage.reads
+            // until deletion. Only nonempty mutation bodies can still be scrubbed.
+            // Avoid all operation-specific history probes on v2-only traffic.
+            if t.postgres && t.one(
+                "SELECT 1 AS pending WHERE
+                    EXISTS (SELECT 1 FROM requests WHERE body!='' AND state IN ('completed','failed','uncertain'))
+                    OR EXISTS (SELECT 1 FROM workspace_usage WHERE reads>0)",
+                &[],
+            ).await?.is_none() {
+                t.commit().await?;
+                break 'history;
             }
             let mut rows = vec![];
             for (predicate, threshold) in [
@@ -487,17 +521,25 @@ impl Store {
             t.exec("DELETE FROM invitations WHERE code_hash IN (SELECT code_hash FROM invitations WHERE expires<=? ORDER BY expires LIMIT ?)",args![at,batch]).await?;
             t.commit().await?;
         }
-        {
+        'rates: {
             let mut t = self.db.begin().await?;
             if !Self::elected(&mut t, 735628113).await? {
                 return Ok(false);
             }
-            t.all("SELECT id FROM rate_control ORDER BY id FOR UPDATE", &[])
+            // With no expired entries the controls need no row locks or writes.
+            let controls = t.all("SELECT id FROM rate_control WHERE EXISTS (SELECT 1 FROM rate_limits WHERE expires<=?) ORDER BY id FOR UPDATE", args![at])
                 .await?;
+            if controls.is_empty() {
+                t.commit().await?;
+                break 'rates;
+            }
             // RETURNING counts only rows actually deleted, including renewals racing cleanup.
             let rates=t.all("DELETE FROM rate_limits WHERE key IN (SELECT key FROM rate_limits WHERE expires<=? ORDER BY expires LIMIT ?) AND expires<=? RETURNING bucket",args![at,batch,at]).await?;
             for bucket in [1i64, 2] {
                 let n = rates.iter().filter(|r| i(r, "bucket") == bucket).count();
+                if n == 0 {
+                    continue;
+                }
                 t.exec(
                     "UPDATE rate_control SET entries=entries-? WHERE id=?",
                     args![n, bucket],
