@@ -9,7 +9,7 @@ import { favorite, setFavorite } from "../store/favorites";
 import { settingsReady, setSetting } from "../store/settings";
 import { setTeamCollapsed } from "../store/teamCollapse";
 import { listRows, filterCounts } from "../ui/sessions/model";
-import { setStateFilter, setStripMode, setSessionsWidth, setMachineFilter, setProjectFilter, setAccountFilter, setFolderFilter } from "../store/ui";
+import { setCompactRows, setStateFilter, setStripMode, setSessionsWidth, setMachineFilter, setProjectFilter, setAccountFilter, setFolderFilter } from "../store/ui";
 import { emptyBatch, type ViewRow } from "../types";
 import { applySkin, skins } from "../skin/runtime";
 import { tr, uiLanguage, installUiLanguage } from "../i18n";
@@ -25,6 +25,7 @@ const MACHINE = "11111111-1111-4111-8111-111111111111";
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const key = (n: number) => `\nrun:favorite-${n}`;
 const favoriteKey = restarted ? "\nrun:renamed" : key(2);
+const checkout = "/example/checkout";
 const failures: string[] = JSON.parse(sessionStorage.getItem("favorite-smoke-failures") ?? "[]");
 const check = (condition: unknown, message: string) => { if (!condition) failures.push(message); };
 // An offscreen WKWebView may suspend rAF; timers still let its DOM settle.
@@ -60,7 +61,8 @@ async function run() {
   applyMachines({ ...emptyBatch(), machines: [{ computer: "", machine: { machine_id: MACHINE } as never }] });
   applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }], replaces: [{ computer: "", rows: [
     { computer: "", key: "run:favorite-1", row: raw(1, { state: "paused", status: "paused" }) },
-    { computer: "", key: favoriteKey.slice(1), row: raw(2, { parent: link, ...(restarted ? { name: "codex/renamed/child", title: "Renamed favorite child" } : {}) }) },
+    { computer: "", key: favoriteKey.slice(1), row: raw(2, { parent: link, cwd: checkout, git_root: checkout, branch: "topic",
+      ...(restarted ? { name: "codex/renamed/child", title: "Renamed favorite child", advisor_binding_id: "example" } : {}) }) },
     { computer: "", key: "run:favorite-3", row: raw(3, { parent: link }) },
   ] }] });
   group(false);
@@ -101,6 +103,25 @@ async function run() {
   setFavorite(catalog.rows[favoriteKey], true); await frame();
   const stars = [...document.querySelectorAll<HTMLElement>(".sc-favorite")].map((el) => ({ label: el.getAttribute("aria-label"), width: el.getBoundingClientRect().width }));
   check(stars.length === 1 && stars[0].width > 0, "native star remains visible at the selected scale");
+  setCompactRows(favoriteKey, true); await frame();
+  const card = document.querySelector(".sc-favorite")!.closest(".scard.compact")!;
+  const box = (selector: string) => card.querySelector(selector)!.getBoundingClientRect();
+  const adjacent = (left: string, right: string, max: number) => {
+    const gap = box(right).left - box(left).right;
+    return gap >= 0 && gap <= max * box(".sc-favorite").width / 12;
+  };
+  for (const [changed, ahead] of [[1, 0], [1, 1], [0, 1], [0, 0]]) {
+    applyBatch({ ...emptyBatch(), git: [{ computer: "", key: checkout, kind: "state", payload: { value: {
+      state: "ok", root: checkout, branch: "topic", upstream: "origin/topic", changed_files: changed,
+      ahead, behind: 0, remote_state: "verified", remote_age_seconds: 0,
+    } } }] });
+    await frame();
+    check(adjacent(".sc-title", ".sc-favorite", 5) && adjacent(".sc-favorite", ".sc-advisor", 6),
+      "favorite and advisor follow the compact title");
+    check(card.querySelectorAll(".cc-git svg").length === changed + ahead, "only required Git marks are visible");
+    if (changed || ahead) check(adjacent(".cc-git svg:last-child", ".sbadge", 7), "last Git icon sits next to the status");
+    else check(box(".cc-git").width === 0, "no blank Git slots on clean rows");
+  }
   const pane = document.querySelector<HTMLElement>(".sessions-pane")!;
   const result = { failures, restarted, width: innerWidth, scale: params.get("scale") ?? "100", stars,
     rows: cards(), mounted: document.querySelectorAll(".vrow").length, paneWidth: pane.getBoundingClientRect().width,
