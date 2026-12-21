@@ -171,3 +171,7 @@ per-group interval from last exit to Ready still reached 313 and
 287 ms at p95. Before changing another timer, separate time waiting
 for the next Watch poll from the verified row read and measure the
 same changes at the desktop frame.
+
+The [selected badge follow-up](2026-12-21-live-frames.md) separates
+these stages for exact Watch refreshes and traces one agent through
+the desktop service and the Arch WebKit client.
