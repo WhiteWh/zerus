@@ -11961,8 +11961,16 @@ events. The worker drains again after acquiring the gate. Resetting the
 feed discards the batch and requires a fresh census.
 
 On macOS a native binding event starts a 70 ms quiet period outside the
-writer gate. Further binding events can extend the wait to 320 ms from
-the first observation. Loss or a half-full queue ends it immediately.
+writer gate. Repeated events for one key can extend this wait up to
+320 ms from the first observation. A second distinct key within that
+window raises the limit once to 640 ms from the same observation.
+Each quiet interval still ends after 70 ms without another binding.
+Loss, a half-full queue or a change that requires a new census ends the
+wait immediately. The native queue skips the advisory `process-index`
+tree and the root Activity database `events.sqlite3` and its SQLite
+sidecars. Loss flags always reach the consumer. The delivery marker and
+the separate Activity journal reader are unchanged. See the
+[tool completion measurements](benchmarks/2026-12-21-mac-writers.md).
 After a second without a publication, incomplete step or busy WAL and
 a complete empty step, the worker can skip opening the certified
 writer while the [publication inputs](benchmarks/2026-12-20-watch-idle.md)

@@ -101,7 +101,7 @@ else:
             tuple(map(int, version.read_text().split()[0].split('.'))) < (2, 1, 296):
         # Older Claude Code stops its start at a Settings Warning for the unknown event.
         (home / 'settings-warning').touch()
-def event(kind, **fields):
+def event(kind, *, require_success=False, **fields):
     path = home / "history" / (sid + ".jsonl")
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps({"session_id": sid}) + "\n")
@@ -116,8 +116,12 @@ def event(kind, **fields):
         commands = [h["command"] for g in hooks.get(kind, []) for h in g["hooks"]]
     for command in commands:
         p = subprocess.run(command, shell=True, input=json.dumps(payload), text=True)
+        if require_success:
+            p.check_returncode()
         if p.returncode == 2:
             return
+    if require_success and not commands:
+        raise RuntimeError("Missing benchmark hook")
 def stop(*args):
     if (home / "ignore-term").exists():
         return
@@ -149,6 +153,18 @@ for line in sys.stdin:
     elif line.strip() == "bench-tool-stop":
         event("PostToolUse", tool_name="Bash", tool_use_id="bench")
         event("Stop")
+    elif line.strip() == "bench-tool-stop-timed":
+        started = time.time_ns()
+        event("PostToolUse", require_success=True, tool_name="Bash", tool_use_id="bench")
+        post = time.time_ns()
+        event("Stop", require_success=True)
+        stopped = time.time_ns()
+        # Record both exits only after the timed calls. Keep one receipt per
+        # synthetic agent outside the watched state directory.
+        receipt = home / ("tool-exits-" + str(uuid.UUID(os.environ["HGS_RUN_ID"])))
+        pending = receipt.with_suffix(".tmp")
+        pending.write_text(json.dumps([started, post, stopped]))
+        pending.replace(receipt)
     elif line.strip() == "busy":
         event("UserPromptSubmit")
     elif line.strip() == "idle":
