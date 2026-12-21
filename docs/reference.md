@@ -2140,6 +2140,12 @@ additive `process_work` summary uses current owned OS trees (one process-table
 sample per fleet listing) or the native DeepSeek job registry; it does not scan
 native transcripts on each fleet poll.
 
+For live Watch refreshes on macOS, the [process sample](benchmarks/2026-12-21-watch-processes.md)
+reads up to 16,384 process relationships from the kernel and falls back
+to `ps` if the table cannot be read in full. The sample identifies
+candidates only. Each owner and its jobs still require current identity
+checks. Watch never reuses a sample across refreshes.
+
 Saved session records retain unresolved shell-job identities and at most 16
 explicitly settled jobs within a 64 KiB history budget, with 1 KiB output tails.
 Existing live and archived records are compacted on their next ordinary write;

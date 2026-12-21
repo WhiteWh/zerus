@@ -807,7 +807,10 @@ pub fn describe(_: u32) -> Option<ProcessImage> {
 
 #[cfg(target_os = "linux")]
 mod watch_processes;
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+#[path = "unix/macos_watch.rs"]
+mod watch_processes;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use watch_processes::watch_process_table;
 
 /// Every process with its parent and process group, as ps lists them.
