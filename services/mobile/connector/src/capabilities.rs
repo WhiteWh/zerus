@@ -399,6 +399,7 @@ pub struct Flags {
     pub speech_config: bool,
     /// Both peer markers (`fleet.supported`).
     pub peers: bool,
+    pub peer_catalog: bool,
     /// The phone's task exchange, which the Python connector never offers.
     pub task_exchange: bool,
     /// The phone's Send now, Cancel and Done list, which it never offers either.
@@ -494,6 +495,9 @@ impl Flags {
             voice: has("voice <session> --json"),
             voice_video: has("voice-video-v1"),
             speech_config: has("Speech profile management v1"),
+            peer_catalog: help
+                .lines()
+                .any(|line| line.trim() == "Mobile peer catalog ABI: mobile-peer-catalog-v1"),
             peers: has("mobile-peers --json") && has("mobile-peer --json"),
             task_exchange: has("hgs task exchange|digests --json"),
             task_actions: has("hgs task mobile-send|mobile-cancel|mobile-done --json"),

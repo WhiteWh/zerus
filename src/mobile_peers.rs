@@ -433,6 +433,13 @@ fn validate(request: &LocalRequest) -> Result<()> {
         Ok(())
     };
     match op {
+        "__mobile-catalog" => {
+            ensure!(
+                rest == ["--json"] || rest == ["--json", "--accounts"],
+                "invalid peer catalog read"
+            );
+            no_payload()?;
+        }
         "__state" => {
             ensure!(
                 rest.len() == 4
@@ -1414,6 +1421,19 @@ fn local(config: &Config, request: LocalRequest) -> Result<i32> {
         machine == request.target_machine_id,
         "mobile target identity changed; refresh computers"
     );
+    if request.argv[0] == "__mobile-catalog" {
+        // Only these existing projections, under the same verified machine.
+        // No caller-supplied command sequence or forwarded input.
+        let projects = swarm::mobile_catalog(config)?;
+        let digests = crate::tasks::mobile_digests(config).ok();
+        let accounts = if request.argv.len() == 3 && crate::platform::local_sessions() {
+            crate::accounts::list(config).ok()
+        } else {
+            None
+        };
+        println!("{}", json!({"schema":1,"projects":projects,"digests":digests,"accounts":accounts}));
+        return Ok(0);
+    }
     // Rebind stdin to a private anonymous file, then invoke the existing native
     // dispatcher in this same process. No shell, routing, or second hop exists.
     let mut input = tempfile::tempfile()?;

@@ -46,6 +46,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [-n tag] [-d] [--rc] [--dry-run] [-- args...]
        hgs mobile-peers --json        guarded direct-peer discovery (mobile-peer ABI 1)
+       Mobile peer catalog ABI: mobile-peer-catalog-v1
        hgs approval-log begin|finish|list|detail  local automatic-approval journal (JSON stdin)
        hgs desktop serve|status [--json]   per-user background desktop service
        hgs desktop revoke --json          revoke desktop writers before Qt rollback

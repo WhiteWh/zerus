@@ -68,6 +68,40 @@ Compromising a recipient's long-term private key can expose retained historical
 ciphertext; this single-shot protocol does not provide recipient-compromise
 forward secrecy or post-compromise recovery.
 
+## Compressed computer snapshots
+
+Android and iOS advertise `encrypted_transport.snapshot_sync_v1 = true` on
+encrypted `inspect` reads. After verifying and reserving the request, the
+gateway remembers that reader for 15 minutes under the current membership
+head. Older gateways ignore the hint. Other phones and tiered inventories
+continue to receive their existing formats. A restart or membership change
+clears the gateway's in-memory preference.
+
+For eligible rows of at least 4 KiB, the gateway can replace the private row
+with a smaller `snapshot_sync_v1` object before sealing it for that recipient.
+The object carries `machine_id`, the SHA-256 `hash` of the exact resulting JSON
+bytes, a nullable source hash `base` and base64url-encoded `zlib` data. A null
+source means the data expands to the entire row. Otherwise the stream contains
+pairs of unsigned big-endian 32-bit offsets and positive lengths. Offset
+`0xffffffff` introduces that many literal bytes. Other offsets copy bytes from
+the indicated full row. The relay can observe changes in ciphertext length.
+
+Only a full row acknowledged by the relay can become a source. Each update
+uses that full row directly, so phones can skip intermediate updates. The
+gateway sends a fresh full row on the first successful refresh after 30
+seconds, even if the listing is unchanged. Each endpoint keeps at most 16
+sources in memory, scoped to the membership, recipient and route.
+
+Phones authenticate the envelope before decompression and check the resulting
+hash and routing fields before admitting the row. The compressed data,
+expanded stream and reconstructed row each have a 1 MiB limit. Phones bound
+the catalog to 16 MiB and a patch to 16,385 records. A phone missing a source
+can make one encrypted `snapshot_base_v1` read per catalog refresh on a
+previously admitted online route, with a two-second deadline. The gateway
+only returns the matching, unexpired source to its original recipient under
+the current head. This read never invokes a native command. If recovery fails,
+the affected route waits for a complete row while other computers remain usable.
+
 ## Persistence and switching
 
 The endpoint saves keys, credentials, exact enrollment candidate and outgoing

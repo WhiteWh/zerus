@@ -186,6 +186,20 @@ class PeerFixture(unittest.TestCase):
 
 
 class MobilePeers(PeerFixture):
+    def test_guarded_catalog_is_one_fixed_read_not_an_argv_batch(self):
+        for extra in ([], ['--accounts']):
+            argv = ['__mobile-catalog', '--json', *extra]
+            row = self.call('a', 'mobile-peer', '--json', data=self.request(argv)).json()
+            self.assertEqual(row['schema'], 1)
+            self.assertEqual(row['projects']['node_id'], self.ids['b'])
+            self.assertEqual(row['digests'], self.call('b', 'task', 'digests', '--json').json())
+            self.assertEqual(row['accounts'], self.call('b', 'account', 'ls').json() if extra else None)
+        self.assertEqual(len(self.calls()), 4)
+        for request in [self.request(argv, payload={}), self.request(argv + ['--json']),
+                        self.request(['__mobile-catalog', 'send']), self.request(argv, target=self.ids['c'])]:
+            self.call('a', 'mobile-peer', '--json', data=request, ok=False)
+        self.assertEqual(len(self.calls()), 6)
+
     def test_shell_probe_is_shared_only_within_one_verified_call(self):
         for windows in (False, True):
             if windows:

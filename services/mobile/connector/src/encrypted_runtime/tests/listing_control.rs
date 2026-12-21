@@ -1245,3 +1245,139 @@ async fn slow_peer_never_blocks_local_or_fast_peer_and_cannot_publish_after_with
         .unwrap();
     receiver.finish().await;
 }
+
+#[tokio::test]
+async fn snapshot_sync_is_opted_in_per_reader_and_recovers_without_native_replay() {
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    let mut profile = receiver.bind(&mut f);
+    let legacy =
+        Identity::generate("00000000-0000-4000-8000-000000000004".into(), Role::Phone).unwrap();
+    enroll_inventory_devices(&f, &mut profile, &[&legacy]);
+    let gateway = &profile.identity.device;
+    let engine = f.engine();
+    let header = f.request(&profile, REQUEST, &gateway.device_id, "").header;
+    let body = json!({"request_id":REQUEST,"computer_id":MACHINE,"session":"codex/fixture/sync",
+        "operation":"inspect","payload":{},"encrypted_transport":{"gateway_id":gateway.device_id,
+            "route_id":gateway.device_id,"machine_id":MACHINE,"snapshot_sync_v1":true}});
+    let wire = crypto::seal(&f.phone, gateway, header, &encoded(&body).unwrap()).unwrap();
+    engine.receive(&profile, json!(wire)).await.unwrap();
+    let native_count = f.connector.native.calls.borrow().len();
+    for change in 0..2 {
+        let sessions: Vec<_> = (0..400)
+            .map(|i| {
+                json!({
+                    "name":format!("codex/fixture/{i}"),"summary":if i == 30 {change} else {0},
+                    "run_id":format!("run-{i}"),"details":"every other session remains unchanged"
+                })
+            })
+            .collect();
+        engine
+            .snapshot(
+                &profile,
+                MACHINE,
+                &gateway.device_id,
+                "Fixture",
+                json!({"sessions":sessions}),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+    }
+    let mut sources = Vec::new();
+    let mut legacy_sizes = Vec::new();
+    let mut sync_sizes = Vec::new();
+    for (path, body) in receiver.requests() {
+        if !path.starts_with("POST /v2/node/snapshot ") {
+            continue;
+        }
+        let envelope: EncryptedEnvelope = serde_json::from_value(body["envelope"].clone()).unwrap();
+        let upgraded = envelope.header.recipient_device_id == f.phone.public().device_id;
+        let phone = if upgraded { &f.phone } else { &legacy };
+        let bytes = crypto::open(phone, gateway, &envelope.header, &envelope).unwrap();
+        let row: Value = serde_json::from_slice(&bytes).unwrap();
+        if upgraded {
+            sync_sizes.push(encoded(&body).unwrap().len());
+            sources.push(row[snapshot_sync::FIELD].clone());
+        } else {
+            legacy_sizes.push(encoded(&body).unwrap().len());
+            assert_eq!(row["snapshot"]["sessions"].as_array().unwrap().len(), 400);
+        }
+    }
+    assert_eq!(sources.len(), 2);
+    assert_eq!(legacy_sizes.len(), 2);
+    assert!(sources[0]["base"].is_null());
+    assert_eq!(sources[1]["base"], sources[0]["hash"]);
+    assert!(sync_sizes[0] < legacy_sizes[0]);
+    assert!(sync_sizes[1] < sync_sizes[0]);
+    println!("400 sessions, encrypted POST sizes legacy={legacy_sizes:?} sync={sync_sizes:?}");
+    let id = uuid::Uuid::new_v4().to_string();
+    let request = inventory_wire(
+        &f,
+        &profile,
+        &f.phone,
+        &id,
+        snapshot_sync::RECOVER,
+        json!({"base":sources[0]["hash"]}),
+    );
+    engine.receive(&profile, request.clone()).await.unwrap();
+    let (sealed, receipt) = inventory_receipt(&f, &profile, &id);
+    assert_eq!(receipt["result"], sources[0]);
+    engine.receive(&profile, request).await.unwrap();
+    assert_eq!(inventory_receipt(&f, &profile, &id).0, sealed);
+    assert_eq!(f.connector.native.calls.borrow().len(), native_count);
+    receiver.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_sync_peer_batch_requires_both_markers_and_reuses_all_three_reads() {
+    for gateway in [false, true] {
+        let mut f = Fixture::new();
+        let receiver = Receiver::new();
+        receiver.bind(&mut f);
+        let native = &f.connector.native;
+        *native.peers.borrow_mut() = vec![json!({"via":"fixture","online":true,"machine_id":
+            "00000000-0000-4000-8000-000000000099","name":"Peer"})];
+        let engine = f.engine();
+        engine.observe_local(MACHINE).await.unwrap();
+        let mut flags = f.connector.flags.get();
+        flags.peer_catalog = gateway;
+        f.connector.flags.set(flags);
+        engine.discover_peers(MACHINE).await;
+        let peer = f
+            .connector
+            .fleet
+            .as_ref()
+            .unwrap()
+            .contexts
+            .borrow()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let snapshot = peer.snapshot().await.unwrap();
+        assert_eq!(
+            snapshot["mobile_projects"]["projects"][0]["tasks_digest"],
+            "a".repeat(64)
+        );
+        let peer_calls = || {
+            native
+                .payloads
+                .borrow()
+                .iter()
+                .flatten()
+                .filter_map(|row| row["argv"][0].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let calls = peer_calls();
+        if gateway {
+            assert_eq!(calls, ["--help", "ls", "__mobile-catalog"]);
+        } else {
+            assert_eq!(calls, ["--help", "ls", "swarm", "task", "account"]);
+        }
+        peer.snapshot().await.unwrap();
+        assert_eq!(&peer_calls()[calls.len()..], ["ls"]);
+        receiver.finish().await;
+    }
+}

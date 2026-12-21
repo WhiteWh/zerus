@@ -460,6 +460,10 @@ pub fn dispatch(config: &Config, args: &[String], dry: bool) -> cli::Result<i32>
     }
 }
 
+pub(crate) fn mobile_catalog(config: &Config) -> Result<Value> {
+    execute(config, &["get".into()])
+}
+
 fn execute(config: &Config, args: &[String]) -> Result<Value> {
     let action = args.first().map(String::as_str).unwrap_or("get");
     let alias = || {
