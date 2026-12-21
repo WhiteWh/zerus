@@ -703,7 +703,7 @@ def watch_only(args, fixture, runs, accounting=None, worker=None):
             if "quiet_polls" in final:
                 cpu["after_quiet_polls"] = final["quiet_polls"] - counters["quiet_polls"]
         print(json.dumps(dict(platform=sys.platform, jitter=args.jitter, tool_events=args.tool_events,
-                              tool_exits=args.tool_exits, saved=args.saved, events=len(samples),
+                              tool_exits=args.tool_exits, saved=args.saved, canonical_saved=args.canonical_saved, events=len(samples),
                               live=len(runs), index=index, extra_walks=counters["full_walks"] - before["counts"]["full_walks"],
                               publishers=publishers, hold_publisher_ms=args.hold_publisher_ms, idle_before=args.idle_before,
                               cumulative_ms=elapsed_ms(report, before), late_rows=late_rows,
@@ -918,7 +918,8 @@ def measure(args, fixture, runs, db, service, reports, accounting):
         times.update({k: distribution([s[k] for s in samples if k in s]) for k in fields})
         observed = sum("hook_to_index" in sample for sample in samples) if args.stages else None
         print(json.dumps(dict(platform=sys.platform, gui=bool(gui), jitter=args.jitter, live=len(keys), saved=args.saved,
-                              other_terminals=args.other_terminals, events=len(samples), background=load_stats,
+                              other_terminals=args.other_terminals, canonical_saved=args.canonical_saved,
+                              events=len(samples), background=load_stats,
                               tool_events=args.tool_events, tool_exits=args.tool_exits, hook_locks=args.hook_locks,
                               selected=args.select, batch_samples=sum("decode" in sample for sample in samples),
                               history_events=args.history_events,
@@ -953,6 +954,8 @@ def main():
     parser.add_argument("--background-ms", type=int, default=0,
                         help="Schedule one background tool cycle every 40–5000 ms across all other agents.")
     parser.add_argument("--saved", type=int, default=0)
+    parser.add_argument("--canonical-saved", type=int, default=0,
+                        help="Require a canonical record check for this many of the saved sessions.")
     parser.add_argument("--history-events", type=int, default=0, help="Preload up to 50,000 synthetic Activity events.")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--journal", action="store_true", help="Check hook order and measure first to last event in each group.")
@@ -978,6 +981,8 @@ def main():
     args = parser.parse_args()
     if args.events < 1 or args.saved < 0:
         parser.error("Expected positive events and nonnegative saved sessions")
+    if not 0 <= args.canonical_saved <= args.saved:
+        parser.error("--canonical-saved must be between zero and --saved")
     if not 0 <= args.other_terminals <= 1000:
         parser.error("Expected 0–1000 unrelated terminal sessions")
     if args.background_ms and (not 40 <= args.background_ms <= 5000 or args.watch_only or args.live < 2
@@ -1061,7 +1066,7 @@ def main():
             seed_history(root / "state/events.sqlite3", args.history_events)
         if args.saved:
             runpy.run_path(str(Path(__file__).with_name("search-scale.py")))["generate"](
-                root, args.saved, 0, with_jobs=False, distinct_transcripts=True)
+                root, args.saved, 0, with_jobs=False, distinct_transcripts=True, canonical_saved=args.canonical_saved)
         if args.count_clones:
             # Switch only this private fixture to the same foreground worker
             # used by watch-scale. Match counters to exact committed cuts.

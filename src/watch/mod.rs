@@ -176,7 +176,7 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
             let delay = if watch.out.writer.backlog() > DEFER_BYTES { Duration::from_millis(5) } else { Duration::ZERO };
             Some(now + delay)
         } else {
-            watch.listing_due.into_iter().chain(watch.refresh_due).chain(watch.recheck_due()).min()
+            watch.listing_due.into_iter().chain(watch.refresh_deadline()).chain(watch.recheck_due()).min()
         };
         let deadline = [catalog_due, watch.workspace_due(now), Some(watch.replacement_due)]
             .into_iter()
@@ -244,7 +244,7 @@ pub(crate) fn run(config: &Config, args: &[String], dry: bool) -> Result<i32> {
         if watch.catalog_idle() && watch.listing_due.is_some_and(|due| now >= due) {
             watch.list(now);
         }
-        if watch.catalog_idle() && watch.refresh_due.is_some_and(|due| now >= due) {
+        if watch.catalog_idle() && watch.refresh_deadline().is_some_and(|due| now >= due) {
             watch.refresh_rows(now);
         }
         if now >= watch.replacement_due && watch.replaced(now) {
@@ -562,6 +562,33 @@ struct ListingPace {
     spent: bool,
 }
 
+/// One small live batch may follow a slow successful read after a quiet
+/// pulse. Keep the original deadline until dispatch in case the batch grows.
+#[derive(Default)]
+struct RefreshRecovery {
+    spent: bool,
+    after: Option<Instant>,
+    requested: bool,
+}
+
+impl RefreshRecovery {
+    fn dispatch(&mut self, now: Instant, previous: Option<Instant>, cost: Duration, early: bool) {
+        if early {
+            self.spent = true;
+        } else if previous.is_some_and(|at| now >= at + LISTING_GAP.max(cost * 4) * 2) {
+            self.spent = false;
+        }
+        self.after = None;
+        self.requested = false;
+    }
+
+    fn completed(&mut self, now: Instant, cost: Duration) {
+        if !self.spent && cost >= PULSE {
+            self.after = Some(now + PULSE);
+        }
+    }
+}
+
 impl ListingPace {
     fn interval(&self) -> Duration {
         LISTING_GAP.max(self.cost * 4)
@@ -625,12 +652,12 @@ impl Listing {
         prefix: &mut Prefix,
     ) -> anyhow::Result<Self> {
         let structure = source::structure_now().ok();
-        let (listing, cut, changes) = if indexed {
-            let crate::cli::IndexedListing { listing, cut, changes } =
+        let (listing, cut, changes, saved_checks) = if indexed {
+            let crate::cli::IndexedListing { listing, cut, changes, saved_checks } =
                 crate::cli::local_indexed_listing(config, initial, startup, prefix)?;
-            (listing, Some(cut), changes)
+            (listing, Some(cut), changes, saved_checks)
         } else {
-            (crate::cli::local_listing(config)?, None, Vec::new())
+            (crate::cli::local_listing(config)?, None, Vec::new(), Default::default())
         };
         let assembled = Instant::now();
         let (mut rows, meta) = catalog::split(listing);
@@ -667,7 +694,7 @@ impl Listing {
                 by_name.entry(name.to_owned()).or_default().push(index);
             }
         }
-        let live_subset = catalog::live_subset(&rows, &slots, &by_name);
+        let live_subset = catalog::live_subset(&rows, &slots, &by_name, saved_checks);
         let parents = rows.iter().any(|(_, row)| row["parent"].is_object());
         let digests: Vec<_> = rows.iter().zip(&packed).map(|((_, row), body)| {
             body.as_ref().map_or_else(|| catalog::row_digest(row), |body| body.digest)
@@ -705,6 +732,7 @@ enum CatalogJob {
 
 enum Probe {
     All,
+    Checked(Vec<usize>, Arc<crate::state::SavedChecks>),
     Structure,
 }
 
@@ -729,8 +757,17 @@ fn read_refresh(
     #[cfg(test)]
     crate::state::pause_watch_paging("refresh", None).map_err(|error| error.to_string())?;
     match probe {
-        Some(Probe::All) => {
-            let refs: Vec<_> = roster.iter().map(|(_, row)| row).collect();
+        Some(Probe::All | Probe::Checked(..)) => {
+            let refs: Vec<_> = if let Some(Probe::Checked(indices, checks)) = probe {
+                if !checks.unchanged(|index, row| roster.get(index).is_some_and(|(key, old)| {
+                    *key == catalog::key(row) && catalog::row_digest(old) == catalog::row_digest(row)
+                })) {
+                    return Ok(None);
+                }
+                indices.iter().map(|&i| &roster[i].1).collect()
+            } else {
+                roster.iter().map(|(_, row)| row).collect()
+            };
             let Ok(probe) = source::probe(&refs) else { return Ok(None) };
             if Some(probe.structure) != structure {
                 return Ok(None);
@@ -862,6 +899,7 @@ struct Watch<'a> {
     refresh_due: Option<Instant>,
     refreshed_at: Option<Instant>,
     refresh_cost: Duration,
+    recovery: RefreshRecovery,
     probed_at: Option<Instant>,
     // Activity.
     journal: Option<rusqlite::Connection>,
@@ -967,6 +1005,7 @@ impl<'a> Watch<'a> {
             refresh_due: None,
             refreshed_at: None,
             refresh_cost: Duration::ZERO,
+            recovery: RefreshRecovery::default(),
             probed_at: None,
             journal: None,
             data_version: None,
@@ -1095,6 +1134,19 @@ impl<'a> Watch<'a> {
         self.refresh_due = Some(self.refresh_due.map_or(due, |current| current.min(due)));
     }
 
+    fn refresh_deadline(&self) -> Option<Instant> {
+        let due = self.refresh_due?;
+        if self.recovery.requested && self.indexed && self.snapshot_sent && !self.pending
+            && !self.catalog_resync && self.listing_due.is_none() && self.probe_due.is_none()
+            && !self.stale_native && self.out.writer.backlog() <= DEFER_BYTES
+            && (self.stale.len() == 1 || self.live_subset.is_some())
+            && small_live_batch(&self.stale, &self.by_name, &self.rows)
+        {
+            return Some(self.recovery.after.map_or(due, |at| due.min(at)));
+        }
+        Some(due)
+    }
+
     /// Re-runs the `ls --json --local --no-archives` builder, paged when indexed.
     fn list(&mut self, now: Instant) {
         if !self.indexed && !self.legacy_observed {
@@ -1130,6 +1182,8 @@ impl<'a> Watch<'a> {
         self.stale_native = false;
         self.refresh_due = None;
         self.probe_due = None;
+        self.recovery.requested = false;
+        self.recovery.after = None;
         self.catalog_job = Some(CatalogJob::List);
         self.walk_live.begin();
         let config = self.config.clone();
@@ -1262,6 +1316,8 @@ impl<'a> Watch<'a> {
     /// Derives again the rows whose inputs changed since they were listed; a
     /// whole listing follows when only it can tell.
     fn refresh_rows(&mut self, now: Instant) {
+        self.recovery.dispatch(now, self.refreshed_at, self.refresh_cost,
+                               self.refresh_due.is_some_and(|due| now < due));
         if let Some(counters) = &mut self.listing_counters {
             counters.row_refreshes = counters.row_refreshes.saturating_add(1);
             counters.last.start_us = profile_micros();
@@ -1298,9 +1354,11 @@ impl<'a> Watch<'a> {
             self.update_mode(Instant::now());
             return;
         }
+        let mut successful = false;
         let wait = match result {
             Ok(rows) => {
                 let wait = rows.and_then(|(rows, wait)| self.apply_refresh(rows, &requests).then_some(wait));
+                successful = wait.is_some();
                 wait.unwrap_or_else(|| {
                     self.schedule(started, "row_refresh_unavailable");
                     Duration::ZERO
@@ -1319,6 +1377,9 @@ impl<'a> Watch<'a> {
             }
         }
         self.record_refresh_cost(started, started.elapsed(), wait);
+        if successful {
+            self.recovery.completed(Instant::now(), self.refresh_cost);
+        }
     }
 
     fn record_refresh_cost(&mut self, started: Instant, elapsed: Duration, wait: Duration) {
@@ -1397,14 +1458,17 @@ impl<'a> Watch<'a> {
             self.schedule(now, "catalog_unavailable");
             return;
         }
-        match self.live_subset.as_ref().and_then(catalog::LiveSubset::complete) {
+        match self.live_subset.as_ref() {
             // Derivation already checks the full terminal structure. Read
             // live rows once, including choosers without a hook event.
-            Some(live) if !live.is_empty() => {
+            Some(catalog::LiveSubset::Complete(live)) if !live.is_empty() => {
                 self.stale.extend(live.iter().filter_map(|&i| self.rows[i].1["name"].as_str().map(str::to_owned)));
             }
-            Some(_) => self.probe_due = Some(Probe::Structure),
-            None => self.probe_due = Some(Probe::All),
+            Some(catalog::LiveSubset::Complete(_)) => self.probe_due = Some(Probe::Structure),
+            Some(catalog::LiveSubset::Checked(live, checks)) => {
+                self.probe_due = Some(Probe::Checked(live.clone(), Arc::clone(checks)));
+            }
+            _ => self.probe_due = Some(Probe::All),
         }
         self.schedule_refresh(now, LISTING_GAP);
         // `metrics` and `desktop_presence` as the listing reports them now.
@@ -2252,6 +2316,7 @@ impl<'a> Watch<'a> {
                 && small_live_batch(&self.stale, &self.by_name, &self.rows)
             {
                 self.schedule_refresh(now, PULSE);
+                self.recovery.requested = self.recovery.after.is_some();
             } else {
                 self.schedule_refresh(now + DEBOUNCE, LISTING_GAP);
             }
@@ -2261,7 +2326,8 @@ impl<'a> Watch<'a> {
         }
         // Certified saved bindings have no live chooser or terminal. Keep
         // probing the terminal structure every five seconds in both modes.
-        let interval = if self.complete_live_subset().is_some() && self.indexed { Duration::from_secs(300) } else { FULL };
+        let covered = matches!(self.live_subset, Some(catalog::LiveSubset::Complete(_) | catalog::LiveSubset::Checked(..)));
+        let interval = if covered && self.indexed { Duration::from_secs(300) } else { FULL };
         if !self.full_emit_pending && self.full_observed_at.or(self.listed_at).is_none_or(|at| now >= at + interval) {
             self.schedule(now, "safety_interval");
         }
@@ -3608,6 +3674,68 @@ mod tests {
         assert_eq!(queued.source_revision, 43);
         assert_eq!(counts.coalesced["global_inputs"], 1);
         assert_eq!(counts.revision_batches, 2);
+    }
+
+    #[test]
+    fn slow_refresh_allows_one_early_live_read_and_respects_new_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let writer = Writer::spawn(Sink::default(), protocol::QUEUE_BYTES, Duration::from_secs(3600), || {});
+        let (results, _received) = mpsc::channel();
+        let mut watch = Watch::with_root(&config, writer, results, dir.path().to_owned());
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let cost = ms(350);
+        watch.indexed = true;
+        watch.snapshot_sent = true;
+        watch.listing_due = None;
+        watch.probed_at = Some(start);
+        watch.full_observed_at = Some(start);
+        watch.rows = Arc::new(vec![("a".into(), json!({"tracked":true,"cwd_source":"tmux"}))]);
+        watch.by_name.insert("a".into(), vec![0]);
+        watch.record_refresh_cost(start, cost, Duration::ZERO);
+        watch.recovery.completed(start + cost, cost);
+        watch.finish_catalog_pulse(start + cost, None, BTreeSet::from(["a".to_owned()]));
+        let regular = start + cost * 4;
+        let early = start + cost + PULSE;
+        assert_eq!(watch.refresh_due, Some(regular));
+        assert_eq!(watch.refresh_deadline(), Some(early));
+        watch.probe_due = Some(Probe::All);
+        assert_eq!(watch.refresh_deadline(), Some(regular));
+        watch.probe_due = None;
+        watch.stale.insert("unknown".into());
+        assert_eq!(watch.refresh_deadline(), Some(regular));
+        watch.stale.remove("unknown");
+        watch.listing_due = Some(regular);
+        assert_eq!(watch.refresh_deadline(), Some(regular));
+        watch.listing_due = None;
+        assert_eq!(watch.refresh_deadline(), Some(early));
+        // A terminal probe may expand the pending set before dispatch.
+        watch.live_subset = Some(catalog::LiveSubset::Complete((0..=LIVE_REFRESH_LIMIT).collect()));
+        for i in 1..=LIVE_REFRESH_LIMIT {
+            let name = format!("live-{i}");
+            watch.by_name.insert(name.clone(), vec![i]);
+            Arc::make_mut(&mut watch.rows).push((name.clone(), json!({"tracked":true,"cwd_source":"tmux"})));
+            watch.stale.insert(name);
+        }
+        assert_eq!(watch.refresh_deadline(), Some(regular));
+        watch.stale.remove("a");
+        assert_eq!(watch.refresh_deadline(), Some(early));
+        assert!(!watch.recovery.spent);
+        watch.recovery.dispatch(early, Some(start), cost, true);
+        let mut at = early;
+        for _ in 0..10 {
+            watch.recovery.completed(at + cost, cost);
+            assert!(watch.recovery.after.is_none());
+            watch.recovery.dispatch(at + cost * 4, Some(at), cost, false);
+            at += cost * 4;
+        }
+        let quiet = at + cost * 8;
+        watch.recovery.dispatch(quiet, Some(at), cost, false);
+        watch.recovery.completed(quiet + cost, ms(100));
+        assert!(watch.recovery.after.is_none());
+        watch.recovery.completed(quiet + cost, cost);
+        assert_eq!(watch.recovery.after, Some(quiet + cost + PULSE));
     }
 
     #[test]

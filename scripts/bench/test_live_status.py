@@ -14,6 +14,17 @@ bench = runpy.run_path(str(Path(__file__).with_name("live-status.py")))
 
 
 class LiveStatusStages(unittest.TestCase):
+    def test_only_requested_saved_sessions_require_canonical_reads(self):
+        generate = runpy.run_path(str(Path(__file__).with_name("search-scale.py")))["generate"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            generate(root, 3, 1, with_jobs=False, canonical_saved=2)
+            saved = sorted((json.loads(p.read_bytes()) for p in (root / "state").glob("*.json")),
+                           key=lambda record: record["updated"])
+            self.assertEqual([row.get("pausing") for row in saved], [False, False, None])
+            archive = next((root / "state/archives").glob("*.json"))
+            self.assertNotIn("pausing", json.loads(archive.read_bytes()))
+
     def test_hook_locks_are_paired_to_the_run_and_clipped_to_the_read(self):
         sample = dict(acquired_us=2000, wait_us=500, held_us=1000, recovery_us=50, terminal_us=250, publish_us=500)
         with tempfile.TemporaryDirectory() as tmp:
