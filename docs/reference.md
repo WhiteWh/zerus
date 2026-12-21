@@ -210,10 +210,14 @@ listed for it; choosing it opens the session and asks the same confirmation.
 ### Session row and window menus
 
 A session row's right-click menu keeps Mark needs attention, Mute, Compact/Expand
-row, Open terminal, Copy connect command, Copy session ID, Clear, Rename,
+row, Open terminal, Open folder, Copy connect command, Copy session ID, Clear, Rename,
 Move to project and Terminate. Paused and archived rows keep the corresponding
 available actions, such as Start fresh, Copy restore command and Forget.
 Multi-selection keeps its batch menu.
+
+**Open folder** opens the local session's working directory in the file
+manager without switching sessions or resuming a saved session. Zerus checks
+the directory when you click. The action is disabled for remote sessions.
 
 Open terminal connects to the selected existing run in the external terminal
 configured for this computer, including connections to remote computers. It uses

@@ -75,17 +75,19 @@ async function sample(name: string, open: () => void, replies?: () => Promise<vo
 
 async function run() {
   await document.fonts.ready;
-  // Real session caller, with only the native reads replaced by controlled IPC.
+  // Real session caller, with native commands replaced by controlled IPC.
   // No real CLI, account, session, filesystem action or installed app is used.
   const row = { name: "codex/example/menu", agent: "codex", state: "running", status: "ready", run_id: "menu-run", conversation_id: "menu-conversation", cwd: "/example/menu" };
   applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }], upserts: [{ computer: "", key: "run:menu-run", row }] });
   const session = toSession("", "run:menu-run", row);
   const inspect = deferred<unknown>(), clear = deferred<unknown>();
-  const native = window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string) => Promise<unknown> } };
-  native.__TAURI_INTERNALS__ = { invoke: (command) => {
+  const native = window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string, args?: unknown) => Promise<unknown> } };
+  const opened: unknown[] = [];
+  native.__TAURI_INTERNALS__ = { invoke: (command, args) => {
     check(command !== "session_folder_status", "session row unexpectedly checked folders");
     if (command === "inspect_session") return inspect.promise;
     if (command === "composer_clear_control") return clear.promise;
+    if (command === "session_folder_open") { opened.push(args); return Promise.resolve(null); }
     return Promise.reject(new Error(`Unexpected native command: ${command}`));
   } };
   applySkin(skins[0]);
@@ -97,7 +99,7 @@ async function run() {
     check(!painted(), "session async reads: painted before Clear finished");
     clear.resolve({ enabled: true, reason: "", run: row.run_id, conversation: row.conversation_id });
   });
-  for (const label of ["Open terminal", "Clear session…"]) {
+  for (const label of ["Open terminal", "Open folder", "Clear session…"]) {
     const button = buttons().find((b) => b.textContent?.trim() === label);
     check(button && button.getAttribute("aria-disabled") !== "true", `${label}: final state missing`);
   }
@@ -105,10 +107,11 @@ async function run() {
   applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key: "run:slow-menu-run", row: slowRow }] });
   const slowSession = toSession("", "run:slow-menu-run", slowRow);
   const slowInspect = deferred<unknown>(), slowClear = deferred<unknown>();
-  native.__TAURI_INTERNALS__ = { invoke: (command) => {
+  native.__TAURI_INTERNALS__ = { invoke: (command, args) => {
     check(command !== "session_folder_status", "slow session row unexpectedly checked folders");
     if (command === "inspect_session") return slowInspect.promise;
     if (command === "composer_clear_control") return slowClear.promise;
+    if (command === "session_folder_open") { opened.push(args); return Promise.resolve(null); }
     return Promise.reject(new Error(`Unexpected native command: ${command}`));
   } };
   await sample("stalled inspection opens within bound", () => sessionContextMenu(new MouseEvent("contextmenu", { clientX: innerWidth - 12, clientY: innerHeight - 12, button: 2 }), slowSession), async () => {
@@ -125,11 +128,17 @@ async function run() {
     check(document.activeElement === focused, "partial replies stole keyboard focus");
     const terminal = buttons().find((b) => b.textContent?.trim() === "Open terminal");
     await sleep(80);
-    slowInspect.resolve({ run_id: slowRow.run_id, conversation_id: slowRow.conversation_id, terminal_supported: false });
+    slowInspect.resolve({ run_id: slowRow.run_id, conversation_id: slowRow.conversation_id, terminal_supported: false, cwd: "/example/new folder" });
     await frame(); await frame();
     check(terminal?.getAttribute("aria-disabled") === "true" && terminal.isConnected, "late inspection did not update its existing button");
     check(document.activeElement === focused, "late inspection stole keyboard focus");
   }, 260); // 180 ms budget plus frame/timer scheduling allowance.
+  check(!opened.length, "menu preparation opened a folder");
+  buttons().find((b) => b.textContent?.trim() === "Open folder")?.click();
+  const request = opened[0] as { kind: string; input: import("../store/sessionFolders").FolderRequest } | undefined;
+  check(!menu() && opened.length === 1 && request?.kind === "folder" && request.input.directory === "/example/new folder"
+    && request.input.target.run_id === slowRow.run_id && request.input.target.conversation_id === slowRow.conversation_id,
+    "Open folder did not use the inspected context row");
   delete native.__TAURI_INTERNALS__;
   // The project filter and folder destinations share the same bounded window.
   await sample("large project filter", () => setMenu({
