@@ -29,6 +29,7 @@ pub(super) type PageWires = Vec<Option<Box<serde_json::value::RawValue>>>;
 
 pub(crate) struct WatchWalk {
     pub(super) wires: std::cell::RefCell<PageWires>,
+    pub(crate) saved_checks: std::cell::RefCell<listing::SavedChecks>,
     original: WatchCut,
     pub(super) reader: pages::Reader,
     witnesses: std::cell::RefCell<listing::SourceWitnesses>,
@@ -36,16 +37,29 @@ pub(crate) struct WatchWalk {
 }
 
 impl WatchWalk {
-    /// Recheck only the first bounded page, without advancing this walk or
-    /// admitting a newer publication. The full walk must still finish.
-    pub(crate) fn verify_first_page(&self, root: &Path) -> anyhow::Result<()> {
+    /// Only short-circuit work that cannot pass verify_finish or its one
+    /// predecessor repair. This probe cannot authorize a row or a cursor.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retired(&self, root: &Path) -> bool {
+        let original = &self.original.cut;
+        let probe = || -> anyhow::Result<bool> {
+            let store = WatchCut::read(root, Some(original.database), #[cfg(test)] None)?;
+            self.original.retired_in(&store)
+        };
+        // A busy or ambiguous probe leaves the normal end checks in charge.
+        probe().unwrap_or(false)
+    }
+
+    /// Check new sources on the original cut for provisional display only.
+    /// The final check still covers every witness, starting at zero.
+    pub(crate) fn verify_prefix(&self, root: &Path, start: usize) -> anyhow::Result<usize> {
         let until = Instant::now() + Duration::from_millis(150);
         let scope = storage::listing_scope::Scope::enter(until);
-        self.witnesses.borrow().verify(root, self.reader.source_checks(true), until, false)?;
+        let end = self.witnesses.borrow().verify_from(start, root, self.reader.source_checks(true), until, false)?;
         self.original.reopen(root)?;
         scope.verify().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(Instant::now() < until, "Startup page timed out");
-        Ok(())
+        Ok(end)
     }
 
     pub(crate) fn admission_sleep(error: &anyhow::Error) -> Duration {
@@ -149,7 +163,16 @@ impl WatchWalk {
             witnesses: Default::default(),
             row_bytes: Default::default(),
             wires: Default::default(),
+            saved_checks: Default::default(),
         })
+    }
+
+    /// A timeout can follow a burst of different writers that has already
+    /// invalidated this walk. This check can only reject the walk.
+    pub(super) fn check_after_writer_timeout(&self, root: &Path) -> anyhow::Result<()> {
+        #[cfg(test)]
+        pause("writer-timeout", None)?;
+        self.original.reopen(root).map(drop)
     }
 
     pub(super) fn page(&self, cursor: Option<&pages::Cursor>, limit: usize) -> anyhow::Result<pages::Page> {
@@ -251,7 +274,7 @@ impl WatchWalk {
         check_disable_marker(root)?;
         let until = Instant::now() + Duration::from_secs(10);
         let observation = storage::listing_scope::Scope::enter(until);
-        self.witnesses.borrow().verify(root, self.reader.source_checks(true), until, true)?;
+        self.witnesses.borrow().verify_watch(root, &self.reader, until)?;
         observation.verify().map_err(anyhow::Error::msg)?;
         let original = &self.original.cut;
         let store = WatchCut::read(
@@ -385,6 +408,16 @@ pub(super) fn require_bound_store<T>(result: anyhow::Result<T>) -> anyhow::Resul
 }
 
 impl WatchCut {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn retired_in(&self, store: &Store) -> anyhow::Result<bool> {
+        if point::retired_through(store)? <= self.cut.high_water {
+            return Ok(false);
+        }
+        let current = store.ready_certified_cut(None, Some(&self.cut), None)?;
+        Ok(current.is_some_and(|cut| cut.generation == self.cut.generation
+            && cut.high_water > self.cut.high_water.saturating_add(1)))
+    }
+
     pub(crate) fn retry_listing() -> anyhow::Error {
         pending()
     }
@@ -451,6 +484,10 @@ impl WatchCut {
     /// The active proof authenticates the log and the retained predecessor
     /// binds the earlier seed independently of the polling cursor.
     pub(crate) fn saved_change(&self, root: &Path) -> anyhow::Result<SavedChange> {
+        self.saved_change_since(root, self.revision())
+    }
+
+    pub(crate) fn saved_change_since(&self, root: &Path, since: i64) -> anyhow::Result<SavedChange> {
         #[cfg(test)]
         pause("point-open", Some(self.revision()))?;
         let store = Self::read(
@@ -459,6 +496,28 @@ impl WatchCut {
             #[cfg(test)]
             None,
         )?;
+        // A live refresh advances the journal cursor without moving the
+        // saved-row predecessor. Preserve store and epoch checks, but never
+        // replay that predecessor or rebuild solely because it retired.
+        if since > self.revision() {
+            let current = Self::admit(&store, None)?;
+            if current.cut.epoch != self.cut.epoch || current.cut.generation < self.cut.generation
+                || current.revision() < since
+            {
+                return Ok(SavedChange::Rebuild);
+            }
+            return Ok(if current.revision() == since && current.writes == self.writes {
+                SavedChange::Unchanged
+            } else {
+                SavedChange::Regular
+            });
+        }
+        // A retired predecessor cannot supply a replacement. Avoid a
+        // foreground membership scan just to discover that it is gone.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.retired_in(&store)? {
+            return Ok(SavedChange::Rebuild);
+        }
         let cut = Self::admit(&store, None)?;
         if cut.cut == self.cut && cut.writes == self.writes {
             return Ok(SavedChange::Unchanged);
@@ -484,8 +543,12 @@ impl WatchCut {
                 params![self.revision() + index as i64 + 1, key.0],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if !repair::saved_prompt_change(&key, &old.seed, &seed)? {
-                return Ok(SavedChange::Rebuild);
+            match repair::point_change(&key, &old.seed, &seed)? {
+                Some(repair::PointChange::Saved) => (),
+                // Live sessions always need the ordinary terminal and identity checks.
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Some(repair::PointChange::Live) => return Ok(SavedChange::Regular),
+                None => return Ok(SavedChange::Rebuild),
             }
             if store.source_stamp(&key)?.as_deref() != Some(&stamp) {
                 return Err(pending());
@@ -503,7 +566,7 @@ impl WatchCut {
         Ok(SavedChange::Replace(SavedReplacement { cut, rows }))
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn observe(root: &Path) -> anyhow::Result<Self> {
         Ok(WatchWalk::start(root, false)?.original)
     }
@@ -646,7 +709,7 @@ pub(crate) fn pause(point: &str, revision: Option<i64>) -> anyhow::Result<()> {
     ) else {
         return Ok(());
     };
-    if selected != point {
+    if !selected.split(',').any(|gate| gate == point) {
         return Ok(());
     }
     let directory = PathBuf::from(directory);

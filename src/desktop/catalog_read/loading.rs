@@ -46,7 +46,7 @@ pub(super) fn read(
         prefix.reads += 1;
         let selection = if let Some(window) = &request.window {
             let selected = windows::select(
-                &store.db,
+                store,
                 &request.computer,
                 Some(&cursor),
                 &prefix.promoted,
@@ -85,8 +85,7 @@ pub(super) fn read(
                 more = false;
                 break;
             }
-            let value: Value = serde_json::from_str(&row.json)?;
-            items.push(json!({"key":row.key, "row":value}));
+            items.push(display_item(row)?);
             prefix.bytes += charge;
             prefix.rows += 1;
         }
@@ -104,10 +103,17 @@ pub(super) fn read(
         "incarnation":source.incarnation,"generation":source.generation,
         "projection":null,"revision":null,"start_revision":null,"online":mark.online,
         "last_known":true,"display_only":true,"authority":false,"stale":false,
-        "complete":false,"loading":true,"items":items,
+        "complete":false,"loading":true,
     });
-    if next.is_some() {
+    response["items"] = Value::Array(items);
+    if let Some(prefix) = &next {
         response["window_limit"] = json!(catalog::VIEWPORT_KEYS);
+        // A previous search could only see the old high water mark.
+        // Let the client try it again without polling on a stalled writer.
+        if window_more.is_none() && prior.is_some_and(|p| p.cursor.through < prefix.cursor.through)
+        {
+            response["loading_advanced"] = json!(true);
+        }
     }
     if let Some(more) = window_more {
         response["window_more"] = json!(more && next.is_some());

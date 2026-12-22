@@ -266,6 +266,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private var relayFeatures by mutableStateOf<Map<String,Set<String>>>(emptyMap())
     private var machineFeatures by mutableStateOf<Map<MachineKey,Set<String>>>(emptyMap())
     private var parentSelection:Session?=null
+    private var relayAttachmentLimits by mutableStateOf<Map<String, Int>>(emptyMap())
     private var relayOperations by mutableStateOf<Map<String, Set<String>>>(emptyMap())
     private var machineOperations by mutableStateOf<Map<MachineKey, Set<String>>>(emptyMap())
     private var contextNoticeValue by mutableStateOf("")
@@ -380,11 +381,26 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         if(!readTrackingReady || !record.headComplete || ConversationReadPolicies.key(target) !in currentHistoryHeads) return null
         return record.headIncoming?.let { (it-record.readThrough).coerceIn(0,Int.MAX_VALUE.toLong()).toInt() }
     }
+    private fun alreadyReadInChat(target: Target) =
+        SharedReadPolicies.alreadyReadInChat(indexedSession(target), target, currentRead(target))
+
+    /** Chat presentation only. Exact read counts, visibility and mark_read retain their own evidence. */
+    fun chatUnread(target: Target): UnreadBadge? {
+        if (!readTrackingReady || selected?.target != target || alreadyReadInChat(target)) return null
+        val record = indexedReadRecord(target) ?: return null
+        if (!record.established || record.incomplete) return null
+        // A verified canonical head can know the exact count even when the visible
+        // page contains only an own row. Never derive that count from the page size.
+        val total = unreadCount(target)
+        return UnreadPresentation.conversationBadge(total,
+            if (total == null) OpeningUnreadBoundary.newerReplies(record, conversationEvents).size else null)
+    }
+
     private fun captureUnreadBoundary(target:Target,events:List<Event>) {
         if(unreadBoundaryCaptured || !readPositionReady) return
         val decision=OpeningUnreadBoundary.decide(readTrackingReady,readState.record(target),events)
         if(!decision.captured) return
-        firstUnreadEventId=decision.eventId
+        firstUnreadEventId = if (alreadyReadInChat(target)) "" else decision.eventId
         unreadBoundaryCaptured=true
     }
     var olderLoading by mutableStateOf(false);private set
@@ -1192,10 +1208,19 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private var navigationId = 0L
     private var catalogErrorOwner: String? = null
     private var detailReadErrorOwner: Pair<Target,Long>? = null
+    private var receiptNotice: OutgoingMessage? = null
+    private var receiptNoticeTimer: Job? = null
     private var errorValue by mutableStateOf("")
     var error: String
         get() = errorValue
-        private set(value) { errorValue = value; catalogErrorOwner = null;detailReadErrorOwner=null }
+        private set(value) {
+            receiptNoticeTimer?.cancel()
+            receiptNoticeTimer = null
+            receiptNotice = null
+            errorValue = value
+            catalogErrorOwner = null
+            detailReadErrorOwner = null
+        }
     var demo by mutableStateOf(false); private set
     var storageReady by mutableStateOf(false); private set
     var receiptFlights by mutableStateOf<Set<String>>(emptySet()); private set
@@ -1299,6 +1324,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private fun syncOutgoing() {
         retainOutbox()
         normalizedOutgoing = messageState.outgoing.map { if (it.status == "sending" && it.requestId !in deliveryFlights) it.recover() else it }
+        receiptNotice?.let { if (it !in normalizedOutgoing) clearError() }
         preparePresentation()
     }
     private fun editState(reduce: (MessageState) -> MessageState) {
@@ -1500,9 +1526,10 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             if (activityVerified && messages.any { it.requestId in merged.recordedRequestIds && (it.status != "recorded" || merged.exactRepresentations[it.requestId]?.let { proof -> proof != it.coverage } == true) }) {
                 editState { state -> OutboxRetention.recorded(state, merged.recordedRequestIds, merged.exactRepresentations) }
             }
-            if (activityVerified) messages.lastOrNull { it.status == "uncertain" && it.requestId !in merged.recordedRequestIds }?.let { message ->
+            if (activityVerified) messages.lastOrNull { it.status == "uncertain" && !it.deliveryDismissed && it.requestId !in merged.recordedRequestIds }?.let { message ->
                 if (outgoingReceiptProbe.claim(target, navigationId, message,
-                    message.requestId in deliveryFlights || "outgoing:${message.requestId}" in receiptFlights)) checkOutgoing(message, automatic = true)
+                    message.requestId in deliveryFlights || "outgoing:${message.requestId}" in receiptFlights ||
+                        "dismiss:${message.requestId}" in receiptFlights)) checkOutgoing(message, automatic = true)
             }
             // Last: opening a child replaces this parent presentation.
             if (activityVerified) openPendingAgent()
@@ -2979,6 +3006,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             if (sessionProjectScope?.key?.connectionId == connection.id) clearSessionScope()
             machines = machines.filterNot { it.connectionId == connection.id }
             selectedMachines = selectedMachines.filterNot { it.connectionId == connection.id }.toSet()
+            relayAttachmentLimits = relayAttachmentLimits - connection.id
             relayOperations = relayOperations - connection.id; machineOperations = machineOperations.filterKeys { it.connectionId != connection.id }
             if (selected?.target?.connectionId == connection.id) { navigationId++; cancelDetail(); selected = null; activity = null; activeFrame = null; activityVerified = false /* BEGIN QUESTION_AVAILABILITY_PROBE writer-connection-forgotten */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.CONNECTION_FORGOTTEN) /* END QUESTION_AVAILABILITY_PROBE writer-connection-forgotten */; conversationEvents = emptyList(); conversationQuestions = emptyList(); conversationOutgoing = emptyList(); cancelCompactContinuation(); clearExpectation = null }
         } catch (e: Exception) { error = if(connection.protocolVersion==2) "Could not finish forgetting this encrypted connection. Try Forget again. ${e.message}"
@@ -3017,12 +3045,15 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                             val operations = OperationCapabilities.parse(capabilities,requireVersion=false)
                             if (!catalogGate.owns(operation.id) || connections != originalConnections) return@launch
                             relayFeatures=relayFeatures + (connection.id to capabilities.optJSONArray("features")?.let { value -> (0 until value.length()).map { value.optString(it) }.toSet() }.orEmpty())
+                            relayAttachmentLimits = relayAttachmentLimits + (connection.id to AttachmentPolicy.messageLimit(capabilities))
                             relayOperations = OperationCapabilities.replace(relayOperations,connection.id,operations)
                         } catch (e: CancellationException) { throw e }
                         catch (_: Exception) {
                             // Session discovery remains available; failed discovery is unknown, not an adapter refusal.
-                            if (catalogGate.owns(operation.id) && connections == originalConnections)
+                            if (catalogGate.owns(operation.id) && connections == originalConnections) {
+                                relayAttachmentLimits = relayAttachmentLimits - connection.id
                                 relayOperations = relayOperations - connection.id
+                            }
                         }
                     }
                     if (!catalogGate.owns(operation.id) || connections != originalConnections) return@launch
@@ -3594,7 +3625,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     }
     private fun cancelDetail() {
         cancelTerminalAvailability()
-        if(detailReadErrorOwner!=null) error=""
+        if (detailReadErrorOwner != null || receiptNotice != null) clearError()
         cacheJob?.cancel()
         savedWindowJob?.cancel()
         checkingCache = false
@@ -3665,7 +3696,10 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         val navigation = navigationId
         val historyIntent=historyViewIntent
         val start = detailGate.begin("$navigation:${original.target.key}", explicit)
-        detailProgress = detailGate.visible()
+        // An ordinary poll of a readable chat belongs in the status details.
+        // Explicit refresh also promotes an existing read without starting a second one.
+        fun showProgress() = detailGate.visible() && (detailGate.current?.explicit == true || !activityVerified)
+        detailProgress = showProgress()
         if (!start.newRequest) return
         val operation = start.operation
         openingInspection = opening
@@ -3673,7 +3707,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         detailJob?.cancel(); detailTimer?.cancel()
         detailTimer = viewModelScope.launch {
             delay(detailGate.remaining(operation.id))
-            if (detailGate.owns(operation.id) && navigationId == navigation) detailProgress = detailGate.visible()
+            if (detailGate.owns(operation.id) && navigationId == navigation) detailProgress = showProgress()
         }
         detailJob = viewModelScope.launch {
         var preparingIncoming = false
@@ -3906,7 +3940,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         if (childSendReason(target).isNotBlank() || !fresh(target) || demo || !storageReady || NativeParser.messageBlockReason(activity).isNotBlank() || sendingBlocked(target)) { if (continuationId.isNotBlank()) cancelCompactContinuation("The conversation is not ready. Your draft was kept without sending."); return@launch }
         val connection = connections.find { it.id == target.connectionId } ?: return@launch
         val original = draft(target)
-        if(original.attachments.isNotEmpty() && attachmentReason(target).isNotBlank()) { contextNotice=attachmentReason(target);return@launch }
+        val fileReason = attachmentReason(target, original.attachments.size)
+        if (fileReason.isNotBlank()) { contextNotice = fileReason; return@launch }
         if (expectedDraft != null && !ContextPolicies.sameDraft(expectedDraft, original)) { contextNotice = "Your composition changed. Review it before sending."; return@launch }
         if (expectedCompactionId.isNotBlank() && (continuationId != expectedCompactionId || continuation?.requestId != continuationId ||
             ContextPolicies.compactStatus(messageState.contextOperations.find { it.requestId == continuationId } ?: return@launch, activity ?: return@launch) != "completed")) return@launch
@@ -4027,6 +4062,17 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         val connection = connections.find { it.id == message.target.connectionId } ?: return
         val flight = "outgoing:${message.requestId}"
         if (flight in receiptFlights || "dismiss:${message.requestId}" in receiptFlights || message.status == "sending") return
+        val navigation = navigationId
+        fun feedback(reason: String) {
+            if (automatic || navigationId != navigation || message !in outgoing) return
+            error = if (message.blocksSending) "$reason Message saved. Choose Review to continue."
+                else "$reason The original message remains saved."
+            receiptNotice = message
+            receiptNoticeTimer = viewModelScope.launch {
+                delay(6_000)
+                clearError()
+            }
+        }
         receiptFlights += flight
         try {
             val supported=SendReceiptRecovery.supported(relayOperations[message.target.connectionId],machineOperations[MachineKey(message.target.connectionId,message.target.computerId)])
@@ -4041,12 +4087,12 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                     durable({ NativeSendOutcome.settle(it,message,checked.proof,checked.deadlineMs,SendReceiptRecovery.nowMs()) })
                     if(selected?.target?.let(message::belongsTo)==true) refreshActivity()
                 }
-                SendReceiptCheck.Unconfirmed -> if(!automatic) error="Delivery is still unconfirmed. The original message remains saved."
+                SendReceiptCheck.Unconfirmed -> feedback("Delivery is still unconfirmed.")
             }
         }
-        catch (_: kotlinx.coroutines.TimeoutCancellationException) { if (!automatic) error = "Receipt check timed out. You can dismiss the warning and continue; the original message remains saved." }
+        catch (_: kotlinx.coroutines.TimeoutCancellationException) { feedback("Receipt check timed out.") }
         catch (e: CancellationException) { throw e }
-        catch (_: Exception) { if (!automatic) error = "Receipt unavailable. The outgoing message remains saved." }
+        catch (_: Exception) { feedback("Receipt unavailable.") }
         finally { receiptFlights -= flight; retainOutbox() }
     }
     fun dismissOutgoing(message: OutgoingMessage) = viewModelScope.launch {
@@ -4081,6 +4127,39 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         finally { receiptFlights -= flight; retainOutbox() }
     }
 
+    private fun copyDestination(message: OutgoingMessage): Session? =
+        selected ?: sessions.singleOrNull { message.belongsTo(it.target) }
+
+    fun canCopyUnconfirmed(message: OutgoingMessage): Boolean {
+        val target = copyDestination(message)?.target ?: message.target
+        return storageReady && !demo && !terminalVisible && !updateInstallPreparing && target.archiveId.isBlank() &&
+            message.status == "uncertain" && message.inDrafts && message.belongsTo(target) &&
+            message.requestId !in deliveryFlights && "dismiss:${message.requestId}" !in receiptFlights &&
+            !speech.recording && !compactContinuationActive && !contextBlocked(target) &&
+            target.key !in preparingTargets && !hasPendingAttachmentSelection(target) && draft(target).status == "editing" &&
+            outgoing.singleOrNull { it.requestId == message.requestId } == message
+    }
+
+    fun copyUnconfirmed(message: OutgoingMessage) {
+        val destination = copyDestination(message)
+        val target = destination?.target ?: message.target
+        if (!canCopyUnconfirmed(message)) {
+            error = "Delivery or the editor changed. Review the message again."
+            return
+        }
+        val copy = Draft(target, message.text, attachments = message.attachments)
+        val parkedId = UUID.randomUUID().toString()
+        try {
+            editState { MessageChanges.copyUnconfirmed(it, message, copy, parkedId, recoverInterruptedSending = true) }
+            if (draft(target).generation != copy.generation) {
+                error = "Delivery or the editor changed. Review the message again."
+                return
+            }
+            flushDrafts()
+            if (selected == null && destination != null) open(destination)
+        } catch (_: Exception) { error = "Could not prepare a copy. Check Saved drafts." }
+    }
+
     fun prepareOutgoing(message: OutgoingMessage) {
         if (message.status != "failed" || "outgoing:${message.requestId}" in receiptFlights) return
         val restored = Draft(message.target, message.text, attachments = message.attachments)
@@ -4095,13 +4174,22 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             }
         }; flushDrafts() } catch (e: Exception) { error = e.message.orEmpty() }
     }
-    fun attachmentReason(target:Target):String = NativeAttachments.reason(target,
-        activity?.takeIf { it.string("run_id")==target.run && it.string("conversation_id")==target.conversation } ?: sessions.find { it.target==target }?.raw)
+    private fun attachmentLimit(target: Target) =
+        relayAttachmentLimits[target.connectionId] ?: AttachmentPolicy.messageLimit(null)
+
+    fun attachmentReason(target: Target, count: Int): String {
+        if (count == 0) return ""
+        val raw = activity?.takeIf { it.string("run_id") == target.run && it.string("conversation_id") == target.conversation }
+            ?: sessions.find { it.target == target }?.raw
+        return NativeAttachments.reason(target, raw).ifBlank {
+            AttachmentPolicy.limitReason(count, attachmentLimit(target))
+        }
+    }
     fun beginAttachmentPick(target: Target, onReady: (String) -> Unit) {
-        if(attachmentReason(target).isNotBlank()) return
+        val origin = draft(target)
+        if (origin.status != "editing" || attachmentReason(target, origin.attachments.size + 1).isNotBlank()) return
         if (speech.recording || updateInstallPreparing || target.archiveId.isNotBlank() || childSendReason(target).isNotBlank() || demo || !storageReady || target.key in preparingTargets || attachmentPreparing || pickerDraft != null || importJob?.isActive == true || attachmentImporting) return
         if (continuation?.draft?.target == target) cancelCompactContinuation("Selecting files canceled the automatic continuation. Your composition is preserved.")
-        val origin = draft(target); if (origin.status != "editing") return
         val id = UUID.randomUUID().toString()
         save(origin); attachmentPreparing = true; preparingTargets += target.key
         viewModelScope.launch {
@@ -4121,7 +4209,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             val added = mutableListOf<Attachment>()
             val revision = UUID.randomUUID().toString(); val detachedId = UUID.randomUUID().toString()
             try {
-                require(origin.attachments.size + uris.size <= AttachmentPolicy.MAX_FILES) { "Attach at most 8 files." }
+                val reason = AttachmentPolicy.limitReason(origin.attachments.size + uris.size, attachmentLimit(origin.target))
+                if (uris.isNotEmpty() && reason.isNotBlank()) throw AttachmentException(reason)
                 for (uri in uris) added += attachmentStore.importDocument(uri, origin.attachments + added)
                 val newIds = added.map { it.id }.toSet()
                 val result = withContext(NonCancellable) { durable({ state ->

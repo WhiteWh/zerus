@@ -233,6 +233,26 @@ with the expected UUID, rather than bypassing its guard. Copying a gateway
 configuration or resetting native machine identity must not execute a previously
 bound request on a different machine. Discovery may use a fixed private
 `swarm __mobile-peer-identity --json` helper returning only native UUID and name.
+
+On Unix gateways, discovery still probes the shell, checks the CLI and reads
+the identity on every sweep. An online row may also have `posix_ready: true`
+when the login shell is POSIX and the CLI advertises the exact
+`mobile-peer-read-ready-v1` line. The Rust connector keeps this hint in the
+current route only. It never writes it to remembered identities or forwards it
+to the relay. Older connectors ignore the field.
+
+For listing, archive, inspection, account, bundled catalog and help reads, the
+connector can then request `swarm mobile-peer --json --ready`. One SSH command
+runs the fixed `~/.local/bin/hgs swarm __mobile-peer-local --json --ready`.
+The helper sends `mobile-peer-read-ready-v1`, one space, its existing canonical
+machine UUID and LF on stdout. The supervisor withholds stdin until that
+entire line matches the requested machine, checks the enabled route and SSH
+options again, then sends the usual envelope. The helper validates the read
+and checks its machine again at dispatch. The line is removed from the native
+result. A missing or mismatched line, a route change or a timeout aborts that
+request without a second attempt. The next inventory negotiates afresh.
+Mutations, older peers and Windows use the original transport.
+
 Windows provides these target identity/local helpers with the same closed argv
 and native UUID checks. Its gateway discovery, peer forwarding and transport
 supervisor remain unsupported. After consuming the bounded JSON envelope to EOF,
@@ -915,6 +935,13 @@ viewport records whether it followed the latest messages; legacy positions
 remain older reading positions. An incomplete earlier read preserves the
 recent transcript and exposes an explicit retry. Displaying recent messages
 never establishes a complete historical incoming watermark.
+On Android, the initial loading placeholder and the first populated list use
+separate layout state. A catalog preview never enters the event list. The open
+chat uses established read evidence to place its divider and count later replies.
+An older inspection row missing from the phone's seen set cannot establish a
+new reply by itself. A matching shared reply acknowledgement suppresses the
+chat badge without advancing a canonical watermark. Explicit full-history counts
+remain available to the existing read actions.
 Latest navigation supersedes the previous reading intent before awaiting I/O.
 Shared native reads keep their original identities, while cache, history and
 inspection publications must still belong to the selected reading intent.
@@ -1025,7 +1052,14 @@ Prepare again is available only for a confirmed failed message.
 Android bounds ordinary send preparation and receipt acquisition to 45 seconds.
 Saving an acquired result finishes outside that transport deadline, so a slow
 accepted write cannot turn a confirmed delivery back into an unknown outcome.
-A timed-out manual receipt check reports that the original remains recoverable.
+Android checks an unresolved blocking message on verified chat refreshes, first
+immediately and then after minimum intervals of 10, 30 and 90 seconds per visit.
+Automatic reads stop on dismissal or confirmation. A manual check reports an
+unresolved result briefly and only while the same warning is current. The
+composer keeps Review accessible during a check. Edit a copy makes a fresh
+editor draft, parking any existing composition and clearing the warning in the
+same local edit. The original delivery identity stays available for late proof.
+Only an explicit later send can submit the copy with a new request ID.
 
 Android and iOS retain a new text-only send's exact native payload and options
 inside its encrypted outbox row before transport, bounded by the existing 64 KiB
@@ -1087,7 +1121,7 @@ and is filtered too. Explicit human-origin records, structured user content,
 pasted-content wrappers and independently recorded hook user rows are retained;
 ordinary slash prompts and partial examples are not those complete envelopes.
 
-Limits match native input: eight files, ten MiB per file, twenty MiB total and
+Limits match native input: 32 files, ten MiB per file, twenty MiB total and
 64 KiB of message text. `/v1/requests` accepts a bounded 29 MiB JSON envelope;
 other request bodies remain limited to one MiB. Relay and connector independently
 validate attachment metadata, canonical base64 and decoded sizes. Retained
@@ -1516,17 +1550,20 @@ observation. These timestamp checks conservatively filter stale history; they
 cannot prove the historical event's run identity. An unobserved or replaced
 conversation is suppressed.
 
-Optional Codex questions are discovered by a bounded rotating inspection of two
-live sessions per connector heartbeat. Only their IDs and fingerprints are added
-to snapshots, as `mobile_attention` items `{question_id, question_hash}`; an
-optional Codex async question also carries `optional: true`, and blocking items
+The encrypted local connector can reuse Codex questions already observed by
+the CLI for the current listing. A complete empty result clears previous cards.
+For older CLIs, peers and rows without a complete observation, the connector
+rotates through up to two eligible live sessions per heartbeat using `inspect`.
+Only IDs and fingerprints are added to snapshots as `mobile_attention` items
+`{question_id, question_hash}`. An optional Codex async question also carries
+`optional: true`, and blocking items
 never carry the key. The relay treats both alike, so the phone decides whether
 an optional item notifies: Android announces optional-only sessions only with its
 off-by-default Optional questions switch, once per question ID. As on the
 desktop, optional items never count as attention in the status, filters or
-counters of Android and iOS. With many live Codex sessions, these alerts can lag
-by a complete scan cycle; ordinary native attention phases arrive with the next
-heartbeat.
+counters of Android and iOS. Alerts discovered through rotating inspections can
+lag by a complete scan cycle. Ordinary native attention phases arrive with the
+next heartbeat.
 
 Android supports two delivery paths:
 

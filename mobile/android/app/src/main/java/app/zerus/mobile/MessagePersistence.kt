@@ -93,6 +93,26 @@ object MessageChanges {
             if (it.requestId == current.requestId) current.copy(deliveryDismissed = true) else it
         })
     }
+    /** Make an editable draft without consuming the original or its late receipt. IDs are allocated once by the caller. */
+    fun copyUnconfirmed(state: MessageState, captured: OutgoingMessage, copy: Draft, parkedId: String,
+        recoverInterruptedSending: Boolean = false): MessageState {
+        val target = copy.target
+        if (captured.status != "uncertain" || !captured.inDrafts || captured.requestId.isBlank() ||
+            !captured.belongsTo(target) || target.archiveId.isNotBlank() || state.hasPendingAttachmentSelection(target) ||
+            copy.status != "editing" || copy.requestId.isNotBlank() || copy.detachedId.isNotBlank() ||
+            copy.questionId.isNotBlank() || copy.questionHash.isNotBlank() || copy.text != captured.text ||
+            copy.attachments != captured.attachments) return state
+        val dismissed = if (captured.deliveryDismissed) {
+            if (state.outgoing.singleOrNull { it.requestId == captured.requestId } != captured) return state
+            state
+        } else dismissOutgoing(state, captured, recoverInterruptedSending).takeUnless { it === state } ?: return state
+        val editor = QuestionPolicies.savedDraft(state.drafts, target, null)
+        if (editor != null && (editor.status != "editing" || editor.requestId.isNotBlank())) return state
+        val parked = editor?.takeIf { it.text.isNotEmpty() || it.attachments.isNotEmpty() }?.copy(detachedId = parkedId)
+        if (parked != null && (parkedId.isBlank() || state.drafts.any { it.key == parked.key })) return state
+        return dismissed.copy(drafts = state.drafts.filterNot { it.key == copy.key } + listOfNotNull(parked) + copy)
+    }
+
     /** Only an explicit, exact local removal may drop a rejected payload. Unknown sends retain their proof. */
     fun removeOutgoing(state: MessageState, captured: OutgoingMessage, recoverInterruptedSending: Boolean = false): MessageState {
         if (captured.requestId.isBlank() || !captured.inDrafts) return state

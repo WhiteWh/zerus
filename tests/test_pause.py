@@ -101,7 +101,7 @@ else:
             tuple(map(int, version.read_text().split()[0].split('.'))) < (2, 1, 296):
         # Older Claude Code stops its start at a Settings Warning for the unknown event.
         (home / 'settings-warning').touch()
-def event(kind, **fields):
+def event(kind, *, require_success=False, lock_trace=None, **fields):
     path = home / "history" / (sid + ".jsonl")
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps({"session_id": sid}) + "\n")
@@ -115,9 +115,19 @@ def event(kind, **fields):
     else:
         commands = [h["command"] for g in hooks.get(kind, []) for h in g["hooks"]]
     for command in commands:
-        p = subprocess.run(command, shell=True, input=json.dumps(payload), text=True)
+        options = {}
+        if lock_trace is not None:
+            options = dict(env=dict(os.environ, ZERUS_HOOK_LOCK_PROFILE="1"), stderr=subprocess.PIPE)
+        p = subprocess.run(command, shell=True, input=json.dumps(payload), text=True, **options)
+        if lock_trace is not None:
+            lock_trace.extend(json.loads(line.removeprefix("ZERUS_HOOK_LOCK=")) for line in p.stderr.splitlines()
+                              if line.startswith("ZERUS_HOOK_LOCK="))
+        if require_success:
+            p.check_returncode()
         if p.returncode == 2:
             return
+    if require_success and not commands:
+        raise RuntimeError("Missing benchmark hook")
 def stop(*args):
     if (home / "ignore-term").exists():
         return
@@ -144,6 +154,24 @@ for line in sys.stdin:
     if line.strip() == "switch":
         sid = str(uuid.uuid4())
         event("SessionStart")
+    elif line.strip() == "bench-tool-start":
+        event("PreToolUse", tool_name="Bash", tool_use_id="bench", tool_input={"command": "echo fixture"})
+    elif line.strip() == "bench-tool-stop":
+        event("PostToolUse", tool_name="Bash", tool_use_id="bench")
+        event("Stop")
+    elif line.strip() in ("bench-tool-stop-timed", "bench-tool-stop-locks"):
+        trace = [] if line.strip() == "bench-tool-stop-locks" else None
+        started = time.time_ns()
+        event("PostToolUse", require_success=True, lock_trace=trace, tool_name="Bash", tool_use_id="bench")
+        post = time.time_ns()
+        event("Stop", require_success=True, lock_trace=trace)
+        stopped = time.time_ns()
+        # Record both exits only after the timed calls. Keep one receipt per
+        # synthetic agent outside the watched state directory.
+        receipt = home / ("tool-exits-" + str(uuid.UUID(os.environ["HGS_RUN_ID"])))
+        pending = receipt.with_suffix(".tmp")
+        pending.write_text(json.dumps([started, post, stopped] + ([] if trace is None else [trace])))
+        pending.replace(receipt)
     elif line.strip() == "busy":
         event("UserPromptSubmit")
     elif line.strip() == "idle":
@@ -2632,6 +2660,30 @@ os.execv(HGS, [HGS, *sys.argv[1:]])
         self.hgs("kill", name)
         self.assertFalse(self.binding(name))
 
+    def test_hook_checks_all_windows_of_its_exact_terminal(self):
+        name = self.start()
+        peer = name + "-other"
+        self.t("new-session", "-d", "-s", peer, "sleep 300")
+        trace = self.root / "pane-queries"
+        original = (self.bin / "tmux").read_text()
+        self.script("tmux", f'''#!/bin/sh
+if [ "$1" = list-panes ]; then
+    echo "$2 $3 $4" >> {shlex.quote(str(trace))}
+fi
+''' + original)
+        before = self.binding(name)
+        extra = self.t("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "=" + name, "sleep 300").strip()
+        self.send_event(name, "UserPromptSubmit", prompt="two windows")
+        self.assertEqual(self.binding(name), before)
+        self.t("kill-window", "-t", extra)
+        self.t("set-option", "-p", "-t", before["pane"], "@hgs_run", "wrong")
+        self.send_event(name, "UserPromptSubmit", prompt="wrong run")
+        self.assertEqual(self.binding(name), before)
+        self.t("set-option", "-p", "-t", before["pane"], "@hgs_run", before["run_id"])
+        self.send_event(name, "UserPromptSubmit", prompt="only mine")
+        self.assertEqual(self.binding(name)["activity"], "busy")
+        self.assertGreaterEqual(trace.read_text().splitlines().count(f"-s -t ={name}"), 3)
+
     def test_untracked_and_replaced_pane_refused(self):
         self.t("new-session", "-d", "-s", "sh/untracked", "sleep 60")
         self.hgs("pause", "sh/untracked", rc=1)
@@ -3181,6 +3233,39 @@ exit $status
         self.send_event(name, "Stop", session_id="foreign-conversation", last_assistant_message="wrong")
         self.hook({"hook_event_name": "SessionStart", "session_id": "foreign"}, self.env)
         self.assertEqual(self.binding(name), before)
+
+    @unittest.skipIf(LEGACY_STATE, "Advisor context requires the Rust session store")
+    def test_codex_post_tool_delivers_pending_advisor_context_only_to_the_main_caller(self):
+        name = self.start("codex")
+        record = self.binding(name)
+        # A removal leaves a version but no binding. Use a private fixture
+        # without an advisor process or any managed task.
+        path = self.root / "state/advisor-sessions.sqlite3"
+        path.touch(mode=0o600)
+        db = sqlite3.connect(path)
+        try:
+            db.executescript("""
+                CREATE TABLE advisor_sessions(session_id TEXT PRIMARY KEY, binding TEXT);
+                CREATE TABLE advisor_settings_events(seq INTEGER PRIMARY KEY, requester TEXT);
+            """)
+            db.execute("INSERT INTO advisor_settings_events VALUES (7, ?)", (record["session_id"],))
+            db.commit()
+        finally:
+            db.close()
+        fields = dict(tool_name="Bash", tool_use_id="fixture")
+        # This process is outside the scripted agent's tree.
+        event = dict(fields, hook_event_name="PostToolUse", session_id=record["conversation_id"])
+        unrelated = subprocess.run([str(HGS), "__state", "hook"], input=json.dumps(event), text=True,
+            env=dict(self.env, HGS_SESSION=name, HGS_RUN_ID=record["run_id"]), capture_output=True, timeout=15)
+        self.assertNotIn("Zerus Advisor", unrelated.stdout)
+        self.assertNotIn("advisor_context", self.binding(name))
+        child = self.send_event(name, "PostToolUse", agent_id="child", **fields)
+        self.assertNotIn("Zerus Advisor", child.stdout)
+        self.assertNotIn("advisor_context", self.binding(name))
+        main = self.send_event(name, "PostToolUse", **fields)
+        self.assertIn("Zerus Advisor setting, version 7", main.stdout)
+        self.assertEqual(self.binding(name)["advisor_context"]["version"], 7)
+        self.assertNotIn("Zerus Advisor", self.send_event(name, "PostToolUse", **fields).stdout)
 
     def test_nested_codex_exec_keeps_parent_activity_and_transcript(self):
         name = self.start("codex")

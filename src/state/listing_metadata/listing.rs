@@ -3,7 +3,11 @@ use super::*;
 use zerus_client_core::source;
 
 mod compact;
+mod recheck;
 mod saved;
+mod verify;
+
+pub(crate) use recheck::SavedChecks;
 
 const COMPAT_ENTRIES: usize = 256;
 const COMPAT_BYTES: u64 = 16 << 20;
@@ -46,6 +50,7 @@ fn public_observation(record: &Value) -> bool {
 #[derive(Default)]
 pub(crate) struct Query<'a> {
     pub paged: bool,
+    pub mobile: bool,
     pub cursor: Option<String>,
     pub page_size: usize,
     pub counts: bool,
@@ -548,15 +553,27 @@ impl SourceWitnesses {
     pub(super) fn verify(
         &self,
         root: &Path,
-        mut checks: pages::SourceChecks<'_>,
+        checks: pages::SourceChecks<'_>,
         until: Instant,
         allow_newer: bool,
     ) -> anyhow::Result<()> {
+        self.verify_from(0, root, checks, until, allow_newer).map(|_| ())
+    }
+
+    pub(super) fn verify_from(
+        &self,
+        start: usize,
+        root: &Path,
+        mut checks: pages::SourceChecks<'_>,
+        until: Instant,
+        allow_newer: bool,
+    ) -> anyhow::Result<usize> {
+        let rows = self.rows.get(start..).ok_or_else(|| anyhow::anyhow!("Invalid source witness range"))?;
         let reader = checks.reader;
-        let namespace = self.rows.iter().any(|witness| witness.damaged)
+        let namespace = rows.iter().any(|witness| witness.damaged)
             .then(|| reader.namespace_witness()).transpose()?;
         let (mut bytes, mut files) = (0, 0);
-        for SourceWitness { source, stamp, identity, damaged, .. } in &self.rows {
+        for SourceWitness { source, stamp, identity, damaged, .. } in rows {
             anyhow::ensure!(Instant::now() < until, source!("Public listing verification deadline exceeded"));
             if let Some(identity) = identity {
                 if !checks.matches(source, stamp)? {
@@ -583,7 +600,7 @@ impl SourceWitnesses {
                 ).into());
             }
         }
-        Ok(())
+        Ok(self.rows.len())
     }
 }
 
@@ -764,8 +781,8 @@ pub(in crate::state) fn merge(
     let run = || -> anyhow::Result<Value> {
         let root = root();
         let observation = storage::listing_scope::Scope::enter(until);
-        control::automatic(&root);
-        let indexed = query.watch.is_some() || (changes::qualified() && enabled(&root));
+        let automatic = control::automatic(&root);
+        let indexed = query.watch.is_some() || automatic;
         anyhow::ensure!(
             indexed || !query.paged,
             "Paged session listing needs an enabled qualified index on this computer"
@@ -786,8 +803,12 @@ pub(in crate::state) fn merge(
             .transpose()?;
         let lock_until = Instant::now() + Duration::from_millis(250);
         let lock_until = if query.watch.is_some() { lock_until } else { lock_until.min(until) };
-        let _capture = checked(storage::lock_until(&root.join(".lock"), lock_until))?
-            .ok_or(CanonicalWriterBusy)?;
+        let Some(_capture) = checked(storage::lock_until(&root.join(".lock"), lock_until))? else {
+            if let Some(walk) = query.watch {
+                walk.check_after_writer_timeout(&root)?;
+            }
+            return Err(CanonicalWriterBusy.into());
+        };
         let mut canonical = if indexed {
             None
         } else {
@@ -844,6 +865,7 @@ pub(in crate::state) fn merge(
         let routing = if query.counts { None } else { question_routing::load() };
         let outcomes = if query.counts { None } else { question_route_outcomes::Reader::load() };
         let shared = Shared {
+            mobile: query.mobile,
             replies,
             marks: &marks,
             preferences: preferences.as_ref(),
@@ -1038,6 +1060,7 @@ pub(in crate::state) fn merge(
                                         record.into_owned(),
                                         &shared,
                                         &mut process_work,
+                                        None,
                                     ))
                                 })?;
                             } else if query.counts {
@@ -1105,6 +1128,13 @@ pub(in crate::state) fn merge(
                 let mut row = saved_row(&record, &saved, query.counts);
                 if indexed_saved {
                     row[WATCH_SAVED_SOURCE] = json!(source);
+                } else if let (Some(walk), Some(index)) = (query.watch, witness) {
+                    let witness = &witnesses.rows[index];
+                    if witness.identity.is_some() && seed["record"]["_listing"]["requires_canonical"] == true
+                        && seed["native_stamp"].as_str() == Some(&witness.stamp)
+                    {
+                        walk.saved_checks.borrow_mut().remember(source, &witness.stamp, &record);
+                    }
                 }
                 push_row(&mut rows, &mut counts, query, row);
             }

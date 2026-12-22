@@ -86,8 +86,26 @@ extension RelayClient {
         return state
     }
 
+    /// One short read for a missing source through the previously admitted route.
+    private func snapshotBase(_ connection: Connection, machine: String, hash: String) async throws -> JSONObject? {
+        let id = UUID().uuidString.lowercased()
+        do {
+            return try await Deadline.within(.seconds(2)) {
+                let initial = try await self.post(connection, computerId: machine, operation: "snapshot_base_v1",
+                                                  payload: ["base": .string(hash)], id: id)
+                let receipt = try await self.waitForReceipt(connection, initial: initial, maxPolls: 5, pollDelay: .milliseconds(180))
+                guard receipt.string("state") == "completed", receipt.string("request_id") == id else { return nil }
+                return receipt.object("result")
+            }
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+    }
+
     func encryptedComputers(_ connection: Connection) async throws -> JSONObject {
         let state = try await synchronizeWorkspace(connection), membership = try state.active(), journal = try journal()
+        var repairAvailable = true
         var candidates: [WorkspaceCatalogCandidate] = [], unavailable = Set<String>(), seen = Set<String>(), after = "", pages = 0, privateBytes = 0
         while true {
             pages += 1; guard pages <= 41 else { throw ZerusError(.limit, "The workspace computer catalog exceeds its safety limit.") }
@@ -104,9 +122,35 @@ extension RelayClient {
                 let sender = try membership.senderAtKnownHead(envelope, knownHead: journal.head(connection, revision: h.membershipRevision))
                 guard sender.role == "computer" else { throw ZerusError.mismatch("Unrecognized executing computer.") }
                 let bytes = try journal.openEnvelope(connection, envelope: envelope, expected: h)
-                privateBytes += bytes.count
+                guard bytes.count <= 1024 * 1024, let wire = try JSON.parse(bytes).object else {
+                    throw ZerusError.invalid("Invalid computer snapshot.")
+                }
+                var decoded: Data?
+                if let packet = wire[SnapshotSync.field] {
+                    guard wire.count == 1, let frame = packet.object else { throw ZerusError.invalid("Invalid computer snapshot.") }
+                    decoded = try snapshotSync.decode(frame, connection: connection.id, header: h, machine: computer)
+                    if decoded == nil, repairAvailable, h.expiresAt > catalogNowSeconds(), row.bool("online"),
+                       let previous = state.routes[computer], previous.gatewayId == gateway, previous.routeId == h.routeId {
+                        repairAvailable = false
+                        let hash = try WorkspaceProtocol.string(frame, "base")
+                        if let source = try await snapshotBase(connection, machine: computer, hash: hash) {
+                            guard source["base"]?.isNull == true, source.string("hash") == hash else {
+                                throw ZerusError.mismatch("Snapshot base does not match the requested revision.")
+                            }
+                            _ = try snapshotSync.decode(source, connection: connection.id, header: h, machine: computer)
+                            decoded = try snapshotSync.decode(frame, connection: connection.id, header: h, machine: computer)
+                        }
+                    }
+                }
+                privateBytes += max(bytes.count, decoded?.count ?? 0)
                 guard privateBytes <= 16 * 1024 * 1024 else { throw ZerusError(.limit, "The encrypted computer catalog exceeds this phone's safety limit.") }
-                guard bytes.count <= 1024 * 1024, var privateRow = try JSON.parse(bytes).object, let binding = privateRow["encrypted_transport"]?.object else { throw ZerusError.invalid("Invalid encrypted computer snapshot.") }
+                if wire[SnapshotSync.field] != nil && decoded == nil {
+                    unavailable.insert(computer)
+                    guard unavailable.count <= 4096 else { throw ZerusError(.limit, "The workspace computer catalog exceeds its safety limit.") }
+                    continue
+                }
+                let rowObject: JSONObject? = if let decoded { try JSON.parse(decoded).object } else { wire }
+                guard var privateRow = rowObject, let binding = privateRow["encrypted_transport"]?.object else { throw ZerusError.invalid("Invalid encrypted computer snapshot.") }
                 let nativeId = try WorkspaceProtocol.string(privateRow, "machine_id")
                 guard privateRow.string("id") == computer, nativeId == computer, binding.string("gateway_id") == gateway, binding.string("route_id") == h.routeId, binding.string("machine_id") == nativeId else { throw ZerusError.mismatch("Encrypted computer snapshot has a different native route.") }
                 let route = try WorkspaceRoute.parse(["computer_id": .string(computer), "gateway_id": .string(gateway), "route_id": .string(h.routeId), "machine_id": .string(nativeId)])
@@ -180,7 +224,9 @@ extension RelayClient {
         guard let route, let recipient = membership.members[route.gatewayId], recipient.role == "computer" else {
             throw ZerusError.mismatch("Refresh this computer's encrypted route before sending.")
         }
-        let bound = body.putting("encrypted_transport", .object(["gateway_id": .string(route.gatewayId), "route_id": .string(route.routeId), "machine_id": .string(route.machineId)]))
+        var binding: JSONObject = ["gateway_id": .string(route.gatewayId), "route_id": .string(route.routeId), "machine_id": .string(route.machineId)]
+        if body.string("operation") == "inspect" { binding[SnapshotSync.field] = .bool(true) }
+        let bound = body.putting("encrypted_transport", .object(binding))
         let clear = try JSON.object(bound).data()
         guard clear.count <= WorkspaceProtocol.maxPayload else { throw ZerusError(.limit, "The request exceeds the encrypted transport limit.") }
         let header = try WorkspaceHeader(workspaceId: membership.workspaceId, senderDeviceId: state.identity.device.deviceId, recipientDeviceId: recipient.deviceId,

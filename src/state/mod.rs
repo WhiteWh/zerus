@@ -18,6 +18,7 @@ mod record_source;
 pub(crate) mod archive_catalog;
 mod archive_references;
 mod claude_trust;
+pub(crate) use claude_trust::repository_choice as claude_repository_choice;
 mod claude_permission;
 mod claude_resume;
 mod claude_usage_limit;
@@ -125,6 +126,8 @@ pub(crate) use task_binding_index::rows as task_binding_rows;
 mod process_index;
 // Advisory display data only; canonical authority is unchanged.
 mod listing_metadata;
+#[cfg(target_os = "macos")]
+pub(crate) use listing_metadata::IdlePublication;
 pub(crate) use journal::ListingReplies;
 pub(crate) use listing_metadata::control::MARKER as LISTING_METADATA_MARKER;
 pub(crate) use listing_metadata::{
@@ -137,7 +140,7 @@ pub(crate) use listing_metadata::pause_watch_paging;
 pub(crate) use listing_metadata::listing::retry as retry_ordinary_listing;
 pub(crate) use listing_metadata::public_index_error as listing_public_error;
 pub(crate) use listing_metadata::listing::Query as ListingQuery;
-pub(crate) use listing_metadata::listing::WATCH_SAVED_SOURCE;
+pub(crate) use listing_metadata::listing::{SavedChecks, WATCH_SAVED_SOURCE};
 #[cfg(target_os = "linux")]
 pub(crate) use listing_metadata::SavedProgress;
 pub(crate) use listing_metadata::SavedChange as WatchSavedChange;
@@ -306,7 +309,7 @@ pub(crate) use terminal::acknowledgment as input_acknowledgment;
 mod conversation_history;
 mod usage;
 mod usage_samples;
-pub(crate) use usage::native_usage_path;
+pub(crate) use usage::{native_usage_path, token_usage_profile};
 pub(crate) use hermes::hermes_totals;
 mod workspace;
 mod git_status;
@@ -1003,6 +1006,7 @@ fn merge_listing_archives_inner(
         .map_or(&[], Vec::as_slice);
     // Archive preparation does not consume the live question-indexing budget.
     let shared = Shared {
+        mobile: false,
         replies,
         marks: &marks,
         preferences: notification_preferences.as_ref(),
@@ -1082,6 +1086,7 @@ fn merge_listing_archives_inner(
 
 /// What every row of one listing shares besides its process sample.
 struct Shared<'a> {
+    mobile: bool,
     replies: &'a ListingReplies,
     marks: &'a Value,
     preferences: Option<&'a notifications::Store>,
@@ -1144,9 +1149,19 @@ pub(crate) fn count_live_row(session: &mut Value, record: Value) -> Result<()> {
 }
 
 fn live_row(session: &mut Value, record: Value, shared: &Shared, process_work: &mut processes::WorkSample) -> Result<()> {
+    live_row_with_screen(session, record, shared, process_work, None)
+}
+
+fn live_row_with_screen(
+    session: &mut Value,
+    record: Value,
+    shared: &Shared,
+    process_work: &mut processes::WorkSample,
+    screen: Option<Vec<u8>>,
+) -> Result<()> {
     // An approval answered in Terminal sends no hook.
     let record = kimi_completion::reconcile(claude_approval::reconcile(record));
-    live_display_row(session, record, shared, process_work)
+    live_display_row(session, record, shared, process_work, screen)
 }
 
 // Display-only inputs must never enter the canonical reconciliation above.
@@ -1155,6 +1170,7 @@ fn live_display_row(
     record: Value,
     shared: &Shared,
     process_work: &mut processes::WorkSample,
+    screen: Option<Vec<u8>>,
 ) -> Result<()> {
     session["resumable"] = json!(
         !string(&record, "conversation_id").is_empty()
@@ -1163,7 +1179,14 @@ fn live_display_row(
     // Task 193: a listing's per-session cost, named in slow-calls when a row
     // takes 100 ms or more (the rows a listing cannot afford).
     let mut phases = slow_calls::Phases::start();
-    let mut summary = journal::listing_summary(&record, true, None, shared.replies);
+    let observe = || journal::listing_summary(&record, true, None, shared.replies);
+    let mut summary = match screen {
+        Some(screen) => kimi_tui_choice::observing(|| {
+            kimi_tui_choice::remember_plain(string(&record, "pane"), screen);
+            observe()
+        }),
+        None => observe(),
+    };
     if summary["process_state"] == "exited" && catalog_process_unverified(&record) {
         summary["process_state"] = json!(zerus_client_core::view::PROCESS_UNVERIFIED);
         #[cfg(target_os = "linux")]
@@ -1190,6 +1213,11 @@ fn live_display_row(
         .as_ref()
         .ok()
         .and_then(|questions| questions.as_deref());
+    if shared.mobile && record["agent"] == "codex" {
+        if let Some(cards) = pending.and_then(|items| read_marks::mobile_attention(session, items)) {
+            session["mobile_attention_v1"] = cards;
+        }
+    }
     let escalated = shared.route_outcomes.is_some_and(|outcomes| outcomes.escalated(session, pending));
     telemetry::pending_input_summary(session, pending.is_some_and(|questions| !questions.is_empty()));
     parent_link::mark_human_request(session, pending, escalated);

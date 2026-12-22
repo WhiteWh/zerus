@@ -13,9 +13,11 @@ import sys
 import tomllib
 import unittest
 import uuid
+from pathlib import Path
 
 import test_pause
 import test_codex_trust
+import test_claude_trust
 import test_codex_input_native
 
 
@@ -29,6 +31,37 @@ if (root/'early-composer').exists():
                  f'\r\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m'
                  f'\r\n{border}\r\n  ? for shortcuts\x1b[{rows-2};3H').encode())
     time.sleep(1.1)
+'''
+
+# Hold the private fixture's binding at started_record while the child is
+# already drawing. Publish the exact original child record afterwards.
+LATE_CLAUDE_PID = r'''
+import hashlib,json,threading
+state = root / 'state'
+binding = state / 'sessions' / (os.environ['HGS_SESSION_ID'] + '.json')
+if not binding.exists():
+    binding = state / (hashlib.sha256(os.environ['HGS_SESSION'].encode()).hexdigest() + '.json')
+deadline = time.monotonic() + 2
+while True:
+    child = binding.read_bytes()
+    record = json.loads(child)
+    if record['pid'] == os.getpid():
+        break
+    assert time.monotonic() < deadline
+    time.sleep(.005)
+def publish(data):
+    temp = binding.with_suffix('.next')
+    temp.write_bytes(data)
+    temp.replace(binding)
+supervisor = record['supervisor']
+record.update(pid=supervisor['pid'], process_start=supervisor['start'])
+publish(json.dumps(record).encode())
+def release():
+    if (root / 'received').exists() or (state / 'approval-audit').exists():
+        (root / 'early').touch()
+    publish(child)
+    (root / 'published').touch()
+threading.Timer(.6, release).start()
 '''
 
 
@@ -93,6 +126,112 @@ if sys.argv[1:] == ['--version']:
         saved = json.loads(rows[0][1])
         self.assertEqual(saved['categories'], ['child_folder_trust'])
         self.assertEqual(saved['scope'], str(self.project.resolve()))
+
+    def claude_worktree(self, version, *, wrong_root=False, selected=False, stale=False, long=False, late_pid=False):
+        main = self.root / ('main-' + 'm' * 64 + ' with spaces' if long else 'main')
+        for command in [
+            ['git', 'init', '-q', str(main)],
+            ['git', '-C', str(main), '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+             'commit', '-qm', 'Fixture', '--allow-empty'],
+            ['git', '-C', str(main), 'worktree', 'add', '-q', '--detach', str(self.project)],
+        ]:
+            subprocess.run(command, env=self.env, check=True, timeout=10)
+        if stale:
+            entry = next((main / '.git/worktrees').iterdir())
+            (entry / 'gitdir').write_text(str(main / '.git') + '\n')
+        if selected:
+            self.enable(self.state)
+        self.hgs('account', 'add', 'work', '--provider', 'claude', '--label', 'Work')
+        root = str((self.root if wrong_root else main).resolve())
+        screen = Path(__file__).parent / 'fixtures' / f'claude-repository-trust-2.1.{version}.txt'
+        fixture = self.root / 'screen'
+        # Claude frames long paths, including those under macOS's default
+        # temporary directory. Reproduce its 80-column layout in the pane.
+        folder = str(self.project.resolve())
+        opened = 'Opened from ' + folder
+
+        def framed(path):
+            return '\n'.join(' │ ' + path[i:i + 76] for i in range(0, len(path), 76))
+
+        text = screen.read_text()
+        if len(root) > 78 or (version == 353 and len(opened) > 78):
+            text = text.replace(' /work/main', framed(root))
+            text = text.replace(' Opened from /work/example', framed(opened))
+            if version == 346:
+                # The older compact layout omits blank lines above the choices.
+                body, choices = text.split(' ❯ No, exit')
+                text = body.replace('\n\n', '\n') + ' ❯ No, exit' + choices
+        fixture.write_text(text.replace('/work/main', root))
+        self.env['CLAUDE_TRUST_FIXTURE'] = str(fixture)
+        label = 'Yes, I trust this ' + ('repository' if version == 353 else 'folder and its repository')
+        agent = test_claude_trust.FAKE.replace('Yes, I trust this folder', label)
+        if late_pid:
+            agent = agent.replace('def render(*args):', LATE_CLAUDE_PID + 'def render(*args):')
+            # Start observing only after the fixture has staged the initial
+            # record. Seeing a child PID revert to its supervisor must refuse.
+            wrapper = self.bin / 'tmux'
+            private = self.bin / 'private-tmux'
+            wrapper.rename(private)
+            self.script('tmux', '''#!/bin/sh
+set -e
+"$(dirname "$0")/private-tmux" "$@"
+if [ "$2" = new-session ]; then
+    for i in $(seq 1 200); do
+        test ! -f "$INPUT_FIXTURE/agent-pid" || exit 0
+        sleep .01
+    done
+    exit 1
+fi
+''')
+        # Native Claude ignores the first arrow while the panel is still settling.
+        agent = agent.replace(
+            "buf+=value", "if time.monotonic() - drawn < 0.15:continue\n  buf+=value"
+        ).replace("signal.signal(signal.SIGUSR1,render);render();", "signal.signal(signal.SIGUSR1,render);render();drawn=time.monotonic();")
+        self.script('claude', '#!/usr/bin/env python3\n' + agent)
+        self.hgs('claude', folder, '--account', 'work', *self.args[2:])
+        if late_pid:
+            self.assertTrue((self.root / 'published').exists())
+            self.assertFalse((self.root / 'early').exists())
+        if wrong_root or selected or stale:
+            child = f'claude/{self.project.name}/kid'
+            view = json.loads(self.hgs('inspect', child, '--skip-processes'))
+            self.assertEqual([q['source'] for q in view['pending_questions']], ['claude_folder_trust'])
+            self.assertTrue(view['pending_questions'][0]['can_answer'])
+            self.assertFalse((self.root / 'received').exists())
+            self.assertFalse((self.state / 'approval-audit/journal.sqlite3').exists())
+            return
+        self.assertEqual((self.root / 'submitted').read_text(), label)
+        self.assertEqual((self.root / 'received').read_bytes().count(b'\r'), 1)
+        with closing(sqlite3.connect(self.state / 'approval-audit/journal.sqlite3')) as db:
+            rows = db.execute('SELECT status,question FROM attempts').fetchall()
+        self.assertEqual([status for status, _ in rows], ['approved'])
+        saved = json.loads(rows[0][1])
+        self.assertEqual(saved['categories'], ['child_folder_trust'])
+        self.assertEqual(saved['scope'], root)
+
+    def test_claude_worktree_binds_repository_after_security_guide(self):
+        self.claude_worktree(346)
+
+    def test_claude_worktree_binds_opened_from_repository(self):
+        self.claude_worktree(353)
+
+    def test_claude_worktree_binds_framed_repository(self):
+        self.claude_worktree(353, long=True)
+
+    def test_claude_trust_waits_for_the_agent_binding_before_observing(self):
+        self.claude_worktree(353, late_pid=True)
+
+    def test_claude_worktree_binds_framed_repository_after_security_guide(self):
+        self.claude_worktree(346, long=True)
+
+    def test_claude_worktree_refuses_an_unrelated_root(self):
+        self.claude_worktree(346, wrong_root=True)
+
+    def test_claude_worktree_requires_the_reciprocal_git_link(self):
+        self.claude_worktree(353, stale=True)
+
+    def test_claude_selected_folder_cannot_grant_repository(self):
+        self.claude_worktree(353, selected=True)
 
     def test_exact_parent_and_folder(self):
         self.enable(self.state)

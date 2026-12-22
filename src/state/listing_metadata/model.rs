@@ -18,29 +18,41 @@ impl Key {
             return None;
         }
         let folder = relative.parent()?.to_str()?.replace('\\', "/");
-        if !storage::BINDING_DIRS.contains(&folder.as_str()) {
-            return None;
-        }
         let stem = relative.file_stem()?.to_str()?;
-        if relative.extension()? != "json" {
+        if relative.extension()? != "json" || !Self::valid_binding(&folder, stem) {
             return None;
         }
-        let valid = if folder.ends_with("sessions") {
+        Some(Self(relative.to_str()?.replace('\\', "/")))
+    }
+
+    fn valid_binding(folder: &str, stem: &str) -> bool {
+        if !storage::BINDING_DIRS.contains(&folder) {
+            return false;
+        }
+        if folder.ends_with("sessions") {
             session_id::canonical(stem)
         } else {
             stem.len() == 64
                 && stem
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        };
-        valid.then(|| Self(relative.to_str().unwrap().replace('\\', "/")))
+        }
     }
-    pub fn validate(&self) -> anyhow::Result<()> {
+
+    // Index keys already use slash separators on every platform. Keep
+    // their spelling exact, without allocating a Path and a second Key.
+    pub(super) fn parts(source: &str) -> anyhow::Result<(&str, &str)> {
+        let (folder, leaf) = source.rsplit_once('/').unwrap_or(("", source));
         anyhow::ensure!(
-            Self::at(Path::new(""), Path::new(&self.0)).as_ref() == Some(self),
+            !source.starts_with('/')
+                && leaf.strip_suffix(".json").is_some_and(|stem| Self::valid_binding(folder, stem)),
             "Invalid display source"
         );
-        Ok(())
+        Ok((folder, leaf))
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        Self::parts(&self.0).map(|_| ())
     }
     pub fn matches(&self, record: &Value) -> bool {
         let path = Path::new(&self.0);
@@ -386,7 +398,7 @@ impl Seed {
                 version: SEED_VERSION,
             })?)
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if public["_listing"]["live_public"] == true {
             use process_index::pins::{FIELD, Pin};
             if let Some(pin) = Pin::display_seed(record) {

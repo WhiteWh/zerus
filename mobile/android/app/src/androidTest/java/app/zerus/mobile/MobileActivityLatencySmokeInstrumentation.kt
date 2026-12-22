@@ -95,6 +95,11 @@ class MobileActivityLatencySmokeInstrumentation : Instrumentation() {
             .put("tracked", true).put("runtime_state", "live").put("process_state", "running")
             .put("activity", "idle").put("phase", "idle").put("agent", "codex")
             .put("events", JSONArray(listOf(nativeRow(900, latest))))
+        if (scenario == "backlog") {
+            val rows = JSONArray()
+            for (i in 701..899) rows.put(nativeRow(i, "Old retained reply $i"))
+            raw.put("events", rows.put(nativeRow(900, latest)))
+        }
         val queue = Any()
         val headReads = AtomicInteger()
         val inspectionReads = AtomicInteger()
@@ -185,19 +190,39 @@ class MobileActivityLatencySmokeInstrumentation : Instrumentation() {
                 }
             }
             uiAutomation.waitForIdle(200, 3_000)
-            val session = Session(target, "Long conversation fixture", "codex", "idle", "", "", 0, raw)
+            val session = Session(target, "Long conversation fixture", "codex", "idle", "", "Fixture preview", 0, raw)
+            if (scenario == "backlog") heldInspection.set(CountDownLatch(1))
             val opened = SystemClock.elapsedRealtime()
             main { model.open(session) }
+            if (scenario == "backlog") {
+                await("labeled catalog preview") { visible("Session preview") && visible("Fixture preview") }
+                check(main { !model.activityVerified && model.conversationEvents.isEmpty() })
+                heldInspection.getAndSet(null)!!.countDown()
+            }
             await("recent inspected reply is visible") { visible(latest) && main { model.activityVerified && model.readPositionReady && !model.detailBusy } }
             val openingMs = SystemClock.elapsedRealtime() - opened
             observations += "cold_recent_ms=$openingMs, head_reads=${headReads.get()}"
             check(main { model.hasOlder }) { "A bounded inspection without a truncation flag hid explicit earlier history" }
             check(main { model.unreadCount(target)==null }) { "A stale complete head claimed exact unread totals for a newer inspected reply" }
-            if (scenario != "latest") {
+            if (scenario == "backlog") {
+                check(main { model.conversationEvents.size == 200 && model.chatUnread(target) == null && model.firstUnreadEventId.isEmpty() })
+                check(!visible("Old retained reply 701"))
+                val count = inspectionReads.get()
+                heldInspection.set(CountDownLatch(1))
+                main { model.refreshActivity() }
+                await("automatic poll in flight") { inspectionReads.get() > count }
+                SystemClock.sleep(5_300)
+                check(main { model.detailBusy && !model.detailProgress && !model.conversationSync.refreshVisible &&
+                    model.chatUnread(target) == null && model.conversationEvents.size == 200 })
+                check(visible(latest) && !visible("Refreshing…"))
+                heldInspection.getAndSet(null)!!.countDown()
+                await("same tail after polling") { main { !model.detailBusy && model.chatUnread(target) == null } && visible(latest) }
+                observations += "backlog=200, long_poll_quiet=true"
+            } else if (scenario != "latest") {
                 check(headReads.get() == 0) { "Opening recent Activity started full canonical history indexing before the user requested an older page" }
                 check(openingMs < 2_000) { "Recent Activity took ${openingMs}ms despite an immediately available inspection" }
             }
-            if (scenario != "opening") {
+            if (scenario != "opening" && scenario != "backlog") {
                 await("opening reads settled") { main { !model.olderLoading && !model.detailBusy } }
                 // This is the same request path used for a restored saved viewport, after its opaque cursor is verified.
                 main {

@@ -4,6 +4,7 @@ use crate::composer::send::tests::{Fake, ready, send_hub_on, send_hub_with, stat
 use crate::composer::tests::{dir, drafts, hold, session, until};
 use crate::composer::{ComposerView, Job, SessionRef, lock};
 use serde_json::{Value, json};
+use zerus_client_core::attachments::MAX_ATTACHMENTS;
 
 fn target_session(agent: &str) -> SessionRef {
     SessionRef {
@@ -282,7 +283,7 @@ fn attachment_refusal_is_cleared_on_enqueue() {
     let store = drafts(&root);
     let (c, fake) = send_hub_on(&store);
     let view = present(&c, &fake, &target_session("codex"), "codex");
-    let files = (0..8)
+    let files = (0..MAX_ATTACHMENTS)
         .map(|n| {
             let path = root.join(format!("{n}.txt"));
             std::fs::write(&path, format!("file {n}")).unwrap();
@@ -290,24 +291,24 @@ fn attachment_refusal_is_cleared_on_enqueue() {
         })
         .collect();
     c.attach_paths(view.handle, files, Default::default());
-    let full = until(&c, |v| v.attachments.len() == 8 && !v.attaching);
+    let full = until(&c, |v| v.attachments.len() == MAX_ATTACHMENTS && !v.attaching);
     assert!(!full.status_error);
     let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
     c.paste_image(view.handle, png.to_vec(), Default::default());
     let draft = until(&c, |v| !v.attaching);
     assert!(draft.status_error);
-    assert_eq!(draft.status, "Attach up to 8 files per message.");
+    assert_eq!(draft.status, "Attach up to 32 files per message.");
 
     let send = |epoch| c.send_message(draft.handle, draft.rev, epoch, draft.text.clone(), 0, 0);
     assert!(matches!(send(draft.text_epoch - 1), SendReply::Busy));
     let unchanged = c.current().unwrap();
     assert_eq!(unchanged.status, draft.status);
-    assert_eq!(unchanged.attachments.len(), 8);
+    assert_eq!(unchanged.attachments.len(), MAX_ATTACHMENTS);
 
     let SendReply::Accepted { view, .. } = send(unchanged.text_epoch) else {
-        panic!("expected the eight accepted files to be queued");
+        panic!("expected all accepted files to be queued");
     };
-    assert_eq!(view.waiting_in_zerus[0].attachments.len(), 8);
+    assert_eq!(view.waiting_in_zerus[0].attachments.len(), MAX_ATTACHMENTS);
     assert!(view.attachments.is_empty() && view.text.is_empty());
     assert!(!view.status_error, "{}", view.status);
     assert_ne!(view.status, draft.status);

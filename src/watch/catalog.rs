@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use zerus_watch_protocol::{self as protocol, reason};
 
+mod blocks;
+pub(super) use blocks::{Builder, Reader};
+
 /// Observation timestamps that change on every listing without any change in
 /// the session. Change detection ignores them; the rows still carry them.
 pub(super) const VOLATILE_ROW: [&[&str]; 2] = [&["goal_observed_at"], &["process_work", "sampled_at"]];
@@ -140,8 +143,9 @@ pub(super) fn slots(rows: &mut [(String, Value)]) -> BTreeMap<String, Slot> {
 /// and parent resolution. Children stay expanded because decoration can
 /// mutate them. Only locally encoded, round-trippable values enter this cache.
 pub(super) struct Packed {
-    wire: Box<RawValue>,
+    wire: blocks::Wire,
     pub digest: Digest32,
+    digest_masks_clocks: bool,
     pub workspace_missing: bool,
 }
 
@@ -179,9 +183,10 @@ impl Packed {
         }
         // Most stopped rows have no observation clocks. Their exact wire
         // bytes are already the masked digest input, including key order.
-        let digest = if VOLATILE_ROW.iter().any(|path| {
+        let digest_masks_clocks = VOLATILE_ROW.iter().any(|path| {
             path.iter().try_fold(&*row, |value, field| value.get(*field)).is_some()
-        }) {
+        });
+        let digest = if digest_masks_clocks {
             row_digest(row)
         } else {
             Sha256::digest(wire.get().as_bytes()).into()
@@ -194,28 +199,36 @@ impl Packed {
             "runtime_state" | "attached" | "process_work" | "phase" |
             "terminal_supported" | "schedules" | "native_readiness"
         ));
-        Some(Self { wire, digest, workspace_missing })
+        Some(Self { wire: blocks::Wire::Plain(wire), digest, digest_masks_clocks, workspace_missing })
+    }
+
+    // The change detector can ignore clocks. Staging must include every
+    // byte of the immutable wire, even when only a clock changed.
+    pub fn wire_digest(&self, reader: &mut Reader) -> Digest32 {
+        if self.digest_masks_clocks {
+            Sha256::digest(reader.bytes(&self.wire)).into()
+        } else {
+            self.digest
+        }
     }
 
     pub fn expand(&self) -> Value {
-        serde_json::from_str(self.wire.get()).expect("immutable verified catalog JSON")
+        serde_json::from_slice(Reader::default().bytes(&self.wire)).expect("immutable verified catalog JSON")
     }
 }
 
-/// Use the same exact bytes for page sizing and transmission. The only
-/// pre-encoded rows are the immutable ones verified in Packed::new.
-pub(super) fn snapshot_item(
+pub(super) fn wire_item(
     key: &str,
     row: &Value,
-    packed: Option<&Packed>,
+    wire: Option<&RawValue>,
 ) -> serde_json::Result<Box<RawValue>> {
     #[derive(serde::Serialize)]
     struct Entry<'a, T: ?Sized> {
         key: &'a str,
         row: &'a T,
     }
-    match packed {
-        Some(body) => to_raw_value(&Entry { key, row: body.wire.as_ref() }),
+    match wire {
+        Some(body) => to_raw_value(&Entry { key, row: body }),
         None => to_raw_value(&Entry { key, row }),
     }
 }
@@ -227,14 +240,39 @@ pub(super) fn refreshable(row: &Value) -> bool {
         || (row.get("state").is_none() && row["cwd_source"] == "tmux"))
 }
 
-/// Only the indexed builder marks rows with a proven saved source.
-/// Every other row must have a unique, refreshable terminal identity.
+/// A mixed catalog can sample its tracked runs during replacement, but
+/// cannot skip full terminal probes or defer the safety listing.
+#[derive(Debug, PartialEq)]
+pub(super) enum LiveSubset {
+    Complete(Vec<usize>),
+    Checked(Vec<usize>, std::sync::Arc<crate::state::SavedChecks>),
+    Mixed(Vec<usize>),
+}
+
+impl LiveSubset {
+    pub(super) fn indices(&self) -> &[usize] {
+        match self {
+            Self::Complete(indices) | Self::Mixed(indices) | Self::Checked(indices, _) => indices,
+        }
+    }
+
+    pub(super) fn complete(&self) -> Option<&[usize]> {
+        match self {
+            Self::Complete(indices) => Some(indices),
+            Self::Mixed(_) | Self::Checked(..) => None,
+        }
+    }
+}
+
 pub(super) fn live_subset(
     rows: &[(String, Value)],
     slots: &BTreeMap<String, Slot>,
     by_name: &BTreeMap<String, Vec<usize>>,
-) -> Option<Vec<usize>> {
+    mut checks: crate::state::SavedChecks,
+) -> Option<LiveSubset> {
     let mut live = Vec::new();
+    let mut mixed = false;
+    let mut checked = false;
     if !slots.values().any(|slot| slot.saved_source.is_some()) {
         return None;
     }
@@ -243,14 +281,37 @@ pub(super) fn live_subset(
             continue;
         }
         let name = row["name"].as_str()?;
-        if live.len() >= 128 || name.is_empty() || by_name.get(name)?.len() != 1
-            || !refreshable(row) || super::source::native(name)
+        if name.is_empty() || by_name.get(name)?.len() != 1 {
+            return None;
+        }
+        if row["cwd_source"] == "saved" {
+            if !checks.bind(key, row, index) {
+                return None;
+            }
+            checked = true;
+            continue;
+        }
+        // A plain terminal has no binding to refresh. Never publish it
+        // from the live read. The full structure check still includes it.
+        if key.strip_prefix("name:") == Some(name) && row["cwd_source"] == "tmux"
+            && row["tracked"].is_null() && row["run_id"].is_null() && row["state"].is_null()
         {
+            mixed = true;
+            continue;
+        }
+        if live.len() >= 128 || !refreshable(row) || super::source::native(name) {
             return None;
         }
         live.push(index);
     }
-    Some(live)
+    if checked {
+        return (!mixed && checks.complete()).then(|| LiveSubset::Checked(live, checks.into()));
+    }
+    if mixed {
+        (1..=super::LIVE_REFRESH_LIMIT).contains(&live.len()).then_some(LiveSubset::Mixed(live))
+    } else {
+        Some(LiveSubset::Complete(live))
+    }
 }
 
 impl Sent {
@@ -421,21 +482,53 @@ mod tests {
         ]}));
         let slots = slots(&mut rows);
         let mut names = BTreeMap::from([("codex/p/live".to_owned(), vec![0])]);
-        assert_eq!(live_subset(&rows, &slots, &names), Some(vec![0]));
+        assert_eq!(live_subset(&rows, &slots, &names, Default::default()), Some(LiveSubset::Complete(vec![0])));
         rows[0].1.as_object_mut().unwrap().remove("state");
-        assert!(live_subset(&rows, &slots, &names).is_none());
+        assert!(live_subset(&rows, &slots, &names, Default::default()).is_none());
         rows[0].1["cwd_source"] = json!("tmux");
-        assert_eq!(live_subset(&rows, &slots, &names), Some(vec![0]));
+        assert_eq!(live_subset(&rows, &slots, &names, Default::default()), Some(LiveSubset::Complete(vec![0])));
         for state in [Value::Null, json!("paused"), json!("stopped")] {
             rows[0].1["state"] = state;
-            assert!(live_subset(&rows, &slots, &names).is_none());
+            assert!(live_subset(&rows, &slots, &names, Default::default()).is_none());
         }
         rows[0].1.as_object_mut().unwrap().remove("state");
         names.get_mut("codex/p/live").unwrap().push(1);
-        assert!(live_subset(&rows, &slots, &names).is_none());
+        assert!(live_subset(&rows, &slots, &names, Default::default()).is_none());
         names.get_mut("codex/p/live").unwrap().pop();
         rows[0].1["tracked"] = false.into();
-        assert!(live_subset(&rows, &slots, &names).is_none());
+        assert!(live_subset(&rows, &slots, &names, Default::default()).is_none());
+    }
+
+    #[test]
+    fn plain_terminals_allow_only_bounded_tracked_samples_with_a_saved_source() {
+        let selection = |count: usize, plain: Value, certified: bool| {
+            let mut sessions = vec![plain];
+            for i in 0..count {
+                sessions.push(json!({"name":format!("codex/p/live-{i}"), "run_id":format!("r{i}"),
+                    "tracked":true, "cwd_source":"tmux"}));
+            }
+            if certified {
+                sessions.push(json!({"name":"saved","run_id":"old","_watch_saved_source":"old.json"}));
+            }
+            let (mut rows, _) = split(json!({"sessions":sessions}));
+            let slots = slots(&mut rows);
+            let mut names = BTreeMap::<String, Vec<usize>>::new();
+            for (i, (_, row)) in rows.iter().enumerate() {
+                names.entry(row["name"].as_str().unwrap().to_owned()).or_default().push(i);
+            }
+            live_subset(&rows, &slots, &names, Default::default())
+        };
+        let plain = json!({"name":"shell","cwd_source":"tmux"});
+        assert_eq!(selection(2, plain.clone(), true), Some(LiveSubset::Mixed(vec![1, 2])));
+        assert!(selection(0, plain.clone(), true).is_none());
+        assert!(selection(1, plain.clone(), false).is_none());
+        assert!(selection(super::super::LIVE_REFRESH_LIMIT + 1, plain.clone(), true).is_none());
+        for (field, value) in [("run_id", "foreign"), ("state", "paused"), ("cwd_source", "saved"),
+                               ("name", "codex/p/live-0")] {
+            let mut changed = plain.clone();
+            changed[field] = json!(value);
+            assert!(selection(1, changed, true).is_none());
+        }
     }
 
     #[test]
@@ -454,9 +547,10 @@ mod tests {
             cursor: i64::MAX,
         });
         let packed = Packed::new(&mut saved).unwrap();
+        let mut reader = Reader::default();
         let items = [
-            snapshot_item(key, &saved, Some(&packed)).unwrap(),
-            snapshot_item("run:b", &live, None).unwrap(),
+            reader.item(key, &saved, Some(&packed)).unwrap(),
+            reader.item("run:b", &live, None).unwrap(),
         ];
         let wire = protocol::encode_catalog_snapshot(&items, 5, true, i64::MAX).unwrap();
         assert_eq!(wire, protocol::encode_body(&normal).unwrap());

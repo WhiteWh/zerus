@@ -145,11 +145,20 @@ function Header() {
   const copies = createMemo(() => copyEntries(s(), details()));
   const mark = createMemo(() => markEntry(s()));
   const slot = () => headerClearSlot(!subagentOpen() && !isRetiredAgy(s(), details()), s().state);
-  const fresh = createMemo(() => freshActionEntry(s(), true));
-  // Clear session goes through the composer's clear_context (Qt's clearContext): its dialog shows the identity it sends back.
-  const clear = () => composer.view()?.clear;
-  const clearEntry = (): MenuEntry => ({
-    label: tr("Clear session…"), icon: "clear", disabled: !clear()?.enabled, hint: clear()?.reason || undefined, action: () => composer.openClear(),
+  const resume = () => slot() === "fresh" && !act().change.disabled ? act().change : undefined;
+  // Keep one toolbar button mounted while its action changes with the session.
+  const contextAction = createMemo(() => {
+    const kind = slot();
+    if (kind === "fresh") {
+      const item = freshActionEntry(s(), true);
+      return item && { item, label: item.label, tip: item.label };
+    }
+    if (kind === "clear") {
+      const clear = composer.view()?.clear;
+      const item = { label: tr("Clear session…"), icon: "clear", disabled: !clear?.enabled,
+        hint: clear?.reason || undefined, action: () => composer.openClear() };
+      return { item, label: clear?.running ? tr("Clearing…") : tr("Clear session"), tip: item.hint || tr("Clear session") };
+    }
   });
   const actions = (): MenuEntry[] => [
     folders().folder,
@@ -166,10 +175,10 @@ function Header() {
     copies().folder,
     ...expandedEntries(s()),
     ...(nativeEntry(s()) ? [nativeEntry(s())!] : []),
-    act().change,
+    ...(resume() ? [] : [act().change]),
     ...(mark() ? [mark()!] : []),
     { separator: true },
-    ...(slot() === "fresh" && fresh() ? [fresh()!] : slot() === "clear" ? [clearEntry()] : []),
+    ...(contextAction() ? [contextAction()!.item] : []),
     ...sessionEndEntries(act()),
   ];
   return (
@@ -191,10 +200,10 @@ function Header() {
         <button class="icon-btn" data-tip={folders().folder.hint} aria-label={tr("Open session folder in file manager")} disabled={folders().folder.disabled} onClick={() => folders().folder.action?.()}><Icon name="folder-open" size={16} /></button>
         <button class="icon-btn" data-tip={tr("Open shell in session folder")} aria-label={tr("Open shell in session folder")} disabled={folders().shell.disabled} onClick={() => folders().shell.action?.()}><Icon name="square-terminal" size={16} /></button>
         <button class="icon-btn" data-tip={identity().caption} aria-label={identity().caption} disabled={!identity().value} onClick={copyId}><Icon name="copy" size={15} /></button>
-        <Show when={slot() === "clear"}>
-          <button class="icon-btn" data-tip={clear()?.reason || tr("Clear session")}
-            aria-label={clear()?.running ? tr("Clearing…") : tr("Clear session")} disabled={!clear()?.enabled} onClick={() => composer.openClear()}><Icon name="clear" size={15} /></button>
-        </Show>
+        <Show when={contextAction()}>{(context) =>
+          <button type="button" class="icon-btn" data-tip={context().tip} aria-label={context().label}
+            disabled={context().item.disabled} onClick={() => context().item.action()}><Icon name="clear" size={15} /></button>
+        }</Show>
         <Show when={!subagentOpen() && (s().status === "ended" || s().state === "archived")}><button class="btn small primary" title={act().change.hint} disabled={act().change.disabled} onClick={() => act().change.action()}><Icon name="play" size={12} />{tr("Restore")}</button></Show>
         <button class="icon-btn" data-tip={tr("Session actions")} aria-label={tr("Session actions")} onClick={(e) => setMenu({ x: e.clientX - 200, y: e.clientY + 12, items: actions() })}><Icon name="ellipsis" size={16} /></button>
         <TeamHelpButton />

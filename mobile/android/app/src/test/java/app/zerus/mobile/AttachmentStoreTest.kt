@@ -1,6 +1,7 @@
 package app.zerus.mobile
 
 import kotlinx.coroutines.CancellationException
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -78,7 +79,26 @@ class AttachmentStoreTest {
             .message!!.contains("20 MiB"))
         assertEquals(0, root.listFiles()!!.size)
         assertTrue(failure { files.copyFrom(ByteArrayInputStream(byteArrayOf(1)), "small.bin", null,
-            List(8) { metadata() }) }.message!!.contains("8 files"))
+            List(AttachmentPolicy.MAX_FILES) { metadata() }) }.message!!.contains("32 files"))
+    }
+
+    @Test fun gatewayLimitsApplyToNewMessagesWithoutInvalidatingDrafts() {
+        fun limit(count: Any) = AttachmentPolicy.messageLimit(
+            JSONObject().put("attachment_limits", JSONObject().put("max_count", count)))
+        assertEquals(8, AttachmentPolicy.messageLimit(null))
+        assertEquals(8, AttachmentPolicy.messageLimit(JSONObject()))
+        assertEquals(8, limit("32"))
+        assertEquals(8, limit(32.5))
+        assertEquals(32, limit(Long.MAX_VALUE))
+        assertEquals(0, limit(-1))
+        assertEquals("", AttachmentPolicy.limitReason(0, limit(0)))
+        assertTrue(AttachmentPolicy.limitReason(1, limit(0)).isNotBlank())
+        assertEquals("", AttachmentPolicy.limitReason(8, limit(8)))
+        assertTrue(AttachmentPolicy.limitReason(9, limit(8)).contains("8 files"))
+        val saved = List(32) { metadata() }
+        assertTrue(AttachmentPolicy.limitReason(saved.size, limit(8)).isNotBlank())
+        assertEquals("", AttachmentPolicy.limitReason(saved.size, limit(32)))
+        assertEquals(saved.sumOf { it.bytes }, AttachmentPolicy.selection(saved))
     }
 
     @Test fun cancellationAndReadFailureCleanAllPartialFiles() {

@@ -51,7 +51,18 @@ public struct DisplayedAttachment: Codable, Hashable, Sendable {
 }
 
 public enum AttachmentPolicy {
-    public static let maxFiles = 8
+    public static let maxFiles = 32
+    public static let maxTaskFiles = 8
+
+    // The local format accepts up to 32 files even when the selected relay
+    // accepts fewer. Preserve existing drafts and history across relay changes.
+    public static func messageLimit(_ capabilities: JSONObject?) -> Int {
+        guard let limits = capabilities?.object("attachment_limits"),
+              case .int(let count)? = limits["max_count"] else { return 8 }
+        return Int(min(Int64(maxFiles), max(0, count)))
+    }
+
+    public static let fileLimitMessage = "Attach at most \(maxFiles) files."
     public static let maxFileBytes: Int64 = 10 * 1024 * 1024
     public static let maxTotalBytes: Int64 = 20 * 1024 * 1024
     public static let maxTextBytes = 65_536
@@ -101,7 +112,7 @@ public enum AttachmentPolicy {
 
     @discardableResult
     public static func selection(_ values: [Attachment], adding: Bool = false) throws -> Int64 {
-        if values.count + (adding ? 1 : 0) > maxFiles { throw ZerusError.invalid("Attach at most 8 files.") }
+        if values.count + (adding ? 1 : 0) > maxFiles { throw ZerusError.invalid(fileLimitMessage) }
         if Set(values.map(\.id)).count != values.count { throw ZerusError.invalid("The same attachment cannot appear twice.") }
         for value in values { try validate(value) }
         let total = values.reduce(Int64(0)) { $0 + $1.bytes }

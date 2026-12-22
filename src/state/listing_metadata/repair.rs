@@ -1,7 +1,8 @@
 use super::*;
+use super::accounting::{CensusReason, CloneReason, Started};
 mod decode;
 use anyhow::Context;
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, sync::Arc};
 
 const STEP_BYTES: usize = 16 << 20;
 const STEP_ENTRIES: usize = 256;
@@ -9,28 +10,105 @@ const STEP_ROWS: usize = 128;
 const MEMBERSHIP_ENTRIES: usize = 64 << 10;
 const READ_MEMBERSHIP_BUDGET: Duration = Duration::from_millis(250);
 const WORKER_MEMBERSHIP_BUDGET: Duration = Duration::from_secs(5);
-const CONTROL_DIRS: [&str; 3] = ["renames", "name_routes", "labels"];
-#[cfg(all(test, target_os = "linux"))]
+pub(super) const CONTROL_DIRS: [&str; 3] = ["renames", "name_routes", "labels"];
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 type PointCommitHook = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+
+// Exact file observations from this publisher's active proof interval.
+// The frontier limits the interval to 32 revisions and 512 KiB, even
+// when one prompt burst arrives in multiple native drains.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct LiveProof {
+    cut: coverage::Cut,
+    rows: BTreeMap<String, (i64, String, String)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointPass {
+    Initial,
+    Redrain,
+    #[cfg(target_os = "macos")]
+    Restage,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Prepared {
+    batch: changes::Batch,
+    pass: PointPass,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum PointResult {
+    Published,
+    Unchanged,
+    Rejected(CloneReason),
+    #[cfg(target_os = "macos")]
+    Interrupted(CloneReason),
+}
+
+// On Darwin an unrelated cache write can change the root timestamp
+// immediately before a hook tries to reserve its binding. Checking all
+// the files while holding its gate can exhaust the hook's entire retry
+// budget. Carry just the result of one pinned check to the next slice.
+#[cfg(target_os = "macos")]
+enum MembershipCheck {
+    Unverified,
+    Verified { cut: coverage::Cut, recorded: String, observed: String },
+}
+
+#[cfg(target_os = "macos")]
+impl MembershipCheck {
+    fn read(root: &Path, cut: &coverage::Cut, recorded: &str, observed: &str) -> anyhow::Result<Self> {
+        let reader = Store::read_watch_index(root, Some(cut.database))?;
+        if reader.active_cut()?.as_ref() != Some(cut) || !reader.covers(cut)
+            || !recorded_membership_matches(&reader, recorded, observed, false, false, WORKER_MEMBERSHIP_BUDGET)?
+        {
+            return Ok(Self::Unverified);
+        }
+        Ok(Self::Verified {
+            cut: cut.clone(), recorded: recorded.to_owned(), observed: observed.to_owned(),
+        })
+    }
+
+    fn matches(&self, active: Option<&coverage::Cut>, before: &str, now: &str) -> bool {
+        matches!(self, Self::Verified { cut, recorded, observed }
+            if active == Some(cut) && recorded == before && observed == now)
+    }
+}
+
 pub(in crate::state) struct Background {
     root: PathBuf,
     storage: store::Index,
     index: Option<(String, (u64, u64))>,
     iterator: Option<(i64, i64, fs::ReadDir)>,
     changes: Option<changes::Changes>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    prepared: Option<Prepared>,
+    #[cfg(target_os = "macos")]
+    membership: Option<MembershipCheck>,
     covered_cut: Option<coverage::Cut>,
+    next_census: CensusReason,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    live_proof: Option<LiveProof>,
     deferred_rename: Option<DeferredRename>,
     decoders: decode::Pool,
+    #[cfg(unix)]
+    census_pager: Option<store::CensusPager>,
     // Keep SQLite from checkpointing and recreating the WAL on every
     // short census slice. This connection holds neither a snapshot nor
     // the publisher gate. All work still uses a freshly verified Store.
     census_reader: Option<Store>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) before_point_commit: Option<PointCommitHook>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) next_point_budget: Option<Duration>,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) after_idle_drain: Option<PointCommitHook>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) during_idle_settle: Option<PointCommitHook>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) before_membership: Option<PointCommitHook>,
 }
 #[derive(Default, Debug)]
 pub(in crate::state) struct Stats {
@@ -38,12 +116,18 @@ pub(in crate::state) struct Stats {
     pub bytes: usize,
     pub rows: usize,
     pub cloned_rows: usize,
+    pub(super) started: Option<Started>,
     pub(super) published_cut: Option<coverage::Cut>,
     pub seed_bytes: usize,
+    pub wal_busy: bool,
+    pub continuing: bool,
     pub done: bool,
     pub complete: bool,
 }
 struct Scan {
+    // Sampled in the same immediate transaction as project(). No other
+    // writer can reserve an intent until this slice has released the gate.
+    has_intents: bool,
     generation: i64,
     phase: i64,
     folder: i64,
@@ -55,8 +139,10 @@ struct Scan {
     base: i64,
 }
 fn scan(db: &Connection) -> anyhow::Result<Option<Scan>> {
-    Ok(db.query_row("SELECT generation,phase,folder,after_key,dirs,writes,gap,problems,base FROM scan WHERE id=1",[],|r|Ok(Scan{
+    Ok(db.query_row("SELECT generation,phase,folder,after_key,dirs,writes,gap,problems,base,
+        EXISTS(SELECT 1 FROM intents) FROM scan WHERE id=1",[],|r|Ok(Scan{
         generation:r.get(0)?,phase:r.get(1)?,folder:r.get(2)?,after:r.get(3)?,dirs:r.get(4)?,writes:r.get(5)?,gap:r.get(6)?,problems:r.get(7)?,base:r.get(8)?,
+        has_intents: r.get(9)?,
     })).optional()?)
 }
 // Directory identities and metadata surround each bounded census.
@@ -436,7 +522,7 @@ fn begin(store: &Store, base: i64) -> anyhow::Result<Scan> {
     store
         .db
         .execute("UPDATE meta SET ready=0,serial=serial+1 WHERE id=1", [])?;
-    let generation = if cfg!(target_os = "linux") {
+    let generation = if cfg!(any(target_os = "linux", target_os = "macos")) {
         "INSERT INTO generations(generation,complete,dirs,gap,epoch) SELECT serial,0,?1,?2,epoch FROM meta WHERE id=1"
     } else {
         "INSERT INTO generations(generation,complete,dirs,gap) SELECT serial,0,?1,?2 FROM meta WHERE id=1"
@@ -541,25 +627,60 @@ impl WriterSeeds {
     }
 }
 
-fn observe(
-    store: &Store,
-    key: &Key,
-    stats: &mut Stats,
-    census: Option<(&WriterSeeds, &mut decode::Pool)>,
-) -> anyhow::Result<Observation> {
-    key.validate()?;
+// Only the ordered queue shares a directory, within one transaction and
+// one page. Reads still verify its identity and reopen each leaf.
+struct QueuePage<'a> {
+    writers: &'a WriterSeeds,
+    pool: &'a mut decode::Pool,
+    parent: Option<Arc<Directory>>,
+    has_sources: bool,
+    parallel_small: bool,
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn queue_page_rechecks_each_leaf_and_rejects_a_replaced_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::platform::canonical(tmp.path()).unwrap();
+    Directory::open(&root).unwrap().ensure_child("listing-metadata").unwrap()
+        .replace_file("enabled", b"1\n").unwrap();
+    let store = Store::open(&root).unwrap();
+    let mut pool = decode::Pool::default();
+    let writers = WriterSeeds::default();
+    let mut page = QueuePage { writers: &writers, pool: &mut pool, parent: None, has_sources: false, parallel_small: false };
+    let mut stats = Stats::default();
+    let name = "codex/example/pinned";
+    let leaf = format!("{}.json", storage::label_key(name));
+    let folder = root.join("bindings");
+    fs::create_dir(&folder).unwrap();
+    let key = Key(format!("bindings/{leaf}"));
+    let record = json!({"version":1,"name":name,"agent":"codex","phase":"idle"});
+    let read = |key: &Key, page: &mut QueuePage<'_>, stats: &mut Stats| {
+        observe(&store, key, stats, Some(page))
+    };
+    fs::write(root.join(&leaf), record.to_string()).unwrap();
+    assert!(matches!(read(&Key(leaf.clone()), &mut page, &mut stats), Ok(Observation::Known { seed: Some(_), .. })));
+    fs::write(folder.join(&leaf), record.to_string()).unwrap();
+    assert!(matches!(read(&key, &mut page, &mut stats), Ok(Observation::Known { seed: Some(_), .. })));
+    let parent = page.parent.clone().unwrap();
+    assert_eq!(parent.path, folder);
+    fs::remove_file(folder.join(&leaf)).unwrap();
+    assert!(matches!(read(&key, &mut page, &mut stats), Ok(Observation::Known { stamp: None, .. })));
+    assert!(Arc::ptr_eq(&parent, page.parent.as_ref().unwrap()));
+    fs::rename(&folder, root.join("old")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join(&leaf), record.to_string()).unwrap();
+    assert!(read(&key, &mut page, &mut stats).is_err());
+}
+
+fn open_parent(store: &Store, folder: &Path) -> anyhow::Result<Option<Arc<Directory>>> {
     let mut parent = checked(Directory::open_listing(&store.root.path))?;
-    let relative = Path::new(&key.0);
-    for part in relative.parent().unwrap().components() {
+    for part in folder.components() {
         let name = part.as_os_str().to_str().unwrap();
         match fs::symlink_metadata(parent.path.join(name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 store.verify()?;
-                return Ok(Observation::Known {
-                    seed: None,
-                    stamp: None,
-                    shadow: false,
-                });
+                return Ok(None);
             }
             Err(e) => return Err(e.into()),
             Ok(m) => anyhow::ensure!(
@@ -569,26 +690,56 @@ fn observe(
         }
         parent = checked(parent.child(name))?;
     }
-    let path = parent.path.join(relative.file_name().unwrap());
-    let file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            checked(parent.verify_listing())?;
-            return Ok(Observation::Known {
-                seed: None,
-                stamp: None,
-                shadow: false,
-            });
+    Ok(Some(Arc::new(parent)))
+}
+
+fn observe(
+    store: &Store,
+    key: &Key,
+    stats: &mut Stats,
+    census: Option<&mut QueuePage<'_>>,
+) -> anyhow::Result<Observation> {
+    observe_binding(store, key, stats, census, true)
+}
+
+fn observe_binding(
+    store: &Store,
+    key: &Key,
+    stats: &mut Stats,
+    mut census: Option<&mut QueuePage<'_>>,
+    allow_cached: bool,
+) -> anyhow::Result<Observation> {
+    let (folder, name) = Key::parts(&key.0)?;
+    let folder = Path::new(folder);
+    let pinned = census.as_ref().and_then(|page| page.parent.as_ref())
+        .filter(|dir| dir.path.strip_prefix(&store.root.path).ok() == Some(folder));
+    let parent = if let Some(parent) = pinned {
+        Arc::clone(parent)
+    } else {
+        let Some(parent) = open_parent(store, folder)? else {
+            return Ok(Observation::Known { seed: None, stamp: None, shadow: false });
+        };
+        if let Some(page) = &mut census {
+            page.parent = Some(Arc::clone(&parent));
         }
-        Err(e) => return Err(e.into()),
+        parent
     };
+    let Some(file) = checked(parent.open_existing_optional(name))? else {
+        checked(parent.verify_listing())?;
+        return Ok(Observation::Known { seed: None, stamp: None, shadow: false });
+    };
+    let path = parent.path.join(name);
     let (stamp, length) = store::version_and_length(&file)?;
     anyhow::ensure!(
         length <= storage::ID_RECORD_BYTES,
         "Display source exceeds the saved-record bound"
     );
-    if let Some((seed, projected)) = cached_source(store, key, &stamp)?
-        .or_else(|| census.as_ref()?.0.get(store, key, &stamp))
+    let cached = if allow_cached && census.as_ref().is_none_or(|page| page.has_sources) {
+        cached_source(store, key, &stamp)?
+    } else {
+        None
+    };
+    if let Some((seed, projected)) = cached.or_else(|| census.as_ref()?.writers.get(store, key, &stamp))
     {
         if projected.get("damaged").is_some() {
             damage::legacy_route_absent(&store.root, key)?;
@@ -613,8 +764,8 @@ fn observe(
         return Ok(Observation::Later);
     }
     let input = decode::Input { parent, path, file, length, stamp };
-    let input = if let Some((_, pool)) = census {
-        match pool.submit(key, input) {
+    let input = if let Some(page) = census {
+        match page.pool.submit(key, input, page.parallel_small) {
             decode::Submission::Queued(slot) => {
                 // Charge the entire reservation before scheduling the next
                 // source, even if this read fails or its result is discarded.
@@ -680,8 +831,10 @@ fn project(
                  ON CONFLICT(source) DO UPDATE SET seed=excluded.seed,stamp=excluded.stamp,
                  revision=excluded.revision,tombstone=excluded.tombstone,issue=NULL",
             )?.execute(params![key.0, seed, stamp, i64::from(stamp.is_none())])?;
-            store.db.prepare_cached("DELETE FROM intents WHERE source=?1")?.execute([&key.0])?;
-            #[cfg(target_os = "linux")]
+            if s.has_intents {
+                store.db.prepare_cached("DELETE FROM intents WHERE source=?1")?.execute([&key.0])?;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Store::record_change(
                 &store.db, key, seed.as_deref(), stamp.as_deref(), stamp.is_none() || shadow,
             )?;
@@ -704,7 +857,7 @@ fn project(
     stats.rows += 1;
     Ok(true)
 }
-// Read at most four records ahead, only in the initial queue phase.
+// Read ahead only in the initial queue phase.
 // Charge each read immediately. A later byte or seed limit leaves the
 // cursor before the first uncommitted key, including any prefetched rows.
 fn project_queue(
@@ -716,17 +869,31 @@ fn project_queue(
     pool: &mut decode::Pool,
     until: Instant,
 ) -> anyhow::Result<bool> {
+    // Queue keys increase strictly. If no local source remains above the
+    // cursor, inserts of earlier keys cannot turn a later miss into a hit.
+    // Probe again on every page, still checking the independent writer cache.
+    let has_sources: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE source>?1)",
+        [&s.after], |row| row.get(0),
+    )?;
+    let parallel_small = !has_sources && names.len() == STEP_ROWS;
+    let mut page = QueuePage { writers, pool, parent: None, has_sources, parallel_small };
     let mut pending = std::collections::VecDeque::new();
     let mut names = names.into_iter();
+    let mut exhausted = false;
     loop {
         while pending.len() < decode::WINDOW
+            && !exhausted
             && stats.entries + pending.len() < STEP_ENTRIES
             && stats.rows + pending.len() < STEP_ROWS
             && Instant::now() < until
         {
             let Some(name) = names.next() else { break };
             let key = Key(name);
-            let item = observe(store, &key, stats, Some((writers, pool)));
+            let item = observe(store, &key, stats, Some(&mut page));
+            // A reservation that cannot fit will stop this page when its
+            // turn comes. Do not speculatively open any later source.
+            exhausted = matches!(item, Ok(Observation::Later));
             let scheduled = matches!(item, Ok(Observation::Pending(..)));
             pending.push_back((key, item));
             if !scheduled {
@@ -774,7 +941,7 @@ fn collect(store: &Store, until: Instant) -> anyhow::Result<()> {
     let failed:Option<i64>=store.db.query_row("SELECT generation FROM generations WHERE complete=0 AND generation!=?1 ORDER BY generation LIMIT 1",[scanning.unwrap_or(-1)],|r|r.get(0)).optional()?;
     let old:Option<i64>=store.db.query_row("SELECT generation FROM generations WHERE complete=1 AND generation<?1 ORDER BY generation LIMIT 1",[previous.unwrap_or(-1)],|r|r.get(0)).optional()?;
     if let Some(generation) = failed.or(old) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         store.db.execute(
             "UPDATE source_change_state SET floor=max(floor,(SELECT high_water FROM generations WHERE generation=?1)) WHERE id=1",
             [generation],
@@ -815,7 +982,7 @@ fn collect(store: &Store, until: Instant) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn same_point_namespace(old: &str, new: &str, key: &Key) -> anyhow::Result<bool> {
     let old: Vec<Value> = serde_json::from_str(old)?;
     let new: Vec<Value> = serde_json::from_str(new)?;
@@ -839,19 +1006,66 @@ pub(super) fn saved_prompt_eligible(key: &Key, record: &Value) -> bool {
         || record["rename_shadow"] == true)
 }
 
-pub(super) fn saved_prompt_change(key: &Key, old: &str, new: &str) -> anyhow::Result<bool> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn live_activity_eligible(key: &Key, record: &Value) -> bool {
+    !key.0.starts_with("dsh/") && !key.0.starts_with("opencode/")
+        && matches!(string(record, "agent"), "codex" | "claude")
+        && matches!(string(record, "backend"), "" | "tmux")
+        && matches!(string(record, "state"), "" | "running")
+        && matches!((string(record, "phase"), string(record, "activity")),
+            ("idle", "idle") | ("working" | "tool", "busy"))
+        && !string(record, "conversation_id").is_empty()
+        && !string(record, "pane").is_empty()
+        && record["rename_shadow"] != true
+        && record["_listing"]["live_public"] == true
+        && record["_listing"]["requires_canonical"] == false
+        && record["_listing"]["process_pin_checked"] == true
+        && process_index::pins::Pin::display_seed(record).is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PointChange {
+    Saved,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Live,
+}
+
+pub(super) fn point_change(key: &Key, old: &str, new: &str) -> anyhow::Result<Option<PointChange>> {
     let mut before = Seed::decode(key, old)?;
     let mut after = Seed::decode(key, new)?;
-    if !saved_prompt_eligible(key, &before["record"]) {
-        return Ok(false);
-    }
+    let kind = if saved_prompt_eligible(key, &before["record"]) {
+        PointChange::Saved
+    } else {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Ok(None);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if live_activity_eligible(key, &before["record"]) && live_activity_eligible(key, &after["record"]) {
+            PointChange::Live
+        } else {
+            return Ok(None);
+        }
+    };
     let before = before["record"].as_object_mut().unwrap();
     let after = after["record"].as_object_mut().unwrap();
     for row in [&mut *before, &mut *after] {
         row.remove("prompt");
         row.remove("updated");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if kind == PointChange::Live {
+            // Never ignore changes in ownership, launch pins, routing,
+            // approvals, reply identity or the public classification.
+            for field in [
+                "activity", "phase", "last_event_at", "last_main_progress_at", "turn_started",
+                // Only the bounded display roster (name, detail, start)
+                // is projected. Watch still re-reads the live binding.
+                "active_tools", "main_done", "last_error", "last_message", "recovery_user_text", "recovery_user_at",
+                "recovery_success_at",
+            ] {
+                row.remove(field);
+            }
+        }
     }
-    Ok(before == after)
+    Ok((before == after).then_some(kind))
 }
 
 /// A short drain can itself observe the middle of a burst. Continue
@@ -870,18 +1084,26 @@ fn settle_batch(
         }
         let delay = Duration::from_millis(if round == 0 { 4 } else { 8 });
         let extra = sample(STEP_ENTRIES - batch.entries, delay)?;
-        batch.entries += extra.entries;
-        batch.caught_up = extra.caught_up;
-        batch.restart |= extra.restart;
-        batch.rename |= extra.rename;
-        batch.keys.extend(extra.keys);
-        batch.keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        batch.keys.dedup_by(|a, b| a.0 == b.0);
-        if extra.entries == 0 {
+        if !extend_batch(batch, extra) {
             break;
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn extend_batch(batch: &mut changes::Batch, extra: changes::Batch) -> bool {
+    batch.entries += extra.entries;
+    batch.caught_up = extra.caught_up;
+    batch.restart |= extra.restart;
+    batch.rename |= extra.rename;
+    if extra.entries == 0 {
+        return false;
+    }
+    batch.keys.extend(extra.keys);
+    batch.keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    batch.keys.dedup_by(|a, b| a.0 == b.0);
+    true
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -910,42 +1132,74 @@ fn burst_drains_stop_on_quiet_loss_or_budget_and_deduplicate_across_samples() {
     assert_eq!(batch.entries, 2);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn point_delivery(
+    changes: &mut changes::Changes, batch: &mut changes::Batch, _until: Instant,
+) -> anyhow::Result<bool> {
+    #[cfg(target_os = "linux")]
+    let extra = changes.drain(STEP_ENTRIES - batch.entries)?;
+    #[cfg(target_os = "macos")]
+    let extra = changes.point_barrier(STEP_ENTRIES - batch.entries, _until)?;
+    // The Darwin sentinel itself is an event. Every source event, even
+    // a duplicate of a staged key, still invalidates the transaction.
+    #[cfg(target_os = "macos")]
+    let quiet = extra.keys.is_empty();
+    #[cfg(target_os = "linux")]
+    let quiet = extra.entries == 0;
+    extend_batch(batch, extra);
+    // A replacement may have arrived after the sentinel was written.
+    // Require a new delivery barrier for the enlarged set before retrying.
+    #[cfg(target_os = "macos")]
+    if !quiet {
+        batch.caught_up = false;
+    }
+    Ok(quiet)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn try_point(
     store: &Store,
     coverage: &Directory,
     changes: &mut changes::Changes,
-    batch: &mut changes::Batch,
+    candidate: &mut Prepared,
     stats: &mut Stats,
+    live_proof: &mut Option<LiveProof>,
     #[cfg(test)] before_commit: &mut Option<PointCommitHook>,
-    #[cfg(test)] point_budget: Option<Duration>,
-) -> anyhow::Result<bool> {
-    if store.index != store::Index::Certified || !batch.caught_up || batch.restart || batch.keys.is_empty()
-        || batch.keys.len() > point::PROOF_ROWS as usize {
-        return Ok(false);
+    until: Instant,
+) -> anyhow::Result<PointResult> {
+    let batch = &mut candidate.batch;
+    if store.index != store::Index::Certified || !batch.caught_up || batch.restart || batch.keys.is_empty() {
+        return Ok(PointResult::Rejected(CloneReason::FeedBehind));
     }
-    let Some(cut) = store.active_cut()? else { return Ok(false) };
+    if batch.keys.len() > point::PROOF_ROWS as usize {
+        return Ok(PointResult::Rejected(CloneReason::KeyLimit));
+    }
+    let Some(cut) = store.active_cut()? else { return Ok(PointResult::Rejected(CloneReason::Cut)) };
     let (ready, revision, old_dirs, old_gap): (bool, i64, String, String) = store.db.query_row(
         "SELECT m.ready,m.revision,g.dirs,g.gap FROM meta m JOIN generations g ON g.generation=m.generation WHERE m.id=1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     if !ready || revision != cut.high_water || !store.matches_certificate(&cut) {
-        return Ok(false);
+        return Ok(PointResult::Rejected(CloneReason::Cut));
     }
     let dirs = directories(store)?;
     let gap = gap_stamp(store)?;
-    let budget = Duration::from_millis(50);
-    #[cfg(test)]
-    let budget = point_budget.unwrap_or(budget);
-    let until = Instant::now() + budget;
     let mut replacements = Vec::new();
     let mut replacement_charge = 0;
     let mut retained_charge = 0;
     let mut seed_bytes = 0;
+    let mut kind = None;
     for key in &batch.keys {
-        if Instant::now() >= until || gap != old_gap || !same_point_namespace(&old_dirs, &dirs, key)? {
-            return Ok(false);
+        if Instant::now() >= until {
+            return Ok(PointResult::Rejected(CloneReason::Deadline));
+        }
+        if gap != old_gap {
+            return Ok(PointResult::Rejected(CloneReason::Gap));
+        }
+        if !same_point_namespace(&old_dirs, &dirs, key)? {
+            return Ok(PointResult::Rejected(CloneReason::Namespace));
         }
         let Some((old_seed, old_stamp, from_revision)): Option<(String, String, i64)> = store.db.query_row(
             "SELECT p.seed,p.stamp,s.revision FROM snapshots p JOIN sources s ON s.source=p.source
@@ -954,39 +1208,102 @@ fn try_point(
                AND length(CAST(p.seed AS BLOB))<=262144 AND length(CAST(p.stamp AS BLOB))<=1024",
             params![cut.generation, key.0, revision],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional()? else { return Ok(false) };
-        let Ok(Observation::Known { seed: Some(seed), stamp: Some(stamp), .. }) = observe(store, key, stats, None) else {
-            return Ok(false);
+        ).optional()? else { return Ok(PointResult::Rejected(CloneReason::MissingBase)) };
+        // A single hint can be a delayed duplicate. Compare against freshly
+        // decoded bytes, never a seed looked up by the very stamp in question.
+        let single = batch.keys.len() == 1;
+        let Ok(Observation::Known { seed: Some(seed), stamp: Some(stamp), .. }) =
+            observe_binding(store, key, stats, None, !single)
+        else {
+            return Ok(PointResult::Rejected(CloneReason::Observation));
         };
-        if stamp == old_stamp || !saved_prompt_change(key, &old_seed, &seed).unwrap_or(false) {
-            return Ok(false);
+        let Ok(Some(change)) = point_change(key, &old_seed, &seed) else {
+            return Ok(PointResult::Rejected(CloneReason::UnsupportedChange));
+        };
+        if stamp == old_stamp {
+            // IN_CLOSE_WRITE can arrive without a write. Retain the exact
+            // cut only if there is no other key, settlement or namespace
+            // change to account for. A late event stays in the retry batch.
+            if single && seed == old_seed && dirs == old_dirs && Instant::now() < until {
+                let key = key.clone();
+                if point_delivery(changes, batch, until)? && batch.caught_up && !batch.restart
+                    && !watch::WatchIndexDisabled::observed(&store.root.path)
+                    && directories(store)? == dirs && gap_stamp(store)? == gap
+                    && store.covers(&cut) && store.source_stamp(&key)?.as_ref() == Some(&stamp)
+                    && Instant::now() < until
+                {
+                    store.verify()?;
+                    stats.entries = batch.entries;
+                    stats.seed_bytes = seed.len() + old_seed.len();
+                    stats.done = true;
+                    stats.complete = true;
+                    return Ok(PointResult::Unchanged);
+                }
+            }
+            return Ok(PointResult::Rejected(CloneReason::SameStamp));
+        }
+        if kind.replace(change).is_some_and(|previous| previous != change) {
+            return Ok(PointResult::Rejected(CloneReason::MixedChanges));
         }
         let charge = (key.0.len() + old_seed.len() + old_stamp.len() + 64) as i64;
         retained_charge += charge;
         replacement_charge += (key.0.len() + seed.len() + stamp.len() + 64) as i64;
         seed_bytes += seed.len() + old_seed.len();
         if seed_bytes > 512 << 10 || retained_charge > point::PROOF_BYTES || replacement_charge > point::PROOF_BYTES {
-            return Ok(false);
+            return Ok(PointResult::Rejected(CloneReason::PayloadLimit));
         }
         replacements.push((key.clone(), old_seed, old_stamp, from_revision, seed, stamp, charge));
     }
-    let single = match replacements.as_slice() {
-        [(key, _, _, _, _, stamp, _)] => Some((key, stamp.as_str())),
-        _ => None,
+    let stamps = replacements.iter().map(|(key, _, _, _, _, stamp, _)| {
+        (key.0.as_str(), stamp.as_str())
+    }).collect();
+    let Some(canonical) = store.point_fence(&cut, &stamps)? else {
+        // A settled writer can precede its FSEvents callback. Demand
+        // another delivery cut outside the gate, then prove the whole
+        // union again. On a second mismatch even a clone could omit a
+        // settled key, so rediscover the sources instead.
+        #[cfg(target_os = "macos")]
+        {
+            batch.caught_up = false;
+            batch.restart = candidate.pass != PointPass::Initial;
+        }
+        return Ok(PointResult::Rejected(CloneReason::Settlement));
     };
-    let Some(canonical) = store.point_fence(&cut, single)? else { return Ok(false) };
+    // A second burst can replace a file before the old interval needs
+    // renewal. Only this worker's prior commit proves that old file. The
+    // incoming stamp is checked independently here and again at commit.
+    let mut rewritten = BTreeMap::new();
+    if let Some(prior) = live_proof.as_ref().filter(|proof| proof.cut == cut && kind == Some(PointChange::Live)) {
+        for (key, old_seed, old_stamp, from, _, stamp, _) in &replacements {
+            if prior.rows.get(&key.0).is_some_and(|(revision, seed, version)| {
+                revision == from && seed == old_seed && version == old_stamp
+            }) {
+                rewritten.insert(key.0.as_str(), stamp.as_str());
+            }
+        }
+    }
     // A single commit and certificate cover the entire burst. Each key gets
     // its own contiguous revision so older journal readers can still follow.
     let tx = store.db.unchecked_transaction()?;
     let count = replacements.len() as i64;
-    if !point::reserve_proof(store, &cut, replacement_charge, count)?
-        || !point::reserve(store, retained_charge, count)? {
-        return Ok(false);
+    if !point::reserve_proof(store, &cut, replacement_charge, count, &rewritten, until)? {
+        return Ok(PointResult::Rejected(CloneReason::Proof));
     }
+    if !point::reserve(store, retained_charge, count)? {
+        return Ok(PointResult::Rejected(CloneReason::History));
+    }
+    let frontier = if kind == Some(PointChange::Live) {
+        Some(tx.query_row(
+            "SELECT base_revision FROM point_frontier WHERE id=1 AND epoch=?1 AND generation=?2",
+            params![cut.epoch, cut.generation], |row| row.get::<_, i64>(0),
+        )?)
+    } else {
+        None
+    };
     let mut next = revision;
     for (key, old_seed, old_stamp, from_revision, seed, stamp, charge) in &replacements {
         if Instant::now() >= until {
-            return Ok(false);
+            return Ok(PointResult::Rejected(CloneReason::Deadline));
         }
         next = next.checked_add(1).ok_or_else(|| anyhow::anyhow!("Display revision is exhausted"))?;
         tx.execute(
@@ -1013,37 +1330,113 @@ fn try_point(
     if let Some(hook) = before_commit.take() {
         hook()?;
     }
-    let extra = changes.drain(STEP_ENTRIES - batch.entries)?;
-    let stable = extra.caught_up && extra.entries == 0;
-    batch.entries += extra.entries;
-    batch.restart |= extra.restart;
-    batch.rename |= extra.rename;
-    batch.keys.extend(extra.keys);
+    let quiet = point_delivery(changes, batch, until)?;
+    let stable = quiet && batch.caught_up && !batch.restart;
     // The certificate is staged, but neither cut metadata nor closed
     // versions are visible until the source, fence and namespace recheck.
     store.verify()?;
-    if !stable || watch::WatchIndexDisabled::observed(&store.root.path)
-        || directories(store)? != dirs || gap_stamp(store)? != gap
-        || !store.covers(&published)
-    {
-        return Ok(false);
+    #[cfg(target_os = "macos")]
+    if !stable && !batch.restart {
+        return Ok(PointResult::Interrupted(if quiet {
+            CloneReason::StageBarrier
+        } else {
+            CloneReason::StageEvent
+        }));
+    }
+    if !stable || watch::WatchIndexDisabled::observed(&store.root.path) {
+        return Ok(PointResult::Rejected(CloneReason::StageEvent));
+    }
+    if directories(store)? != dirs {
+        // Just as at idle, a replacement can land between the empty drain
+        // and the directory check. Only queued evidence permits a retry.
+        let late = changes.drain(STEP_ENTRIES - batch.entries)?;
+        #[cfg(target_os = "macos")]
+        let interrupted = !late.keys.is_empty();
+        extend_batch(batch, late);
+        #[cfg(target_os = "macos")]
+        if interrupted {
+            // Require a fresh marker even if this delivery finished a drain.
+            batch.caught_up = false;
+            return Ok(PointResult::Interrupted(CloneReason::StageEvent));
+        }
+        return Ok(PointResult::Rejected(CloneReason::StageDirectory));
+    }
+    if gap_stamp(store)? != gap || !store.covers(&published) {
+        return Ok(PointResult::Rejected(CloneReason::StageCoverage));
     }
     for (key, _, _, _, _, stamp, _) in &replacements {
         if store.source_stamp(key)?.as_deref() != Some(stamp.as_str()) {
-            return Ok(false);
+            return Ok(PointResult::Rejected(CloneReason::StageVersion));
         }
     }
     tx.commit()?;
     stats.entries = batch.entries;
     stats.rows = replacements.len();
+    // Install witnesses only after the transaction succeeds. A failed
+    // attempt cannot discharge any of the next attempt's obligations.
+    *live_proof = frontier.map(|base| {
+        let mut rows = live_proof.take().filter(|previous| previous.cut == cut)
+            .map(|previous| previous.rows).unwrap_or_default();
+        rows.retain(|_, (at, _, _)| *at > base);
+        for (offset, (key, _, _, _, seed, stamp, _)) in replacements.into_iter().enumerate() {
+            rows.insert(key.0, (revision + offset as i64 + 1, seed, stamp));
+        }
+        LiveProof { cut: published.clone(), rows }
+    });
     stats.seed_bytes = seed_bytes;
     stats.complete = true;
     stats.done = true;
     stats.published_cut = Some(published);
-    Ok(true)
+    Ok(PointResult::Published)
 }
 
 impl Background {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn await_points(&mut self, count: usize) -> &mut Vec<Key> {
+        let until = Instant::now() + Duration::from_secs(3);
+        let batch = self.changes.as_mut().unwrap().point_barrier(STEP_ENTRIES, until).unwrap();
+        assert!(batch.caught_up && !batch.restart && batch.keys.len() == count);
+        self.next_point_budget = Some(Duration::from_secs(2));
+        &mut self.prepared.insert(Prepared { batch, pass: PointPass::Initial }).batch.keys
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn deliver_key(&self, key: &Key) {
+        self.changes.as_ref().unwrap().inject_at(&self.root.join(&key.0), 0);
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn repeat_after_staging(&mut self, key: &Key) {
+        let deliver = self.changes.as_ref().unwrap().injector(&self.root.join(&key.0), 0);
+        self.before_point_commit = Some(Box::new(move || {
+            deliver();
+            Ok(())
+        }));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn quiet(&self) -> bool {
+        self.storage == store::Index::Certified && self.covered_cut.is_some()
+            && self.prepared.is_none() && self.membership.is_none() && self.deferred_rename.is_none()
+            && self.iterator.is_none() && self.census_reader.is_none() && self.census_pager.is_none()
+            && self.changes.as_ref().is_some_and(changes::Changes::quiet)
+    }
+
+    pub(super) fn wait_for_activity(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(changes) = &self.changes {
+            #[cfg(target_os = "linux")]
+            {
+                changes.wait_for_activity(140);
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            #[cfg(target_os = "macos")]
+            changes.wait_for_activity();
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn census_connection(&self) -> Option<&Connection> {
         self.census_reader.as_ref().map(|reader| &reader.db)
@@ -1063,15 +1456,23 @@ impl Background {
     }
 
     fn reset_feed(&mut self) {
+        #[cfg(target_os = "macos")]
+        { self.membership = None; }
         self.census_reader = None;
         self.decoders = decode::Pool::default();
         self.iterator = None;
         self.changes = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        { self.prepared = None; }
         self.covered_cut = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        { self.live_proof = None; }
         self.index = None;
         self.deferred_rename = None;
     }
-    fn control_step(&mut self, store: &Store, batch: changes::Batch) -> anyhow::Result<Stats> {
+    fn control_step(
+        &mut self, store: &Store, batch: changes::Batch, reason: CensusReason,
+    ) -> anyhow::Result<Stats> {
         if batch.keys.is_empty() && (!batch.restart || batch.rename) {
             if let Some(next) = defer_rename(&self.root, self.deferred_rename.as_ref())? {
                 self.deferred_rename = Some(next);
@@ -1085,26 +1486,97 @@ impl Background {
         }
         store.db.execute("UPDATE meta SET ready=0 WHERE id=1", [])?;
         self.reset_feed();
+        self.next_census = reason;
         Ok(Stats {
             entries: batch.entries,
             ..Stats::default()
         })
     }
+    // Collect the burst before opening the writer gate. Canonical
+    // publishers need that same gate to settle each replacement. Keep
+    // the consumed events across a busy open, even if a scan has begun
+    // by the time we acquire it. Feed replacement drops both together.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn prepare_idle(&mut self) -> anyhow::Result<()> {
+        if self.storage != store::Index::Certified || self.covered_cut.is_none()
+            || self.deferred_rename.is_some() || self.census_reader.is_some()
+        {
+            return Ok(());
+        }
+        let Some(changes) = self.changes.as_mut() else { return Ok(()) };
+        if self.prepared.is_some() {
+            #[cfg(target_os = "macos")]
+            if let Some(p) = self.prepared.as_mut().filter(|p| {
+                (p.pass != PointPass::Initial || self.membership.is_some()) && p.batch.entries == 0
+            }) {
+                let until = Instant::now() + Duration::from_millis(40);
+                extend_batch(&mut p.batch, changes.point_barrier(STEP_ENTRIES, until)?);
+            }
+            return Ok(());
+        }
+        let mut batch = changes.drain(STEP_ENTRIES)?;
+        if batch.entries > 0 || batch.restart {
+            #[cfg(target_os = "linux")]
+            settle_batch(&mut batch, |limit, delay| {
+                #[cfg(test)]
+                if let Some(hook) = self.during_idle_settle.take() {
+                    hook()?;
+                }
+                std::thread::sleep(delay);
+                changes.drain(limit)
+            })?;
+            #[cfg(target_os = "macos")]
+            if !batch.restart && !batch.caught_up && batch.entries < STEP_ENTRIES && !batch.keys.is_empty() {
+                // A callback can include both the sentinel and newer
+                // bindings. Let a burst finish before competing with the
+                // remaining writers, within one time and input budget.
+                let until = Instant::now() + Duration::from_millis(60);
+                loop {
+                    let extra = changes.point_barrier(STEP_ENTRIES - batch.entries, until)?;
+                    let more = !extra.keys.is_empty();
+                    extend_batch(&mut batch, extra);
+                    if !more || batch.restart || !batch.caught_up || batch.entries >= STEP_ENTRIES
+                        || batch.keys.len() > point::PROOF_ROWS as usize || Instant::now() >= until
+                    {
+                        break;
+                    }
+                }
+            }
+            self.prepared = Some(Prepared { batch, pass: PointPass::Initial });
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, limit: usize) -> anyhow::Result<changes::Batch> {
+        let changes = self.changes.as_mut().expect("active native feed");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(Prepared { mut batch, .. }) = self.prepared.take() {
+            anyhow::ensure!(batch.entries <= limit, "Prepared change batch exceeded the step budget");
+            if batch.entries < limit && !batch.restart {
+                let extra = changes.drain(limit - batch.entries)?;
+                extend_batch(&mut batch, extra);
+            }
+            return Ok(batch);
+        }
+        changes.drain(limit)
+    }
+
     fn hints(
         &mut self,
         store: &Store,
         s: &Scan,
         stats: &mut Stats,
     ) -> anyhow::Result<(bool, bool)> {
-        let Some(changes) = self.changes.as_mut() else {
+        if self.changes.is_none() {
             return Ok((true, false));
-        };
-        let batch = changes.drain(STEP_ENTRIES - stats.entries)?;
+        }
+        let batch = self.drain(STEP_ENTRIES - stats.entries)?;
         stats.entries += batch.entries;
         if batch.restart {
             store.db.execute("UPDATE meta SET ready=0 WHERE id=1", [])?;
             store.db.execute("DELETE FROM scan WHERE id=1", [])?;
             self.reset_feed();
+            self.next_census = CensusReason::FeedRestart;
             return Ok((false, true));
         }
         for key in batch.keys {
@@ -1115,10 +1587,14 @@ impl Background {
         }
         Ok((batch.caught_up, false))
     }
-    fn step(&mut self, skip_seeds: bool) -> anyhow::Result<Stats> {
-        let store = match Store::open_index(&self.root, self.storage) {
+    fn step(&mut self, mode: RepairMode) -> anyhow::Result<Stats> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.prepare_idle()?;
+        let store = match Store::open_for(
+            &self.root, self.storage, false, #[cfg(unix)] self.census_pager.take(),
+        ) {
             Ok(store) => store,
-            // No event has been consumed. Preserve discovery progress while a
+            // Keep any prepared batch and discovery progress while a
             // publisher holds the lease or a status reader recovers the WAL.
             Err(error) if error.is::<store::PublisherBusy>() || sqlite_busy(&error) => {
                 return Ok(Stats::default());
@@ -1126,6 +1602,28 @@ impl Background {
             Err(error) => return Err(error),
         };
         store.verify()?;
+        let skip_seeds = match mode {
+            RepairMode::Reconcile { skip_seeds } => skip_seeds,
+            RepairMode::AbandonedIntents => {
+                // maintain_shared may have seen a live publisher between
+                // reserve and settle. Only an intent that survives acquisition
+                // of that same writer gate warrants a compatibility scan.
+                let pending: bool = store.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM intents)", [], |row| row.get(0),
+                )?;
+                if !pending {
+                    return Ok(Stats::default());
+                }
+                false
+            }
+        };
+        // A Watch walk can pin the WAL across many clone slices. Check
+        // before applying a prepared batch. A busy reader can finish
+        // without dropping events or restarting a census at the hard limit.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.storage == store::Index::Certified && !store.wal_headroom()? && !store.checkpoint()? {
+            return Ok(Stats { wal_busy: true, ..Stats::default() });
+        }
         checked(store.root.ensure_listing_metadata_child("renames"))?;
         let active = store.active_cut()?;
         // A retained cut can still have a valid certificate after an in-place
@@ -1136,17 +1634,18 @@ impl Background {
             .is_some_and(|covered| active.as_ref() != Some(covered));
         if self.deferred_rename.is_some() && !coverage_mismatch {
             let batch = self.changes.as_mut().unwrap().drain(STEP_ENTRIES)?;
-            return self.control_step(&store, batch);
+            return self.control_step(&store, batch, CensusReason::FeedRestart);
         }
         // Initialize the separate directory before capturing the root's
         // membership stamp. Subsequent certificates only change that child.
         let coverage = store.coverage_directory()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         point::reclaim(&store)?;
         let mut epoch: String = store
             .db
             .query_row("SELECT epoch FROM meta WHERE id=1", [], |r| r.get(0))?;
-        if coverage_mismatch || active.as_ref().is_some_and(|cut| !store.matches_certificate(cut)) {
+        let reset_coverage = coverage_mismatch || active.as_ref().is_some_and(|cut| !store.matches_certificate(cut));
+        if reset_coverage {
             // An unverified base must never be cloned or re-certified using
             // events already consumed by a resident feed. Change the cursor
             // epoch before any generation number can be reused.
@@ -1156,7 +1655,7 @@ impl Background {
                 "UPDATE meta SET epoch=?1,generation=0,ready=0 WHERE id=1",
                 [&epoch],
             )?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 point::unbind(&store)?;
                 reset.execute("DELETE FROM source_changes", [])?;
@@ -1167,10 +1666,14 @@ impl Background {
             }
             reset.execute("DELETE FROM scan", [])?;
             reset.commit()?;
+            self.next_census = CensusReason::Coverage;
         }
         let index = (epoch, store.object()?);
         if self.index.as_ref() != Some(&index) {
-            #[cfg(target_os = "linux")]
+            if !reset_coverage && self.index.is_some() {
+                self.next_census = CensusReason::IndexChanged;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             store.discard_staged(&coverage)?;
             self.reset_feed();
             self.changes = match changes::Changes::new(&store.root.path) {
@@ -1201,10 +1704,28 @@ impl Background {
         let pending_scan = scan(&store.db)?.is_some();
         #[allow(unused_mut)]
         let mut point_stats = Stats::default();
+        let mut clone_reason = CloneReason::IdleCoverage;
+        #[cfg(target_os = "macos")]
+        let membership = self.membership.take();
         let idle = if !pending_scan && self.covered_cut.is_some() {
-            let changes = self.changes.as_mut().unwrap();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let pass = self.prepared.as_ref().map_or(PointPass::Initial, |p| p.pass);
+            #[cfg(target_os = "macos")]
+            let continued = pass != PointPass::Initial;
+            #[cfg(target_os = "macos")]
+            let mut interrupted = false;
             #[allow(unused_mut)]
-            let mut batch = changes.drain(STEP_ENTRIES)?;
+            let mut batch = self.drain(STEP_ENTRIES)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let changes = self.changes.as_mut().unwrap();
+            #[cfg(target_os = "macos")]
+            if continued && !batch.restart && !batch.caught_up
+                && batch.entries < STEP_ENTRIES && !batch.keys.is_empty()
+            {
+                let until = Instant::now() + Duration::from_millis(15);
+                let extra = changes.point_barrier(STEP_ENTRIES - batch.entries, until)?;
+                extend_batch(&mut batch, extra);
+            }
             #[cfg(all(test, target_os = "linux"))]
             if let Some(hook) = self.after_idle_drain.take() {
                 hook()?;
@@ -1212,7 +1733,7 @@ impl Background {
             // An atomic replacement can land after an empty drain, before
             // the directory observation. Check for its queued event before
             // paying for a census or cloning the entire generation. Reuse
-            // this observation below so there is no second such window.
+            // this observation below unless more events arrive.
             let current: Option<(bool, String, String)> = if batch.caught_up && batch.keys.is_empty() && !batch.restart {
                 store.db.query_row(
                     "SELECT m.ready,g.dirs,g.gap FROM meta m JOIN generations g
@@ -1222,44 +1743,154 @@ impl Background {
             } else {
                 None
             };
-            let observed = current.as_ref().and_then(|_| directories(&store).ok());
+            #[allow(unused_mut)]
+            let mut observed = current.as_ref().and_then(|_| directories(&store).ok());
             #[cfg(target_os = "linux")]
             let raced = current.as_ref().is_some_and(|(ready, dirs, _)| {
                 *ready && observed.as_ref().is_some_and(|now| now != dirs)
             });
             #[cfg(target_os = "linux")]
-            if (batch.entries > 0 || raced) && store.index == store::Index::Certified {
-                settle_batch(&mut batch, |limit, delay| {
-                    std::thread::sleep(delay);
-                    changes.drain(limit)
-                })?;
+            if raced && store.index == store::Index::Certified && batch.entries < STEP_ENTRIES {
+                let before = batch.entries;
+                let extra = changes.drain(STEP_ENTRIES - before)?;
+                extend_batch(&mut batch, extra);
+                if batch.entries != before && batch.keys.is_empty() && batch.caught_up && !batch.restart {
+                    observed = current.as_ref().and_then(|_| directories(&store).ok());
+                }
             }
-            #[cfg(target_os = "linux")]
-            if try_point(
-                &store, &coverage, changes, &mut batch, &mut point_stats,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if !batch.keys.is_empty() && store.index == store::Index::Certified {
+                // Leave headroom for canonical publishers on Darwin, where
+                // the post-staging marker itself needs a delivery interval.
+                let budget = Duration::from_millis(if cfg!(target_os = "macos") { 32 } else { 50 });
                 #[cfg(test)]
-                &mut self.before_point_commit,
-                #[cfg(test)]
-                self.next_point_budget.take(),
-            )? {
-                self.covered_cut = point_stats.published_cut.clone();
-                return Ok(point_stats);
+                let budget = self.next_point_budget.take().unwrap_or(budget);
+                let until = Instant::now() + budget;
+                // A late event invalidates the staged certificate. Roll back
+                // and re-read the entire union, sharing one time, raw input
+                // and native event budget across at most three attempts.
+                let mut candidate = Prepared { batch, pass };
+                for _ in 0..3 {
+                    let entries = candidate.batch.entries;
+                    match try_point(
+                        &store, &coverage, changes, &mut candidate, &mut point_stats, &mut self.live_proof,
+                        #[cfg(test)]
+                        &mut self.before_point_commit,
+                        until,
+                    )? {
+                        PointResult::Unchanged => return Ok(point_stats),
+                        PointResult::Published => {
+                            self.covered_cut = point_stats.published_cut.clone();
+                            return Ok(point_stats);
+                        }
+                        #[cfg(target_os = "macos")]
+                        PointResult::Interrupted(reason) => {
+                            clone_reason = reason;
+                            interrupted = true;
+                            break;
+                        }
+                        PointResult::Rejected(reason) => clone_reason = reason,
+                    }
+                    if candidate.batch.entries == entries || candidate.batch.restart || !candidate.batch.caught_up
+                        || Instant::now() >= until || watch::WatchIndexDisabled::observed(&self.root)
+                    {
+                        break;
+                    }
+                }
+                batch = candidate.batch;
             }
             if store.index == store::Index::Certified && watch::WatchIndexDisabled::observed(&self.root) {
                 return Ok(point_stats);
             }
             if batch.restart {
-                return self.control_step(&store, batch);
+                let reason = if clone_reason == CloneReason::Settlement {
+                    CensusReason::Settlement
+                } else {
+                    CensusReason::FeedRestart
+                };
+                return self.control_step(&store, batch, reason);
             }
             let idle_cut = batch.caught_up
                 && batch.keys.is_empty()
                 && (self.storage == store::Index::Shared
                     || store.active_cut()?.is_some_and(|cut| store.covers(&cut)));
+            // A settled replacement can be visible before the first
+            // native key. Give it the same single continuation. Never
+            // clone an empty set across a persistent coverage mismatch.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let missing_keys = cfg!(target_os = "macos") && !idle_cut && batch.keys.is_empty()
+                && store.index == store::Index::Certified;
+            #[cfg(target_os = "macos")]
+            if continued && missing_keys {
+                batch.restart = true;
+                return self.control_step(&store, batch, CensusReason::MissingKeys);
+            }
+            // One burst can exceed a raw event page even for a handful of
+            // bindings. Carry only the candidate keys across a yield.
+            // Neither the earlier proof nor any staged versions survive.
+            // The next slice must reacquire the gate, drain the same feed
+            // through its barrier and validate the full union from scratch.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let next_pass = match pass {
+                PointPass::Initial if missing_keys || (!batch.caught_up && !batch.keys.is_empty()) => {
+                    Some(PointPass::Redrain)
+                }
+                // A proven writer interval can be invalidated while the
+                // certificate is staged. Only this race gets a final pass.
+                // A second settlement mismatch still requires a census.
+                #[cfg(target_os = "macos")]
+                PointPass::Redrain if interrupted => Some(PointPass::Restage),
+                _ => None,
+            };
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(pass) = next_pass.filter(|_| {
+                batch.keys.len() <= point::PROOF_ROWS as usize && store.index == store::Index::Certified
+            }) {
+                point_stats.entries = batch.entries;
+                point_stats.continuing = true;
+                batch.entries = 0;
+                #[cfg(target_os = "macos")]
+                if batch.keys.len() > 1 {
+                    // A second wave of hooks can still be writing. Let
+                    // them reserve their bindings before the next drain.
+                    // Wait only on this yield, never on a busy reopen.
+                    drop(store);
+                    changes.finish_burst();
+                }
+                self.prepared = Some(Prepared { batch, pass });
+                return Ok(point_stats);
+            }
             if let (true, Some((true, dirs, gap))) = (idle_cut, current.as_ref()) {
+                #[cfg(target_os = "macos")]
+                if let Some(new) = observed.as_ref().filter(|new| {
+                    *new != dirs && store.index == store::Index::Certified && membership.is_none()
+                }) {
+                    drop(store);
+                    #[cfg(test)]
+                    if let Some(hook) = self.before_membership.take() {
+                        hook()?;
+                    }
+                    let cut = self.covered_cut.as_ref().expect("idle publication");
+                    self.membership = Some(MembershipCheck::read(&self.root, cut, dirs, new)
+                        .unwrap_or(MembershipCheck::Unverified));
+                    // Reacquire through the normal admission path. A new
+                    // binding, control or lost event wins over this result.
+                    point_stats.entries = batch.entries;
+                    point_stats.continuing = true;
+                    batch.entries = 0;
+                    batch.caught_up = false;
+                    self.prepared = Some(Prepared { batch, pass });
+                    return Ok(point_stats);
+                }
+                clone_reason = CloneReason::Membership;
                 if let Some(observed) = observed.filter(|observed| {
                     // The resident publisher can finish a bounded large roster
                     // while foreground readers retain their shorter deadline.
-                    recorded_membership_matches(
+                    #[cfg(target_os = "macos")]
+                    let matches = observed == dirs || membership.as_ref()
+                        .is_some_and(|check| check.matches(self.covered_cut.as_ref(), dirs, observed));
+                    #[cfg(not(target_os = "macos"))]
+                    let matches = recorded_membership_matches(
                         &store,
                         dirs,
                         observed,
@@ -1267,13 +1898,16 @@ impl Background {
                         false,
                         WORKER_MEMBERSHIP_BUDGET,
                     )
-                    .unwrap_or(false)
-                        && gap_stamp(&store).ok().as_ref() == Some(gap)
-                        && (observed == dirs
-                            || self
-                                .covered_cut
-                                .as_ref()
-                                .is_some_and(|cut| store.covers(cut)))
+                    .unwrap_or(false);
+                    if !matches {
+                        return false;
+                    }
+                    if gap_stamp(&store).ok().as_ref() != Some(gap) {
+                        clone_reason = CloneReason::Gap;
+                        return false;
+                    }
+                    clone_reason = CloneReason::IdleCoverage;
+                    observed == dirs || self.covered_cut.as_ref().is_some_and(|cut| store.covers(cut))
                 }) {
                     // Retain the certified cut after metadata-only changes.
                     // Updating its directory witness keeps the idle path cheap.
@@ -1296,6 +1930,8 @@ impl Background {
             None
         };
         self.keep_census_wal(&store);
+        #[cfg(unix)]
+        let before = store.census_files();
         store.db.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<Stats> {
             let until = Instant::now() + Duration::from_millis(50);
@@ -1304,6 +1940,13 @@ impl Background {
                 Some(s) => s,
                 None => {
                     let base = self.covered_cut.as_ref().map_or(0, |cut| cut.generation);
+                    // Only returned after COMMIT. A retry or resumed slice
+                    // never accounts for the same scan a second time.
+                    point_stats.started = Some(if base == 0 {
+                        Started::Census(self.next_census)
+                    } else {
+                        Started::Clone(clone_reason)
+                    });
                     begin(&store, base)?
                 }
             };
@@ -1583,11 +2226,11 @@ impl Background {
                             [],
                             |r| r.get(0),
                         )?;
-                        let canonical = store.canonical_writes()?;
+                        let canonical = store.publication_fence()?;
                         stats.complete = s.problems == 0
                             && !issues
                             && !pending
-                            && canonical.as_ref().is_none_or(|state| !state.pending)
+                            && canonical.as_ref().is_none_or(|position| !position.state.pending)
                             && (native || (writes == s.writes && dirs == s.dirs && gap == s.gap));
                         store.db.execute(
                             "UPDATE generations SET complete=?2,dirs=?3,gap=?4,high_water=(SELECT revision FROM meta WHERE id=1) WHERE generation=?1",
@@ -1626,7 +2269,16 @@ impl Background {
                     .context("Display repair COMMIT failed")?;
                 if stats.done {
                     self.census_reader = None;
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    { self.live_proof = None; }
                     self.covered_cut = stats.published_cut.clone().filter(|_| self.changes.is_some());
+                    if !stats.complete {
+                        self.next_census = CensusReason::Incomplete;
+                    }
+                }
+                #[cfg(unix)]
+                if !stats.done && stats.entries != 0 && self.census_reader.is_some() {
+                    self.census_pager = before.and_then(|files| store.park_census(&files));
                 }
                 Ok(stats)
             }
@@ -1637,6 +2289,19 @@ impl Background {
         }
     }
 }
+enum RepairMode {
+    Reconcile { skip_seeds: bool },
+    AbandonedIntents,
+}
+
+pub(super) fn settle_abandoned(
+    root: &Path,
+    state: &mut Option<Background>,
+) -> anyhow::Result<Stats> {
+    background(root, store::Index::Shared, state, RepairMode::AbandonedIntents)
+}
+
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 pub(in crate::state) fn background_at(
     root: &Path,
     state: &mut Option<Background>,
@@ -1644,6 +2309,7 @@ pub(in crate::state) fn background_at(
     background_for(root, store::Index::Shared, state)
 }
 
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 pub(super) fn background_for(
     root: &Path,
     storage: store::Index,
@@ -1658,6 +2324,15 @@ pub(super) fn background_with_hint(
     state: &mut Option<Background>,
     skip_seeds: bool,
 ) -> anyhow::Result<Stats> {
+    background(root, storage, state, RepairMode::Reconcile { skip_seeds })
+}
+
+fn background(
+    root: &Path,
+    storage: store::Index,
+    state: &mut Option<Background>,
+    mode: RepairMode,
+) -> anyhow::Result<Stats> {
     if !enabled(root) {
         *state = None;
         return Ok(Stats::default());
@@ -1670,24 +2345,37 @@ pub(super) fn background_with_hint(
             index: None,
             iterator: None,
             changes: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            prepared: None,
+            #[cfg(target_os = "macos")]
+            membership: None,
             covered_cut: None,
+            next_census: CensusReason::StreamStart,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            live_proof: None,
             deferred_rename: None,
             decoders: decode::Pool::default(),
+            #[cfg(unix)]
+            census_pager: None,
             census_reader: None,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             before_point_commit: None,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             next_point_budget: None,
             #[cfg(all(test, target_os = "linux"))]
             after_idle_drain: None,
+            #[cfg(all(test, target_os = "linux"))]
+            during_idle_settle: None,
+            #[cfg(all(test, target_os = "macos"))]
+            before_membership: None,
         });
     }
-    let mut result = state.as_mut().unwrap().step(skip_seeds);
+    let mut result = state.as_mut().unwrap().step(mode);
     if let Err(error) = &result {
         let selected = state.as_ref().unwrap().root.clone();
         // An unexpected step may already have consumed native events. Discard
         // before fallible recovery too: callers other than worker::entry retain
-        // their slot on Err. Only typed pre-consumption contention returned Ok.
+        // their slot on Err. Only typed open contention preserves a prepared batch.
         *state = None;
         if Store::recover(&selected, storage, error)? {
             result = Ok(Stats::default());

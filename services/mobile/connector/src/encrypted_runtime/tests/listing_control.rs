@@ -174,10 +174,15 @@ struct Receiver {
     url: String,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     rows: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    confirm: std::sync::Arc<std::sync::atomic::AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 impl Receiver {
     fn new() -> Self {
+        Self::with_membership(Value::Null)
+    }
+    fn with_membership(membership: Value) -> Self {
+        let membership = serde_json::to_vec(&membership).unwrap();
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc, Mutex,
@@ -189,6 +194,8 @@ impl Receiver {
         let rows = Arc::new(Mutex::new(Vec::new()));
         let stopped = Arc::clone(&stop);
         let captured = Arc::clone(&rows);
+        let confirm = Arc::new(AtomicBool::new(true));
+        let confirmed = Arc::clone(&confirm);
         let task = tokio::task::spawn_blocking(move || {
             let until = Instant::now() + Duration::from_secs(15);
             while !stopped.load(Ordering::SeqCst) && Instant::now() < until {
@@ -231,20 +238,34 @@ impl Receiver {
                 }
                 let row = (
                     header.lines().next().unwrap().to_owned(),
-                    serde_json::from_slice(&bytes[start..start + length]).unwrap(),
+                    if length == 0 {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(&bytes[start..start + length]).unwrap()
+                    },
                 );
                 captured.lock().unwrap().push(row);
-                stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                    )
-                    .unwrap();
+                let reply: &[u8] = if header.starts_with("GET /v2/node/membership?") {
+                    &membership
+                } else if confirmed.load(Ordering::SeqCst) {
+                    br#"{"ok":true}"#
+                } else {
+                    b"{}"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                )
+                .unwrap();
+                stream.write_all(reply).unwrap();
             }
         });
         Self {
             url,
             stop,
             rows,
+            confirm,
             task: Some(task),
         }
     }
@@ -989,4 +1010,540 @@ async fn optional_archive_preview_fits_the_packet_while_current_rows_stay_exact(
     );
     assert!(!receiver.task.as_ref().unwrap().is_finished());
     receiver.finish().await;
+}
+
+#[tokio::test]
+async fn quiet_listings_still_signal_and_only_confirmed_snapshots_can_be_skipped() {
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    let profile = receiver.bind(&mut f);
+    let gateway = &profile.identity.device;
+    let engine = f.engine();
+    let publish = |clock, reply: &str| {
+        engine.snapshot(
+            &profile,
+            MACHINE,
+            &gateway.device_id,
+            "Private computer",
+            json!({"host":"test","metrics":{"uptime_seconds":clock},
+                "sessions":[{"name":"codex/fixture/session","goal_observed_at":clock,
+                    "phase":"ready","reply_id":reply}]}),
+            json!({"away_for":clock}),
+        )
+    };
+    let uploads = || {
+        receiver
+            .requests()
+            .into_iter()
+            .filter(|(line, _)| line.starts_with("POST /v2/node/snapshot "))
+            .collect::<Vec<_>>()
+    };
+    publish(1, "first").await.unwrap();
+    publish(2, "first").await.unwrap();
+    assert_eq!(uploads().len(), 1);
+    let signals = receiver.requests().pop().unwrap();
+    assert!(signals.0.starts_with("POST /v2/node/signals "));
+    assert_eq!(signals.1["presence"]["away_for"], 2);
+    // A changed reply must be sent immediately, with its current observations.
+    publish(3, "second").await.unwrap();
+    let packets = uploads();
+    assert_eq!(packets.len(), 2);
+    let envelope: EncryptedEnvelope =
+        serde_json::from_value(packets[1].1["envelope"].clone()).unwrap();
+    let raw = crypto::open(&f.phone, gateway, &envelope.header, &envelope).unwrap();
+    let decoded: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(decoded["snapshot"]["metrics"]["uptime_seconds"], 3);
+    assert_eq!(decoded["snapshot"]["sessions"][0]["goal_observed_at"], 3);
+    assert_eq!(decoded["snapshot"]["sessions"][0]["reply_id"], "second");
+
+    receiver.confirm.store(false, Ordering::SeqCst);
+    publish(4, "third").await.unwrap();
+    publish(4, "third").await.unwrap();
+    receiver.confirm.store(true, Ordering::SeqCst);
+    publish(5, "second").await.unwrap();
+    assert_eq!(uploads().len(), 5);
+    assert_eq!(receiver.requests().len(), 11);
+    // A new engine may reuse durable ciphertext, never a previous acknowledgement.
+    drop(engine);
+    f.engine()
+        .snapshot(
+            &profile,
+            MACHINE,
+            &gateway.device_id,
+            "Private computer",
+            json!({"host":"test","metrics":{"uptime_seconds":5},
+            "sessions":[{"name":"codex/fixture/session","goal_observed_at":5,
+                "phase":"ready","reply_id":"second"}]}),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploads().len(), 6);
+    receiver.finish().await;
+}
+
+#[tokio::test]
+async fn membership_changes_refresh_every_recipient_and_idle_routes_only_send_signals() {
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    let mut profile = receiver.bind(&mut f);
+    let engine = f.engine();
+    let listing = |sample| {
+        json!({"host":"test","metrics":{"sampled_at":sample},
+        "sessions":[{"name":"codex/fixture/session","goal_observed_at":sample,
+        "details":"a".repeat(128 * 1024)}]})
+    };
+    engine
+        .snapshot(
+            &profile,
+            MACHINE,
+            &profile.identity.device.device_id,
+            "Computer",
+            listing(0),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    let added =
+        Identity::generate("00000000-0000-4000-8000-000000000004".into(), Role::Phone).unwrap();
+    enroll_inventory_devices(&f, &mut profile, &[&added]);
+    let gateway = &profile.identity.device;
+    for sample in 1..=10 {
+        engine
+            .snapshot(
+                &profile,
+                MACHINE,
+                &gateway.device_id,
+                "Computer",
+                listing(sample),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+    }
+    let requests = receiver.requests();
+    let packets: Vec<_> = requests
+        .iter()
+        .filter(|(line, _)| line.starts_with("POST /v2/node/snapshot "))
+        .collect();
+    assert_eq!(packets.len(), 3);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /v2/node/signals "))
+            .count(),
+        11
+    );
+    for phone in [&f.phone, &added] {
+        let wire = packets[1..]
+            .iter()
+            .find(|(_, body)| {
+                body["envelope"]["header"]["recipient_device_id"] == phone.public().device_id
+            })
+            .unwrap();
+        let envelope: EncryptedEnvelope =
+            serde_json::from_value(wire.1["envelope"].clone()).unwrap();
+        assert_eq!(envelope.header.membership_head, profile.membership.head);
+        let raw = crypto::open(phone, gateway, &envelope.header, &envelope).unwrap();
+        let row: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(row["snapshot"]["metrics"]["sampled_at"], 1);
+    }
+    receiver.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_peer_never_blocks_local_or_fast_peer_and_cannot_publish_after_withdrawal() {
+    let mut f = Fixture::new();
+    let settings = &mut Rc::get_mut(&mut f.connector).unwrap().settings;
+    settings.interval = 0.05;
+    settings.default_timeout = 10.0;
+    let profile = workspace::load_active(&f.private_dir).unwrap();
+    let receiver = Receiver::with_membership(json!({
+        "changes": [], "membership_revision": profile.membership.revision,
+        "membership_head": profile.membership.head
+    }));
+    receiver.bind(&mut f);
+    let native = &f.connector.native;
+    let mut peers = ["one", "two"].map(|via| {
+        let machine = uuid::Uuid::new_v4().to_string();
+        (crate::fleet::route_id(via, &machine), via, machine)
+    });
+    peers.sort();
+    let [(slow, via, _), (fast, _, _)] = &peers;
+    *native.slow_peer.borrow_mut() = via.to_string();
+    *native.peers.borrow_mut() = peers
+        .iter()
+        .map(|(_, via, id)| json!({"via":via,"machine_id":id,"name":via,"online":true}))
+        .collect();
+    let engine = f.engine();
+    let gateway = &profile.identity.device.device_id;
+    let signals = |route: &str| {
+        receiver
+            .requests()
+            .iter()
+            .filter(|(_, body)| body["complete_route"] == route)
+            .count()
+    };
+    let scenario = async {
+        native.peer_started.wait().await;
+        let first = signals(gateway);
+        assert!(first >= 1);
+        while signals(gateway) < first + 2 || signals(fast) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            native
+                .observation
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .inventory_reads,
+            1
+        );
+        assert_eq!(signals(slow), 0);
+        let manifests: Vec<_> = receiver
+            .requests()
+            .into_iter()
+            .filter(|(path, _)| path.starts_with("POST /v2/node/routes "))
+            .collect();
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].1["routes"].as_array().unwrap().len(), 3);
+        // Model a previously published route withdrawn during the slow listing.
+        engine.published.borrow_mut().insert(slow.clone());
+        f.connector
+            .fleet
+            .as_ref()
+            .unwrap()
+            .routes
+            .borrow_mut()
+            .remove(slow);
+        native.peers.borrow_mut().retain(|row| row["via"] != *via);
+        native.peer_release.set();
+        while signals(fast) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rows = receiver.requests();
+        assert!(rows
+            .iter()
+            .any(|(path, _)| path.starts_with(&format!("DELETE /v2/node/routes/{slow} "))));
+        assert!(!rows
+            .iter()
+            .any(|(_, body)| body["envelope"]["header"]["route_id"] == *slow));
+        assert_eq!(signals(slow), 0);
+    };
+    let run = async {
+        if let Either::Left(_) =
+            future::select(Box::pin(engine.heartbeats()), Box::pin(scenario)).await
+        {
+            panic!("heartbeat loop stopped before the slow listing settled");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    receiver.finish().await;
+}
+
+#[tokio::test]
+async fn snapshot_sync_is_opted_in_per_reader_and_recovers_without_native_replay() {
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    let mut profile = receiver.bind(&mut f);
+    let legacy =
+        Identity::generate("00000000-0000-4000-8000-000000000004".into(), Role::Phone).unwrap();
+    enroll_inventory_devices(&f, &mut profile, &[&legacy]);
+    let gateway = &profile.identity.device;
+    let engine = f.engine();
+    let header = f.request(&profile, REQUEST, &gateway.device_id, "").header;
+    let body = json!({"request_id":REQUEST,"computer_id":MACHINE,"session":"codex/fixture/sync",
+        "operation":"inspect","payload":{},"encrypted_transport":{"gateway_id":gateway.device_id,
+            "route_id":gateway.device_id,"machine_id":MACHINE,"snapshot_sync_v1":true}});
+    let wire = crypto::seal(&f.phone, gateway, header, &encoded(&body).unwrap()).unwrap();
+    engine.receive(&profile, json!(wire)).await.unwrap();
+    let native_count = f.connector.native.calls.borrow().len();
+    for change in 0..2 {
+        let sessions: Vec<_> = (0..400)
+            .map(|i| {
+                json!({
+                    "name":format!("codex/fixture/{i}"),"summary":if i == 30 {change} else {0},
+                    "run_id":format!("run-{i}"),"details":"every other session remains unchanged"
+                })
+            })
+            .collect();
+        engine
+            .snapshot(
+                &profile,
+                MACHINE,
+                &gateway.device_id,
+                "Fixture",
+                json!({"sessions":sessions}),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+    }
+    let mut sources = Vec::new();
+    let mut legacy_sizes = Vec::new();
+    let mut sync_sizes = Vec::new();
+    for (path, body) in receiver.requests() {
+        if !path.starts_with("POST /v2/node/snapshot ") {
+            continue;
+        }
+        let envelope: EncryptedEnvelope = serde_json::from_value(body["envelope"].clone()).unwrap();
+        let upgraded = envelope.header.recipient_device_id == f.phone.public().device_id;
+        let phone = if upgraded { &f.phone } else { &legacy };
+        let bytes = crypto::open(phone, gateway, &envelope.header, &envelope).unwrap();
+        let row: Value = serde_json::from_slice(&bytes).unwrap();
+        if upgraded {
+            sync_sizes.push(encoded(&body).unwrap().len());
+            sources.push(row[snapshot_sync::FIELD].clone());
+        } else {
+            legacy_sizes.push(encoded(&body).unwrap().len());
+            assert_eq!(row["snapshot"]["sessions"].as_array().unwrap().len(), 400);
+        }
+    }
+    assert_eq!(sources.len(), 2);
+    assert_eq!(legacy_sizes.len(), 2);
+    assert!(sources[0]["base"].is_null());
+    assert_eq!(sources[1]["base"], sources[0]["hash"]);
+    assert!(sync_sizes[0] < legacy_sizes[0]);
+    assert!(sync_sizes[1] < sync_sizes[0]);
+    println!("400 sessions, encrypted POST sizes legacy={legacy_sizes:?} sync={sync_sizes:?}");
+    let id = uuid::Uuid::new_v4().to_string();
+    let request = inventory_wire(
+        &f,
+        &profile,
+        &f.phone,
+        &id,
+        snapshot_sync::RECOVER,
+        json!({"base":sources[0]["hash"]}),
+    );
+    engine.receive(&profile, request.clone()).await.unwrap();
+    let (sealed, receipt) = inventory_receipt(&f, &profile, &id);
+    assert_eq!(receipt["result"], sources[0]);
+    engine.receive(&profile, request).await.unwrap();
+    assert_eq!(inventory_receipt(&f, &profile, &id).0, sealed);
+    assert_eq!(f.connector.native.calls.borrow().len(), native_count);
+    receiver.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ready_reads_follow_the_current_discovery_and_leave_mutations_alone() {
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    receiver.bind(&mut f);
+    let native = &f.connector.native;
+    let engine = f.engine();
+    engine.observe_local(MACHINE).await.unwrap();
+    for hint in [json!(true), json!(false), json!("true"), Value::Null] {
+        *native.peers.borrow_mut() = vec![json!({"via":"fixture","online":true,"machine_id":
+            "00000000-0000-4000-8000-000000000099","name":"Peer","posix_ready":hint})];
+        engine.discover_peers(MACHINE).await;
+        let fleet = f.connector.fleet.as_ref().unwrap();
+        let peer = fleet.contexts.borrow().values().next().unwrap().clone();
+        let route = fleet.routes.borrow().values().next().unwrap().clone();
+        assert!(route.manifest().get("posix_ready").is_none());
+        for op in [
+            "ls",
+            "archives",
+            "inspect",
+            "account",
+            "__mobile-catalog",
+            "--help",
+            "send",
+            "task",
+            "answer",
+            "repository",
+            "swarm",
+        ] {
+            let _ = peer.native(crate::native::Call::new([op])).await;
+            let calls = native.calls.borrow();
+            let argv = calls.last().unwrap();
+            let read = matches!(
+                op,
+                "ls" | "archives" | "inspect" | "account" | "__mobile-catalog" | "--help"
+            );
+            if read && hint == true {
+                assert_eq!(argv, &["swarm", "mobile-peer", "--json", "--ready"]);
+            } else {
+                assert_eq!(argv, &["swarm", "mobile-peer", "--json"]);
+            }
+        }
+    }
+    receiver.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_sync_peer_batch_requires_both_markers_and_reuses_all_three_reads() {
+    for gateway in [false, true] {
+        let mut f = Fixture::new();
+        let receiver = Receiver::new();
+        receiver.bind(&mut f);
+        let native = &f.connector.native;
+        *native.peers.borrow_mut() = vec![json!({"via":"fixture","online":true,"machine_id":
+            "00000000-0000-4000-8000-000000000099","name":"Peer"})];
+        let engine = f.engine();
+        engine.observe_local(MACHINE).await.unwrap();
+        let mut flags = f.connector.flags.get();
+        flags.peer_catalog = gateway;
+        f.connector.flags.set(flags);
+        engine.discover_peers(MACHINE).await;
+        let peer = f
+            .connector
+            .fleet
+            .as_ref()
+            .unwrap()
+            .contexts
+            .borrow()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let snapshot = peer.snapshot().await.unwrap();
+        assert_eq!(
+            snapshot["mobile_projects"]["projects"][0]["tasks_digest"],
+            "a".repeat(64)
+        );
+        let peer_calls = || {
+            native
+                .payloads
+                .borrow()
+                .iter()
+                .flatten()
+                .filter_map(|row| row["argv"][0].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let calls = peer_calls();
+        if gateway {
+            assert_eq!(calls, ["--help", "ls", "__mobile-catalog"]);
+        } else {
+            assert_eq!(calls, ["--help", "ls", "swarm", "task", "account"]);
+        }
+        peer.snapshot().await.unwrap();
+        assert_eq!(&peer_calls()[calls.len()..], ["ls"]);
+        receiver.finish().await;
+    }
+}
+
+fn guarded_fixture() -> Fixture {
+    let f = Fixture::new();
+    let native = &f.connector.native;
+    *native.observation.borrow_mut() = Some(Observation {
+        machine: MACHINE.into(),
+        change_after_listing: false,
+        inventory_reads: 0,
+    });
+    native.guarded_snapshot.set(true);
+    *native.listing.borrow_mut() = Some(json!({
+        "guarded_snapshot_v1": MACHINE, "sessions":[{
+            "name":"codex/fixture/live", "cmd":"codex","tracked":true,
+            "process_state":"running","runtime_state":"live",
+            "run_id":"run","conversation_id":"conversation",
+            "mobile_attention_v1":[{"question_id":"z","question_hash":"q","optional":true},
+                {"question_id":"a","question_hash":"h"}]
+        }]
+    }));
+    f
+}
+
+#[tokio::test]
+async fn guarded_listing_reuses_only_complete_current_attention_and_checks_the_machine() {
+    let f = guarded_fixture();
+    let native = &f.connector.native;
+    let engine = f.engine();
+    engine.machine.replace(None);
+    let count = |word: &str| {
+        native
+            .calls
+            .borrow()
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == word))
+            .count()
+    };
+    let (_, snapshot) = engine.local_observation().await.unwrap();
+    assert!(snapshot.get("guarded_snapshot_v1").is_none());
+    let row = &snapshot["sessions"][0];
+    assert!(row.get("mobile_attention_v1").is_none());
+    assert_eq!(
+        row["mobile_attention"],
+        json!([{"question_id":"a","question_hash":"h"},
+        {"question_id":"z","question_hash":"q","optional":true}])
+    );
+
+    let set = |cards| {
+        native.listing.borrow_mut().as_mut().unwrap()["sessions"][0]["mobile_attention_v1"] = cards
+    };
+    set(json!([]));
+    let (_, snapshot) = engine.local_observation().await.unwrap();
+    assert_eq!(snapshot["sessions"][0]["mobile_attention"], json!([]));
+    assert_eq!(count("identity"), 1);
+    assert_eq!(count("inspect"), 0);
+    assert_eq!(count("--mobile-snapshot"), 2);
+    assert!(native
+        .calls
+        .borrow()
+        .iter()
+        .filter(|call| call.windows(2).any(|a| a == ["ls", "--json"]))
+        .all(|call| call
+            == &[
+                "--expect-machine",
+                MACHINE,
+                "ls",
+                "--json",
+                "--local",
+                "--no-archives",
+                "--mobile-snapshot"
+            ]));
+
+    for invalid in [
+        Value::Null,
+        json!([{"question_id":"a","question_hash":"h","body":"private"}]),
+        json!([{"question_id":"","question_hash":"h"}]),
+        Value::Array(vec![json!({"question_id":"a","question_hash":"h"}); 65]),
+    ] {
+        let before = count("inspect");
+        set(invalid);
+        let (_, snapshot) = engine.local_observation().await.unwrap();
+        let row = &snapshot["sessions"][0];
+        assert!(row.get("mobile_attention_v1").is_none());
+        assert!(row.get("mobile_attention").is_none());
+        assert_eq!(count("inspect"), before + 1);
+    }
+    native.guarded_snapshot.set(false);
+    assert_eq!(engine.local_identity().await.unwrap(), MACHINE);
+    assert_eq!(count("identity"), 2);
+    assert!(!f.connector.flags.get().guarded_snapshot);
+}
+
+#[tokio::test]
+async fn guarded_listing_never_publishes_an_unverified_machine_or_replays_a_failed_listing() {
+    let f = guarded_fixture();
+    let native = &f.connector.native;
+    let engine = f.engine();
+    engine.local_observation().await.unwrap();
+    let other = "00000000-0000-4000-8000-000000000099";
+    for invalid in [
+        json!({"sessions":[]}),
+        json!({"guarded_snapshot_v1":other,"sessions":[]}),
+    ] {
+        *native.listing.borrow_mut() = Some(invalid);
+        assert!(engine.local_observation().await.is_err());
+        assert!(!f.connector.stopping.is_set());
+    }
+    native.observation.borrow_mut().as_mut().unwrap().machine = other.into();
+    assert!(engine.local_observation().await.is_err());
+    assert!(f.connector.stopping.is_set());
+    assert_eq!(
+        native
+            .calls
+            .borrow()
+            .iter()
+            .filter(|argv| argv.windows(2).any(|a| a == ["ls", "--json"]))
+            .count(),
+        4
+    );
 }

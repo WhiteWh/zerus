@@ -459,14 +459,12 @@ impl Detail {
             return Ok(None);
         };
         let provider = record["agent"].as_str().unwrap_or_default();
-        let key = |kind: &str, field: &str| {
+        let key = |kind: &str, id: Option<&str>| {
             opaque(
                 &salt,
                 kind,
                 provider,
-                record[field]
-                    .as_str()
-                    .filter(|v| v.len() <= 256 && !v.chars().any(char::is_control))
+                id.filter(|v| v.len() <= 256 && !v.chars().any(char::is_control))
                     .unwrap_or_default(),
             )
         };
@@ -491,8 +489,8 @@ impl Detail {
             source: source.clone(),
             file: file.clone(),
             since,
-            session: key("session", "conversation_id"),
-            account: key("profile", "account_id"),
+            session: key("session", record["conversation_id"].as_str()),
+            account: key("profile", crate::state::token_usage_profile(record)),
             previous,
             model,
             read: None,

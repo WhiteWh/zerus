@@ -12,8 +12,8 @@ import asyncio
 import json
 import uuid
 
-from connector_harness import (IMPLEMENTATION, SERVICE, BlackBoxCase, HELP_TEXT, canonical_uuid, default_rules, listing,
-                               session_row)
+from connector_harness import (IMPLEMENTATION, SERVICE, BlackBoxCase, HELP_TEXT, canonical_uuid, catalogued_raises,
+                               default_rules, listing, session_row)
 
 VECTORS = SERVICE / "vectors"
 OPERATIONS = json.loads((VECTORS / "operations.json").read_text())
@@ -28,7 +28,7 @@ _RUST_ONLY = json.loads((SERVICE / "tests" / "rust-only-operations.json").read_t
 RUST_ONLY = {row["operation"]: row["marker"] for row in _RUST_ONLY["operations"]}
 _MARKERS.update({name: {"name": name, "help_line": line, "operations": [], "features": [], "reasons": {}}
                  for name, line in _RUST_ONLY["markers"].items() if name not in _MARKERS})
-_TEXTS = ({row["message"] for row in _ERRORS["raises"]} | {row["message"] for row in _ERRORS["library_messages"]}
+_TEXTS = (catalogued_raises(_ERRORS, OPERATIONS) | {row["message"] for row in _ERRORS["library_messages"]}
           | {row["error"] for row in _RECEIPTS["receipts"].values()})
 # The connector's own listing, help probe and catalog reads.
 BACKGROUND = (["--help"], ["ls", "--json", "--local"], ["swarm", "get"], ["account", "ls"])

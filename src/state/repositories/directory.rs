@@ -28,6 +28,14 @@ enum Creation {
     Listing,
 }
 
+#[cfg(unix)]
+enum FileEntry<'a> {
+    New(&'a str),
+    Replace(&'a str),
+    #[cfg(target_os = "macos")]
+    ListingBarrier,
+}
+
 // Per-thread, exact-private-directory fault injection at the publication sync
 // boundary. It cannot affect a concurrent test or any production build.
 #[cfg(all(test, unix))]
@@ -143,19 +151,37 @@ impl Directory {
     /// A descendant alias is never resolved before the no-follow open, and
     /// creation uses the held parent rather than a second pathname walk.
     pub(in crate::state) fn ensure_child(&self, name: &str) -> Result<Self> {
+        let (child, _) = self.exclusive_child(name)?;
+        crate::platform::sync_dir(&self.path).map_err(|e| e.to_string())?;
+        Ok(child)
+    }
+
+    /// The advisory index can be rebuilt. Reopening its verified directory
+    /// does not publish an entry in the parent. Keep exclusive creation and
+    /// sync the pinned parent before accepting a new directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::state) fn ensure_process_index(&self) -> Result<Self> {
+        let (child, created) = self.exclusive_child("process-index")?;
+        if created {
+            self.sync()?;
+        }
+        Ok(child)
+    }
+
+    fn exclusive_child(&self, name: &str) -> Result<(Self, bool)> {
         if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
             return Err("Invalid directory entry name".into());
         }
         self.verify()?;
-        let child = match std::fs::symlink_metadata(self.path.join(name)) {
-            Ok(_) => self.child(name)?,
+        let (child, created) = match std::fs::symlink_metadata(self.path.join(name)) {
+            Ok(_) => (self.child(name)?, false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound =>
-                self.create(name,&format!(".hgs-dir-{}",uuid::Uuid::new_v4()))?,
+                (self.create(name, &format!(".hgs-dir-{}", uuid::Uuid::new_v4()))?, true),
             Err(error) => return Err(error.to_string()),
         };
-        self.verify()?; child.verify()?;
-        crate::platform::sync_dir(&self.path).map_err(|e| e.to_string())?;
-        Ok(child)
+        self.verify()?;
+        child.verify()?;
+        Ok((child, created))
     }
 
     /// Listing metadata may open an existing internal child without another
@@ -361,6 +387,14 @@ impl Directory {
         &self,
         name: &str,
     ) -> Result<Option<(crate::platform::FileIdentity, u64)>> {
+        Ok(self.private_file_version(name)?.map(|v| (v.id, v.length)))
+    }
+
+    #[cfg(unix)]
+    pub(in crate::state) fn private_file_version(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::platform::PrivateFileVersion>> {
         if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
             return Err("Invalid existing file name".into());
         }
@@ -699,7 +733,7 @@ impl Directory {
     /// The same publication, retaining the exact file created by this call.
     /// A later pathname open cannot stand in for that original object.
     pub fn write_new_file(&self, name: &str, bytes: &[u8]) -> Result<File> {
-        self.publish_file(name, bytes, false, None)
+        self.publish_file(FileEntry::New(name), bytes, None)
     }
 
     pub(in crate::state) fn write_new_file_observed(
@@ -708,7 +742,7 @@ impl Directory {
         bytes: &[u8],
         observe: &mut dyn FnMut(&File),
     ) -> Result<File> {
-        self.publish_file(name, bytes, false, Some(observe))
+        self.publish_file(FileEntry::New(name), bytes, Some(observe))
     }
 
     /// Replace metadata under caller-held exclusion, through this original
@@ -717,7 +751,7 @@ impl Directory {
         self.replace_file_retained(name, bytes).map(drop)
     }
     pub(in crate::state) fn replace_file_retained(&self, name: &str, bytes: &[u8]) -> Result<File> {
-        self.publish_file(name, bytes, true, None)
+        self.publish_file(FileEntry::Replace(name), bytes, None)
     }
 
     pub(in crate::state) fn replace_file_observed(
@@ -726,18 +760,33 @@ impl Directory {
         bytes: &[u8],
         observe: &mut dyn FnMut(&File),
     ) -> Result<File> {
-        self.publish_file(name, bytes, true, Some(observe))
+        self.publish_file(FileEntry::Replace(name), bytes, Some(observe))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::state) const LISTING_BARRIER: &str = ".hgs-display-barrier";
+
+    /// Only the rename event matters to the running FSEvents stream.
+    /// No reader ever opens this entry or recovers it after a restart.
+    #[cfg(target_os = "macos")]
+    pub(in crate::state) fn signal_listing_barrier(&self) -> Result<()> {
+        self.publish_file(FileEntry::ListingBarrier, &[], None).map(drop)
     }
 
     fn publish_file(
         &self,
-        name: &str,
+        entry: FileEntry<'_>,
         bytes: &[u8],
-        replace: bool,
         observe: Option<&mut dyn FnMut(&File)>,
     ) -> Result<File> {
         use std::io::Write;
         use std::os::fd::{AsRawFd, FromRawFd};
+        let (name, replace, durable) = match entry {
+            FileEntry::New(name) => (name, false, true),
+            FileEntry::Replace(name) => (name, true, true),
+            #[cfg(target_os = "macos")]
+            FileEntry::ListingBarrier => (Self::LISTING_BARRIER, true, false),
+        };
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err("Invalid file name".into());
         }
@@ -763,7 +812,7 @@ impl Directory {
         let mut file = unsafe { File::from_raw_fd(fd) };
         let written = file
             .write_all(bytes)
-            .and_then(|()| file.sync_all())
+            .and_then(|()| if durable { file.sync_all() } else { Ok(()) })
             .map_err(|e| e.to_string());
         if let (true, Some(observe)) = (written.is_ok(), observe) {
             observe(&file);
@@ -784,6 +833,10 @@ impl Directory {
             unsafe { libc::unlinkat(dir, staging.as_ptr(), 0) };
             written?;
             return Err(format!("Cannot publish {}: {error}", to.to_string_lossy()));
+        }
+        if !durable {
+            self.verify()?;
+            return Ok(file);
         }
         let synced = self.file.sync_all();
         #[cfg(test)]
@@ -1181,6 +1234,23 @@ mod tests {
         std::fs::remove_dir_all(root.join("original")).unwrap();
         std::os::unix::fs::symlink(root.join("old"), root.join("original")).unwrap();
         assert!(held.verify_listing().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_native_listing_signal_skips_publication_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = crate::platform::canonical(temp.path()).unwrap();
+        let dir = Directory::open(&path).unwrap();
+        let marker = path.join(Directory::LISTING_BARRIER);
+        std::fs::write(&marker, b"old signal").unwrap();
+        fail_publication_sync(Some(path.clone()));
+        let signal = dir.signal_listing_barrier();
+        let ordinary = dir.replace_file("certificate", b"unconfirmed");
+        fail_publication_sync(None);
+        signal.unwrap();
+        assert!(std::fs::read(marker).unwrap().is_empty());
+        assert_eq!(ordinary.unwrap_err(), "fixture directory sync failure");
     }
 
     #[cfg(unix)]

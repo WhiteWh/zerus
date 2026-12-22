@@ -1771,7 +1771,7 @@ impl Composers {
                 .map(|a| a.bytes.len())
                 .sum::<usize>();
         let refusal = if composer.draft.attachments.len() >= attachments::MAX_ATTACHMENTS {
-            Some("Attach up to 8 files per message.")
+            Some(attachments::ATTACHMENT_LIMIT_MESSAGE)
         } else if total > attachments::MAX_TOTAL_BYTES {
             Some("Attachments: 10 MiB per file, 20 MiB per message.")
         } else {
@@ -3977,7 +3977,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn undo_stays_within_eight_files() {
+    fn undo_respects_attachment_limit() {
         let root = dir("undo-count");
         let files: Vec<PathBuf> = (0..=attachments::MAX_ATTACHMENTS)
             .map(|n| {
@@ -3993,10 +3993,12 @@ pub(crate) mod tests {
         let view = until(&c, |v| v.attachments.len() == 1 && !v.attaching);
         c.remove(view.handle, 0);
         c.attach_paths(view.handle, files[1..].to_vec(), Selection::default());
-        let view = until(&c, |v| v.attachments.len() == 8 && !v.attaching);
+        let view = until(&c, |v| {
+            v.attachments.len() == attachments::MAX_ATTACHMENTS && !v.attaching
+        });
         c.undo_remove(view.handle);
         let view = c.current().unwrap();
-        assert_eq!(view.status, "Attach up to 8 files per message.");
+        assert_eq!(view.status, "Attach up to 32 files per message.");
         assert_eq!(view.attachments.len(), attachments::MAX_ATTACHMENTS);
         assert_eq!(
             view.removed.as_deref(),

@@ -1,5 +1,57 @@
 use super::*;
 
+fn park(store: Store) -> store::CensusPager {
+    let files = store.census_files().unwrap();
+    store.park_census(&files).unwrap()
+}
+
+#[test]
+fn census_pager_reopens_the_gate_and_rejects_an_intervening_commit() {
+    let root = fixture();
+    let root = root.path();
+    let index = store::Index::Certified;
+    let store = Store::open_index(root, index).unwrap();
+    // A connection-local value makes cache hits observable without
+    // materializing any rows in the durable index.
+    store.db.execute_batch("CREATE TEMP TABLE marker(value); INSERT INTO marker VALUES(1)").unwrap();
+    let hit = |store: &Store| -> bool {
+        store.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE name='marker')",
+            [], |r| r.get(0)).unwrap()
+    };
+    let cached = park(store);
+    let store = Store::open_for(root, index, false, Some(cached)).unwrap();
+    assert!(hit(&store));
+    assert_eq!(store.db.query_row("PRAGMA cache_size", [], |r| r.get::<_, i64>(0)).unwrap(), -8192);
+    let cached = park(store);
+    let other = Store::open_index(root, index).unwrap();
+    assert_eq!(other.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    other.db.execute("UPDATE meta SET revision=71 WHERE id=1", []).unwrap();
+    drop(other);
+    let reopened = Store::open_for(root, index, false, Some(cached)).unwrap();
+    assert!(!hit(&reopened));
+    assert_eq!(reopened.db.query_row("SELECT revision FROM meta WHERE id=1", [], |r| r.get::<_, i64>(0)).unwrap(), 71);
+    let before = reopened.census_files().unwrap();
+    reopened.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(reopened.park_census(&before).is_none());
+    assert!(Store::open(root).unwrap().census_files().is_none());
+}
+
+#[test]
+fn census_pager_never_bypasses_the_writer_gate_or_disable_marker() {
+    let root = fixture();
+    let root = root.path();
+    let index = store::Index::Certified;
+    let cache = || park(Store::open_index(root, index).unwrap());
+    let cached = cache();
+    let guard = Store::open(root).unwrap();
+    let err = Store::open_for(root, index, false, Some(cached)).err().unwrap();
+    assert!(err.is::<store::PublisherBusy>());
+    drop(guard);
+    let cached = cache();
+    fs::write(root.join("listing-metadata/disabled"), b"1\n").unwrap();
+    assert!(Store::open_for(root, index, false, Some(cached)).is_err());
+}
+
 #[test]
 fn watch_checks_reopen_every_leaf_and_isolate_binding_folders() {
     let root = fixture();
@@ -1264,7 +1316,7 @@ fn generation_collection_retires_a_cursor_before_the_first_partial_delete() {
     assert!(repair_to_end(root.path()).complete);
     let reader = pages::Reader::open(root.path()).unwrap();
     let token = reader.page_limit(None, 1).unwrap().next.unwrap();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let revision_token = reader.revisions(0, None).unwrap().next.unwrap();
     assert!(repair_to_end(root.path()).complete);
     assert!(repair_to_end(root.path()).complete);
@@ -1291,7 +1343,7 @@ fn generation_collection_retires_a_cursor_before_the_first_partial_delete() {
             .is_err(),
         "a half-collected generation returned a partial page"
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         Store::open(root.path())
             .unwrap()
@@ -1534,7 +1586,7 @@ fn a_resident_incremental_clone_shares_the_whole_step_seed_budget() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn source_revision_journal_retains_upserts_and_tombstones() {
     let root = fixture();
     let selected = path(root.path());
@@ -1570,7 +1622,26 @@ fn source_revision_journal_retains_upserts_and_tombstones() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn revision_pages_reject_a_writer_that_skipped_history() {
+    let root = fixture();
+    let store = Store::open(root.path()).unwrap();
+    let missing = |since| {
+        let reader = pages::Reader::open(root.path()).unwrap();
+        assert!(reader.revisions(since, None).unwrap_err().is::<pages::RevisionGap>());
+    };
+    // Older writers can bump meta without adding a source_changes row.
+    store.db.execute("UPDATE meta SET revision=1 WHERE id=1", []).unwrap();
+    missing(0);
+    store.db.execute("UPDATE meta SET revision=2 WHERE id=1", []).unwrap();
+    Store::record_change(&store.db, &Key(format!("{:064x}.json", 2)), None, None, true).unwrap();
+    missing(0);
+    let reader = pages::Reader::open(root.path()).unwrap();
+    assert_eq!(reader.revisions(1, None).unwrap().through, 2);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_pages_hold_their_high_water_across_reader_reopen() {
     let root = fixture();
     let mut value = record();
@@ -1631,7 +1702,7 @@ fn revision_pages_hold_their_high_water_across_reader_reopen() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_reader_preserves_upserts_removals_and_rename_shadows() {
     let root = fixture();
     let selected = path(root.path());
@@ -1669,7 +1740,7 @@ fn revision_reader_preserves_upserts_removals_and_rename_shadows() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_reader_enforces_retention_bounds_and_indexed_pages() {
     let root = fixture();
     let selected = path(root.path());
@@ -1713,7 +1784,7 @@ fn revision_reader_enforces_retention_bounds_and_indexed_pages() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_history_migrates_without_inventing_old_changes() {
     let root = fixture();
     let selected = path(root.path());
@@ -1748,7 +1819,46 @@ fn revision_history_migrates_without_inventing_old_changes() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_journal_replacement_after_revision_validation_requires_a_fresh_reader() {
+    let root = fixture();
+    let root = root.path();
+    let selected = path(root);
+    let mut value = record();
+    value.as_object_mut().unwrap().remove("shell_jobs");
+    let journal = value["journal_name"].as_str().unwrap().to_owned();
+    let write = |record: &Value| {
+        write_at(root, &selected, record, |publication| {
+            storage::atomic_observed(&selected, &record.to_string(), publication)
+        }).unwrap();
+    };
+    write(&value);
+    assert!(repair_to_end(root).complete);
+    let reader = pages::Reader::open(root).unwrap();
+    let first = reader.revisions(0, None).unwrap();
+    assert!(first.invalidations_fresh);
+    assert_eq!(reader.journal_identities(&journal).unwrap(), ["codex/example/one"]);
+
+    // The pinned snapshot passed the page check before a fresh hook.
+    value["prompt"] = json!("Another hook");
+    write(&value);
+    let error = reader.journal_identities(&journal).unwrap_err();
+    assert!(error.is::<PublicationPending>(), "{error}");
+    assert!(!publication_pending(&reader.parent(&value).unwrap_err()));
+    assert!(reader.cut_parent(&value).unwrap().is_some());
+    assert!(!publication_pending(&reader.journal_identities(&"x".repeat(2049)).unwrap_err()));
+    drop(reader);
+    assert!(repair_to_end(root).complete);
+    let fresh = pages::Reader::open(root).unwrap();
+    let page = fresh.revisions(0, None).unwrap();
+    assert!(page.invalidations_fresh && page.through > first.through);
+    assert_eq!(fresh.journal_identities(&journal).unwrap(), ["codex/example/one"]);
+    fs::remove_file(&selected).unwrap();
+    assert!(!publication_pending(&fresh.journal_identities(&journal).unwrap_err()));
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn a_revision_page_rechecks_each_canonical_source_stamp() {
     let root = fixture();
     let selected = path(root.path());
@@ -1777,7 +1887,7 @@ fn a_revision_page_rechecks_each_canonical_source_stamp() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn an_epoch_reset_does_not_replay_the_previous_revision_history() {
     let root = fixture();
     let selected = path(root.path());
@@ -1804,7 +1914,7 @@ fn an_epoch_reset_does_not_replay_the_previous_revision_history() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_retention_stays_bounded_with_small_tombstones() {
     let root = fixture();
     let store = Store::open(root.path()).unwrap();
@@ -1829,7 +1939,7 @@ fn revision_retention_stays_bounded_with_small_tombstones() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn repair_retains_bounded_eviction_progress_with_small_tombstones_first() {
     let root = fixture();
     let selected = path(root.path());
@@ -1887,7 +1997,7 @@ fn repair_retains_bounded_eviction_progress_with_small_tombstones_first() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn empty_revision_pages_require_fresh_namespace_gap_and_write_witnesses() {
     let root = fixture();
     let selected = path(root.path());
@@ -1940,7 +2050,7 @@ fn empty_revision_pages_require_fresh_namespace_gap_and_write_witnesses() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn revision_pages_enforce_the_byte_budget() {
     let root = fixture();
     let mut value = record();
@@ -1954,6 +2064,10 @@ fn revision_pages_enforce_the_byte_budget() {
         ));
         storage::atomic(&selected, &value.to_string()).unwrap();
     }
+    // This counts one revision per seed. Drain setup events first so a
+    // cold restart cannot contribute another partial generation.
+    #[cfg(target_os = "macos")]
+    settle_cold_fixture(root.path());
     assert!(repair_to_end(root.path()).complete);
     let reader = pages::Reader::open(root.path()).unwrap();
     let mut cursor = None;

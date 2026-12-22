@@ -442,6 +442,11 @@ pub(crate) trait TerminalBackend: Sync {
     fn panes(&self) -> Result<Vec<PaneRow>> {
         Err(UNSUPPORTED.into())
     }
+    /// Include every window of `name`. Backends may return other sessions
+    /// too, so the caller still selects by exact terminal name.
+    fn panes_for(&self, _name: &str) -> Result<Vec<PaneRow>> {
+        self.panes()
+    }
     fn pane_paths(&self) -> Result<Vec<PanePath>> {
         Err(UNSUPPORTED.into())
     }
@@ -528,6 +533,11 @@ pub(crate) trait TerminalBackend: Sync {
     }
     fn capture(&self, _pane: &str, _mode: Capture) -> Result<Vec<u8>> {
         Err(UNSUPPORTED.into())
+    }
+    /// Optional read-only Watch snapshot, in exact (pane, run) order.
+    /// A failed group falls back to individual observations.
+    fn watch_screens(&self, _panes: &[(&str, &str)], _until: std::time::Instant) -> Option<Vec<Vec<u8>>> {
+        None
     }
     /// Optional display capture with a deadline and a hard output limit.
     fn capture_until(

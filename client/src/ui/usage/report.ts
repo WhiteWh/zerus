@@ -44,6 +44,9 @@ export interface Label {
   // An index into the UI's transient account readings. No credentials or
   // account identities travel back with the worker's aggregation.
   slot?: number;
+  profile?: string;
+  auth?: "oauth_token" | "oauth" | "api_key" | "chatgpt";
+  original?: string;
   id: string;
   name: string;
   agent?: string;
@@ -67,7 +70,7 @@ export interface Query {
   interval: import("./time").Interval;
   focus: number;
   group: Dimension;
-  color: "component" | "session" | "account";
+  color: "component" | "session" | "account" | "machine";
   filters: Filters;
   page: number;
   search: string;
@@ -80,6 +83,7 @@ export interface Query {
   offset: number;
   unknown: string;
   unassigned: string;
+  aliases?: Record<string, string>;
 }
 export interface Sum {
   total: number;
@@ -91,6 +95,8 @@ export interface Entry extends Sum {
   label: Label;
 }
 export interface Result {
+  color: Query["color"];
+  machineCount: number;
   limitSlots: number[];
   total: Sum;
   full: Sum;
@@ -144,7 +150,7 @@ export const tableSize = 20,
 
 const search = (names: Names, l: Label, term: string) =>
   !term ||
-  [l.name, l.agent, l.machine, names.project.get(l.project ?? "")?.name]
+  [l.name, l.original, l.profile, l.agent, l.machine, names.project.get(l.project ?? "")?.name]
     .join(" ")
     .toLowerCase()
     .includes(term.trim().toLowerCase());
@@ -159,13 +165,30 @@ export const providers: Record<string, string> = {
   hermes: "Hermes",
   opencode: "OpenCode",
 };
+export function accountName(label: Label, aliases?: Query["aliases"]): Label {
+  const name = label.original ?? label.name;
+  const alias = aliases?.[label.id];
+  if (alias) return { ...label, original: name, name: alias };
+  return label.original ? { ...label, original: undefined, name } : label;
+}
+
 function identity(names: Names, q: Query, k: Group, id: string, agent?: string): Label {
   if (k === "component") return { id, name: id };
   if (k === "provider") return { id, name: providers[id] || id, agent: id };
   if (k === "machine") return { id, name: names.machines?.get(id) || id };
   if (k === "account" && !id) return { id, name: q.unassigned };
   const known = k === "account" || k === "session" || k === "project" ? names[k].get(id) : undefined;
-  const anonymous = k === "session" || k === "account";
+  if (k === "account") {
+    const suffix = id.slice(id.lastIndexOf(":") + 1).slice(0, 7);
+    const label = known ?? {
+      id,
+      name: ((agent && providers[agent]) || q.unknown) + " " + suffix,
+      agent,
+      machine: names.machines?.get(id.split(":")[0]),
+    };
+    return accountName(label, q.aliases);
+  }
+  const anonymous = k === "session";
   return (
     known ?? {
       id,
@@ -184,7 +207,7 @@ export function snapshot(facts: Fact[], names: Names) {
   let result: ReturnType<typeof aggregate>;
   let options: Label[] = [];
   return (q: Query): Result => {
-    const scope = JSON.stringify([q.time, q.unknown, q.unassigned]);
+    const scope = JSON.stringify([q.time, q.unknown, q.unassigned, q.aliases]);
     const current = JSON.stringify([scope, q.group, q.sort, q.desc, q.focus, q.filters, q.color]);
     if (groupKey !== current) {
       result = aggregate(facts, names, q);
@@ -242,6 +265,7 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
   const matches = new Map<string, Sum>(),
     sessions = new Map<string, Sum>(),
     series = new Map<string, Sum>();
+  const machines = new Set<string>();
   const seriesBins = bins.map(() => new Map<string, Sum>());
   const models = new Map<string, string>();
   const label = (k: Group, id: string): Label => identity(names, q, k, id, models.get(id));
@@ -286,7 +310,9 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
     const slot = names.account.get(f[3])?.slot;
     if (slot !== undefined) limitSlots.add(slot);
     merge(bins[lo], sum);
-    if (q.color !== "component") {
+    // Focus narrows the totals and legend, but the chart still shows the entire range.
+    if (sum.total > 0) machines.add(key(f, "machine", names));
+    if (q.color !== "component" && (q.color !== "machine" || sum.total > 0)) {
       const id = key(f, q.color, names);
       tally(series, id, sum);
       tally(seriesBins[lo], id, sum);
@@ -300,7 +326,7 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
   const bySize = (a: [string, Sum], b: [string, Sum]) => b[1].total - a[1].total || a[0].localeCompare(b[0]);
   let top: [string, Sum] | undefined;
   for (const entry of sessions) if (!top || bySize(entry, top) < 0) top = entry;
-  const colors = q.color;
+  const colors = q.color === "machine" && machines.size < 2 ? "component" : q.color;
   const keys = [...series]
     .sort(bySize)
     .slice(0, 4)
@@ -330,6 +356,8 @@ function aggregate(facts: Fact[], names: Names, q: Query) {
         a.label.id.localeCompare(b.label.id),
     );
   return {
+    color: colors,
+    machineCount: machines.size,
     limitSlots: [...limitSlots],
     total,
     full,

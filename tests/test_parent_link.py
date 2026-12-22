@@ -265,6 +265,9 @@ class ParentLink(unittest.TestCase):
         self.assertEqual(self.read(self.worker)['parent'], link)
         row = self.listed()[self.worker['name']]
         self.assertEqual(row['parent']['session_id'], LEAD_ID)
+        # A saved child still carries its host classification. The lead's
+        # separate liveness check determines whether supervision applies.
+        self.assertIs(row['human_request'], False)
         # The lead is saved here (no live pane), never live.
         self.assertEqual(row['parent']['state'], 'saved')
         self.assertNotIn('parent', self.listed()[self.lead['name']])

@@ -593,7 +593,7 @@ fn row(config: &Config, id: &str, p: &Profile, native: bool, installed: bool) ->
     }
     row
 }
-fn list(config: &Config) -> Result<Value> {
+pub(crate) fn list(config: &Config) -> Result<Value> {
     listing(config, None)
 }
 pub(crate) fn preview(provider: &str) -> bool {

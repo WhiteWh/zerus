@@ -681,6 +681,13 @@ impl<N: Native + 'static> Connector<N> {
         if paged {
             argv.push("--no-archives");
         }
+        let guarded = ENCRYPTED_LOCAL_MACHINE
+            .try_with(Clone::clone)
+            .ok()
+            .filter(|_| !self.peer && paged && self.flags.get().guarded_snapshot);
+        if guarded.is_some() {
+            argv.push("--mobile-snapshot");
+        }
         let listing = match self.streamed_listing(paged) {
             Some(listing) => listing,
             None => {
@@ -692,6 +699,12 @@ impl<N: Native + 'static> Connector<N> {
         let Value::Object(mut snapshot) = listing else {
             return Err(INVALID_SNAPSHOT.into());
         };
+        if let Some(machine) = &guarded {
+            if snapshot.get("guarded_snapshot_v1").and_then(Value::as_str) != Some(machine.as_str())
+            {
+                return Err(crate::fleet::LOCAL_CHANGED.into());
+            }
+        }
         let mut sessions = match snapshot.remove("sessions") {
             Some(Value::Array(sessions)) => sessions,
             _ => return Err(INVALID_SNAPSHOT.into()),
@@ -779,8 +792,11 @@ impl<N: Native + 'static> Connector<N> {
         }
         self.snapshot_ready.set();
         let host = snapshot.get("host").cloned();
-        let ((), projects) =
-            future::join(self.read_attention(&sessions), self.read_projects(host)).await;
+        let ((), projects) = future::join(
+            self.read_attention(&mut sessions, guarded.is_some()),
+            self.read_projects(host),
+        )
+        .await;
         self.apply_attention(&mut sessions);
         for row in &mut sessions {
             crate::opencode_privacy::row(row);
@@ -895,14 +911,28 @@ impl<N: Native + 'static> Connector<N> {
         Some((name.to_owned(), run.to_owned(), conversation.to_owned()))
     }
 
-    /// `enrich_attention`'s native part: inspect two eligible sessions per
-    /// poll, without submitting input, and refresh their cached cards. Only
-    /// question IDs and hashes leave the computer.
-    async fn read_attention(&self, sessions: &[Value]) {
-        let eligible: Vec<_> = sessions.iter().filter_map(Self::attention_key).collect();
+    /// Only rotate through rows that lack a complete current observation.
+    /// A complete empty set retires cached cards immediately.
+    async fn read_attention(&self, sessions: &mut [Value], guarded: bool) {
         let selected: Vec<(String, String, String)> = {
             let mut state = self.state.borrow_mut();
-            state.attention.retain(|key, _| eligible.contains(key));
+            let mut active = HashSet::new();
+            let mut eligible = Vec::new();
+            for row in sessions {
+                let raw = row
+                    .as_object_mut()
+                    .and_then(|row| row.remove("mobile_attention_v1"));
+                let Some(key) = Self::attention_key(row) else {
+                    continue;
+                };
+                active.insert(key.clone());
+                if let Some(cards) = raw.filter(|_| guarded).and_then(listed_attention) {
+                    state.attention.insert(key, cards);
+                } else {
+                    eligible.push(key);
+                }
+            }
+            state.attention.retain(|key, _| active.contains(key));
             if eligible.is_empty() {
                 state.attention_cursor = 0;
                 return;
@@ -953,6 +983,52 @@ impl<N: Native + 'static> Connector<N> {
         }
     }
 
+    /// One fixed projection, negotiated at both ends of a direct route.
+    /// No client-provided command or argument participates in this read.
+    async fn peer_catalog(&self) -> Option<Value> {
+        let flags = self.flags.get();
+        if !self.peer
+            || !flags.peer_catalog
+            || !flags.task_exchange
+            || !self
+                .gateway_flags
+                .as_ref()
+                .is_some_and(|gateway| gateway.get().peer_catalog)
+        {
+            return None;
+        }
+        let now = self.clock();
+        let accounts = self.state.borrow().accounts.catalog_due(now);
+        let mut argv = vec!["__mobile-catalog", "--json"];
+        if accounts {
+            argv.push("--accounts");
+        }
+        let timeout = SWARM_TIMEOUT
+            + TASK_DIGESTS_TIMEOUT
+            + if accounts {
+                accounts::CATALOG_TIMEOUT
+            } else {
+                0.0
+            };
+        let mut bundle = self
+            .native(Call::new(argv).timeout(timeout))
+            .await
+            .ok()?
+            .json();
+        if bundle["schema"] != 1 || !bundle["projects"].is_object() {
+            return None;
+        }
+        if accounts && bundle["accounts"].is_object() {
+            let mut state = self.state.borrow_mut();
+            state.accounts.next_catalog = now + accounts::CATALOG_SECONDS;
+            state
+                .accounts
+                .apply_catalog(accounts::catalog(&bundle["accounts"]), self.wall());
+        }
+        bundle.as_object_mut()?.remove("accounts");
+        Some(bundle)
+    }
+
     /// `enrich_projects`' native part: the catalog every 15 s, the cached
     /// one (marked stale after a failed read) in between.
     async fn read_projects(&self, host: Option<Value>) -> Option<Value> {
@@ -966,26 +1042,28 @@ impl<N: Native + 'static> Connector<N> {
         };
         if due {
             let snapshot = json!({"host": host.unwrap_or(Value::Null)});
-            let mut fresh = self
-                .native(Call::new(["swarm", "get"]).timeout(SWARM_TIMEOUT))
-                .await
-                .ok()
-                .and_then(|native| {
-                    let raw = native.json();
-                    if self.flags.get().session_labels
-                        && raw.get("session_id_memberships").is_none()
-                    {
-                        return None;
-                    }
-                    let primary = projects::PrimaryMemberships::read(&raw).ok()?;
-                    let mut catalog = if primary.available() {
-                        projects::normalize(&raw, &snapshot, &self.settings.binding).ok()?
-                    } else {
-                        projects::unavailable(&self.settings.binding)
-                    };
-                    primary.project(&mut catalog);
-                    Some((catalog, primary))
-                });
+            let mut bundle = self.peer_catalog().await;
+            let raw = match &mut bundle {
+                Some(batch) => Some(batch["projects"].take()),
+                None => self
+                    .native(Call::new(["swarm", "get"]).timeout(SWARM_TIMEOUT))
+                    .await
+                    .ok()
+                    .map(Output::json),
+            };
+            let mut fresh = raw.and_then(|raw| {
+                if self.flags.get().session_labels && raw.get("session_id_memberships").is_none() {
+                    return None;
+                }
+                let primary = projects::PrimaryMemberships::read(&raw).ok()?;
+                let mut catalog = if primary.available() {
+                    projects::normalize(&raw, &snapshot, &self.settings.binding).ok()?
+                } else {
+                    projects::unavailable(&self.settings.binding)
+                };
+                primary.project(&mut catalog);
+                Some((catalog, primary))
+            });
             let primary = fresh.as_ref().map(|(_, primary)| primary.clone());
             let mut fresh = fresh.take().map(|(catalog, _)| catalog);
             // Each project's phone-view digest; a failed read leaves them out.
@@ -993,9 +1071,16 @@ impl<N: Native + 'static> Connector<N> {
                 self.flags.get().task_exchange && catalog["available"] == json!(true)
             };
             if let Some(catalog) = fresh.as_mut().filter(digests) {
-                let call = Call::new(["task", "digests", "--json"]).timeout(TASK_DIGESTS_TIMEOUT);
-                if let Ok(native) = self.native(call).await {
-                    projects::apply_task_digests(catalog, &native.json());
+                if let Some(batch) = bundle {
+                    if batch["digests"].is_object() {
+                        projects::apply_task_digests(catalog, &batch["digests"]);
+                    }
+                } else {
+                    let call =
+                        Call::new(["task", "digests", "--json"]).timeout(TASK_DIGESTS_TIMEOUT);
+                    if let Ok(native) = self.native(call).await {
+                        projects::apply_task_digests(catalog, &native.json());
+                    }
                 }
             }
             let mut state = self.state.borrow_mut();
@@ -1506,6 +1591,34 @@ fn native_text(error: NativeError) -> String {
         NativeError::SessionChanged => crate::session_selector::CHANGED.into(),
         NativeError::Refused(text) => text,
     }
+}
+
+/// Accept only the same public projection that a separate inspection would
+/// produce. Unknown fields and incomplete observations use the old scan.
+fn listed_attention(raw: Value) -> Option<Value> {
+    let Value::Array(mut cards) = raw else {
+        return None;
+    };
+    if cards.len() > 64 {
+        return None;
+    }
+    for card in &cards {
+        let fields = card.as_object()?;
+        if !(fields.len() == 2 || (fields.len() == 3 && card["optional"] == true)) {
+            return None;
+        }
+        for field in ["question_id", "question_hash"] {
+            let text = card[field].as_str()?;
+            if text.is_empty() || text.len() > 256 || text.chars().any(char::is_control) {
+                return None;
+            }
+        }
+    }
+    cards.sort_by(|a, b| {
+        (a["question_id"].as_str(), a["question_hash"].as_str())
+            .cmp(&(b["question_id"].as_str(), b["question_hash"].as_str()))
+    });
+    Some(Value::Array(cards))
 }
 
 /// The attention cards of one inspection, or `None` to drop the cache entry.

@@ -2,11 +2,11 @@ use super::*;
 use fs2::FileExt;
 const WAL_LIMIT: u64 = 64 << 20;
 const WAL_QUOTA: &str = "Display WAL quota reached; background checkpoint required";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CHANGE_ITEMS: usize = 32_768;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CHANGE_BYTES: usize = 16 << 20;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CHANGE_GC_ROWS: usize = 128;
 
 // SQLite unlinks a WAL when its last connection closes. Opening it and
@@ -83,7 +83,7 @@ pub(super) enum Index {
 }
 
 impl Index {
-    const CERTIFIED: &str = "certified";
+    pub(super) const CERTIFIED: &str = "certified";
 
     pub fn directory(self, directory: Directory) -> anyhow::Result<Directory> {
         match self {
@@ -110,6 +110,44 @@ pub(super) struct Store {
     _file: File,
     // Drop after the connection, including its final SQLite cleanup.
     _gate: Option<storage::Guard>,
+}
+
+// Reuse the pager only across productive certified census slices. This
+// carries neither an admission decision, a transaction nor the writer gate.
+// Keep it private so the only way back to SQL is through open_for.
+#[cfg(unix)]
+pub(super) struct CensusPager {
+    db: Connection,
+    files: CensusFiles,
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+pub(super) struct CensusFiles {
+    root: (u64, u64),
+    dir: (u64, u64),
+    files: [crate::platform::PrivateFileVersion; 3],
+}
+
+#[cfg(unix)]
+impl CensusFiles {
+    fn observe(root: &Directory, dir: &Directory) -> Option<Self> {
+        // Opening and closing another descriptor can release SQLite's
+        // process-wide locks. Also check ctime for in-place restorations.
+        Some(Self {
+            root: root.object().ok()?,
+            dir: dir.object().ok()?,
+            files: [
+                dir.private_file_version("index.sqlite3").ok()??,
+                dir.private_file_version("index.sqlite3-wal").ok()??,
+                dir.private_file_version("index.sqlite3-shm").ok()??,
+            ],
+        })
+    }
+
+    fn objects(&self) -> [(u64, u64); 3] {
+        self.files.map(|file| (file.id.device, file.id.inode))
+    }
 }
 
 // An unrelated fork may retain a descriptor until exec. Only the publisher
@@ -151,7 +189,7 @@ impl std::fmt::Display for PublisherBusy {
     }
 }
 impl std::error::Error for PublisherBusy {}
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn migrate_changes(db: &mut Connection) -> anyhow::Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
@@ -179,9 +217,37 @@ impl Store {
         Self::open_index(path, Index::Shared)
     }
     pub fn open_index(path: &Path, index: Index) -> anyhow::Result<Self> {
-        Self::open_for(path, index, false)
+        Self::open_for(path, index, false, #[cfg(unix)] None)
     }
-    fn open_for(path: &Path, index: Index, checkpoint: bool) -> anyhow::Result<Self> {
+
+    #[cfg(unix)]
+    pub(super) fn census_files(&self) -> Option<CensusFiles> {
+        if self.index != Index::Certified || !self.db.is_autocommit() {
+            return None;
+        }
+        let files = CensusFiles::observe(&self.root, &self.dir)?;
+        (files.objects()[0] == self.object).then_some(files)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn park_census(self, before: &CensusFiles) -> Option<CensusPager> {
+        let files = self.census_files()?;
+        // Our commit can change lengths and timestamps, never the objects.
+        if before.objects() != files.objects() {
+            return None;
+        }
+        // Connection-local only. This cache disappears at the end of the
+        // census. Keep the usual settings for readers and point publishers.
+        self.db.execute_batch("PRAGMA cache_size=-8192").ok()?;
+        Some(CensusPager { db: self.db, files })
+    }
+
+    pub(super) fn open_for(
+        path: &Path,
+        index: Index,
+        checkpoint: bool,
+        #[cfg(unix)] pager: Option<CensusPager>,
+    ) -> anyhow::Result<Self> {
         let root = checked(Directory::open(&crate::platform::canonical(path)?))?;
         let dir = checked(root.ensure_listing_metadata_child("listing-metadata"))?;
         anyhow::ensure!(
@@ -240,16 +306,26 @@ impl Store {
                 (file, object, true)
             }
         };
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut db = Connection::open_with_flags(
+        let connect = || Connection::open_with_flags(
             dir.path.join("index.sqlite3"),
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        );
+        #[cfg(unix)]
+        #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
+        let mut db = match pager.filter(|saved| {
+            index == Index::Certified && !new && !checkpoint
+                && CensusFiles::observe(&root, &dir).as_ref() == Some(&saved.files)
+        }) {
+            Some(saved) => saved.db,
+            None => connect()?,
+        };
+        #[cfg(windows)]
+        let db = connect()?;
         // Concurrent Darwin WAL recovery can race the first schema read.
-        // Only the background certified store waits. Shared publishers
-        // still fail immediately and never hold up a canonical write.
+        // Only the background certified store waits inside SQLite. Shared
+        // publishers release the gate before any pre-reservation reopen.
         db.busy_timeout(if cfg!(target_os = "macos") && index == Index::Certified && !checkpoint {
             Duration::from_millis(25)
         } else {
@@ -264,8 +340,9 @@ impl Store {
               CREATE INDEX intents_source ON intents(source);
               CREATE INDEX sources_tombstone ON sources(tombstone,source);
               CREATE INDEX sources_name ON sources(json_extract(seed,'$.record.name')) WHERE tombstone=0;
+              CREATE INDEX sources_issues ON sources(source) WHERE issue IS NOT NULL;
               CREATE TABLE scan(id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL,phase INTEGER NOT NULL,folder INTEGER NOT NULL,after_key TEXT NOT NULL,dirs TEXT NOT NULL,writes INTEGER NOT NULL,gap TEXT NOT NULL,problems INTEGER NOT NULL,base INTEGER NOT NULL DEFAULT 0);
-              CREATE TABLE queue(generation INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(generation,source));
+              CREATE TABLE queue(generation INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(generation,source)) WITHOUT ROWID;
               CREATE TABLE dirty(generation INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(generation,source));
               CREATE TABLE snapshots(generation INTEGER NOT NULL,source TEXT NOT NULL,seed TEXT NOT NULL,stamp TEXT,PRIMARY KEY(generation,source));
               CREATE INDEX snapshots_session ON snapshots(generation,json_extract(seed,'$.record.session_id'));
@@ -297,7 +374,7 @@ impl Store {
             identity == serde_json::to_string(&checked(root.object())?)?,
             "Display root/store identity changed"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if version == 3 {
             migrate_changes(&mut db)?;
         }
@@ -316,16 +393,15 @@ impl Store {
             _gate: Some(gate),
         };
         store.verify()?;
-        #[cfg(target_os = "linux")]
-        {
-            point::initialize(&store)?;
-            Self::trim_changes(&store.db, CHANGE_ITEMS, CHANGE_BYTES)?;
-        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        point::initialize(&store)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Self::trim_changes(&store.db, CHANGE_ITEMS, CHANGE_BYTES)?;
         Ok(store)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn point_wal_headroom(&self) -> anyhow::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn wal_headroom(&self) -> anyhow::Result<bool> {
         // Reserve room for the snapshot, closed interval, locator, revision
         // row and its bounded log reclamation before touching any of them.
         Ok(wal_bytes(&self.dir)? <= WAL_LIMIT - (4 << 20))
@@ -441,7 +517,7 @@ impl Store {
     pub fn object(&self) -> anyhow::Result<(u64, u64)> {
         Ok(self.object)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn record_change(
         db: &Connection,
         key: &Key,
@@ -464,7 +540,7 @@ impl Store {
         Self::trim_changes(db, CHANGE_ITEMS, CHANGE_BYTES)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn trim_changes(db: &Connection, max_items: usize, max_bytes: usize) -> anyhow::Result<()> {
         let (mut items, mut bytes): (i64, i64) = db
             .prepare_cached("SELECT items,bytes FROM source_change_state WHERE id=1")?
@@ -530,7 +606,7 @@ impl Store {
         tx.execute("UPDATE meta SET revision=revision+1 WHERE id=1", [])?;
         tx.execute("INSERT INTO sources(source,seed,stamp,revision,tombstone,issue) VALUES(?1,?2,?3,(SELECT revision FROM meta WHERE id=1),?4,NULL)
           ON CONFLICT(source) DO UPDATE SET seed=excluded.seed,stamp=excluded.stamp,revision=excluded.revision,tombstone=excluded.tombstone,issue=NULL",params![source,seed,stamp,i64::from(stamp.is_none())])?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let shadow = seed
                 .as_deref()
@@ -550,19 +626,8 @@ impl Store {
         self.verify()
     }
     pub fn source_parent(&self, key: &Key) -> anyhow::Result<(Directory, String)> {
-        key.validate()?;
-        let mut parent = checked(Directory::open_listing(&self.root.path))?;
-        let path = Path::new(&key.0);
-        for part in path.parent().unwrap().components() {
-            parent = checked(
-                parent.child(
-                    part.as_os_str()
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("Invalid display source"))?,
-                ),
-            )?;
-        }
-        Ok((parent, path.file_name().unwrap().to_str().unwrap().into()))
+        let (folder, leaf) = Key::parts(&key.0)?;
+        Ok((binding_parent(&self.root.path, folder)?, leaf.into()))
     }
     pub fn source_stamp(&self, key: &Key) -> anyhow::Result<Option<String>> {
         let (parent, name) = self.source_parent(key)?;
@@ -577,6 +642,16 @@ impl Store {
         Ok(stamp)
     }
 }
+pub(super) fn binding_parent(root: &Path, folder: &str) -> anyhow::Result<Directory> {
+    let mut parent = checked(Directory::open_listing(root))?;
+    if !folder.is_empty() {
+        for component in folder.split('/') {
+            parent = checked(parent.child(component))?;
+        }
+    }
+    Ok(parent)
+}
+
 pub(super) fn version(file: &File) -> anyhow::Result<String> {
     Ok(version_and_length(file)?.0)
 }
@@ -589,7 +664,14 @@ pub(super) fn version_and_length(file: &File) -> anyhow::Result<(String, u64)> {
 type NativeStamp = (u64, u64, i64, i64, u64, (i64, i64));
 
 pub(super) fn valid_version(stamp: &str) -> bool {
-    stamp.len() <= 1024 && serde_json::from_str::<NativeStamp>(stamp).is_ok()
+    version_length(stamp).is_some()
+}
+
+pub(super) fn version_length(stamp: &str) -> Option<u64> {
+    if stamp.len() > 1024 {
+        return None;
+    }
+    serde_json::from_str::<NativeStamp>(stamp).ok().map(|version| version.4)
 }
 
 pub(super) fn publication_version(file: &File) -> anyhow::Result<(String, String)> {
@@ -623,13 +705,21 @@ fn stamp(id: &crate::platform::FileIdentity, m: &std::fs::Metadata) -> anyhow::R
 }
 
 impl Store {
+    // The background writer owns the gate and has no open transaction.
+    // A busy reader keeps its snapshot. Never force it out.
+    pub(super) fn checkpoint(&self) -> anyhow::Result<bool> {
+        let busy: i64 = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        self.verify()?;
+        Ok(busy == 0)
+    }
+
     /// Recover only this component's disposable cache, never canonical files.
     /// One retained cache set bounds quarantine storage across repeated faults.
     pub fn recover(path: &Path, index: Index, error: &anyhow::Error) -> anyhow::Result<bool> {
         if error.to_string() == WAL_QUOTA {
             // Only the background owner may checkpoint. A pinned reader makes
             // this nonblocking attempt report busy; canonical writers do not wait.
-            let store = match Self::open_for(path, index, true) {
+            let store = match Self::open_for(path, index, true, #[cfg(unix)] None) {
                 Ok(store) => store,
                 Err(error)
                     if error.to_string() == "Display reader schema requires background rebuild" =>
@@ -638,14 +728,7 @@ impl Store {
                 }
                 Err(error) => return Err(error),
             };
-            let (busy, _, _): (i64, i64, i64) =
-                store
-                    .db
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })?;
-            store.verify()?;
-            return Ok(busy == 0);
+            return store.checkpoint();
         }
         let eligible = match error.downcast_ref::<rusqlite::Error>() {
             Some(rusqlite::Error::SqliteFailure(code, message)) => {

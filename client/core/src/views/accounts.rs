@@ -1454,6 +1454,49 @@ fn subscription(entry: &FleetEntry, raw: &Value, state: &AccountsState) -> Optio
     })
 }
 
+fn listed_profiles<'a>(
+    entry: &'a FleetEntry,
+    data: &'a Value,
+    field: &'a str,
+    state: &'a AccountsState,
+) -> impl Iterator<Item = Profile> + 'a {
+    items(data, field)
+        .iter()
+        .take(PROFILES_PER_HOST)
+        .filter(move |raw| launchable(entry, &text(raw, "provider")))
+        .map(move |raw| profile(entry, raw, state))
+}
+
+/// Token facts already identify a profile. Its catalog label is useful even
+/// while Accounts waits for an identity to group across machines. Never
+/// consult or populate the Accounts screen's held rows for this snapshot.
+pub fn token_accounts(
+    fleet: &[FleetEntry],
+    state: &AccountsState,
+    only: Option<&[ComputerId]>,
+) -> AccountsView {
+    let mut all = Vec::new();
+    let mut catalog_loading = false;
+    for entry in account_fleet(fleet) {
+        if only.is_some_and(|ids| !ids.contains(&entry.computer)) {
+            continue;
+        }
+        if let Some(slot) = state.catalogs.get(&entry.computer) {
+            catalog_loading |= slot.pending;
+            if let Some(data) = &slot.data {
+                all.extend(listed_profiles(entry, data, "profiles", state));
+            }
+        }
+    }
+    let mut accounts = group(&all);
+    accounts.truncate(ACCOUNTS);
+    AccountsView {
+        catalog_loading,
+        accounts,
+        ..Default::default()
+    }
+}
+
 /// The Accounts screen and the Overview cards from the fleet and the reads so far.
 pub fn project(
     fleet: &[FleetEntry],
@@ -1476,21 +1519,11 @@ pub fn project(
             && ["profiles", "removed_profiles"]
                 .iter()
                 .all(|field| items(data, field).len() <= PROFILES_PER_HOST);
-        for raw in items(data, "profiles").iter().take(PROFILES_PER_HOST) {
-            if launchable(entry, &text(raw, "provider")) {
-                let p = profile(entry, raw, state);
-                evidence.push(p.clone());
-                all.push(p);
-            }
+        for p in listed_profiles(entry, data, "profiles", state) {
+            evidence.push(p.clone());
+            all.push(p);
         }
-        for raw in items(data, "removed_profiles")
-            .iter()
-            .take(PROFILES_PER_HOST)
-        {
-            if launchable(entry, &text(raw, "provider")) {
-                evidence.push(profile(entry, raw, state));
-            }
-        }
+        evidence.extend(listed_profiles(entry, data, "removed_profiles", state));
     }
     // pendingAccounts (AccountsPage.cpp:419-433).
     let mut pending = hosts
@@ -2166,6 +2199,12 @@ mod tests {
                 .collect()
         };
         let view = project(&fleet, &state, &mut display);
+        let tokens = token_accounts(&fleet, &state, Some(&[ComputerId::local()]));
+        assert!(ids(&tokens).iter().any(|id| id == "native-claude"));
+        assert!(ids(&tokens).iter().any(|id| id == "native-codex"));
+        let remote = token_accounts(&fleet, &state, Some(&[ComputerId::from("studio")]));
+        assert!(remote.accounts.is_empty());
+        assert_eq!(view, project(&fleet, &state, &mut display));
         // studio never answered; claude-work, native-claude and native-codex are loading.
         assert_eq!(view.pending, 4);
         assert!(view.busy && view.loading);

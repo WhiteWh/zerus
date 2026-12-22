@@ -74,7 +74,12 @@ impl Native for NativeAccounting {
         let key = String::from_utf8(key)
             .map_err(|_| NativeError::Failed("accounting call encoding failed"))?;
         if let Some(process) = &self.process {
-            let result = process.call(call).await;
+            let mut result = process.call(call).await;
+            // This control replays ordinary ls captures, which do not carry
+            // the guarded mobile listing's machine or attention fields.
+            if let Ok(Output::Text(help)) = &mut result {
+                *help = help.replace(crate::capabilities::GUARDED_SNAPSHOT, "");
+            }
             let bytes = match &result {
                 Ok(Output::Json(value)) => encoded(value).map(|v| v.len()).unwrap_or(usize::MAX),
                 Ok(Output::Text(value)) => value.len(),
@@ -226,6 +231,8 @@ async fn augmented(
         )),
         machine: RefCell::new(Some(machine.into())),
         published: RefCell::default(),
+        snapshot_acks: RefCell::default(),
+        snapshot_sync: RefCell::default(),
         inventory: RefCell::default(),
         authorization: tokio::sync::Mutex::new(()),
         native_edits_slot: true,

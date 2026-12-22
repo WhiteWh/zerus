@@ -598,7 +598,10 @@ pub fn dispatch(config: &Config, target: &str, args: &[String], dry: bool) -> cl
 }
 
 fn frame(epoch: &str, seq: u64, kind: &str, value: Value) -> Value {
-    json!({"abi":ABI,"epoch":epoch,"seq":seq,"t":kind,"value":value})
+    // json! serializes nested Values again, copying a whole catalog page.
+    let mut envelope = json!({"abi":ABI,"epoch":epoch,"seq":seq,"t":kind});
+    envelope["value"] = value;
+    envelope
 }
 fn attention_counts(store: &Store, epoch: &str, seq: u64, feed: &feed::Broker) -> Value {
     let mut value = counts::projection(
@@ -653,6 +656,7 @@ fn projection(
 }
 
 enum Event {
+    CatalogReady,
     TaskControl(Box<task_controls::Incoming>),
     ApprovalAudit(Hello, mpsc::SyncSender<approval_audit::worker::Reply>),
     TerminationObservation(
@@ -667,6 +671,25 @@ enum Event {
     FeedOpen(Hello, mpsc::SyncSender<feed::Opened>),
     FeedData(feed::Data),
     ListenerFailed,
+}
+
+/// One outstanding hint for the whole fleet. A full command queue already
+/// wakes the actor. A weak handle preserves listener disconnect detection.
+fn catalog_wake(
+    send: &Arc<mpsc::SyncSender<Event>>,
+    pending: Arc<AtomicBool>,
+) -> zerus_client_core::source::CatalogWake {
+    let weak = Arc::downgrade(send);
+    Arc::new(move || {
+        if pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(send) = weak.upgrade() {
+            if send.try_send(Event::CatalogReady).is_err() {
+                pending.store(false, Ordering::Release);
+            }
+        }
+    })
 }
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {
@@ -764,6 +787,9 @@ fn serve(
     // At most16 queued controls/data, thirteen bounded parsers and one passive
     // producer. Background mode owns the only internal source producer.
     let (send, receive) = mpsc::sync_channel(protocol::PENDING);
+    let send = Arc::new(send);
+    let catalog_pending = Arc::new(AtomicBool::new(false));
+    let wake = catalog_wake(&send, catalog_pending.clone());
     #[cfg(all(test, target_os = "linux"))]
     let fault_send = upgrade::actor_tests::fault_sender(&send);
     let acceptor = {
@@ -791,7 +817,7 @@ fn serve(
                             }
                             let permit = Permit(active.clone());
                             let (send, stopped, ingress) =
-                                (send.clone(), stopped.clone(), ingress.clone());
+                                (send.as_ref().clone(), stopped.clone(), ingress.clone());
                             let ui_scope = ui_scope.clone();
                             let _ = thread::Builder::new().name("desktop-client".into()).spawn(
                                 move || {
@@ -846,6 +872,7 @@ fn serve(
                     &epoch,
                     &mut feed,
                     owner.clone(),
+                    wake.clone(),
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     fences.clone(),
                 )
@@ -927,6 +954,7 @@ fn serve(
                         &epoch,
                         &mut feed,
                         owner.clone(),
+                        wake.clone(),
                         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                         fences.clone(),
                     )?);
@@ -994,6 +1022,7 @@ fn serve(
             upgrade::actor_tests::replacement_error(&upgrade, &fault_send, &active);
             let timeout = if full_batch { Duration::ZERO } else { Duration::from_millis(200) };
             match ready.map(Ok).unwrap_or_else(|| receive.recv_timeout(timeout)) {
+                Ok(Event::CatalogReady) => catalog_pending.store(false, Ordering::Release),
                 Ok(Event::TaskControl(incoming)) => {
                     if let Some(runtime) = task_runtime.as_mut() {
                         let custody = if !upgrade.requested() {
@@ -2254,12 +2283,12 @@ fn exchange(location: &Location, op: &str, request: Option<Value>) -> Result<Opt
     }
     let bytes = protocol::line(&mut BufReader::new(stream), protocol::FRAME_BYTES)?
         .context("desktop service disconnected")?;
-    let response: Value = serde_json::from_slice(&bytes)?;
+    let mut response: Value = serde_json::from_slice(&bytes)?;
     ensure!(
         response["abi"] == ABI && response["t"] != "error",
         "desktop service refused the request"
     );
-    Ok(Some(response["value"].clone()))
+    Ok(Some(response["value"].take()))
 }
 /// Restart only the worker retained by an already-running background service.
 /// Offline/passive/revoked owners are refused; this never starts a service or GUI.
@@ -2440,6 +2469,30 @@ fn watch(location: &Location) -> Result<()> {
 #[cfg(test)]
 mod background_command_tests {
     use super::*;
+    #[test]
+    fn catalog_hints_coalesce_without_blocking_or_keeping_the_listener_alive() {
+        let (send, receive) = mpsc::sync_channel(2);
+        let send = Arc::new(send);
+        let pending = Arc::new(AtomicBool::new(false));
+        let wake = catalog_wake(&send, pending.clone());
+        for _ in 0..100 {
+            wake();
+        }
+        assert!(matches!(receive.try_recv(), Ok(Event::CatalogReady)));
+        assert!(receive.try_recv().is_err());
+        pending.store(false, Ordering::Release);
+        for _ in 0..2 {
+            assert!(send.try_send(Event::ListenerFailed).is_ok());
+        }
+        wake();
+        assert!(!pending.load(Ordering::Acquire));
+        assert_eq!(receive.try_iter().count(), 2);
+        wake();
+        assert!(matches!(receive.try_recv(), Ok(Event::CatalogReady)));
+        drop(send);
+        assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
+
     #[test]
     fn registered_mode_keeps_original_path_validation_and_launchd_boundary() {
         let old: Vec<String> = [

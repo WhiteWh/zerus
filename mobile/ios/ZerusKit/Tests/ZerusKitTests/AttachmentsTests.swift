@@ -104,9 +104,12 @@ final class AttachmentViewTests: XCTestCase {
 
     func testReceiptPositionsAreTheOnlyRemoteIdentity() throws {
         XCTAssertTrue(AttachmentIdentity.remote(file))
+        var last = file
+        last.index = 31
+        XCTAssertTrue(AttachmentIdentity.remote(last))
         var invalid: [DisplayedAttachment] = []
         for change in [{ (f: inout DisplayedAttachment) in f.messageId = "" }, { $0.messageId = self.message.uppercased().replacingOccurrences(of: "0", with: "A") },
-                       { $0.messageId = "../../private/file.png" }, { $0.index = -1 }, { $0.index = 8 }, { $0.bytes = 0 },
+                       { $0.messageId = "../../private/file.png" }, { $0.index = -1 }, { $0.index = 32 }, { $0.bytes = 0 },
                        { $0.bytes = AttachmentPolicy.maxFileBytes + 1 }] {
             var copy = file
             change(&copy)
@@ -318,6 +321,22 @@ final class AttachmentViewTests: XCTestCase {
 
 /// Ported from Android AttachmentStoreTest; synthetic data and an injected software key.
 final class AttachmentStoreTests: XCTestCase {
+    func testMessageLimitFollowsTheRelayAndNeverExpandsTheLocalFormat() {
+        func limit(_ value: JSON) -> Int {
+            AttachmentPolicy.messageLimit(["attachment_limits": .object(["max_count": value])])
+        }
+        XCTAssertEqual(AttachmentPolicy.messageLimit(nil), 8)
+        XCTAssertEqual(AttachmentPolicy.messageLimit([:]), 8)
+        XCTAssertEqual(limit(.string("32")), 8)
+        XCTAssertEqual(limit(.int(-1)), 0)
+        XCTAssertEqual(limit(.int(0)), 0)
+        XCTAssertEqual(limit(.int(3)), 3)
+        XCTAssertEqual(limit(.int(8)), 8)
+        XCTAssertEqual(limit(.int(32)), 32)
+        XCTAssertEqual(limit(.int(.max)), 32)
+        XCTAssertEqual(AttachmentPolicy.maxTaskFiles, 8)
+    }
+
     private var temporary: URL!
     private var root: URL { temporary.appendingPathComponent("attachments") }
     private let key = StaticKeyProvider(SymmetricKey(size: .bits256))
@@ -375,7 +394,7 @@ final class AttachmentStoreTests: XCTestCase {
         let current = [metadata(AttachmentPolicy.maxFileBytes), metadata(AttachmentPolicy.maxFileBytes)]
         XCTAssertTrue(failure { _ = try files.importData(Data([1]), name: "small.bin", mime: nil, current: current) }.contains("20 MiB"))
         XCTAssertEqual([], listing())
-        XCTAssertTrue(failure { _ = try files.importData(Data([1]), name: "small.bin", mime: nil, current: (0..<8).map { _ in metadata() }) }.contains("8 files"))
+        XCTAssertTrue(failure { _ = try files.importData(Data([1]), name: "small.bin", mime: nil, current: (0..<AttachmentPolicy.maxFiles).map { _ in metadata() }) }.contains("32 files"))
     }
 
     func testFileImportChecksSizeBeforeReadingAndCopiesExactBytes() throws {

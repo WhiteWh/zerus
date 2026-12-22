@@ -453,7 +453,7 @@ interface GitMark { icon: string; count?: string; tone: "muted" | "attention" | 
 function gitFreshness(g: Git, at = Date.now()) {
   const age = g.receivedAt === undefined ? 0 : at - g.receivedAt;
   const fresh = (g.localFresh ?? g.state !== "unknown") && age >= 0 && (g.streamed === true || age < 30_000);
-  const verified = fresh && (g.remoteVerified ?? g.state !== "unknown")
+  const verified = fresh && !g.detached && !g.unborn && (g.remoteVerified ?? g.state !== "unknown")
     && (g.remoteAge ?? 0) + age / 1000 < 60 && g.countsKnown !== false;
   return { fresh, verified };
 }
@@ -470,8 +470,11 @@ export function gitMarks(g: Git, at = Date.now()): GitMark[] {
 }
 
 export function gitTooltip(s: Session, at = Date.now()): string {
+  return gitDetails(s, gitFreshness(s.git!, at));
+}
+
+function gitDetails(s: Session, { fresh, verified }: ReturnType<typeof gitFreshness>): string {
   const g = s.git!;
-  const { fresh, verified } = gitFreshness(g, at);
   const ref = verified ? tr("verified upstream") : tr("last known upstream; remote unverified");
   return [
     tr("Git status (current checkout)"),

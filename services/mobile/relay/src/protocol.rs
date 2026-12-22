@@ -182,6 +182,8 @@ pub const TASK_PROJECT_MAX: usize = 128;
 /// Largest decoded chunk one `attachment_read` result may carry. Its base64
 /// form and metadata stay below the ordinary 1 MiB result limit.
 pub const ATTACHMENT_CHUNK_MAX: u64 = 512 * 1024;
+/// Files in one session message. Task attachments have a separate limit.
+pub const ATTACHMENT_COUNT_MAX: usize = 32;
 /// The per-file bound shared with phone uploads and the native attachment store.
 pub const ATTACHMENT_FILE_MAX: u64 = 10 * MIB as u64;
 /// Completed `attachment_read` rows are deleted this long after completion,
@@ -1505,7 +1507,7 @@ fn attachment_read(p: &Value) -> Result<()> {
     let index = p["index"].as_u64().ok_or(Error::BAD)?;
     let offset = p["offset"].as_u64().ok_or(Error::BAD)?;
     let length = p["length"].as_u64().ok_or(Error::BAD)?;
-    if index >= 8
+    if index >= ATTACHMENT_COUNT_MAX as u64
         || offset >= ATTACHMENT_FILE_MAX
         || !(1..=ATTACHMENT_CHUNK_MAX).contains(&length)
         || offset + length > ATTACHMENT_FILE_MAX
@@ -1568,7 +1570,7 @@ fn send(p: &Value) -> Result<()> {
         Some(v) => v.as_array().ok_or(Error::BAD)?,
         None => &empty,
     };
-    if files.len() > 8 || (text.trim().is_empty() && files.is_empty()) {
+    if files.len() > ATTACHMENT_COUNT_MAX || (text.trim().is_empty() && files.is_empty()) {
         return Err(Error::BAD);
     }
     let mut total = 0;
@@ -1710,5 +1712,5 @@ pub fn result(v: &Value, id: &str) -> Result<()> {
     Ok(())
 }
 pub fn capabilities(providers: Vec<&str>) -> Value {
-    json!({"protocol_version":1,"operations":OPERATIONS,"features":FEATURES,"push_providers":providers,"attachment_limits":{"max_count":8,"max_file_bytes":10*MIB,"max_total_bytes":20*MIB,"max_text_bytes":65536,"max_request_bytes":REQUEST_MAX}})
+    json!({"protocol_version":1,"operations":OPERATIONS,"features":FEATURES,"push_providers":providers,"attachment_limits":{"max_count":ATTACHMENT_COUNT_MAX,"max_file_bytes":10*MIB,"max_total_bytes":20*MIB,"max_text_bytes":65536,"max_request_bytes":REQUEST_MAX}})
 }

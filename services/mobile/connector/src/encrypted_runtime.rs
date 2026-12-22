@@ -10,6 +10,7 @@ use crate::{
     workspace::{self, Profile},
 };
 use futures_util::future::{self, Either};
+use futures_util::{stream, StreamExt};
 use http::Method;
 use serde_json::{json, Value};
 use std::{
@@ -22,7 +23,9 @@ use zerus_relay::alerts;
 
 mod chat_sync;
 mod inventory;
+mod publication;
 mod snapshot_budget;
+mod snapshot_sync;
 
 const MAX_POLL: usize = 41 * 1024 * 1024;
 const MAX_SMALL: usize = 2 * 1024 * 1024;
@@ -148,6 +151,8 @@ struct Engine<'a, N: Native> {
     profile: RefCell<Rc<Profile>>,
     machine: RefCell<Option<String>>,
     published: RefCell<HashSet<String>>,
+    snapshot_acks: RefCell<publication::Acknowledgements>,
+    snapshot_sync: RefCell<snapshot_sync::Snapshots>,
     inventory: RefCell<Option<inventory::Retained>>,
     authorization: tokio::sync::Mutex<()>,
     native_edits_slot: bool,
@@ -317,6 +322,21 @@ impl<N: Native + 'static> Engine<'_, N> {
         if !help.contains(GUARD_ABI) {
             return Err(Failure::Retry);
         }
+        let current = crate::capabilities::Flags::from_help(&help);
+        let mut flags = self.connector.flags.get();
+        flags.guarded_snapshot = current.guarded_snapshot && current.archive;
+        self.connector.flags.set(flags);
+        // The new listing verifies the pinned UUID in the process that
+        // produces it. No previously collected row is used to prove identity.
+        if flags.guarded_snapshot && flags.archive {
+            if let Some(machine) = self.machine.borrow().clone() {
+                return Ok(machine);
+            }
+        }
+        self.read_machine().await
+    }
+
+    async fn read_machine(&self) -> Result<String> {
         let identity = self
             .connector
             .native(Call::new(["mobile", "identity", "--json"]))
@@ -505,10 +525,47 @@ impl<N: Native + 'static> Engine<'_, N> {
                 continue;
             };
             let mut expires_at = (bucket + 12) * 300;
-            let identity = checked(Identity::from_record(&current.identity))?;
             let slot = format!("{route}/{}", recipient.device_id);
+            let sync = !tiered
+                && self.snapshot_sync.borrow_mut().enabled(
+                    &current.membership.head,
+                    &recipient.device_id,
+                    crate::now() as u64,
+                );
+            let change = zerus_relay::json::digest(encoded(&(
+                sync,
+                &snapshot.listing_digest,
+                &current.membership.head,
+                recipient,
+                opted_in,
+                opt_in_until,
+                tiered,
+            ))?);
+            if self
+                .snapshot_acks
+                .borrow_mut()
+                .current(&slot, &change, crate::now() as u64)
+                && !self
+                    .snapshot_sync
+                    .borrow()
+                    .full_due(&slot, crate::now() as u64)
+            {
+                delivered = true;
+                continue;
+            }
+            let identity = checked(Identity::from_record(&current.identity))?;
+            let frame = if sync {
+                self.snapshot_sync
+                    .borrow()
+                    .frame(&slot, machine, plain, crate::now() as u64)?
+            } else {
+                None
+            };
+            let wire = frame
+                .as_ref()
+                .map_or(plain, |packet| packet.bytes.as_slice());
             let mut fingerprint_input = vec![
-                json!(zerus_relay::json::digest(plain)),
+                json!(zerus_relay::json::digest(wire)),
                 json!(current.membership.head),
                 json!(recipient),
                 json!(bucket),
@@ -534,7 +591,7 @@ impl<N: Native + 'static> Engine<'_, N> {
                     OperationClass::Read,
                     expires_at,
                 );
-                let envelope = checked(crypto::seal(&identity, recipient, header, plain))?;
+                let envelope = checked(crypto::seal(&identity, recipient, header, wire))?;
                 let text = String::from_utf8(encoded(&envelope)?).map_err(|_| Failure::Retry)?;
                 journal(self.connector.journal.encrypted_save_snapshot(
                     &slot,
@@ -552,7 +609,7 @@ impl<N: Native + 'static> Engine<'_, N> {
             if body.len() > MAX_SMALL {
                 return Err(Failure::Retry);
             }
-            call(
+            let response = call(
                 self.relay,
                 Method::POST,
                 "/v2/node/snapshot",
@@ -560,6 +617,14 @@ impl<N: Native + 'static> Engine<'_, N> {
                 MAX_SMALL,
             )
             .await?;
+            if response["ok"] == true {
+                self.snapshot_sync
+                    .borrow_mut()
+                    .confirmed(&slot, plain, frame.as_ref(), now);
+                self.snapshot_acks
+                    .borrow_mut()
+                    .acknowledged(slot, change, now);
+            }
             delivered = true;
         }
         if !delivered && snapshot.for_reader(false).is_none() {
@@ -579,23 +644,84 @@ impl<N: Native + 'static> Engine<'_, N> {
         let limit = self
             .has_inventory_reader(&profile)?
             .then_some(inventory::RETAINED_BYTES);
-        Connector::<N>::encrypted_guarded(machine.to_owned(), async {
-            let snapshot = self
-                .connector
-                .snapshot_with_output_limit(limit)
-                .await
-                .map_err(|_| Failure::Retry)?;
-            self.connector.discover().await;
-            Ok(snapshot)
-        })
+        Connector::<N>::encrypted_guarded(
+            machine.to_owned(),
+            self.connector.snapshot_with_output_limit(limit),
+        )
         .await
+        .map_err(|_| Failure::Retry)
     }
-    async fn heartbeat(&self) -> Result<()> {
-        let profile = self.refresh().await?;
+    async fn local_observation(&self) -> Result<(String, Value)> {
         let machine = self.local_identity().await?;
-        let snapshot = self.observe_local(&machine).await?;
-        let gateway = profile.identity.device.device_id.clone();
+        let snapshot = match self.observe_local(&machine).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                // A failed guard must still detect a replacement machine and
+                // stop this generation. Never retry the listing here.
+                if self.connector.flags.get().guarded_snapshot {
+                    self.read_machine().await?;
+                }
+                return Err(error);
+            }
+        };
+        Ok((machine, snapshot))
+    }
+
+    async fn local_heartbeat(&self) -> Result<String> {
+        let profile = self.refresh().await?;
+        let (machine, snapshot) = self.local_observation().await?;
         let presence = self.connector.state.borrow().presence.clone();
+        // The relay binds and refreshes the local route on snapshot POST.
+        // Never send a local-only manifest: omissions withdraw peer routes.
+        self.snapshot(
+            &profile,
+            &machine,
+            &profile.identity.device.device_id,
+            &profile.computer_name,
+            snapshot,
+            presence,
+        )
+        .await?;
+        Ok(machine)
+    }
+    async fn discover_peers(&self, machine: &str) {
+        Connector::<N>::encrypted_guarded(machine.to_owned(), self.connector.discover()).await;
+    }
+    async fn publish_peer(
+        &self,
+        fleet: &crate::fleet::Fleet,
+        route: crate::fleet::Route,
+        uploads: &tokio::sync::Mutex<()>,
+    ) -> Result<Option<String>> {
+        let id = route.route_id.clone();
+        let Some(context) = fleet.contexts.borrow().get(&id).cloned() else {
+            return Ok(None);
+        };
+        let Ok(snapshot) = context.snapshot().await else {
+            return Ok(None);
+        };
+        let presence = context.state.borrow().presence.clone();
+        // Keep polling other native pipes while one upload awaits the relay.
+        // Recheck the binding after both the observation and the upload queue.
+        let _upload = uploads.lock().await;
+        if fleet.routes.borrow().get(&id) != Some(&route) {
+            return Ok(None);
+        }
+        let profile = self.profile.borrow().clone();
+        self.snapshot(
+            &profile,
+            &route.machine_id,
+            &id,
+            &route.name,
+            snapshot,
+            presence,
+        )
+        .await?;
+        Ok(Some(id))
+    }
+    async fn fleet_heartbeat(&self, machine: &str) -> Result<()> {
+        self.discover_peers(machine).await;
+        let gateway = self.profile.borrow().identity.device.device_id.clone();
         let mut manifest = vec![json!({"route_id":gateway,"computer_id":machine})];
         if let Some(fleet) = &self.connector.fleet {
             manifest.extend(
@@ -615,47 +741,24 @@ impl<N: Native + 'static> Engine<'_, N> {
             MAX_SMALL,
         )
         .await?;
-        self.snapshot(
-            &profile,
-            &machine,
-            &gateway,
-            &profile.computer_name,
-            snapshot,
-            presence,
-        )
-        .await?;
         let mut current = HashSet::from([gateway]);
         if let Some(fleet) = &self.connector.fleet {
             let routes: Vec<_> = fleet
                 .routes
                 .borrow()
-                .iter()
-                .map(|(id, r)| (id.clone(), r.clone()))
+                .values()
+                .filter(|r| r.online)
+                .cloned()
                 .collect();
-            for (id, route) in routes {
-                if !route.online {
-                    continue;
+            // Bound retained listings as well as native calls.
+            let uploads = tokio::sync::Mutex::new(());
+            let mut reads = stream::iter(routes)
+                .map(|route| self.publish_peer(fleet, route, &uploads))
+                .buffer_unordered(crate::fleet::PEER_SLOTS);
+            while let Some(result) = reads.next().await {
+                if let Some(id) = result? {
+                    current.insert(id);
                 }
-                let Some(context) = fleet.contexts.borrow().get(&id).cloned() else {
-                    continue;
-                };
-                let Ok(snapshot) = context.snapshot().await else {
-                    continue;
-                };
-                if fleet.routes.borrow().get(&id) != Some(&route) {
-                    continue;
-                }
-                let presence = context.state.borrow().presence.clone();
-                self.snapshot(
-                    &profile,
-                    &route.machine_id,
-                    &id,
-                    &route.name,
-                    snapshot,
-                    presence,
-                )
-                .await?;
-                current.insert(id);
             }
         }
         let old: Vec<_> = self
@@ -675,6 +778,10 @@ impl<N: Native + 'static> Engine<'_, N> {
             .await?;
             self.published.borrow_mut().remove(&route);
         }
+        // A local update can have admitted a new phone during discovery.
+        // Do not prune an in-flight local publication or use the old membership.
+        let _guard = self.authorization.lock().await;
+        let profile = self.profile.borrow().clone();
         let slots: HashSet<_> = current
             .iter()
             .flat_map(|r| {
@@ -687,28 +794,59 @@ impl<N: Native + 'static> Engine<'_, N> {
             })
             .collect();
         journal(self.connector.journal.encrypted_drop_snapshots(&slots))?;
+        self.snapshot_acks.borrow_mut().retain(&slots);
+        self.snapshot_sync.borrow_mut().retain(&slots);
         Ok(())
     }
-    async fn heartbeats(&self) -> Result<()> {
-        loop {
-            match self.heartbeat().await {
-                Ok(()) => {}
-                Err(Failure::Fatal(e)) => return Err(Failure::Fatal(e)),
-                Err(Failure::Retry | Failure::CachePressure) => runtime::log(
+    fn heartbeat_result<T>(&self, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(Failure::Fatal(e)) => Err(Failure::Fatal(e)),
+            Err(Failure::Retry | Failure::CachePressure) => {
+                self.snapshot_acks.take();
+                runtime::log(
                     "WARNING",
                     "Encrypted workspace refresh is unavailable; private transport remains closed",
-                ),
-            }
-            if runtime::until_stopped(
-                &self.connector.stopping,
-                tokio::time::sleep(Duration::from_secs_f64(self.connector.settings.interval)),
-            )
-            .await
-            .is_none()
-            {
-                return Ok(());
+                );
+                Ok(None)
             }
         }
+    }
+    async fn heartbeats(&self) -> Result<()> {
+        let interval = Duration::from_secs_f64(self.connector.settings.interval);
+        let (ready, mut ticks) = tokio::sync::watch::channel(None);
+        let local = async {
+            loop {
+                let machine = self.heartbeat_result(self.local_heartbeat().await)?;
+                ready.send_replace(machine);
+                tokio::time::sleep(interval).await;
+            }
+        };
+        let peers = async {
+            while ticks.changed().await.is_ok() {
+                let machine = ticks.borrow_and_update().clone();
+                if let Some(machine) = machine {
+                    self.heartbeat_result(self.fleet_heartbeat(&machine).await)?;
+                    // Preserve the post-poll delay for SSH even when the next
+                    // local update happens to land just after a slow batch.
+                    if self
+                        .connector
+                        .fleet
+                        .as_ref()
+                        .is_some_and(|fleet| !fleet.routes.borrow().is_empty())
+                    {
+                        tokio::time::sleep(interval).await;
+                    }
+                    // Wait for a fresh successful local cycle. Slow peers
+                    // never queue catch-up work or refresh a stale manifest.
+                    ticks.mark_unchanged();
+                }
+            }
+            Ok(())
+        };
+        // The outer stop guard drops both futures, including any pending
+        // read-only native observations. No detached polling tasks survive.
+        future::try_join(local, peers).await.map(|((), ())| ())
     }
     fn seal_receipt(
         &self,
@@ -902,6 +1040,10 @@ impl<N: Native + 'static> Engine<'_, N> {
         }
         // A transport preference, never a native argument. Earlier gateways
         // discard the entire binding and return a normal full inspection.
+        let sync = h.operation_class == OperationClass::Read
+            && body["operation"] == "inspect"
+            && binding[snapshot_sync::FIELD] == true
+            && h.membership_head == profile.membership.head;
         let chat = chat_sync::Preference::parse(&body, h.operation_class);
         let object = body.as_object_mut().ok_or(Failure::Retry)?;
         object.remove("encrypted_transport");
@@ -933,7 +1075,48 @@ impl<N: Native + 'static> Engine<'_, N> {
         ))? {
             return Ok(());
         }
+        if sync {
+            self.snapshot_sync.borrow_mut().enable(
+                &profile.membership.head,
+                &sender.device_id,
+                crate::now() as u64,
+            );
+        }
         let operation = body["operation"].as_str().unwrap_or("");
+        if operation == snapshot_sync::RECOVER {
+            let now = crate::now() as u64;
+            let source = {
+                let mut sync = self.snapshot_sync.borrow_mut();
+                let payload = &body["payload"];
+                if h.operation_class == OperationClass::Read
+                    && h.membership_head == profile.membership.head
+                    && body["session"] == ""
+                    && payload.as_object().is_some_and(|p| p.len() == 1)
+                    && sync.enabled(&profile.membership.head, &sender.device_id, now)
+                {
+                    payload["base"].as_str().and_then(|expected| {
+                        sync.recover(
+                            &format!("{}/{}", h.route_id, sender.device_id),
+                            &machine,
+                            expected,
+                            now,
+                        )
+                    })
+                } else {
+                    None
+                }
+            };
+            let receipt = match source {
+                Some(base) => crate::request::receipt("completed", base, None),
+                None => crate::request::receipt(
+                    "failed",
+                    Value::Null,
+                    Some("Snapshot base unavailable"),
+                ),
+            };
+            self.seal_receipt(&profile, h, receipt)?;
+            return Ok(());
+        }
         if matches!(operation, inventory::READER | inventory::ROWS) {
             let now = crate::now() as u64;
             let receipt = if !local || h.operation_class != OperationClass::Read {
@@ -1161,6 +1344,8 @@ pub async fn run<N: Native + 'static>(
         profile: RefCell::new(Rc::new(profile)),
         machine: RefCell::new(None),
         published: RefCell::default(),
+        snapshot_acks: RefCell::default(),
+        snapshot_sync: RefCell::default(),
         inventory: RefCell::default(),
         authorization: tokio::sync::Mutex::new(()),
         native_edits_slot,
@@ -1234,10 +1419,15 @@ mod tests {
 
     #[derive(Default)]
     struct NativeFixture {
+        guarded_snapshot: std::cell::Cell<bool>,
         listing: RefCell<Option<Value>>,
         calls: RefCell<Vec<Vec<String>>>,
         payloads: RefCell<Vec<Option<Value>>>,
         observation: RefCell<Option<Observation>>,
+        peers: RefCell<Vec<Value>>,
+        slow_peer: RefCell<String>,
+        peer_started: runtime::Event,
+        peer_release: runtime::Event,
         task_endpoint: RefCell<Option<zerus_mobile_task_edit::Endpoint>>,
         before_edit: RefCell<Option<Box<dyn FnOnce()>>>,
         edit_timeout: std::cell::Cell<bool>,
@@ -1251,6 +1441,30 @@ mod tests {
         async fn call(&self, call: Call) -> NativeResult {
             self.calls.borrow_mut().push(call.argv.clone());
             self.payloads.borrow_mut().push(call.payload.clone());
+            if call.argv == ["swarm", "mobile-peer", "--json"]
+                || call.argv == ["swarm", "mobile-peer", "--json", "--ready"]
+            {
+                let body = call.payload.unwrap();
+                let projects = json!({"schema":1,"initialized":true,"node_id":"peer","swarm_id":"fixture",
+                    "organization":{"projects":[{"id":"project","name":"Project","folders":[],"sessions":[]}]}});
+                let digests = json!({"schema":1,"projects":{"project":{"digest":"a".repeat(64)}}});
+                return match body["argv"][0].as_str() {
+                    Some("--help") => Ok(Output::Text("Mobile peer catalog ABI: mobile-peer-catalog-v1\nhgs task exchange|digests --json".into())),
+                    Some("__mobile-catalog") => Ok(Output::Json(json!({"schema":1,"projects":projects,
+                        "digests":digests,"accounts":{"profiles":[]}}))),
+                    Some("task") => Ok(Output::Json(digests)),
+                    Some("ls") => {
+                        if body["via"] == self.slow_peer.borrow().as_str() {
+                            self.peer_started.set();
+                            self.peer_release.wait().await;
+                        }
+                        Ok(Output::Json(json!({"host":body["via"],"sessions":[]})))
+                    }
+                    Some("swarm") => Ok(Output::Json(projects)),
+                    Some("account") => Ok(Output::Json(json!({"profiles":[]}))),
+                    _ => Err(NativeError::Failed(crate::native::FAILED)),
+                };
+            }
             if call.argv
                 == [
                     "--expect-machine",
@@ -1331,9 +1545,16 @@ mod tests {
                     .collect::<Vec<_>>()
                     .as_slice()
                 {
+                    ["--help"] if self.guarded_snapshot.get() => Ok(Output::Text(format!(
+                        "{GUARD_ABI}\narchives --json\n{}\n",
+                        crate::capabilities::GUARDED_SNAPSHOT
+                    ))),
                     ["--help"] => Ok(Output::Text(format!(
                         "{GUARD_ABI}\nmobile-peers --json\nmobile-peer --json\n"
                     ))),
+                    ["ls", "--json", "--local", "--no-archives", "--mobile-snapshot"] => {
+                        Ok(Output::Json(self.listing.borrow().clone().unwrap()))
+                    }
                     ["mobile", "identity", "--json"] => {
                         Ok(Output::Json(json!({"machine_id": observation.machine})))
                     }
@@ -1354,7 +1575,7 @@ mod tests {
                     ["swarm", "mobile-peers", "--json"] => {
                         observation.inventory_reads += 1;
                         Ok(Output::Json(json!({"schema": 1,
-                            "local": {"machine_id": observation.machine}, "peers": []})))
+                            "local": {"machine_id": observation.machine}, "peers": *self.peers.borrow()})))
                     }
                     _ => Err(NativeError::Failed(crate::native::FAILED)),
                 };
@@ -1507,6 +1728,8 @@ mod tests {
                 profile: RefCell::new(Rc::new(workspace::load_active(&self.private_dir).unwrap())),
                 machine: RefCell::new(Some(MACHINE.into())),
                 published: RefCell::default(),
+                snapshot_acks: RefCell::default(),
+                snapshot_sync: RefCell::default(),
                 inventory: RefCell::default(),
                 authorization: tokio::sync::Mutex::new(()),
                 native_edits_slot: true,
@@ -2105,6 +2328,7 @@ mod tests {
         });
         let engine = f.engine();
         engine.observe_local(MACHINE).await.unwrap();
+        engine.discover_peers(MACHINE).await;
         let calls = f.connector.native.calls.borrow();
         assert!(calls.iter().all(|argv| {
             argv.starts_with(&["--expect-machine".to_owned(), MACHINE.to_owned()])
@@ -2151,6 +2375,7 @@ mod tests {
         });
         let engine = f.engine();
         engine.observe_local(MACHINE).await.unwrap();
+        engine.discover_peers(MACHINE).await;
         assert_eq!(
             f.connector.native.calls.borrow().last().unwrap(),
             &[

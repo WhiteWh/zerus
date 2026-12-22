@@ -2,11 +2,11 @@
 use super::*;
 use coverage::Cut;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const HISTORY_ROWS: i64 = 4096;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const HISTORY_BYTES: i64 = 16 << 20;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RECLAIM_BYTES: i64 = 512 << 10;
 pub(super) const PROOF_ROWS: i64 = 32;
 pub(super) const PROOF_BYTES: i64 = 512 << 10;
@@ -36,7 +36,7 @@ pub(super) fn retired_through(store: &Store) -> anyhow::Result<i64> {
 }
 
 /// A contiguous interval covers the latest change to every source since
-/// the last full publication, independently of predecessor retention.
+/// the last verified base, independently of predecessor retention.
 fn active_proof(store: &Store, cut: &Cut) -> anyhow::Result<Option<(i64, i64)>> {
     if !published(store, cut)? {
         return Ok(None);
@@ -90,8 +90,49 @@ pub(super) fn verify_active_rows(store: &Store, cut: &Cut) -> anyhow::Result<()>
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn reserve_proof(store: &Store, cut: &Cut, bytes: i64, count: i64) -> anyhow::Result<bool> {
+/// At the row limit a resident publisher can establish a new base in place.
+/// active_proof already checked each latest revision against the snapshot
+/// in this transaction. Independently match it to the indexed source and
+/// its current file. The caller still has to fence the native feed at commit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_base(
+    store: &Store, base: i64, cut: &Cut, rewritten: &std::collections::BTreeMap<&str, &str>, until: Instant,
+) -> anyhow::Result<bool> {
+    let mut statement = store.db.prepare(
+        "WITH latest AS (
+            SELECT source,max(revision) AS revision FROM source_changes
+            WHERE revision>?1 AND revision<=?2 GROUP BY source
+         )
+         SELECT c.source,c.stamp,c.seed,EXISTS(
+            SELECT 1 FROM sources s WHERE s.source=c.source AND s.revision=c.revision
+              AND s.tombstone=0 AND s.issue IS NULL AND s.seed=c.seed AND s.stamp=c.stamp)
+         FROM latest l JOIN source_changes c ON c.revision=l.revision AND c.source=l.source",
+    )?;
+    let mut query = statement.query(params![base, cut.high_water])?;
+    while let Some(row) = query.next()? {
+        if Instant::now() >= until || !row.get::<_, bool>(3)? {
+            return Ok(false);
+        }
+        let key = Key(row.get(0)?);
+        let stamp: String = row.get(1)?;
+        let seed: String = row.get(2)?;
+        let record = &Seed::decode(&key, &seed)?["record"];
+        // For a repeated live key the prior commit independently witnessed
+        // the exact old source and stamp. Require its observed successor.
+        let expected = rewritten.get(key.0.as_str()).copied().unwrap_or(&stamp);
+        if store.source_stamp(&key)?.as_deref() != Some(expected)
+            || !(repair::saved_prompt_eligible(&key, record) || repair::live_activity_eligible(&key, record))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn reserve_proof(
+    store: &Store, cut: &Cut, bytes: i64, count: i64, rewritten: &std::collections::BTreeMap<&str, &str>, until: Instant,
+) -> anyhow::Result<bool> {
     let Some((rows, used)) = active_proof(store, cut)? else { return Ok(false) };
     let fits = |rows, used| rows + count <= PROOF_ROWS && used + bytes <= PROOF_BYTES;
     if fits(rows, used) {
@@ -115,10 +156,13 @@ pub(super) fn reserve_proof(store: &Store, cut: &Cut, bytes: i64, count: i64) ->
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let Some(first) = first else { return Ok(false) };
-    let next = first - 1;
-    if next <= base || !fits(cut.high_water - next, retained_bytes) {
+    let next = if fits(cut.high_water - (first - 1), retained_bytes) {
+        first - 1
+    } else if used + bytes <= PROOF_BYTES && count <= PROOF_ROWS && verify_base(store, base, cut, rewritten, until)? {
+        cut.high_water
+    } else {
         return Ok(false);
-    }
+    };
     let moved = store.db.execute(
         "UPDATE point_frontier SET base_revision=?1 WHERE id=1 AND epoch=?2 AND generation=?3 AND base_revision=?4",
         params![next, cut.epoch, cut.generation, base],
@@ -127,7 +171,7 @@ pub(super) fn reserve_proof(store: &Store, cut: &Cut, bytes: i64, count: i64) ->
     Ok(true)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn initialize(store: &Store) -> anyhow::Result<()> {
     if store.index != store::Index::Certified {
         return Ok(());
@@ -195,7 +239,7 @@ pub(super) fn certificate_slot(store: &Store, cut: &Cut) -> anyhow::Result<usize
     Ok(0)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn unbind(store: &Store) -> anyhow::Result<()> {
     if available(store)? {
         store.db.execute("DELETE FROM point_cuts", [])?;
@@ -209,7 +253,7 @@ pub(super) fn unbind(store: &Store) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn committed_slots(store: &Store, active: &Cut) -> anyhow::Result<[bool; 3]> {
     let mut retained = [false; 3];
     retained[certificate_slot(store, active)?] = true;
@@ -277,7 +321,7 @@ pub(super) fn retain(
     Ok(slot)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn reclaim(store: &Store) -> anyhow::Result<()> {
     if !available(store)? {
         return Ok(());
@@ -306,7 +350,7 @@ pub(super) fn reclaim(store: &Store) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn reserve(store: &Store, bytes: i64, count: i64) -> anyhow::Result<bool> {
     let (items, charged): (i64, i64) = store.db.query_row(
         "SELECT items,bytes FROM point_history WHERE id=1",
@@ -315,7 +359,7 @@ pub(super) fn reserve(store: &Store, bytes: i64, count: i64) -> anyhow::Result<b
     )?;
     anyhow::ensure!((0..=HISTORY_ROWS).contains(&items) && (0..=HISTORY_BYTES).contains(&charged),
         "Invalid display history accounting");
-    Ok(items + count <= HISTORY_ROWS && charged + bytes <= HISTORY_BYTES && store.point_wal_headroom()?)
+    Ok(items + count <= HISTORY_ROWS && charged + bytes <= HISTORY_BYTES && store.wal_headroom()?)
 }
 
 pub(super) struct Version {

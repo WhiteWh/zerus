@@ -52,9 +52,9 @@ fn relay(
             response["request_id"] == id,
             "catalog response identity changed"
         );
-        output.write_all(&protocol::encode(
-            &json!({"abi":RELAY_ABI,"request_id":id,"value":response}),
-        )?)?;
+        let mut envelope = json!({"abi":RELAY_ABI,"request_id":id});
+        envelope["value"] = response;
+        output.write_all(&protocol::encode(&envelope)?)?;
         output.flush()?;
     }
     Ok(())

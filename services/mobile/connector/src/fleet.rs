@@ -47,6 +47,8 @@ pub struct Route {
     pub via: String,
     pub name: String,
     pub online: bool,
+    /// Negotiated on this inventory only. Never part of the relay manifest.
+    pub posix_ready: bool,
 }
 
 impl Route {
@@ -176,6 +178,7 @@ pub fn inventory(raw: &Value) -> Result<(String, BTreeMap<String, Route>), &'sta
                 via: via.to_owned(),
                 name,
                 online,
+                posix_ready: online && row.get("posix_ready") == Some(&Value::Bool(true)),
             },
         );
     }
@@ -251,8 +254,17 @@ impl Native for PeerNative {
             } else {
                 call.max_output_bytes
             };
+            let mut argv = vec!["swarm".into(), "mobile-peer".into(), "--json".into()];
+            if route.posix_ready
+                && matches!(
+                    call.argv.first().map(String::as_str),
+                    Some("ls" | "archives" | "inspect" | "account" | "__mobile-catalog" | "--help")
+                )
+            {
+                argv.push("--ready".into());
+            }
             let outer = Call {
-                argv: ["swarm", "mobile-peer", "--json"].map(String::from).into(),
+                argv,
                 payload: Some(envelope),
                 timeout: Some(budget),
                 json_output: call.json_output,

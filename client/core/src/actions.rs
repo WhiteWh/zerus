@@ -1084,7 +1084,7 @@ fn send_value(
         return Err("Refresh the session before sending a message.".into());
     }
     if text.len() > MAX_MESSAGE_BYTES || files.len() > attachments::MAX_ATTACHMENTS {
-        return Err("Use at most 64 KiB of text and 8 attachments.".into());
+        return Err("Use at most 64 KiB of text and 32 attachments.".into());
     }
     let mut total = 0;
     for file in files {
@@ -1123,12 +1123,12 @@ fn held_send_input(input: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&value).map_err(|error| error.to_string())
 }
 
-/// `requestStageFiles`: 1-8 absolute paths of regular, readable, nonempty
+/// `requestStageFiles`: 1-32 absolute paths of regular, readable, nonempty
 /// files of at most 10 MiB each and 20 MiB together. The type comes from the
 /// content (`attachments::sniff`), and the name is the file's own.
 fn stage_files(paths: &[PathBuf]) -> Result<Vec<Attachment>, String> {
     if paths.is_empty() || paths.len() > attachments::MAX_ATTACHMENTS {
-        return Err("Drop between 1 and 8 files.".into());
+        return Err("Drop between 1 and 32 files.".into());
     }
     let unreadable = || "Each file must be readable, nonempty, and at most 10 MiB.".to_owned();
     let mut total = 0;
@@ -3867,14 +3867,16 @@ mod tests {
             refusal(&no_run, &send("hi", vec![])),
             "Refresh the session before sending a message."
         );
-        let limits = "Use at most 64 KiB of text and 8 attachments.";
+        let limits = "Use at most 64 KiB of text and 32 attachments.";
         assert_eq!(
             refusal(&t, &send(&"x".repeat(MAX_MESSAGE_BYTES + 1), vec![])),
             limits
         );
         assert!(invocation(&t, &send(&"x".repeat(MAX_MESSAGE_BYTES), vec![]), "u").is_ok());
-        let nine = (0..9).map(|_| file("a", vec![1])).collect();
-        assert_eq!(refusal(&t, &send("hi", nine)), limits);
+        let files = |n| (0..n).map(|_| file("a", vec![1])).collect();
+        let max = attachments::MAX_ATTACHMENTS;
+        assert!(invocation(&t, &send("hi", files(max)), "u").is_ok());
+        assert_eq!(refusal(&t, &send("hi", files(max + 1))), limits);
         assert_eq!(
             refusal(&t, &send("hi", vec![file("e", vec![])])),
             "Each attachment must be nonempty and at most 10 MiB."
@@ -4198,10 +4200,10 @@ mod tests {
         };
         let t = target("");
         let refusal = |action: &Action| invocation(&t, action, "u").unwrap_err();
-        assert_eq!(refusal(&stage(vec![])), "Drop between 1 and 8 files.");
+        assert_eq!(refusal(&stage(vec![])), "Drop between 1 and 32 files.");
         assert_eq!(
-            refusal(&stage(vec![a.clone(); 9])),
-            "Drop between 1 and 8 files."
+            refusal(&stage(vec![a.clone(); attachments::MAX_ATTACHMENTS + 1])),
+            "Drop between 1 and 32 files."
         );
         let unreadable = "Each file must be readable, nonempty, and at most 10 MiB.";
         assert_eq!(

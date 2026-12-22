@@ -439,6 +439,15 @@ pub(super) fn class(error: &Value) -> &'static str {
     ) {
         return "rate_limit";
     }
+    // Claude may report a truncated response without an HTTP status. Match
+    // the whole diagnostic so a mere mention of message_stop cannot retry.
+    let detail = string(error, "detail").trim();
+    if matches!(string(error, "error_kind"), "" | "provider")
+        && detail.strip_prefix("API Error: ").unwrap_or(detail)
+            .eq_ignore_ascii_case("Claude CLI stream ended before message_stop")
+    {
+        return "network";
+    }
     if contains(
         &text,
         &[
@@ -1582,6 +1591,19 @@ mod tests {
         job["attempts"]["service"]=json!(2);schedule(&mut job,&s,400.0);assert_eq!(job["state"],"exhausted");
     }
     #[test]
+    fn interrupted_claude_stream_respects_network_opt_out_and_native_refusals() {
+        let mut s = snapshot("claude");
+        s["provider_error"]["detail"] = json!("API Error: Claude CLI stream ended before message_stop");
+        let mut p = on();
+        p.network = false;
+        assert!(advance(Value::Null, &s, &p, 11.0).is_null());
+        for kind in ["authentication_error", "insufficient_quota", "provider_policy", "invalid_request_error"] {
+            s["provider_error"]["native_error_type"] = json!(kind);
+            assert_eq!(class(&s["provider_error"]), "manual", "{kind}");
+            assert!(advance(Value::Null, &s, &on(), 11.0).is_null());
+        }
+    }
+    #[test]
     fn transient_classes_exclude_permanent_errors_and_future_agents() {
         for (detail, expected) in [
             ("529 Overloaded", "service"),
@@ -1600,6 +1622,9 @@ mod tests {
             ("Request blocked by usage policy; HTTP 429", "manual"),
             ("context window exceeded", "manual"),
             ("stream disconnected", "network"),
+            ("Claude CLI stream ended before message_stop", "network"),
+            ("Unexpected message_stop", "manual"),
+            ("Parser rejected: Claude CLI stream ended before message_stop", "manual"),
             ("ECONNRESET", "network"),
             ("tool returned 1", "manual"),
         ] {

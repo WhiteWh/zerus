@@ -1,5 +1,5 @@
 import { TextInput } from "../lib/TextField";
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { closeShortcutHelp, customizeShortcutHelp, shortcutHelpOrigin } from "../../store/goTo";
 import { filterShortcutRows, shortcutHelpRows } from "./shortcutHelp";
 import { Icon } from "../lib/icons";
@@ -15,16 +15,37 @@ export function ShortcutHelpDialog() {
   createEffect(() => {
     if (!shortcutHelpOrigin() || !dialog || dialog.open) return;
     setNeedle("");
-    dialog.show();
-    queueMicrotask(() => filter?.focus());
+    const panel = dialog;
+    panel.show();
+    queueMicrotask(() => { if (panel.isConnected && panel.open) filter?.focus(); });
+    // A non-modal dialog gets no native Escape handling. Focus can also
+    // land on the dialog itself after clicking the list in WebKit.
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeShortcutHelp();
+    };
+    // Keep the new focus destination, including when switching windows.
+    const blur = () => closeShortcutHelp(false);
+    const outside = (event: Event) => { if (!event.composedPath().includes(panel)) blur(); };
+    window.addEventListener("keydown", escape, true);
+    window.addEventListener("blur", blur);
+    document.addEventListener("focusin", outside, true);
+    document.addEventListener("pointerdown", outside, true);
+    onCleanup(() => {
+      window.removeEventListener("keydown", escape, true);
+      window.removeEventListener("blur", blur);
+      document.removeEventListener("focusin", outside, true);
+      document.removeEventListener("pointerdown", outside, true);
+    });
   });
   return (
     <Show when={shortcutHelpOrigin()}>
-      <dialog class="dlg shortcut-help" ref={dialog} aria-labelledby="shortcut-help-title" onCancel={(event) => { event.preventDefault(); closeShortcutHelp(); }} onClose={() => closeShortcutHelp()}>
+      <dialog class="dlg shortcut-help" ref={dialog} data-shortcut-context="none" aria-labelledby="shortcut-help-title" onCancel={(event) => { event.preventDefault(); closeShortcutHelp(); }} onClose={() => closeShortcutHelp()}>
         <div class="dlg-head"><Icon name="keyboard" size={18} class="accent" /><h2 id="shortcut-help-title">{tr("Keyboard shortcuts")}</h2><span class="grow" /><button class="icon-btn" aria-label={tr("Close")} onClick={() => closeShortcutHelp()}><Icon name="x" size={16} /></button></div>
         <div class="dlg-body">
-          <TextInput ref={filter} class="field shortcut-help-filter" placeholder={tr("Filter shortcuts")} value={needle()} onInput={(event) => setNeedle(event.currentTarget.value)}
-            onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); closeShortcutHelp(); } }} />
+          <TextInput ref={filter} class="field shortcut-help-filter" placeholder={tr("Filter shortcuts")} value={needle()} onInput={(event) => setNeedle(event.currentTarget.value)} />
           <div class="shortcut-help-list">
             <For each={groups()}>{(group) => (
               <section class="sc-group">

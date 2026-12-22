@@ -1,5 +1,79 @@
 use super::*;
 
+#[test]
+fn only_distinct_keys_can_extend_an_initial_wait_once() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let key = |n| Key(format!("bindings/{n:064x}.json"));
+    let mut wait = BindingWait::Idle;
+    for ms in (0..=280).step_by(20) {
+        assert_eq!(wait.observe(key(1), at(ms)), at(ms + 32));
+    }
+    assert_eq!(wait.observe(key(1), at(300)), at(320));
+    assert_eq!(wait.observe(key(2), at(301)), at(371));
+    for ms in (360..=540).step_by(60) {
+        assert_eq!(wait.observe(key(ms), at(ms)), at(ms + 70));
+    }
+    assert_eq!(wait.observe(key(3), at(600)), at(640));
+    assert_eq!(wait.observe(key(4), at(650)), at(640));
+
+    let mut expired = BindingWait::Idle;
+    expired.observe(key(1), start);
+    assert_eq!(expired.observe(key(2), at(320)), at(320));
+    let mut continuation = BindingWait::Fixed(at(200));
+    for ms in [0, 60, 120, 180] {
+        assert_eq!(
+            continuation.observe(key(ms), at(ms)),
+            at((ms + 70).min(200))
+        );
+    }
+}
+
+#[test]
+fn ignored_cache_paths_preserve_loss_markers_and_nearby_sources() {
+    let root = Path::new("/state");
+    for name in [
+        "process-index/coverage-lost.json",
+        "listing-metadata/writer.lock",
+        "events.sqlite3",
+        "events.sqlite3-wal",
+        "events.sqlite3-shm",
+        "events.sqlite3-journal",
+    ] {
+        let path = root.join(name);
+        assert!(auxiliary(root, &path, EVENT_CREATED));
+        for flag in [
+            EVENT_MUST_SCAN,
+            EVENT_USER_DROPPED,
+            EVENT_KERNEL_DROPPED,
+            EVENT_IDS_WRAPPED,
+            EVENT_ROOT_CHANGED,
+            EVENT_MOUNT,
+            EVENT_UNMOUNT,
+        ] {
+            assert!(!auxiliary(root, &path, flag | EVENT_CREATED));
+        }
+    }
+    let marker = root
+        .join("listing-metadata")
+        .join(Directory::LISTING_BARRIER);
+    assert!(!auxiliary(root, &marker, EVENT_RENAMED));
+    for name in [
+        "",
+        "sessions",
+        "bindings",
+        "labels/changed",
+        "renames/change",
+        "name_routes",
+        "process-index-other",
+        "events.sqlite3-wal.json",
+        "opencode/bindings/events.sqlite3.json",
+        "/elsewhere/events.sqlite3",
+    ] {
+        assert!(!auxiliary(root, &root.join(name), EVENT_RENAMED));
+    }
+}
+
 fn scratch() -> tempfile::TempDir {
     // Darwin may spell TMPDIR through /var, a link to /private/var. The
     // descriptor walk and FSEvents must use the same canonical spelling.
@@ -42,10 +116,30 @@ fn actual_directory_events_are_bounded_candidates_through_the_delivery_barrier()
         )
         .unwrap();
     }
+    feed.wait_for_activity();
     let keys = collect(&mut feed, 3, 32);
     assert_eq!(keys.len(), 32);
     assert!(feed.state.lock().unwrap().events.len() <= QUEUE_EVENTS);
     assert!(feed.drain(3).unwrap().caught_up);
+}
+
+#[test]
+fn quiet_checks_never_consume_controls_or_bypass_a_barrier() {
+    let root = scratch();
+    let mut feed = Changes::new(root.path()).unwrap().unwrap();
+    assert!(!feed.quiet());
+    collect(&mut feed, 256, 0);
+    assert!(feed.quiet());
+    feed.barrier_started = Some(Instant::now());
+    assert!(!feed.quiet());
+    feed.barrier_started = None;
+    feed.inject_at(&root.path().join("renames/change"), 0);
+    assert!(!feed.quiet());
+    let batch = feed.drain(256).unwrap();
+    assert!(batch.rename && batch.restart);
+    feed.state.lock().unwrap().restart = true;
+    assert!(!feed.quiet());
+    assert!(feed.drain(256).unwrap().restart);
 }
 
 #[test]
@@ -78,6 +172,8 @@ fn every_native_loss_or_queue_overflow_requires_a_new_census() {
         let root = scratch();
         let mut feed = Changes::new(root.path()).unwrap().unwrap();
         feed.inject(flags);
+        feed.wait_for_activity();
+        assert!(!feed.quiet());
         let batch = feed.drain(256).unwrap();
         assert!(
             batch.restart && !batch.caught_up,
@@ -89,6 +185,7 @@ fn every_native_loss_or_queue_overflow_requires_a_new_census() {
     for _ in 0..300 {
         feed.inject(0);
     }
+    feed.wait_for_activity();
     let batch = feed.drain(256).unwrap();
     assert!(batch.restart && !batch.caught_up);
     assert!(feed.state.lock().unwrap().events.len() <= QUEUE_EVENTS);
@@ -152,7 +249,7 @@ fn a_replaced_namespace_cannot_receive_an_outstanding_barrier() {
     fs::rename(&bindings, root.path().join("saved")).unwrap();
     fs::create_dir(&bindings).unwrap();
     assert!(feed.start_barrier().is_err());
-    assert!(!bindings.join(BARRIER).exists());
+    assert!(!bindings.join(Directory::LISTING_BARRIER).exists());
 }
 
 #[test]

@@ -32,12 +32,32 @@ def seed_aggregate(state,generation):
         return db.execute('SELECT count(*),sum(length(CAST(seed AS BLOB))),max(length(CAST(seed AS BLOB))) FROM snapshots WHERE generation=?',(generation,)).fetchone()
 
 
-def resident_body_after(test,state,previous):
+def binding_revision(state, generation, path):
+    """Match the actual hook output even when a point keeps the generation."""
+    from contextlib import closing
+    import sqlite3
+    with closing(sqlite3.connect(f'file:{state}/listing-metadata/certified/index.sqlite3?mode=ro', uri=True)) as db:
+        row = db.execute("""SELECT s.revision,p.stamp FROM snapshots p
+            JOIN generations g ON g.generation=p.generation AND g.complete=1
+            JOIN meta m ON m.generation=g.generation AND m.ready=1
+            JOIN sources s ON s.source=p.source AND s.seed=p.seed AND s.stamp=p.stamp
+            WHERE p.generation=? AND p.source=? AND s.revision<=g.high_water""",
+            (generation, path.name)).fetchone()
+    stat = path.stat()
+    stamp = [stat.st_dev, stat.st_ino, *divmod(stat.st_mtime_ns, 10**9),
+             stat.st_size, list(divmod(stat.st_ctime_ns, 10**9))]
+    return row[0] if row and json.loads(row[1]) == stamp else 0
+
+
+def resident_body_after(test,state,previous,*,binding=None):
     deadline=time.monotonic()+8;attempts=[]
     while time.monotonic()<deadline:
         status=subprocess.run([str(HGS),'listing-index','status','--json'],env=test.env,capture_output=True,text=True,timeout=12)
         test.assertEqual(status.returncode,0,status.stderr);status=json.loads(status.stdout)
-        if status.get('state')!='ready' or status.get('generation',0)<=previous:
+        if status.get('state')!='ready':
+            time.sleep(.02);continue
+        position = status['generation'] if binding is None else binding_revision(state, status['generation'], binding)
+        if position <= previous:
             time.sleep(.02);continue
         test.assertTrue(worker_leased(state),'resident worker lost its lease before ls')
         result=subprocess.run([str(HGS),'ls','--json','--local','--no-archives'],env=test.env,capture_output=True,text=True,timeout=12)
@@ -199,6 +219,40 @@ class ListingIndex(unittest.TestCase):
             rows.extend(frame['items'])
             if frame['last']:break
         return frames,rows
+
+    def test_worker_accounting_is_advisory_bounded_and_label_only(self):
+        self.saved(1)
+        generation = self.ready()
+
+        def sample():
+            reply = self.call('listing-index', 'status', '--json')
+            self.assertEqual(reply.returncode, 0, reply.stderr)
+            status = json.loads(reply.stdout)
+            self.assertEqual((status['state'], status['generation']), ('ready', generation))
+            return status.get('accounting')
+
+        deadline = time.monotonic() + 5
+        # Darwin can restart the native feed during the initial census.
+        # The abandoned committed start counts too. The ready status file
+        # can trail the SQLite commit by one sample.
+        while time.monotonic() < deadline:
+            counts = sample()
+            if counts and sum(counts['censuses'].values()) == generation:
+                break
+            time.sleep(.02)
+        self.assertIsNotNone(counts)
+        self.assertEqual(counts['censuses']['stream_start'], 1)
+        self.assertLessEqual(counts['censuses'].keys(), {'stream_start', 'feed_restart'})
+        self.assertEqual(sum(counts['censuses'].values()), generation)
+        self.assertEqual((counts['clones'], counts['cloned_rows']), ({}, 0))
+        self.assertLessEqual(counts['worker_started_at'], counts['sampled_at'])
+        path = self.state / 'listing-metadata/certified/worker-status.json'
+        self.assertLessEqual(path.stat().st_size, 4096)
+        self.assertNotIn('codex/example', path.read_text())
+        for data in ['{', ' ' * 4097, '{"version":1,"state":"unavailable"}',
+                     json.dumps(dict(at=1, accounting=dict(counts, clones={"untrusted": 1})))]:
+            path.write_text(data)
+            self.assertIsNone(sample())
 
     def test_watch_updates_only_workspace_fields_and_retires_a_removed_checkout(self):
         from test_watch import Stream
@@ -1720,7 +1774,8 @@ class ListingIndex(unittest.TestCase):
             )
 
     def test_worker_coalesces_releases_native_fds_and_resumes_after_crash(self):
-        self.saved(1)
+        record, path = self.saved(1)
+        _, removed = self.saved(2)
         directory=self.state/'listing-metadata';directory.mkdir(mode=0o700)
         marker=directory/'enabled';marker.write_text('1\n');marker.chmod(0o600)
         workers=[subprocess.Popen([str(HGS),'__state','listing-metadata-worker'],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) for _ in range(8)]
@@ -1733,20 +1788,35 @@ class ListingIndex(unittest.TestCase):
                 time.sleep(.05)
             else:self.fail('worker lease did not coalesce eight contenders to one ready worker')
             worker=active[0]
-            descriptors=list(Path(f'/proc/{worker.pid}/fd').iterdir())
-            self.assertLessEqual(len(descriptors),32)
-            feeds=[p for p in descriptors if os.readlink(p)=='anon_inode:inotify']
-            self.assertEqual(len(feeds),1)
-            info=Path(f'/proc/{worker.pid}/fdinfo/{feeds[0].name}').read_text()
-            self.assertLessEqual(sum(line.startswith('inotify wd:') for line in info.splitlines()),16)
+            if sys.platform.startswith("linux"):
+                descriptors=list(Path(f'/proc/{worker.pid}/fd').iterdir())
+                self.assertLessEqual(len(descriptors),32)
+                feeds=[p for p in descriptors if os.readlink(p)=='anon_inode:inotify']
+                self.assertEqual(len(feeds),1)
+                info=Path(f'/proc/{worker.pid}/fdinfo/{feeds[0].name}').read_text()
+                self.assertLessEqual(sum(line.startswith('inotify wd:') for line in info.splitlines()),16)
+            record["prompt"] = "Resident update"
+            staged = path.with_suffix(".staged")
+            staged.write_text(json.dumps(record))
+            staged.replace(path)
+            self.assert_rows(self.canonical(), self.complete()["sessions"])
             # Only this private worker, owned as a subprocess, is interrupted.
             worker.terminate();worker.wait(timeout=4)
+            # A new feed must discover both changes in the uncovered interval.
+            removed.unlink()
+            record["prompt"] = "Updated during downtime"
+            staged.write_text(json.dumps(record))
+            staged.replace(path)
             replacement=subprocess.Popen([str(HGS),'__state','listing-metadata-worker'],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             workers.append(replacement)
-            self.assertEqual(len(self.complete()['sessions']),1)
+            sessions = self.complete()["sessions"]
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["prompt"], record["prompt"])
+            self.assert_rows(self.canonical(), sessions)
             (directory/'disabled').write_text('1\n')
             replacement.wait(timeout=4)
-            self.assertFalse(Path(f'/proc/{replacement.pid}/fd').exists())
+            if sys.platform.startswith("linux"):
+                self.assertFalse(Path(f'/proc/{replacement.pid}/fd').exists())
         finally:
             (directory/'disabled').write_text('1\n')
             for worker in workers:
@@ -1775,8 +1845,48 @@ import test_pause
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("tmux"), "Darwin FSEvents listing")
 class MacListingIndex(ListingIndex):
     __unittest_skip__ = sys.platform != "darwin" or not shutil.which("tmux")
+
+    def test_quiet_watch_still_observes_a_saved_edit_and_disable(self):
+        from test_watch import Stream
+
+        record, path = self.saved(1)
+        self.ready()
+        self.env['ZERUS_WATCH_PROFILE'] = '1'
+        stream = Stream(self, executable=HGS)
+        _, rows = self.watch_snapshot(stream)
+        self.assertEqual([item['key'] for item in rows], ['run:run-1'])
+
+        def ping(label):
+            stream.send(op='ping', id=label)
+            stream.next(lambda frame: frame['t'] == 'pong' and frame['id'] == label)
+
+        # A saved-only catalog has no live terminal probe to rescue a missed
+        # edit. The private worker publishes this change without a hook event.
+        stream.quiet(lambda f: f['t'] == 'delta' and f['topic'] == 'catalog', 2)
+        ping('quiet')
+        path.write_text(json.dumps(dict(record, prompt='Edited during idle')))
+        delta = stream.next(lambda f: f['t'] == 'delta' and any(
+            item['key'] == 'run:run-1' and item['row'].get('prompt') == 'Edited during idle'
+            for item in f['upsert']))
+        self.assertEqual(delta['remove'], [])
+        stream.quiet(lambda f: f['t'] == 'delta' and f['topic'] == 'catalog', 2)
+        self.assertEqual(self.call('listing-index', 'disable', '--json').returncode, 0)
+        path.unlink()
+        stream.next(lambda f: f['t'] == 'delta' and any(
+            item['key'] == 'run:run-1' for item in f['remove']))
+        ping('disabled')
+        self.assertEqual(stream.close(), 0)
+        prefix = 'ZERUS_WATCH_COUNTERS='
+        quiet, disabled = [json.loads(line[len(prefix):]) for line in stream.process.stderr
+                           if line.startswith(prefix)]
+        self.assertTrue(quiet['indexed'])
+        self.assertGreater(quiet['counts']['quiet_polls'], 0)
+        self.assertFalse(disabled['indexed'])
+
     for _case in dir(ListingIndex):
         if _case.startswith("test_") and _case not in {
+            "test_worker_coalesces_releases_native_fds_and_resumes_after_crash",
+            "test_worker_accounting_is_advisory_bounded_and_label_only",
             "test_watch_updates_only_workspace_fields_and_retires_a_removed_checkout",
             "test_indexed_watch_retains_bounded_damage_across_pages",
             "test_explicit_disable_before_first_listing_persists_on_qualified_linux",
@@ -2072,7 +2182,15 @@ class LiveListingIndex(test_pause.Harness):
         (self.root/'state/sessions'/(sid+'.json')).write_text(json.dumps(record))
         for n in range(3):self.saved_page_row(f'codex/example/id-before-{n}')
         untracked='codex/example/untracked'
-        self.native_mux('new-session','-d','-s',untracked,'sleep 120')
+        # A shell command can still be launching sleep at the first read.
+        # Compare the same foreground program in both catalog views.
+        pane = self.native_mux('new-session','-d','-P','-F','#{pane_id}','-s',untracked,'sleep','120')
+        self.assertRegex(pane, r'^%[0-9]+$')
+        deadline = time.monotonic() + 4
+        while self.native_mux('display-message','-p','-t',pane,'#{pane_current_command}') != 'sleep':
+            if time.monotonic() >= deadline:
+                self.fail('Untracked test pane did not start sleep')
+            time.sleep(.02)
         self.hgs('listing-index','enable','--json');expected=self.ready_rows()
         rows,counts=self.page_rows()
         self.assertEqual(len(rows),len(expected))
@@ -2211,11 +2329,17 @@ class LiveListingIndex(test_pause.Harness):
         self.wait(lambda:status()['state']=='ready')
         previous=status()['generation'];aggregate=seed_aggregate(self.state,previous)
         self.assertEqual(aggregate[0],213);self.assertGreater(aggregate[1],512<<10)
+        live_path = sources[0][1]
+        previous = binding_revision(self.state, previous, live_path)
+        self.assertGreater(previous, 0)
         accepted=[]
         for event,fields in [('UserPromptSubmit',dict(prompt='Private current writer')),('PreToolUse',dict(tool_name='Bash',tool_use_id='incremental-private',tool_input={'command':'printf fixture'})),('Stop',dict(last_assistant_message='Private settled reply'))]:
             self.send_event(name,event,**fields) # genuine native-producer ancestry
-            current,body,raw,attempts=resident_body_after(self,self.state,previous)
-            previous=current['generation'];rows=body['sessions']
+            current,body,raw,attempts=resident_body_after(self,self.state,previous,binding=live_path)
+            revision = binding_revision(self.state, current['generation'], live_path)
+            self.assertGreater(revision, previous)
+            previous = revision
+            rows=body['sessions']
             expected={str(path):path.read_bytes() for _,path in sources}
             self.assertEqual(len(rows),213);self.assertEqual({row['name'] for row in rows},{record['name'] for record,_ in sources})
             native=self.binding(name);row=next(row for row in rows if row['name']==name)
@@ -2224,7 +2348,7 @@ class LiveListingIndex(test_pause.Harness):
             self.assertEqual(oracle.returncode,0,oracle.stderr);self.assert_rows(json.loads(oracle.stdout)['sessions'],rows)
             self.assertEqual({str(path):path.read_bytes() for _,path in sources},expected,'readiness replayed a canonical write')
             self.assertTrue(worker_leased(self.state),'worker died after the full listing')
-            accepted.append(dict(generation=current['generation'],body_bytes=len(raw.encode()),attempts=attempts))
+            accepted.append(dict(generation=current['generation'],revision=revision,body_bytes=len(raw.encode()),attempts=attempts))
         print(json.dumps(dict(control='resident-current-hook-writer',sessions=213,seed_aggregate=aggregate,cuts=accepted)),flush=True)
 
     def test_idle_claude_native_limit_panel_keeps_the_canonical_full_row(self):
@@ -2642,6 +2766,62 @@ os.execv({str(original)!r}, [{str(original)!r}, *sys.argv[1:]])
         self.assertNotIn('native_readiness', changed)
         self.assertEqual(stream.close(), 0)
 
+    def test_watch_captures_distinct_live_footers_together_and_falls_back_on_bad_framing(self):
+        import sqlite3
+        from contextlib import closing
+        from test_watch import Stream
+
+        agent = self.bin / 'codex'
+        entry = '\nfor line in sys.stdin:'
+        agent.write_text(agent.read_text().replace(entry, entry + '''
+    if line.strip() in ('low', 'high'):
+        print('\\n' * 100 + 'gpt-6 ' + line.strip(), flush=True)
+        continue''', 1))
+        names = [self.start('codex', f'watch-frames-{n}') for n in range(2)]
+        records = [self.binding(name) for name in names]
+        state = self.root / 'state'
+        for record in records:
+            path = next(p for p in (state / 'sessions' / (record['session_id'] + '.json'),
+                                    state / (hashlib.sha256(record['name'].encode()).hexdigest() + '.json'))
+                        if p.is_file() and json.loads(p.read_text()) == record)
+            record.update(model='gpt-6', effort='medium')
+            self.save_listing_binding(path, record)
+        self.hgs('listing-index', 'enable', '--json')
+        self.ready_rows()
+        original = self.bin / 'original-tmux'
+        shutil.copy2(self.bin / 'tmux', original)
+        trace = self.root / 'captures'
+        broken = self.root / 'truncate'
+        (self.bin / 'tmux').write_text(f'''#!/bin/sh
+if [ "$1" = display-message ] && [ "$7" = capture-pane ]; then
+    echo group >> "{trace}"
+    if [ -e "{broken}" ]; then printf "truncated"; exit 0; fi
+elif [ "$1" = capture-pane ]; then
+    echo single >> "{trace}"
+fi
+exec "{original}" "$@"
+''')
+        stream = Stream(self, executable=HGS)
+        stream.next(lambda f: f['t'] == 'snapshot' and f['topic'] == 'catalog' and f['last'], timeout=20)
+        for levels in [('high', 'low'), ('low', 'high')]:
+            for record, level in zip(records, levels):
+                pane = record['pane']
+                self.t('send-keys', '-t', pane, level, 'Enter')
+                self.wait(lambda: 'gpt-6 ' + level in self.t('capture-pane', '-p', '-t', pane))
+            trace.write_text('')
+            # One journal commit invalidates both rows on the same pulse.
+            with closing(sqlite3.connect(state / 'events.sqlite3')) as db, db:
+                for record in records:
+                    db.execute('INSERT INTO events(name, conversation, payload) VALUES(?,?,?)',
+                               (record.get('journal_name') or record['name'], record['conversation_id'],
+                                json.dumps(dict(type='Stop', at=time.time(), detail='Fixture reply'))))
+            delta = stream.next(lambda f: f['t'] == 'delta' and len(f['upsert']) == 2, timeout=10)
+            got = {item['row']['name']: item['row'].get('effort') for item in delta['upsert']}
+            self.assertEqual(got, dict(zip(names, levels)))
+            self.assertEqual(trace.read_text().splitlines(), ['group'] + ['single'] * (2 if broken.exists() else 0))
+            broken.touch()
+        self.assertEqual(stream.close(), 0)
+
     def test_indexed_watch_journal_reply_and_attention_match_listing(self):
         from test_watch import Stream
 
@@ -2758,7 +2938,7 @@ os.execv({str(original)!r}, [{str(original)!r}, *sys.argv[1:]])
 
 import test_process_control
 
-@unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('tmux'), 'private native process tree')
+@unittest.skipUnless(sys.platform in ('linux', 'darwin') and shutil.which('tmux'), 'private native process tree')
 class BackgroundListingIndex(unittest.TestCase):
     script=test_process_control.ProcessControl.script
     write_record=test_process_control.ProcessControl.write_record
@@ -2790,6 +2970,29 @@ class BackgroundListingIndex(unittest.TestCase):
             if reply.returncode==0:return json.loads(reply.stdout)['sessions']
             time.sleep(.05)
         self.fail(reply.stderr)
+
+    def test_watch_rechecks_owned_work_after_a_child_exits_without_a_hook(self):
+        import signal
+        from test_watch import Stream
+
+        self.record.update(phase='idle', activity='idle', active_tools={})
+        self.write_record()
+        enabled = self.call('listing-index', 'enable', '--json')
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        self.ready_rows()
+        stream = Stream(self, executable=HGS)
+        key = 'run:' + self.run_id
+        initial = stream.next(lambda f: f['t'] == 'snapshot' and f['topic'] == 'catalog' and f['last'])
+        row = next(item['row'] for item in initial['items'] if item['key'] == key)
+        self.assertEqual(row['process_work']['count'], 2)
+        for pid, remaining in zip(self.children, (1, 0)):
+            os.killpg(pid, signal.SIGKILL)
+            stream.next(lambda f: f['t'] == 'delta' and any(
+                item['key'] == key and item['row']['process_work']['count'] == remaining
+                for item in f['upsert']), timeout=20)
+            canonical = next(row for row in self.ready_rows() if row['name'] == self.name)
+            self.assertEqual(canonical['process_work']['count'], remaining)
+        self.assertEqual(stream.close(), 0)
 
     def test_background_unknown_and_recorded_jobs_match_the_canonical_live_rows(self):
         import signal

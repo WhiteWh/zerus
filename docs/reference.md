@@ -335,13 +335,16 @@ identifies its parent conversation.
 Machine, project and state filters still apply. Desktop ID results show the
 matched identifier and expose its complete value in the tooltip.
 
-The desktop session header keeps frequent actions as icons: open the session
-folder, open a shell there, **Copy session ID** and **Clear session**. Its
-**Session actions** menu shares the same checked handlers. A stopped session
-hides the Clear session icon and offers
-**Start fresh…** in the menu; an archived session shows **Restore session** in its
-place. **Restore session** follows the computer's restore decision, as batch
-Restore does; a computer that reports no actions keeps the earlier rule.
+In the desktop session header, **Resume session** appears immediately after
+the status when the session can resume. The next icons open the folder,
+open a shell there and copy the session ID. The last icon before **Session
+actions** offers **Clear session** for a running session and **Start fresh…**
+for a paused or stopped session. It stays in place when disabled. Both
+actions ask for confirmation, just as they do in the menu. **Start fresh…**
+starts a new conversation in the same folder with the same account and model.
+An archived session shows **Restore session** in that position. Restore follows
+the computer's restore decision, as batch Restore does. A computer that reports
+no actions keeps the earlier rule.
 
 [Cursor CLI and Grok Build](cursor-cli.md) share the `hgs cursor` command.
 Use `--account native-cursor` or `--account native-grok` to choose the program.
@@ -371,10 +374,14 @@ listed for it; choosing it opens the session and asks the same confirmation.
 ### Session row and window menus
 
 A session row's right-click menu keeps Mark needs attention, Mute, Compact/Expand
-row, Open terminal, Copy connect command, Copy session ID, Clear, Rename,
+row, Open terminal, Open folder, Copy connect command, Copy session ID, Clear, Rename,
 Move to project and Terminate. Paused and archived rows keep the corresponding
 available actions, such as Start fresh, Copy restore command and Forget.
 Multi-selection keeps its batch menu.
+
+**Open folder** opens the local session's working directory in the file
+manager without switching sessions or resuming a saved session. Zerus checks
+the directory when you click. The action is disabled for remote sessions.
 
 Open terminal connects to the selected existing run in the external terminal
 configured for this computer, including connections to remote computers. It uses
@@ -1524,15 +1531,19 @@ carry it as well; their tool and permission approvals, listed as pending
 questions, count as approvals. A supervised child is quiet
 only when its host reports `human_request: false` and the row itself shows no
 such approval or sign-in; a host that does not report it keeps every request
-visible. A quiet child behaves like a muted session: no system notification or
-attention contribution to the rail, tray, menu bar or project header counts,
-and gray badges and edge, while its status, Activity, unread reply,
-questions and approvals stay as they are. Nothing is marked read. Unlike a
-muted session, it leaves the **Needs attention** filter, and **Active** unless
-it is working, in Background, Scheduled or has a draft: its unread reply, retry
-or provider limit waits for the parent (zerus-sa9qn.18), on desktop, Android
-and iOS alike (zerus-sa9qn.19). Review later, the person's own mark, still
+visible. A quiet child has gray badges and edge, sends no system notification
+and adds nothing to the rail, tray, menu bar or project header attention counts.
+It leaves **Needs attention** and only stays in **Active** for work, Background,
+a wait, a schedule or a draft. **Review later**, the person's own mark, still
 counts and lists it. A person-only request notifies as for any session.
+
+The desktop service automatically marks a quiet child's completed reply read,
+including when the child is paused or stopped and the parent is still live.
+It uses a fresh host listing and the exact run, conversation and reply IDs.
+The host shares the mark with desktops and phones. While confirmation is
+pending the reply can still show a gray envelope. This never acknowledges an
+attention signature, answers a question or changes **Review later**. Muting a
+session alone does not mark its replies read.
 When the parent is paused, stopped, exited, archived, not listed on the
 child's computer (including a parent on another computer) or gone, the child
 is ordinary again: a pending request that waited quietly is announced once,
@@ -2445,6 +2456,15 @@ Hover over the badges for the checkout, branch, upstream, counts and remote chec
 time. These describe the current checkout shared by sessions in the same folder,
 not ownership of an individual feature or an archived conversation.
 
+In compact rows, the favorite, advisor and mute icons follow the session name.
+Git icons sit together immediately before the status, including on stopped
+sessions. A file means uncommitted changes. A red warning triangle
+replaces it for merge conflicts. An upload arrow means outgoing commits to a
+verified upstream. A muted cloud with a question mark means publication is
+unverified. After verification, a clean checkout with no outgoing commits shows
+neither icon, even if incoming commits are available. Hover over a Git icon
+or expand the row for counts and upstream details.
+
 Git reads run separately from agent/fleet polling, with at most two concurrent
 requests. Each Git read of the evidence has its own bound: 2 seconds for a local
 read, 3 seconds for the remote check, so a busy computer's slow read never
@@ -2741,6 +2761,12 @@ never establish current work. The CLI's `process_work` summary uses current
 owned OS trees (one process-table sample per fleet listing) or the native
 DeepSeek job registry, with at most eight `jobs`; it does not scan native
 transcripts on each fleet poll.
+
+For live Watch refreshes on macOS, the [process sample](benchmarks/2026-12-21-watch-processes.md)
+reads up to 16,384 process relationships from the kernel and falls back
+to `ps` if the table cannot be read in full. The sample identifies
+candidates only. Each owner and its jobs still require current identity
+checks. Watch never reuses a sample across refreshes.
 
 Saved session records retain unresolved shell-job identities and at most 16
 explicitly settled jobs within a 64 KiB history budget, with 1 KiB output tails.
@@ -3104,6 +3130,9 @@ Enter and Shift+Enter in the message field, Escape, Tab and Shift+Tab, Tab to ta
 a suggestion, list navigation keys, Menu and Shift+F10, Ctrl/Command-click,
 Space and Escape during voice capture, Ctrl+Shift+C/V (⌘C/⌘V on macOS) and
 Shift+PgUp/PgDn in Terminal, and Alt+↑/↓ in the project list on the Projects page.
+Press Escape anywhere in the panel to close it and return focus to the previous
+control. Clicking outside, moving focus out of the panel or switching windows
+also closes it and leaves focus at the new destination.
 
 <a id="agent-teams"></a>
 
@@ -5434,6 +5463,9 @@ reply's header puts its Markdown source on the clipboard; a text selection still
 copies the visible text. Right-click a message link to open it, copy its address
 or copy its visible text when that differs. Web links open in the default browser,
 file links use the session's file reference dialog and session links open in Zerus.
+Codex `visualize` references, including wide previews, appear as file links
+using the supplied title or the HTML filename. The file stays on the session's
+computer until you choose a file action. Activity never executes its HTML.
 Right-clicking keeps the selected text highlighted. With a selection, the link
 menu offers **Copy selection** first. Ctrl+C (Command+C on Mac) copies that
 selection while the menu is open.
@@ -5529,7 +5561,7 @@ attachment button. Open the paperclip in the composer toolbar to preview,
 open or remove files. Click **@** beside a file or press **@** on its focused
 row to insert its label, such as `[Image #1]` or `[File #2]`, at the cursor
 or over the selection. You can mention the same file several times. It counts
-once toward the eight-file limit. Removing a file clears its mentions and
+once toward the 32-file limit. Removing a file clears its mentions and
 keeps the other labels unchanged. Text, cursor/selection and attachment
 bytes are saved locally as they change, separately for each machine, session and
 subagent. They survive GUI crashes, restarts, unavailable machines and ended
@@ -5845,7 +5877,7 @@ mode before starting a child in an unfamiliar project.
 | Manual | Nothing under this setting. |
 | Trusted folders | One recognized startup folder prompt for the exact selected directory in Claude Code, Codex or Kimi. |
 | Trusted startup | The same folder prompt plus the exact installed Zerus hooks reported by Codex for its account before launch. |
-| Trust everything (dangerous) | A working folder without a list, including a verified Git root disclosed by Codex. Also covers new and changed account and project command hooks in the Codex inventory for this launch. |
+| Trust everything (dangerous) | A working folder without a list, including a verified Git root disclosed by Codex or a linked worktree’s main checkout disclosed by Claude Code. Also covers new and changed account and project command hooks in the Codex inventory for this launch. |
 
 In either selected-folder mode, use **Add folder** to pick each working
 directory. The native picker records the canonical path, device and inode
@@ -5868,8 +5900,17 @@ environment-only peer list grants nothing. If verification fails the child
 can still start and the native prompt stays manual.
 
 Only the original launcher checks for the folder prompt during the first
-five seconds after launch. Codex can show an empty composer before its
-folder prompt. Zerus waits through the loading screen and checks twice
+five seconds after launch. Claude Code can ask to trust both the selected
+worktree and its repository. Only **Trust everything** covers that wider
+request. Zerus checks both displayed paths, the main checkout reported by Git
+and the worktree metadata in both directions. For a long path in Claude's
+framed display, every row must match the verified path in order. A shortened
+path or a missing row cannot grant trust. Zerus waits for the supervisor
+to record Claude's own process before checking that the same prompt stays
+visible through startup. A permission mode
+confirmation that follows remains a separate decision.
+
+Codex can show an empty composer before its folder prompt. Zerus waits through the loading screen and checks twice
 more at 140 ms intervals before treating a composer as ready. A different
 question, replaced directory, unverified Git root, missing journal, changed
 policy or uncertain identity stops automatic confirmation. The launcher binds even an unlisted folder to
@@ -7577,11 +7618,14 @@ the sort. Sorting preserves the selected folder and does not reorder the shared
 catalog. The divider below the list adjusts the folder/worktree heights and
 remembers that choice locally; additional window height goes to the folders.
 Worktree actions share its heading row, leaving more space for the folder list.
-Right-click a folder and choose **Move to** or **Copy to**, then the destination
-project. Move transfers its catalog link; Copy keeps the original and adds a link
-to the other project. The computer, path and label are preserved, including for
-offline computers. If the destination already has that folder, its existing link
-is reused. Files and session project assignments stay in place. These catalog
+Right-click a folder or open **More folder actions**. Choose **Move to project…**
+or **Copy to project…** and search available projects by name or ID. Select a
+destination with the mouse or arrow keys and confirm with the button or Enter.
+Escape clears the search first, then closes the dialog.
+Move transfers the catalog link. Copy keeps the original and adds a link to the
+other project. The computer, path and label are preserved, including for
+offline computers. If the destination already has that folder, Move reuses
+its link and Copy is unavailable. Files and session project assignments stay in place. These catalog
 changes use the normal Swarm synchronization.
 An untouched **Inbox** selection in New session follows an unambiguous project
 whose folder is confirmed on the selected computer. Desktop, Android and iOS
@@ -13427,6 +13471,9 @@ Small jitter is applied. Class counters persist within an episode when errors ch
 Temporary overload covers HTTP 500, 502–504 and 529, model capacity errors and the
 520–524 gateway failures that Cloudflare reports for an unreachable or timed-out
 provider, often without a response body.
+Network failures include a Claude turn that stops with
+`Claude CLI stream ended before message_stop`. Once Claude stops, the worker
+uses the network schedule to continue the same conversation.
 Kimi's explicit HTTP 429 message about its rolling 5-hour window uses the
 **Rate limit** schedule, including when the message calls it a quota and offers
 an upgrade. It provides no reset timestamp, so recovery does not invent one.
@@ -14707,6 +14754,36 @@ candidates. A private marker records delivery progress. Dropped events, overflow
 or replaced namespaces require fresh coverage. Local status reduces the same
 verified inventory to counts. Windows retains its native host inventory.
 
+`hgs listing-index status --json` includes an optional `accounting` sample
+from the certified worker. Compare samples with the same `worker_started_at`
+and check `sampled_at` (both Unix seconds). Both the worker and the counters
+restart on binary replacement. During startup the sample can still be from
+the previous worker. Readiness always comes from a separate live check.
+
+- `clones` counts starts of a generation copied from a covered base, grouped
+  by the final reason a smaller update could not be used.
+- `censuses` counts starts of fresh discovery, including the first native
+  stream, coverage resets and unresolved writer settlements.
+- `cloned_rows` counts rows actually copied across committed slices.
+  A restart can abandon a partial copy. A census can reuse source versions
+  without copying a generation.
+
+The worker counts a start when the first slice commits. Reopening a busy
+writer, continuing a drain or resuming a slice does not add another start.
+The existing private status file stays within 4 KiB. State transitions
+refresh it. Changed counters within one state are coalesced for 30 seconds
+and sampled at the next worker check. No extra timer or event log is needed.
+See [listing worker diagnostics](benchmarks/2026-12-22-index-reasons.md)
+for the reason labels and how to measure a specific interval.
+
+The [initial index build](benchmarks/2026-12-18-index-queue.md) walks
+saved bindings in key order. It may reuse a pinned parent directory for
+up to 128 consecutive sources in one page. Each file still has its own
+open, version and path checks. When a page starts beyond the last local
+cache entry, the worker can still reuse a verified record from a canonical
+writer. Existing databases keep their layout. Upgrading requires no
+cache reset or manual rebuild.
+
 A filename-valid binding with completely read, stable malformed JSON is a
 display diagnostic, not an unknown census gap. Other session rows remain
 available. `ls --json` and watch `catalog.meta` include `session_issues`, at most
@@ -14741,6 +14818,31 @@ can finish one certified step behind and catches up through its normal path.
 Each read uses a read-only SQLite transaction and a coverage witness outside
 the replaceable cache. A mismatched witness sends the background worker through
 a new census.
+
+On Linux and macOS the [background census](benchmarks/2026-12-19-index-pager.md)
+can reuse one SQLite connection between productive slices of the certified
+index build. It releases the transaction and writer lock at every boundary.
+The next slice takes the lock again and checks the root, database directory,
+database, WAL and shared memory files before reusing cached pages. The
+connection has an 8 MiB page cache target and closes when the census ends.
+Ordinary readers and canonical writers keep their own connections.
+
+On Linux and macOS the certified background worker checks for space before
+applying file events. Above 60 MiB of SQLite WAL it requests a
+nonblocking checkpoint. If a reader still holds its snapshot, the
+worker releases the writer lock and waits 50 ms before trying again.
+The normal 64 MiB admission limit, gap recovery and final source checks
+still apply. See the [sustained write measurements](benchmarks/2026-12-19-watch-pressure.md).
+
+The [initial index build](benchmarks/2026-12-19-index-verification.md)
+can use up to three helpers to read and decode files opened by the
+publisher. It admits up to six pending results, in source order.
+Small records below 64 KiB qualify only on full cold queue pages with
+no remaining local source above the cursor. Files above 384 KiB stay
+on the publisher. Only the publisher chooses routes, spends the slice
+budget and commits rows. The cursor stops before the first uncommitted
+source, even if a later read has already finished.
+
 The legacy JSON body
 is complete or refused (64 MiB/10-second cooperative response bound).
 
@@ -15035,7 +15137,9 @@ the available full roster. Profile groups without individual IDs remain groups.
 
 `hgs [@host] send SESSION --json` accepts stdin containing a UUID `request_id`,
 `text`, `expected_run_id`, `expected_conversation_id` and optional attachments
-`{name, mime, data_base64, reference?}`. Unique `[Image #1]` / `[File #2]` references
+`{name, mime, data_base64, reference?}`. One message accepts up to 32 files,
+including images, with up to 10 MiB per file and 20 MiB in total.
+Unique `[Image #1]` / `[File #2]` references
 place attachments at their first marker; otherwise they append. IDs come from a
 fresh inspection. `status: submitted` confirms native input delivery, not a model
 reply. Saved receipts make identical requests idempotent. An uncertain result
@@ -15045,8 +15149,7 @@ DeepSeek sends supported raster images inline. A root conversation can also
 accept files when its resident adapter advertises native uploads. Zerus checks
 the route and converts those files to session-scoped upload receipts before
 recording a pending send. Continuable child conversations accept inline images,
-and other files are refused before a receipt or prompt is offered. DeepSeek
-send requests support up to eight attachments, 10 MiB each and 20 MiB total.
+and other files are refused before a receipt or prompt is offered.
 If the upload reply is lost, a completed preparation error confirms the
 message was unsent. A lost reply after the pending send is written leaves
 delivery uncertain. The desktop's own 30-second local and 45-second remote
@@ -15726,6 +15829,20 @@ array when no launch has ended; its newest-first, 32-entry shape is the same as
 an older peer as a reason to retain its bounded `ls --json` binding poll, and an
 explicit empty array as supported with no results.
 
+When `hello.topics` advertises `catalog.lz4`, the desktop source sends
+`{"op":"subscribe","topic":"catalog.lz4"}`. The writer may then encode a
+single regular `catalog` snapshot body as an LZ4 block without a length
+prefix. The exact v1 envelope order is
+`{"v":1,"seq":N,"t":"catalog_lz4","bytes":L,"data":"..."}`.
+`L` is the expanded UTF-8 byte count (8 KiB through 512 KiB). Decode
+standard padded Base64, then expand into exactly that bounded buffer.
+The result carries the original snapshot fields, including page, cursor
+and last. Malformed blocks end the source. Both queues budget for expanded
+pages. Plain snapshots can still arrive at any time. Preview, deltas,
+Activity and control frames retain their original encoding. Without the
+subscription all frames stay plain. See the [transfer and memory
+measurements](benchmarks/2026-12-18-watch-blocks.md).
+
 When `hello.topics` advertises `catalog.preview`, a client may send
 `{"op":"subscribe","topic":"catalog.preview"}` before the initial catalog.
 An indexed source can emit one optional single-page snapshot on that topic
@@ -15750,6 +15867,39 @@ while the service indexes the first snapshot. These rows support browsing
 and filtering. They remain outside action and notification lookups until
 the regular catalog supplies them. A retained list stays in place during
 later refreshes.
+
+On a multi-page indexed walk a preview subscriber can receive non-final
+`catalog` pages while Watch is still building the rest. The
+[first four internal pages](benchmarks/2026-12-18-watch-prefix.md) can
+provide up to 2,048 rows and 6 MiB of snapshot bodies. An unresolved
+terminal, parent, duplicate key, failed check or busy writer can shorten
+this prefix or suppress it.
+
+When all 2,048 positions match, Watch can continue
+[staging saved rows](benchmarks/2026-12-19-catalog-pipeline.md) on the
+same snapshot. It checks new sources in groups against the original
+listing cut and queues up to four additional frames per internal page.
+The [combined staging limit](benchmarks/2026-12-19-watch-tail.md) is
+131,072 rows or 384 MiB of encoded frames, including the prefix. This
+measures cumulative traffic. The writer queue and the desktop loading
+cursor keep their own smaller limits. If the writer falls behind or a
+body cannot be reused, the verified snapshot can resume at the last
+queued position.
+
+The [final Watch check](benchmarks/2026-12-19-index-verification.md)
+still reopens every source. For at least 8,192 saved sources with no
+canonical overlays or damaged rows, up to two helpers can check
+disjoint ranges alongside the listing thread under one deadline.
+Mixed walks keep a single canonical read budget and namespace check.
+
+Watch compares every staged frame with the final verified and ordered
+catalog before continuing the snapshot. For the saved rows after the
+prefix it checks the ordered keys and exact serialized row contents
+within each frame, including observation timestamps. A failed walk or
+mismatch after staging sends a `catalog` gap with reason `reset`. Discard
+that staging generation and await a new page zero with a fresh cursor.
+Only the final page commits membership. Clients without the subscription
+retain the ordinary snapshot path.
 
 Watch publishes session rows without waiting for Git to locate a checkout
 or name its branch. A row can initially have `git_metadata_state` set to
@@ -15779,13 +15929,27 @@ An older actor receives only ordinary pages.
 The window accepts a status filter, case-insensitive substring query,
 account bindings, a folder scope and up to 48 ordered session names.
 Sessions derives the names from the saved project order on that computer.
-Without names the service orders by attention, current work, scheduled
-or waiting work, favorites and the remaining rows. Within each class it
-uses newest activity first and insertion ID for ties. A search examines
-up to 4,096 indexed candidates per request. A page may be empty while
-`window_more` is true. Repeating the window continues the search.
+Without a list of names, a new search first checks for a session whose
+full name or final tag exactly matches the trimmed query, including case.
+For a repeated tag the service checks one candidate in scope and insertion
+order. A match that passes every filter can arrive alone on the first
+page. The next request continues the case-insensitive substring search.
+Ranked results start with attention, then current work, scheduled or
+waiting work, favorites and the remaining rows. Within each class it uses
+newest activity first and insertion ID for ties. The exact lookup counts
+towards the limit of 4,096 indexed candidates per request. A page may be
+empty while `window_more` is true. Repeating the window continues the search.
 Changing it starts another search within the same baseline. A plain read
 continues sequential delivery. Only a null `next_cursor` ends the baseline.
+
+During initial loading and the first regular walk the service can
+[skip groups without a matching substring](benchmarks/2026-12-19-catalog-fragments.md).
+For queries of at least four UTF-8 bytes after case conversion, it checks
+a bounded in-memory filter. If no more than 32 groups of 32 IDs remain,
+SQLite checks their current text and applies the same ranking and scope.
+Missing coverage or a wider match uses the ordinary ranked scan.
+All sources share up to 8 MiB of filter bits plus bookkeeping.
+The filters are disposable and never provide row contents.
 
 These are delivery hints. Local marks, drafts, project assignment, final
 order and visibility remain client decisions. A missing match cannot
@@ -16151,15 +16315,63 @@ notification preferences, waits, launches, renames, name routes, the archive
 folder and the DeepSeek and OpenCode bindings, and holds a read-only connection
 to the Activity journal. A changed binding, or new journal rows of its session,
 derives only that session's row again, through the steps and under the lock of
-the listing. Where parent links exist, their states are checked against the
+the listing. Watch finds the first and last retained Activity sequence numbers
+with two primary-key seeks in the same SQLite snapshot, including on resume.
+See the [journal and refresh measurements](benchmarks/2026-12-20-watch-journal.md).
+On macOS, after a second without journal activity or a publication
+retry, an indexed Watch can check a fixed set of publication files
+and directories every 250 ms. After a successful empty read it can defer
+reopening the two listing databases until the first pulse at or after
+two seconds from that read. Activity, global inputs and the index switch
+retain their usual checks. A changed input, an uncertain observation or
+pending catalog work bypasses the shortcut. Watch still verifies the cut
+before applying changes. See the [idle measurements](benchmarks/2026-12-20-watch-idle.md).
+Where parent links exist, their states are checked against the
 whole roster so a derived child never reads its listed parent as missing and a parent's
 change reaches its children at once (zerus-sa9qn.16). Any other change lists
-all rows again. Watch debounces changes for 150 ms and leaves at least
-500 ms between starts of the same kind. Normally the interval is at least
-four times the previous duration. After an indexed walk of at least one
-second, an invalidated roster or publication race can use one early full
+all rows again. Watch normally debounces changes for 150 ms and leaves at
+least 500 ms between starts of the same kind. A single uniquely tracked
+live row can refresh on the current pulse. With a verified indexed terminal
+subset, up to 20 such rows can refresh together on that pulse. Pending
+scans, terminal probes, ambiguous identities and mixed batches keep the
+ordinary schedule. A pending publication retry can still refresh a small
+verified live batch. Even at the faster 250 ms cadence, row refreshes stay at least
+four times the previous cost apart. On macOS, if a successful live refresh
+blocked on another state writer, Watch shifts the pacing origin by that
+wait and multiplies only the remaining work. The minimum spacing still
+applies from the shifted origin. Opening the lock, recovery and failed
+reads retain their full cost. See the [status timings](benchmarks/2026-12-20-mac-frames.md).
+
+Concurrent hooks still serialize session changes under the state writer
+lock. On macOS, reopening the existing private `process-index`
+directory verifies the original parent and child without syncing the
+unchanged parent. Creation still requires an exclusive publish and a
+parent sync. Session file and directory syncs remain mandatory. See the
+[concurrent hook measurements](benchmarks/2026-12-20-hook-writers.md).
+An ordinary Codex PostToolUse hook on macOS checks the indexed Advisor
+setting before walking the process tree. A pending context still requires
+the original caller before output or acknowledgement. Task tools retain
+the caller check before tracking, including at the end of the tool call.
+
+After an indexed walk of at least one second, an invalidated roster or
+publication race can use one early full
 retry. The next early retry requires a start after two normal intervals.
 Periodic checks and partial refreshes keep their regular spacing.
+
+On tmux a refresh of 2–20 rows can read plain screens for display in a
+single call after releasing the session lock. Each screen must match its
+pane ID, live flag, run marker and exact row count. The group has a 100 ms
+lifetime and a 4 MiB output limit. A malformed group falls back to individual
+observations. Approval reconciliation, Kimi completion and terminal input
+keep their own reads. No screen survives the refresh.
+
+Process summaries index parent links once per sample and verify each owner's
+candidates independently. On Linux, Watch can obtain the topology from
+`/proc` with a 50 ms budget and a 16,384-process limit. An incomplete read
+falls back to the usual `ps` sample. Interactive process inspection and
+stop operations keep their own fresh samples. See the [live row
+measurements](benchmarks/2026-12-20-live-derivation.md).
+
 Every 5 s the stream probes what no file shows: tmux sessions
 that start, end, are renamed, attached or detached, exited agent processes,
 ended background work, sessions that have not reported a hook event yet and the

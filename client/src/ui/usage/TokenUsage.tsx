@@ -28,6 +28,8 @@ import { TextInput } from "../lib/TextField";
 import { Icon } from "../lib/icons";
 import { openSettings } from "../screens/settings/sections";
 import {
+  accountName,
+  providers,
   categories,
   dimensions,
   tableSize,
@@ -58,7 +60,9 @@ import {
 } from "./time";
 import { loader } from "./data";
 import { reference } from "./reference";
-import { setPage } from "../../store/ui";
+import { setMenu, setPage } from "../../store/ui";
+import { ProfileNameDialog } from "./ProfileNameDialog";
+import { accountHint, readAliases } from "./profileLabels";
 import type { UsageProfile } from "../../store/ui";
 import "./usage.css";
 
@@ -103,17 +107,19 @@ const enabled = (f: Filters, i: number) => !f.component?.length || f.component.i
 function CountBadge(p: { n: number }) {
   return <span class="tu-count">{p.n}</span>;
 }
+const unassignedHint = () => tr("Zerus could not identify a single account for these tokens. The profile was missing or changed between readings.");
+
 function Entity(p: { k: Group; l: Label; meta?: boolean }) {
   const project = () => headerOf(p.k === "project" ? p.l.id : p.l.project || "");
   return (
     <span class="tu-entity">
-      <span class="tu-name" title={p.l.name}>
-        <Show when={p.k === "account"}>
+      <span class="tu-name" title={p.k !== "account" ? p.l.name : p.l.id ? accountHint(p.l) : unassignedHint()}>
+        <Show when={p.k === "account" && (p.l.mark || !p.l.agent)}>
           <span class="tu-mark" style={{ background: p.l.color || "var(--z-color-muted)" }}>
             {p.l.mark || "?"}
           </span>
         </Show>
-        <Show when={p.l.agent && p.k !== "account"}>
+        <Show when={p.l.agent && (p.k !== "account" || !p.l.mark)}>
           <AgentTile agent={agentKind(p.l.agent)} size={20} />
         </Show>
         <Show
@@ -135,8 +141,8 @@ function Entity(p: { k: Group; l: Label; meta?: boolean }) {
           <Show when={p.k === "account" && p.l.agent}>
             {(a) => (
               <>
-                <AgentTile agent={agentKind(a())} size={18} />
-                {a()}
+                <Show when={p.l.mark}><AgentTile agent={agentKind(a())} size={18} /></Show>
+                {providers[a()] || a()}
               </>
             )}
           </Show>
@@ -229,6 +235,20 @@ function TokenUsage(props:TokenProps) {
   const [q, setQ] = createSignal(report
     ? { ...report.query, focus: moved ? -1 : report.query.focus }
     : empty(defaultInterval(r())));
+  const [aliases, setAliases] = createSignal(readAliases());
+  const [editing, setEditing] = createSignal<Label>();
+  function accountMenu(e: MouseEvent, k: Group, label: Label) {
+    if (k !== "account" || !label.id || label.id === "others") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const pointer = e.clientX || e.clientY;
+    setMenu({
+      x: pointer ? e.clientX : rect.left,
+      y: pointer ? e.clientY : rect.bottom,
+      items: [{ label: tr("Set display name…"), icon: "pencil", action: () => setEditing(label) }],
+    });
+  }
   const [response, setResponse] = createSignal<Result>();
   const [meta, setMeta] = createSignal<Coverage>();
   const [busy, setBusy] = createSignal(true),
@@ -482,6 +502,7 @@ function TokenUsage(props:TokenProps) {
     if (!worker) return;
     const value = {
       ...q(),
+      aliases: aliases(),
       time: bounds(r(), q().interval),
       facet: panel() === "picker" ? q().facet : ("component" as const),
       choices: q().selected ? picked() : [],
@@ -499,6 +520,7 @@ function TokenUsage(props:TokenProps) {
     onCleanup(() => clearInterval(tick));
   });
   const result = () => response();
+  const chartColor = () => result()?.color ?? "component";
   const totalCount = () => result()?.total.total || 0;
   const measured = () => result()?.total.parts.some((v) => v != null);
   const notice = () => {
@@ -556,14 +578,14 @@ function TokenUsage(props:TokenProps) {
   const visible = () => categories.filter((i) => i < 4 || result()?.other);
   const ring = createMemo(() => {
     let at = 0;
-    const denominator = q().color === "component" ? full()?.total : totalCount();
+    const denominator = chartColor() === "component" ? full()?.total : totalCount();
     if (!denominator) return "var(--z-color-divider)";
     const arcs = (result()?.legend || []).map(({ value }, i) => {
       const start = at;
       at += ((value ?? 0) / denominator) * 360;
       return (
         color[i] +
-        (q().color === "component" && !enabled(q().filters, i) ? "45" : "") +
+        (chartColor() === "component" && !enabled(q().filters, i) ? "45" : "") +
         " " +
         start +
         "deg " +
@@ -613,6 +635,9 @@ function TokenUsage(props:TokenProps) {
   }
   return (
     <>
+      <Show when={editing()} keyed>
+        {(l) => <ProfileNameDialog label={l} alias={aliases()[l.id]} close={() => setEditing(undefined)} saved={setAliases} />}
+      </Show>
       <div class="tu-line tu-heading">
         <div class="tu-inline tu-token-title">
           <h3>{tr("Token usage")}</h3>
@@ -688,7 +713,10 @@ function TokenUsage(props:TokenProps) {
             <For each={applied()}>
               {(k) => {
                 const ids = () => q().filters[k] || [];
-                const item = () => names.get(categoryKey(k, ids()[0]));
+                const item = () => {
+                  const l = names.get(categoryKey(k, ids()[0]));
+                  return l && k === "account" ? accountName(l, aliases()) : l;
+                };
                 return (
                   <button class="btn" onClick={() => remove(k)}>
                     <Show when={item()} fallback={k === "component" ? parts()[Number(ids()[0])] : titles()[k]}>
@@ -800,11 +828,13 @@ function TokenUsage(props:TokenProps) {
                 </Show>
               </div>
               <div class="tu-segment">
-                <For each={["component", "account", "session"] as const}>
+                <For each={["component", "account", "session", "machine"] as const}>
                   {(k) => (
-                    <button aria-pressed={k === q().color} onClick={() => patch({ color: k })}>
-                      {titles()[k]}
-                    </button>
+                    <Show when={k !== "machine" || (result()?.machineCount ?? 0) > 1}>
+                      <button aria-pressed={k === chartColor()} onClick={() => patch({ color: k })}>
+                        {titles()[k]}
+                      </button>
+                    </Show>
                   )}
                 </For>
               </div>
@@ -964,7 +994,7 @@ function TokenUsage(props:TokenProps) {
                       <Show when={result()?.bins[hover()]?.[i()] != null}>
                         <div class="tu-line">
                           <span class="ell">
-                            {q().color === "component"
+                            {chartColor() === "component"
                               ? parts()[i()]
                               : item.label.id === "others"
                                 ? tr("Others")
@@ -981,7 +1011,7 @@ function TokenUsage(props:TokenProps) {
           </div>
           <aside class="tu-legend">
             <div class="tu-line">
-              <h3>{q().color === "component" ? tr("Token breakdown") : titles()[q().color]}</h3>
+              <h3>{chartColor() === "component" ? tr("Token breakdown") : titles()[chartColor()]}</h3>
               <div class="tu-inline">
                 <Show when={q().filters.component?.length}>
                   <button
@@ -1002,7 +1032,7 @@ function TokenUsage(props:TokenProps) {
               <div>
                 <b>{totalCount() ? short(totalCount()) : "—"}</b>
                 <small>
-                  {q().color === "component" && q().filters.component?.length
+                  {chartColor() === "component" && q().filters.component?.length
                     ? share(totalCount(), full()?.total || 0)
                     : tr("Tokens")}
                 </small>
@@ -1011,25 +1041,26 @@ function TokenUsage(props:TokenProps) {
             <div class="tu-keys">
               <Index each={result()?.legend}>
                 {(item, i) => (
-                  <Show when={q().color !== "component" || i < 4 || result()?.other}>
+                  <Show when={chartColor() !== "component" || i < 4 || result()?.other}>
                     <button
                       class="tu-series"
-                      classList={{ dim: q().color === "component" && !enabled(q().filters, i) }}
-                      aria-pressed={q().color === "component" && !!q().filters.component?.includes(String(i))}
-                      onClick={() =>
-                        item().label.id === "others"
-                          ? narrow({ group: q().color as "session" | "account", search: "" })
-                          : choose(q().color, item().label)
-                      }
+                      onContextMenu={(e) => accountMenu(e, chartColor(), item().label)}
+                      classList={{ dim: chartColor() === "component" && !enabled(q().filters, i) }}
+                      aria-pressed={chartColor() === "component" && !!q().filters.component?.includes(String(i))}
+                      onClick={() => {
+                        const k = chartColor();
+                        if (item().label.id === "others" && k !== "component") narrow({ group: k, search: "" });
+                        else choose(k, item().label);
+                      }}
                     >
                       <span class="tu-inline">
                         <i style={{ background: color[i] }} />
-                        {item().label.id === "others" ? tr("Others") : <Entity k={q().color} l={item().label} />}
+                        {item().label.id === "others" ? tr("Others") : <Entity k={chartColor()} l={item().label} />}
                       </span>
                       <b>{number(item().value)}</b>
-                      <span>{share(item().value, q().color === "component" ? full()?.total || 0 : totalCount())}</span>
+                      <span>{share(item().value, chartColor() === "component" ? full()?.total || 0 : totalCount())}</span>
                     </button>
-                    <Show when={i === 1 && q().color === "component"}>
+                    <Show when={i === 1 && chartColor() === "component"}>
                       <div class="tu-series tu-reason">
                         <span class="ell">↳ {tr("Reasoning")}</span>
                         <b>{number(full()?.reason)}</b>
@@ -1122,6 +1153,7 @@ function TokenUsage(props:TokenProps) {
                 {(g) => (
                   <tr
                     tabIndex={0}
+                    onContextMenu={(e) => accountMenu(e, appliedQuery()!.group, g().label)}
                     onClick={() => choose(appliedQuery()!.group, g().label)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") choose(appliedQuery()!.group, g().label);
@@ -1196,7 +1228,7 @@ function TokenUsage(props:TokenProps) {
             {tr("Detail retention")}
             {tr("%n days", meta()?.days ?? 0)}
           </div>
-          <div class="tu-line">
+          <div class="tu-line" title={unassignedHint()}>
             {tr("Unassigned")}
             {number(result()?.unassigned)}
           </div>

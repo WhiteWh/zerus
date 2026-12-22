@@ -1,0 +1,79 @@
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+index 9c5edb6d4979..954d04415402 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+@@ -1603,3 +1603,4 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
+         else "Refresh to verify the session before sending."
+-    val canSend = (editor.text.isNotBlank() || draft.attachments.isNotEmpty()) && (draft.attachments.isEmpty() || model.attachmentReason(target).isBlank()) && !model.sendingBlocked(target) && !model.contextBlocked(target) &&
++    val fileReason = model.attachmentReason(target, draft.attachments.size)
++    val canSend = (editor.text.isNotBlank() || draft.attachments.isNotEmpty()) && fileReason.isBlank() && !model.sendingBlocked(target) && !model.contextBlocked(target) &&
+         draft.status == "editing" && !model.demo && online && target.run.isNotBlank() && model.storageReady && blockReason.isBlank()
+@@ -1613,3 +1614,3 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
+         draft.status != "editing" -> "Review the saved draft before sending again."
+-        draft.attachments.isNotEmpty() && model.attachmentReason(target).isNotBlank() -> model.attachmentReason(target)
++        fileReason.isNotBlank() -> fileReason
+         blockReason.isNotBlank() -> blockReason
+@@ -1676,3 +1677,3 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
+                 IconButton(onClick = { restorePickerFocus = focused; pickerStarted = false; onAttach(target) },
+-                    enabled = !recording && !model.demo && model.storageReady && !model.updateInstallPreparing && model.attachmentReason(target).isBlank() && draft.status == "editing" && model.pickerDraft == null && !model.attachmentPreparing && !model.attachmentImporting) {
++                    enabled = !recording && !model.demo && model.storageReady && !model.updateInstallPreparing && model.attachmentReason(target, draft.attachments.size + 1).isBlank() && draft.status == "editing" && model.pickerDraft == null && !model.attachmentPreparing && !model.attachmentImporting) {
+                     Icon(Icons.Default.AttachFile, "Attach files", Modifier.size(24.dp).rotate(45f), tint = Muted)
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+index 97303c28ba59..e7c098ac7a53 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+@@ -264,2 +264,3 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+     private var parentSelection:Session?=null
++    private var relayAttachmentLimits by mutableStateOf<Map<String, Int>>(emptyMap())
+     private var relayOperations by mutableStateOf<Map<String, Set<String>>>(emptyMap())
+@@ -2880,2 +2881,3 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+             selectedMachines = selectedMachines.filterNot { it.connectionId == connection.id }.toSet()
++            relayAttachmentLimits = relayAttachmentLimits - connection.id
+             relayOperations = relayOperations - connection.id; machineOperations = machineOperations.filterKeys { it.connectionId != connection.id }
+@@ -2918,2 +2920,3 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+                             relayFeatures=relayFeatures + (connection.id to capabilities.optJSONArray("features")?.let { value -> (0 until value.length()).map { value.optString(it) }.toSet() }.orEmpty())
++                            relayAttachmentLimits = relayAttachmentLimits + (connection.id to AttachmentPolicy.messageLimit(capabilities))
+                             relayOperations = OperationCapabilities.replace(relayOperations,connection.id,operations)
+@@ -2922,4 +2925,6 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+                             // Session discovery remains available; failed discovery is unknown, not an adapter refusal.
+-                            if (catalogGate.owns(operation.id) && connections == originalConnections)
++                            if (catalogGate.owns(operation.id) && connections == originalConnections) {
++                                relayAttachmentLimits = relayAttachmentLimits - connection.id
+                                 relayOperations = relayOperations - connection.id
++                            }
+                         }
+@@ -3807,3 +3812,4 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         val original = draft(target)
+-        if(original.attachments.isNotEmpty() && attachmentReason(target).isNotBlank()) { contextNotice=attachmentReason(target);return@launch }
++        val fileReason = attachmentReason(target, original.attachments.size)
++        if (fileReason.isNotBlank()) { contextNotice = fileReason; return@launch }
+         if (expectedDraft != null && !ContextPolicies.sameDraft(expectedDraft, original)) { contextNotice = "Your composition changed. Review it before sending."; return@launch }
+@@ -3996,9 +4002,18 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+     }
+-    fun attachmentReason(target:Target):String = NativeAttachments.reason(target,
+-        activity?.takeIf { it.string("run_id")==target.run && it.string("conversation_id")==target.conversation } ?: sessions.find { it.target==target }?.raw)
++    private fun attachmentLimit(target: Target) =
++        relayAttachmentLimits[target.connectionId] ?: AttachmentPolicy.messageLimit(null)
++
++    fun attachmentReason(target: Target, count: Int): String {
++        if (count == 0) return ""
++        val raw = activity?.takeIf { it.string("run_id") == target.run && it.string("conversation_id") == target.conversation }
++            ?: sessions.find { it.target == target }?.raw
++        return NativeAttachments.reason(target, raw).ifBlank {
++            AttachmentPolicy.limitReason(count, attachmentLimit(target))
++        }
++    }
+     fun beginAttachmentPick(target: Target, onReady: (String) -> Unit) {
+-        if(attachmentReason(target).isNotBlank()) return
++        val origin = draft(target)
++        if (origin.status != "editing" || attachmentReason(target, origin.attachments.size + 1).isNotBlank()) return
+         if (speech.recording || updateInstallPreparing || target.archiveId.isNotBlank() || childSendReason(target).isNotBlank() || demo || !storageReady || target.key in preparingTargets || attachmentPreparing || pickerDraft != null || importJob?.isActive == true || attachmentImporting) return
+         if (continuation?.draft?.target == target) cancelCompactContinuation("Selecting files canceled the automatic continuation. Your composition is preserved.")
+-        val origin = draft(target); if (origin.status != "editing") return
+         val id = UUID.randomUUID().toString()
+@@ -4022,3 +4037,4 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+             try {
+-                require(origin.attachments.size + uris.size <= AttachmentPolicy.MAX_FILES) { AttachmentPolicy.FILE_LIMIT_MESSAGE }
++                val reason = AttachmentPolicy.limitReason(origin.attachments.size + uris.size, attachmentLimit(origin.target))
++                if (uris.isNotEmpty() && reason.isNotBlank()) throw AttachmentException(reason)
+                 for (uri in uris) added += attachmentStore.importDocument(uri, origin.attachments + added)

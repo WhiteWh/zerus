@@ -327,6 +327,7 @@ async fn a_cold_peer_refuses_without_listing_or_provider_rpc_then_a_ready_scope_
             via: "peer.example.test".into(),
             name: "Peer".into(),
             online: true,
+            posix_ready: false,
         },
     );
     let peer = Rc::new(n.peer_context(

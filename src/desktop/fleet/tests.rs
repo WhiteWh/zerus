@@ -42,6 +42,7 @@ impl Fake {
                 legacy: zerus_client_core::legacy::Intervals::default(),
                 ..Timing::scaled(0.001)
             },
+            Arc::new(|| {}),
         )
         .unwrap()
     }
@@ -860,6 +861,7 @@ fn failed_alias_removal_is_visible_and_keeps_counts_incomplete() {
             computer: String::new(),
             generation,
         },
+        received: None,
         _permit: None,
     };
     assert!(broker.apply(&mut store, &producer, &event.packet).is_err());

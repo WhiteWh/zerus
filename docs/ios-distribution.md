@@ -98,8 +98,13 @@ never receive them. The workflow has no cache access.
 ## Public beta automation and status
 
 `scripts/ci/ios-public-beta.py` uses Apple's exact app, external group and
-processed build identities. Every HTTP request gets a fresh two-minute JWT
-scoped to its actual method and canonical path/query. The monitor verifies the
+processed build identities. Each read gets a fresh two-minute JWT with the
+exact GET path and query in its scope. [Apple defines the scope claim for GET
+requests](https://developer.apple.com/documentation/appstoreconnectapi/generating-tokens-for-api-requests).
+For each allowed POST or PATCH, the protected apply step checks the method,
+endpoint and durable intent before signing a fresh one-minute JWT without
+a scope claim. The key's role applies for that minute. The client never
+follows redirects or caches a token. The monitor verifies the
 build belonging to the beta detail through Apple's
 [build ID endpoint](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-buildbetadetails-_id_-relationships-build).
 A GET-scoped token must never be reused for PATCH or POST. What to Test uses
@@ -137,6 +142,8 @@ recovery. This keeps the lag visible even when Nightly itself fails. Both paths
 are restricted to upstream `main`; no PR code receives the secrets. Collection
 reads refuse rather than silently truncate beyond 200 resources. API failures
 log fixed categories/HTTP status only, never arbitrary bodies, headers or tokens.
+When Apple returns an HTTP error and readback cannot confirm a write, the
+failure includes its numeric status. The intent remains in place.
 
 ## One-time setup (maintainer)
 

@@ -10,6 +10,7 @@ import { terminal } from "../../store/terminal";
 import { saveTerminal, terminalHidden } from "../../store/discovered";
 import { parentEntries } from "./session-extra-entries";
 import { sessionTerminalEntry } from "../../store/sessionTerminal";
+import { rowFolderEntry } from "../../store/sessionFolders";
 import { groupOf } from "../../store/organization";
 import { taskDragOver, taskDrop } from "../../store/taskAssignment";
 import { For, Show, Suspense, batch, createMemo, createEffect, createSignal, lazy, on, onCleanup } from "solid-js";
@@ -294,6 +295,7 @@ export function sessionMenu(s: Session, inspected?: import("../../types").Detail
     // A saved session resumes in the background, or with its terminal opened.
     ...(saved ? [act.change] : []),
     ...(archived ? [] : [sessionTerminalEntry(s, details)]),
+    rowFolderEntry(s, details),
     cp.command,
     cp.id,
     { separator: true },
@@ -306,7 +308,7 @@ export function sessionMenu(s: Session, inspected?: import("../../types").Detail
   ];
 }
 
-/** Read only the capabilities needed by this opening; folders and Fork live in the header menu, Switch in both. */
+/** The folder action reuses this opening's inspection without a separate filesystem probe. */
 function openSessionMenu(e: MouseEvent, s: Session) {
   let details = s.key === selectedKey() && !subagentOpen() ? detailsFor(s, !computerOffline(s.computer), followedFor(s.key)) : undefined;
   const items = sessionMenu(s, details), read = clearRead?.id === clearReadIdentity(s) ? clearRead : undefined;

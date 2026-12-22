@@ -94,6 +94,7 @@ export const QT_ICONS: Record<string, QtGlyph> = {
     body: `<path d="M6 7.5V16.5M18 7.5V10C18 15 6 11 6 16.5"/><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/>`,
   },
   "git-diff": { body: `<path d="M13 3H5V21H19V9Z"/><path d="M13 3V9H19M8 11H12M10 9V13M8 17H14"/>` },
+  "git-conflict": { body: `<path d="M12 3L22 21H2ZM12 10V14${dot(12, 17)}"/>` },
   "git-push": { body: `${GIT_TRAY}<path d="M12 3V16M7 8L12 3L17 8"/>` },
   "git-pull": { body: `${GIT_TRAY}<path d="M12 3V16M7 11L12 16L17 11"/>` },
   "git-synced": { body: `${CLOUD}<path d="M8 13L11 16L16 11"/>` },

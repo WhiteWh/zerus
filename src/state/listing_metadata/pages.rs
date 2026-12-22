@@ -50,6 +50,8 @@ pub(crate) struct RevisionPage {
     /// Only for collecting names to re-read from canonical bindings.
     /// Historical payloads can be stale even when this flag is true.
     pub invalidations_fresh: bool,
+    /// Separate an incomplete publication from an unmatched source stamp.
+    pub publication_current: bool,
 }
 
 #[derive(Debug)]
@@ -174,12 +176,19 @@ pub(crate) struct Reader(
 #[must_use]
 pub(super) struct SourceChecks<'a> {
     pub reader: &'a Reader,
-    watch: bool,
+    watch: Option<WatchChecks<'a>>,
+}
+
+// Only the selected root path can cross into a verification helper.
+// Each range owns its directory pin and never receives a SQLite reader.
+#[must_use]
+pub(super) struct WatchChecks<'a> {
+    root: &'a Path,
     parent: Option<(String, Directory)>,
     remaining: usize,
 }
 
-impl SourceChecks<'_> {
+impl WatchChecks<'_> {
     fn close_parent(&mut self) -> anyhow::Result<()> {
         if let Some((_, parent)) = self.parent.take() {
             checked(parent.verify_listing()).map_err(|_| PublicationPending::ListingDirectoryStamp(
@@ -194,15 +203,10 @@ impl SourceChecks<'_> {
     }
 
     pub fn matches(&mut self, source: &str, stamp: &str) -> anyhow::Result<bool> {
-        if !self.watch {
-            return self.reader.source_matches(source, stamp);
-        }
-        let key = Key(source.to_owned());
-        key.validate()?;
-        let (folder, name) = source.rsplit_once('/').unwrap_or(("", source));
+        let (folder, name) = Key::parts(source)?;
         if self.remaining == 0 || self.parent.as_ref().is_none_or(|(path, _)| path != folder) {
             self.close_parent()?;
-            let (parent, _) = self.reader.0.source_parent(&key)?;
+            let parent = store::binding_parent(self.root, folder)?;
             self.parent = Some((folder.to_owned(), parent));
             self.remaining = WATCH_ROWS;
         }
@@ -212,6 +216,19 @@ impl SourceChecks<'_> {
             return Ok(false);
         };
         Ok(stamp.len() <= 1024 && store::version(&file)? == stamp)
+    }
+}
+
+impl SourceChecks<'_> {
+    pub fn finish(self) -> anyhow::Result<()> {
+        self.watch.map_or(Ok(()), WatchChecks::finish)
+    }
+
+    pub fn matches(&mut self, source: &str, stamp: &str) -> anyhow::Result<bool> {
+        match &mut self.watch {
+            Some(checks) => checks.matches(source, stamp),
+            None => self.reader.source_matches(source, stamp),
+        }
     }
 
     pub fn verify(&mut self, source: &str, stamp: &str) -> anyhow::Result<()> {
@@ -250,8 +267,12 @@ fn pause_reader(root: &Path, point: &str) {
 }
 
 impl Reader {
+    pub(super) fn watch_checks(&self) -> WatchChecks<'_> {
+        WatchChecks { root: &self.0.root.path, parent: None, remaining: 0 }
+    }
+
     pub(super) fn source_checks(&self, watch: bool) -> SourceChecks<'_> {
-        SourceChecks { reader: self, watch, parent: None, remaining: 0 }
+        SourceChecks { reader: self, watch: watch.then(|| self.watch_checks()) }
     }
     pub(super) fn verify_source(&self, source: &str, stamp: &str) -> anyhow::Result<()> {
         self.source_checks(false).verify(source, stamp)
@@ -532,6 +553,10 @@ impl Reader {
         ])?;
         let (mut items, mut bytes, mut more, mut fresh) = (Vec::new(), 0usize, false, true);
         let mut unmatched = std::collections::BTreeSet::new();
+        // A pre-migration writer can still publish a generation without
+        // recording its changes. Never advance over an unobserved revision,
+        // including one missing at the end or across a page boundary.
+        let mut observed = if cursor.after_source.is_empty() { since } else { cursor.after_revision };
         while let Some(row) = query.next()? {
             let charge: i64 = row.get(5)?;
             anyhow::ensure!(charge > 0 && charge as usize <= BYTES, "Invalid display revision size");
@@ -540,6 +565,10 @@ impl Reader {
                 break;
             }
             let revision: i64 = row.get(0)?;
+            if revision != observed && observed.checked_add(1) != Some(revision) {
+                return Err(RevisionGap.into());
+            }
+            observed = revision;
             let source: String = row.get(1)?;
             let seed: Option<String> = row.get(2)?;
             let stamp: Option<String> = row.get(3)?;
@@ -582,6 +611,9 @@ impl Reader {
                 stamp,
                 tombstone,
             });
+        }
+        if !more && observed != cursor.through {
+            return Err(RevisionGap.into());
         }
         let next = if more {
             let last = items.last().ok_or_else(|| anyhow::anyhow!("Display revision page cannot advance"))?;
@@ -632,8 +664,16 @@ impl Reader {
             bytes,
             fresh: fresh && current,
             invalidations_fresh: unmatched.is_empty() && current,
+            publication_current: current,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+enum PointCheck {
+    Cut,
+    Live,
+    Journal,
 }
 
 impl Reader {
@@ -672,21 +712,21 @@ impl Reader {
         found
             .into_iter()
             .map(|(source, seed, stamp)| {
-                let (_, value) = self.point_row(source, seed, stamp, true)?;
+                let (_, value) = self.point_row(source, seed, stamp, PointCheck::Journal)?;
                 Ok(string(&value["record"], "name").to_owned())
             })
             .collect()
     }
 
     pub(super) fn parent(&self, link: &Value) -> anyhow::Result<Option<(String, Value)>> {
-        self.read_parent(link, true)
+        self.read_parent(link, PointCheck::Live)
     }
 
     pub(super) fn cut_parent(&self, link: &Value) -> anyhow::Result<Option<(String, Value)>> {
-        self.read_parent(link, false)
+        self.read_parent(link, PointCheck::Cut)
     }
 
-    fn read_parent(&self, link: &Value, check_live: bool) -> anyhow::Result<Option<(String, Value)>> {
+    fn read_parent(&self, link: &Value, check: PointCheck) -> anyhow::Result<Option<(String, Value)>> {
         let generation: i64 =
             self.0
                 .db
@@ -722,20 +762,20 @@ impl Reader {
         let Some((source, seed, stamp)) = found.into_iter().next() else {
             return Ok(None);
         };
-        self.point_row(source, seed, stamp, check_live).map(Some)
+        self.point_row(source, seed, stamp, check).map(Some)
     }
 
     /// A label is only a bounded locator. Read the candidate from this exact
     /// immutable generation, never the mutable locator's seed or stamp.
     pub(super) fn terminal_candidates(&self, name: &str) -> anyhow::Result<Vec<(String, Value)>> {
-        self.read_terminal_candidates(name, true)
+        self.read_terminal_candidates(name, PointCheck::Live)
     }
 
     pub(super) fn cut_terminal_candidates(&self, name: &str) -> anyhow::Result<Vec<(String, Value)>> {
-        self.read_terminal_candidates(name, false)
+        self.read_terminal_candidates(name, PointCheck::Cut)
     }
 
-    fn read_terminal_candidates(&self, name: &str, check_live: bool) -> anyhow::Result<Vec<(String, Value)>> {
+    fn read_terminal_candidates(&self, name: &str, check: PointCheck) -> anyhow::Result<Vec<(String, Value)>> {
         anyhow::ensure!(name.len() <= 2048, "Native display label exceeds its bound");
         let generation = self.generation()?;
         let mut query = self.0.db.prepare_cached(TERMINAL_CANDIDATES)?;
@@ -754,7 +794,7 @@ impl Reader {
         );
         found
             .into_iter()
-            .map(|(source, seed, stamp)| self.point_row(source, seed, stamp, check_live))
+            .map(|(source, seed, stamp)| self.point_row(source, seed, stamp, check))
             .collect()
     }
 
@@ -763,7 +803,7 @@ impl Reader {
         source: String,
         seed: String,
         stamp: String,
-        check_live: bool,
+        check: PointCheck,
     ) -> anyhow::Result<(String, Value)> {
         let bytes = source.len() + seed.len() + stamp.len();
         anyhow::ensure!(
@@ -776,10 +816,17 @@ impl Reader {
         );
         self.1.set(self.1.get() - bytes);
         let key = Key(source);
-        anyhow::ensure!(
-            !check_live || self.0.source_stamp(&key)?.as_deref() == Some(stamp.as_str()),
-            "Parent display source changed"
-        );
+        if !matches!(check, PointCheck::Cut) {
+            match self.0.source_stamp(&key)? {
+                Some(current) if current == stamp => {}
+                Some(_) if matches!(check, PointCheck::Journal) => {
+                    // A hook can replace the binding after revisions() verified
+                    // the interval. Never return the old identity in that case.
+                    return Err(PublicationPending::Listing("Journal display source changed").into());
+                }
+                _ => anyhow::bail!("Parent display source changed"),
+            }
+        }
         let mut value = Seed::decode(&key, &seed)?;
         value["native_stamp"] = json!(stamp);
         Ok((key.0, value))

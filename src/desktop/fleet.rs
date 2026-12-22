@@ -37,6 +37,7 @@ struct Computer {
 /// it releases source ingress. Synthetic retirements hold no payload permits.
 pub struct FleetEvent {
     pub packet: feed::Packet,
+    pub(super) received: Option<Instant>,
     _permit: Option<source::IngressPermit>,
 }
 pub struct Runtime {
@@ -114,7 +115,7 @@ impl Runtime {
     }
     /// Called only after lifecycle ownership, configuration lock and epoch.
     /// No standalone/GUI activation route is provided by this module.
-    pub fn start(config: &Config, epoch: &str) -> Result<Self> {
+    pub fn start(config: &Config, epoch: &str, wake: source::CatalogWake) -> Result<Self> {
         let hgs = crate::self_exec::current()?;
         let location = Location::new(config)?;
         let root = location.root;
@@ -126,7 +127,7 @@ impl Runtime {
             }
             Ok(Box::new(file))
         });
-        let mut runtime = Self::start_with(hgs, epoch, factory, Timing::default())?;
+        let mut runtime = Self::start_with(hgs, epoch, factory, Timing::default(), wake)?;
         runtime.configure_retry_delays(config.dir.clone());
         Ok(runtime)
     }
@@ -136,12 +137,14 @@ impl Runtime {
         epoch: &str,
         factory: source::SpoolFactory,
         timing: Timing,
+        wake: source::CatalogWake,
     ) -> Result<Self> {
         ensure!(
             !epoch.is_empty() && epoch.len() <= 128,
             "invalid fleet epoch"
         );
-        let (sender, receiver) = source::channel_with_legacy(spawn, factory);
+        let (mut sender, receiver) = source::channel_with_legacy(spawn, factory);
+        sender.set_catalog_wake(wake);
         let local = sender.spawn(&hgs, &ComputerId::local(), timing.clone())?;
         let mut computers = BTreeMap::new();
         computers.insert(
@@ -188,6 +191,7 @@ impl Runtime {
         if let Some(packet) = self.pending.pop_front() {
             return Some(FleetEvent {
                 packet,
+                received: None,
                 _permit: None,
             });
         }
@@ -195,9 +199,14 @@ impl Runtime {
         for _ in 0..POLL_ITEMS {
             let item = self.receiver.as_ref()?.recv_timeout(Duration::ZERO).ok()?;
             let (event, permit) = item.into_parts();
+            let received = match &event {
+                source::Event::Frame { received_at, .. } => Some(*received_at),
+                _ => None,
+            };
             if let Some(packet) = self.convert(event) {
                 return Some(FleetEvent {
                     packet,
+                    received,
                     _permit: Some(permit),
                 });
             }

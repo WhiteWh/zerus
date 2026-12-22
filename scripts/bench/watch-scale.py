@@ -214,12 +214,13 @@ def counted_worker(hgs, env, root, timeout, *, prepared=False):
 
 
 class Watch:
-    def __init__(self, hgs, env, root, timeout, *, private_log=False, max_frames=0):
+    def __init__(self, hgs, env, root, timeout, *, private_log=False, max_frames=0, reader_mib=0):
         self.process = None
         self.root = root
         self.timeout = timeout
         self.frames = queue.Queue(maxsize=max_frames)
         self.output_bytes = 0
+        self.reader_mib = reader_mib
         self.listing_failures = 0
         profile_log = None if private_log else os.environ.get("ZERUS_WATCH_PROFILE_LOG")
         self.stderr = Path(profile_log) if profile_log else root / "watch-stderr"
@@ -239,7 +240,10 @@ class Watch:
 
     def read(self):
         for line in self.process.stdout:
-            self.output_bytes += len(line.encode())
+            size = len(line.encode())
+            if self.reader_mib:
+                time.sleep(size / (self.reader_mib << 20))
+            self.output_bytes += size
             self.frames.put(json.loads(line))
         self.frames.put(None)
 
@@ -262,7 +266,7 @@ class Watch:
             raise RuntimeError(f"watch error: {frame}")
         return frame
 
-    def first_catalog(self, preview=False, *, fingerprint=False, workspaces=None):
+    def first_catalog(self, preview=False, *, fingerprint=False, workspaces=None, decode_block=None):
         deadline = time.monotonic() + self.timeout
         digest = hashlib.sha256() if fingerprint else None
         pages = 0
@@ -271,6 +275,11 @@ class Watch:
         cursors = set()
         sample = {}
         preview_seconds = None
+        prefix_seconds = None
+        previous_page = None
+        longest_gap = {}
+        compact = False
+        blocks = 0
         if preview:
             self.process.stdin.write(json.dumps({"op": "subscribe", "topic": "catalog.preview"}) + "\n")
             self.process.stdin.flush()
@@ -278,6 +287,15 @@ class Watch:
             frame = self.next(deadline)
             if frame is None:
                 continue
+            if frame.get("t") == "hello" and decode_block and "catalog.lz4" in frame["topics"]:
+                self.process.stdin.write('{"op":"subscribe","topic":"catalog.lz4"}\n')
+                self.process.stdin.flush()
+                compact = True
+            if frame.get("t") == "catalog_lz4":
+                if not compact:
+                    raise RuntimeError("Unexpected compressed snapshot")
+                frame = decode_block(frame)
+                blocks += 1
             if frame.get("topic") == "catalog.preview":
                 if not preview or sample or pages or not frame["last"] or frame["page"] or frame["cursor"]:
                     raise RuntimeError("Unexpected startup sample")
@@ -286,14 +304,25 @@ class Watch:
                 if not 0 < len(sample) <= 48 or len(sample) != len(frame["items"]):
                     raise RuntimeError("Invalid preview identities")
                 continue
+            if frame.get("topic") == "catalog" and frame.get("t") == "gap":
+                raise RuntimeError("Unexpected catalog reset on static fixture")
             if frame.get("t") != "snapshot" or frame.get("topic") != "catalog":
                 continue
+            if frame.get("page") != pages:
+                raise RuntimeError("Non-contiguous initial catalog pages")
+            page_seconds = time.monotonic() - self.started
+            if previous_page is not None and page_seconds - previous_page > longest_gap.get("seconds", 0):
+                longest_gap = dict(after_rows=rows, start_seconds=previous_page, seconds=page_seconds - previous_page)
+            previous_page = page_seconds
             if not pages:
-                first_page_seconds = time.monotonic() - self.started
+                first_page_seconds = page_seconds
+                first_page_rows = len(frame.get("items") or [])
             pages += 1
             cursors.add(frame["cursor"])
             items = frame.get("items") or []
             rows += len(items)
+            if prefix_seconds is None and rows >= 2048:
+                prefix_seconds = time.monotonic() - self.started
             keys.update(item["key"] for item in items)
             if workspaces is not None:
                 workspaces.observe(items)
@@ -321,6 +350,10 @@ class Watch:
                     **({"preview_seconds": preview_seconds, "preview_rows": len(sample)} if preview else {}),
                     "seconds": time.monotonic() - self.started,
                     "first_page_seconds": first_page_seconds,
+                    "first_page_rows": first_page_rows,
+                    "first_2048_seconds": prefix_seconds,
+                    "longest_gap": longest_gap,
+                    "compact_pages": blocks,
                     "pages": pages,
                     "rows": rows,
                     "unique_keys": len(keys),
@@ -330,7 +363,7 @@ class Watch:
                     "listing_failures": self.listing_failures,
                 }
 
-    def listing_counters(self, barrier, deadline=None):
+    def listing_counters(self, barrier, deadline=None, *, check_catalog=None):
         self.process.stdin.write(json.dumps({"op": "ping", "id": barrier}) + "\n")
         self.process.stdin.flush()
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
@@ -342,6 +375,9 @@ class Watch:
                     raise RuntimeError("Watch did not report indexed counters")
                 return report
             if frame and frame.get("topic") == "catalog":
+                if check_catalog is not None:
+                    check_catalog(frame)
+                    continue
                 raise RuntimeError(f"unexpected catalog frame at the counter barrier: {frame['t']}")
 
     def updated(self, key, prompt, *, single_row=False):

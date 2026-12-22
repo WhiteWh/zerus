@@ -58,7 +58,7 @@ class SendTests(SessionCase):
         largest = self.envelope("send", {"text": "", "attachments": [
             attachment(LIMITS["max_file_bytes"], "first.bin", reference="[File #1]"),
             attachment(LIMITS["max_total_bytes"] - LIMITS["max_file_bytes"], "second.bin", reference="[File #2]")]})
-        many = self.envelope("send", {"text": "eight files", "attachments": [
+        many = self.envelope("send", {"text": "maximum file count", "attachments": [
             attachment(1, f"file-{index}.txt") for index in range(LIMITS["max_count"])]})
         text = filled(size_case("send-text-64KiB")["value"], size_case("send-text-64KiB")["fill"])["text"]
         longest = self.envelope("send", {"text": text})

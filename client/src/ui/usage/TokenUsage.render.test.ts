@@ -6,12 +6,14 @@ import { expect, it, vi } from "vitest";
 import * as bridge from "../../bridge";
 import { emptyAccounts } from "../../types";
 import { project, type Query, type Result } from "./report";
-import { analyticsProfile, page, setPage, showProfileUsage } from "../../store/ui";
+import { analyticsProfile, menu, setMenu, page, setPage, showProfileUsage } from "../../store/ui";
 import TokenUsage from "./TokenUsage";
 import { range, revisit } from "./time";
 
 const loads = vi.fn();
 let withForecast = false;
+let withMachines = false;
+let profile = "a";
 vi.mock("./data", () => ({
   loader: (callback: (result: Result, q: Query) => void) => ({
     load: async (times: number[]) => {
@@ -43,11 +45,14 @@ vi.mock("./data", () => ({
     query: (q: Query) =>
       callback(
         project(
-          (withForecast ? q.time.slice(0, -1) : [q.time[0]]).map((t) => [
+          withMachines ? [
+            [q.time[0], "codex", "s", "", "", 100, 50, null, null, null, null, null, "alpha"],
+            [q.time[1], "codex", "t", "a", "", 50, 25, null, null, null, null, null, "beta"],
+          ] : (withForecast ? q.time.slice(0, -1) : [q.time[0]]).map((t) => [
             t,
             "codex",
             "s",
-            "a",
+            profile,
             "gpt-6.3-astra",
             100,
             200,
@@ -60,6 +65,7 @@ vi.mock("./data", () => ({
             session: new Map(),
             project: new Map(),
             machine: "Example",
+            machines: new Map([["alpha", "Studio"], ["beta", "Laptop"]]),
             account: withForecast ? new Map([["a", { id: "a", name: "Studio", slot: 0 }]]) : new Map(),
           },
           q,
@@ -69,6 +75,33 @@ vi.mock("./data", () => ({
     stop: () => {},
   }),
 }));
+it("groups the chart by computer, drills into one and restores the grouping on Back", async () => {
+  withMachines = true;
+  const root = document.createElement("div");
+  document.body.append(root);
+  const stop = render(() => createComponent(TokenUsage, {}), root);
+  const modes = () => [...root.querySelectorAll<HTMLButtonElement>(".tu-chart-head > .tu-segment button")];
+  const selected = () => modes().find((button) => button.getAttribute("aria-pressed") === "true")?.textContent;
+  try {
+    await vi.waitFor(() => expect(modes().map((button) => button.textContent)).toContain("Machines"));
+    expect(root.querySelector<HTMLElement>(".tu-name[title*=profile]")?.textContent).toContain("Unassigned");
+    modes().find((button) => button.textContent === "Machines")!.click();
+    await vi.waitFor(() => expect(selected()).toBe("Machines"));
+    const machines = () => [...root.querySelectorAll(".tu-keys .mach-label")].map((el) => el.textContent);
+    expect(machines()).toEqual(["Studio", "Laptop"]);
+    root.querySelector<HTMLButtonElement>(".tu-keys button")!.click();
+    await vi.waitFor(() => expect(selected()).toBe("Categories"));
+    expect(modes().map((button) => button.textContent)).not.toContain("Machines");
+    expect(root.querySelector(".tu-legend h3")?.textContent).toBe("Token breakdown");
+    root.querySelector<HTMLButtonElement>(".tu-back")!.click();
+    await vi.waitFor(() => expect(selected()).toBe("Machines"));
+    expect(machines()).toEqual(["Studio", "Laptop"]);
+  } finally {
+    stop();
+    root.remove();
+    withMachines = false;
+  }
+});
 it("keeps projections out of totals, toggles locally and drills into a historical week", async () => {
   const inspect = vi.spyOn(bridge, "accountsView").mockResolvedValue(emptyAccounts());
   withForecast = true;
@@ -334,4 +367,44 @@ it("recomputes relative periods and keeps custom bounds across midnight", () => 
   expect(revisit(yesterday, now)).toEqual({ period: "week", from: "2026-12-10", until: "2026-12-16", utc: true, now });
   const calendar = { ...yesterday, period: "custom" as const };
   expect(revisit(calendar, now)).toEqual({ ...calendar, now });
+});
+
+it("renames a profile from the account legend and resets it from the table after reopening", async () => {
+  profile = "local:" + "c".repeat(64);
+  const root = document.createElement("div");
+  document.body.append(root);
+  const mount = () => render(() => createComponent(TokenUsage, {}), root);
+  let stop = mount();
+  const name = () => root.querySelector(".tu-keys .tu-name");
+  const open = (el: Element) => {
+    el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    const item = menu()!.items[0];
+    setMenu(undefined);
+    if (!("action" in item)) throw Error("missing profile action");
+    expect(item.label).toBe("Set display name…");
+    item.action!();
+  };
+  try {
+    await vi.waitFor(() => expect(root.querySelector("tbody .tu-name")?.textContent).toBe("Codex ccccccc"));
+    const modes = [...root.querySelectorAll<HTMLButtonElement>(".tu-chart-head > .tu-segment button")];
+    modes.find((b) => b.textContent === "Accounts")!.click();
+    await vi.waitFor(() => expect(name()?.textContent).toBe("Codex ccccccc"));
+    open(name()!);
+    const input = root.querySelector<HTMLInputElement>("dialog input")!;
+    input.value = "Studio";
+    root.querySelector<HTMLButtonElement>('dialog button[type="submit"]')!.click();
+    await vi.waitFor(() => expect(name()?.textContent).toBe("Studio"));
+    expect(name()?.getAttribute("title")).toContain("Codex ccccccc");
+    stop();
+    stop = mount();
+    await vi.waitFor(() => expect(root.querySelector("tbody .tu-name")?.textContent).toBe("Studio"));
+    open(root.querySelector("tbody tr")!);
+    root.querySelector<HTMLButtonElement>("dialog .dlg-foot button")!.click();
+    await vi.waitFor(() => expect(root.querySelector("tbody .tu-name")?.textContent).toBe("Codex ccccccc"));
+  } finally {
+    stop();
+    setMenu(undefined);
+    root.remove();
+    profile = "a";
+  }
 });

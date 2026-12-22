@@ -13,6 +13,8 @@ pub(crate) use super::scan_cache::enter_listing_worker;
 pub(crate) use super::workspace::deferred;
 pub(crate) use super::git_status::watch_remote_interval;
 
+pub(crate) const LIVE_REFRESH_LIMIT: usize = 20;
+
 /// Internal first-page terminal rows awaiting ownership resolution by Watch.
 pub(crate) const UNCLAIMED_TERMINAL: &str = "_watch_unclaimed_terminal";
 
@@ -101,14 +103,16 @@ pub(crate) fn data_version(db: &Connection) -> Result<i64> {
         .map_err(|e| e.to_string())
 }
 
+// MIN and MAX in one aggregate scan every retained event on each change.
+// Seek both ends of the integer primary key in the same read snapshot.
+const JOURNAL_BOUNDS: &str = "SELECT
+    COALESCE((SELECT seq FROM events ORDER BY seq LIMIT 1),0),
+    COALESCE((SELECT seq FROM events ORDER BY seq DESC LIMIT 1),0)";
+
 /// The oldest and newest retained `seq` (0 when the journal is empty).
 pub(crate) fn bounds(db: &Connection) -> Result<(i64, i64)> {
-    db.query_row(
-        "SELECT COALESCE(MIN(seq),0), COALESCE(MAX(seq),0) FROM events",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .map_err(|e| e.to_string())
+    db.query_row(JOURNAL_BOUNDS, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| e.to_string())
 }
 
 /// The journal names with rows after `after`, from at most `limit` rows.
@@ -301,6 +305,16 @@ pub(crate) fn counters() -> Result<Option<backend::Counters>> {
 /// binding, or a saved session lists no row (no conversation yet, or its
 /// launch still starting).
 pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)>> {
+    Ok(terminal_rows(wanted, true)?.map(|(rows, shape, _)| (rows, shape)))
+}
+
+/// Upstream's display-only live walk: a full listing still owns approval and
+/// completion reconciliation.
+pub(crate) fn display_rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64, Duration)>> {
+    terminal_rows(wanted, false)
+}
+
+fn terminal_rows(wanted: &BTreeSet<String>, reconcile: bool) -> Result<Option<(Vec<Value>, u64, Duration)>> {
     local_sessions()?;
     if !root().exists() {
         return Ok(None);
@@ -308,8 +322,8 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
     let (sessions, ids) = terminal()?;
     // As in a listing: the panes and the bindings are read under the lock, so
     // a rename is seen before it began or after it finished (zerus-gd02).
-    let (snapshot, mut names, records) = {
-        let _guard = lock(None)?;
+    let (snapshot, mut names, records, wait) = {
+        let (_guard, wait) = storage::watch_lock()?;
         let (snapshot, names) = live_sessions()?;
         let mut records = Vec::with_capacity(wanted.len());
         for name in wanted {
@@ -318,7 +332,7 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
                 _ => return Ok(None),
             }
         }
-        (snapshot, names, records)
+        (snapshot, names, records, wait)
     };
     let shape = structure(&sessions, &ids, &snapshot, &names);
     let consistent = sessions.len() == snapshot.len()
@@ -338,7 +352,10 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
     let question_routing = question_routing::load();
     let route_outcomes = question_route_outcomes::Reader::load();
     let replies = ListingReplies::default();
+    let until = std::time::Instant::now() + Duration::from_millis(100);
+    let mut screens = watch_screens(&records, &snapshot, until);
     let shared = Shared {
+        mobile: false,
         replies: &replies,
         marks: &marks,
         preferences: preferences.as_ref(),
@@ -349,9 +366,9 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
         #[cfg(target_os = "linux")]
         readiness_until: native_launch::catalog_deadline(),
     };
-    let mut process_work = processes::WorkSample::default();
+    let mut process_work = processes::WorkSample::watch();
     let mut rows = Vec::with_capacity(records.len());
-    for record in records {
+    for (index, record) in records.into_iter().enumerate() {
         if record["backend"] == "agy" {
             rows.push(retired_agy::row(&record, None));
             continue;
@@ -379,11 +396,35 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
             .as_object_mut()
             .ok_or("invalid session")?
             .extend(telemetry::unavailable().as_object().unwrap().clone());
-        live_row(&mut session, record, &shared, &mut process_work)?;
+        let screen = screens.remove(&index).filter(|_| std::time::Instant::now() < until);
+        if reconcile {
+            live_row_with_screen(&mut session, record, &shared, &mut process_work, screen)?;
+        } else {
+            live_display_row(&mut session, record, &shared, &mut process_work, screen)?;
+        }
         rows.push(session);
     }
     finish_rows(&mut rows, &marks, &names);
-    Ok(Some((rows, shape)))
+    Ok(Some((rows, shape, wait)))
+}
+
+fn watch_screens(
+    records: &[Value], snapshot: &Snapshot, until: std::time::Instant,
+) -> BTreeMap<usize, Vec<u8>> {
+    if !(2..=LIVE_REFRESH_LIMIT).contains(&records.len()) {
+        return BTreeMap::new();
+    }
+    // Keep approval reconciliation and Kimi completion on the original
+    // path. They may change the record before the display observation.
+    let (indices, panes): (Vec<_>, Vec<_>) = records.iter().enumerate().filter(|(_, record)| {
+        !matches!(string(record, "agent"), "kimi" | "cursor")
+            && record["backend"] != "agy" && record["phase"] != "approval"
+            && matches(record, panes_of(snapshot, record))
+    }).map(|(i, record)| (i, (string(record, "pane"), string(record, "run_id")))).unzip();
+    let Some(screens) = backend::current().watch_screens(&panes, until) else {
+        return BTreeMap::new();
+    };
+    indices.into_iter().zip(screens).collect()
 }
 
 /// The DeepSeek and OpenCode rows of `ls --json --local --no-archives`. Their
@@ -431,7 +472,7 @@ pub(crate) fn probe(rows: &[&Value]) -> Result<Probe> {
     local_sessions()?;
     let (sessions, ids) = terminal()?;
     let (snapshot, names) = live_sessions()?;
-    let mut sample = processes::WorkSample::default();
+    let mut sample = processes::WorkSample::watch();
     let mut stale = Vec::new();
     #[cfg(target_os = "linux")]
     let readiness_until = native_launch::catalog_deadline();
@@ -514,6 +555,27 @@ pub(crate) fn binding_identity(path: &Path) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_bounds_seek_the_retained_endpoints_even_with_holes() {
+        use rusqlite::StatementStatus;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE events(seq INTEGER PRIMARY KEY, name TEXT, conversation TEXT, payload TEXT);
+            CREATE INDEX events_session ON events(name, conversation, seq);").unwrap();
+        assert_eq!(bounds(&db).unwrap(), (0, 0));
+        db.execute("INSERT INTO events(seq) VALUES(70001)", []).unwrap();
+        assert_eq!(bounds(&db).unwrap(), (70001, 70001));
+        db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+            INSERT INTO events(seq) SELECT i FROM n;
+            DELETE FROM events WHERE seq<=100 OR seq=1234;").unwrap();
+        let mut query = db.prepare(JOURNAL_BOUNDS).unwrap();
+        let range: (i64, i64) = query.query_row([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(range, (101, 70001));
+        assert_eq!(query.get_status(StatementStatus::FullscanStep), 0);
+        assert!(query.get_status(StatementStatus::VmStep) < 100);
+        db.execute("DELETE FROM events WHERE seq=70001", []).unwrap();
+        assert_eq!(bounds(&db).unwrap(), (101, 50000));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

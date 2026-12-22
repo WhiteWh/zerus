@@ -41,6 +41,7 @@ class RelayApi internal constructor(private val client: OkHttpClient = OkHttpCli
     /** Test seam: a deterministic local seal failure before any mutation POST (zerus-a4mub.6). */
     internal val sealEnvelope: (WorkspaceIdentity, WorkspaceDevice, WorkspaceHeader, ByteArray) -> WorkspaceEnvelope =
         { identity, recipient, header, plaintext -> WorkspaceEnvelope.seal(identity, recipient, header, plaintext) }) {
+    internal val snapshotSync = SnapshotSync()
     private val resultStream = RelayResultStream(client)
     internal fun closeResultStreams(connectionId: String? = null) = resultStream.close(connectionId)
     suspend fun call(url: String, token: String, path: String, body: JSONObject? = null, delete: Boolean = false,

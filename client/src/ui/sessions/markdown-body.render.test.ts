@@ -127,6 +127,24 @@ describe("message link menus", () => {
     expect(commands(host.querySelector("a code")!).map(i => i.label)).toEqual(["Open in browser", "Copy link address"]);
   });
 
+  it("offers a visualization as a file on the original peer without embedding or opening it on render", () => {
+    const session = { computer: "peer", catalogKey: "run:1" } as Session;
+    const path = "/srv/example/preview.html", title = "<img src=x> [preview]";
+    const text = "\ue200visualize\ue202" + JSON.stringify({ path, mode: "wide", title }) + "\ue201";
+    dispose = render(() => createComponent(ActivitySession.Provider, {
+      value: () => session, get children() { return createComponent(Body, { text }); },
+    }), document.body);
+    const link = document.querySelector("a")!;
+    expect(link.textContent).toBe(title);
+    expect(link.getAttribute("href")).toBe(path);
+    expect(document.querySelector("img, iframe, script")).toBeNull();
+    expect(opened.file).not.toHaveBeenCalled();
+    link.click();
+    expect(opened.file).toHaveBeenCalledExactlyOnceWith(session, path);
+    expect(opened.external).toEqual([]);
+    expect(commands(link).map(i => i.label)).toEqual(["Open file reference", "Copy link address", "Copy link text"]);
+  });
+
   it("retains a relative path and its original session when opening the file reference", () => {
     const copy = vi.spyOn(bridge, "copyVerbatim").mockResolvedValue();
     const first = { computer: "peer", catalogKey: "run:1" } as Session;

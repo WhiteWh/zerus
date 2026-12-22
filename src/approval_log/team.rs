@@ -20,7 +20,7 @@ pub(crate) fn begin_child(db: &mut Connection, mut payload: Value, hooks: bool) 
     let (kind, answers) = if hooks {
         ("child_hook_trust", hook_answers(&payload, "child_hook_trust"))
     } else {
-        ("child_folder_trust", folder_answers(&payload))
+        ("child_folder_trust", folder_answers(&payload, true))
     };
     let Some(answers) = answers else { return Ok(json!({"eligible":false})); };
     payload["categories"] = json!([kind]);
@@ -38,7 +38,7 @@ pub(crate) fn begin_team(db: &mut Connection, payload: &Value, kind: TeamKind) -
     };
     let answers = match kind {
         TeamKind::FolderTrust => {
-            let Some(answers) = folder_answers(&payload) else {
+            let Some(answers) = folder_answers(&payload, false) else {
                 return Ok(json!({"eligible":false}));
             };
             answers
@@ -111,7 +111,7 @@ fn hook_answers(payload: &Value, source: &str) -> Option<Value> {
     Some(json!([]))
 }
 
-fn folder_answers(payload: &Value) -> Option<Value> {
+fn folder_answers(payload: &Value, child: bool) -> Option<Value> {
     let q = &payload["question"];
     let (source, transport, id, label) = match payload["provider"].as_str()? {
         "claude" => (
@@ -144,9 +144,18 @@ fn folder_answers(payload: &Value) -> Option<Value> {
         return None;
     }
     let items = q["questions"].as_array()?;
+    let claude_repository = child
+        && source == "claude_folder_trust"
+        && items.first()?["question"] == "Trust this Git repository?";
+    let label = if claude_repository {
+        crate::state::claude_repository_choice(&items[0], payload["scope"].as_str()?)?
+    } else {
+        label
+    };
     if items.len() != 1
         || items[0]["id"] != "trust"
         || (items[0]["question"] != "Trust this folder?"
+            && !claude_repository
             && !(q["source"] == "codex_folder_trust"
                 && items[0]["question"] == "Trust this Git repository?"))
         || items[0]["multi_select"] == true
@@ -288,7 +297,7 @@ mod tests {
                 "{agent}"
             );
             assert_eq!(
-                folder_answers(&payload(agent, &q)),
+                folder_answers(&payload(agent, &q), false),
                 Some(json!([{"question_id":"trust","selected_option_ids":[option],"text":""}])),
                 "{agent}"
             );

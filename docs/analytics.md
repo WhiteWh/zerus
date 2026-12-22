@@ -168,11 +168,36 @@ denominator for category percentages. A filter includes any checked value
 within one dimension and must match all constrained dimensions. Table search
 and paging affect only the visible rows. Back restores the previous scope.
 
-Attribution identifies a recorded local profile ID. It cannot verify a
-billing identity. A delta across a detected profile switch is unassigned.
-Reusing one profile for another login does not separate those logins. Current
-profile, session and project labels come from the already loaded catalogs.
-Unresolved references keep distinct pseudonyms. Model IDs retain the reported
+The chart offers **Machines** when at least two distinct computers contribute
+tokens in the selected range and filters. Select a computer in the legend
+to see its sessions. Focusing one hour keeps the computers and colors of
+the full chart. Narrowing the report to one computer returns the chart to
+**Categories** if it was grouped by computer.
+
+Attribution identifies a local profile. It cannot verify a billing identity.
+For tracked agents launched without an explicit profile or home override,
+Zerus uses the native profile recorded implicitly at launch. It never uses
+the current catalog default to infer a profile. This rule excludes model
+servers and gateways. **Unassigned** includes usage without a known profile
+and deltas across a detected profile switch. Historical readings keep their
+original attribution.
+Reusing one profile for another login does not separate those logins.
+
+The desktop token report matches profiles in the selected computer catalogs
+without waiting for a quota check. A matched profile shows its email when
+available, then its catalog name or profile ID. Hover for the profile,
+provider, computer and known sign-in method. An unmatched profile shows
+the provider and a short pseudonym. The current subscription key cannot
+identify a historical reading.
+
+Right-click an account in the chart legend or table and choose **Set display
+name…** to give it a local name. **Reset** restores the automatic label.
+Search accepts either name. The last 256 custom names are desktop preferences
+keyed by the source computer and profile pseudonym. They stay on the viewing
+computer and leave profiles, totals, filters and stored facts unchanged.
+Clearing detail on the source detaches its old names from future readings.
+
+Model IDs retain the reported
 version when an eligible native record supplies it. Unknown versions stay
 unknown. Detail uses per-installation salted hashes with separate domains for
 profiles and conversations. Clearing detail rotates the salt. Schema 1,

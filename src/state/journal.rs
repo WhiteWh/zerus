@@ -1212,7 +1212,13 @@ pub(super) fn listing_summary(
     replies: &ListingReplies,
 ) -> Value {
     kimi_tui_choice::observing(|| {
-        observed_summary(record, live_pane, archive_name_taken, false, Some(replies))
+        let mut row = observed_summary(record, live_pane, archive_name_taken, false, Some(replies));
+        // Paused and stopped children have no live question index. Both
+        // listing paths still need a positive classification for the parent.
+        if !live_pane && archive_name_taken.is_none() {
+            parent_link::mark_human_request(&mut row, Some(&[]), false);
+        }
+        row
     })
 }
 

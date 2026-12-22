@@ -10,7 +10,19 @@ enum PickedSource: Sendable {
 /// File selection survives termination: the originating draft is durable before any picker
 /// opens, imports are sealed copies, and only files no draft or outbox references are removed.
 extension ConversationModel {
-    func attachmentReason(_ target: Target) -> String {
+    func attachmentLimit(_ target: Target) -> Int {
+        app.relayAttachmentLimits[target.connectionId] ?? AttachmentPolicy.messageLimit(nil)
+    }
+
+    private func limitMessage(_ limit: Int) -> String {
+        if limit == 0 { return "This relay does not accept file attachments." }
+        if limit == 1 { return "Attach at most one file per message on this relay." }
+        return "Attach at most \(limit) files per message on this relay."
+    }
+
+    func attachmentReason(_ target: Target, count: Int = 0) -> String {
+        let limit = attachmentLimit(target)
+        if count > limit { return limitMessage(limit) }
         let raw = activity.flatMap { $0.string("run_id") == target.run && $0.string("conversation_id") == target.conversation ? $0 : nil }
             ?? app.sessions.first { $0.target == target }?.raw
         return NativeAttachments.reason(target, raw)
@@ -30,7 +42,8 @@ extension ConversationModel {
         if current.status != "editing" { return "Review the saved draft before adding files." }
         if messageState.pickerDraft != nil || attachmentPreparing || attachmentImporting { return "Wait for the selected files to finish importing." }
         if preparingTargets.contains(target.key) { return "Preparing your message. Try again in a moment." }
-        if current.attachments.count >= AttachmentPolicy.maxFiles { return "Attach at most 8 files." }
+        let limit = attachmentLimit(target)
+        if current.attachments.count >= limit { return limitMessage(limit) }
         return ""
     }
 
@@ -74,7 +87,11 @@ extension ConversationModel {
             var added: [Attachment] = []
             let revision = UUID().uuidString.lowercased(), detachedId = UUID().uuidString.lowercased()
             do {
-                guard origin.attachments.count + sources.count <= AttachmentPolicy.maxFiles else { throw ZerusError.invalid("Attach at most 8 files.") }
+                let limit = attachmentLimit(origin.target)
+                guard origin.attachments.count + sources.count <= limit else {
+                    Self.discardTemporary(sources)
+                    throw ZerusError.invalid(limitMessage(limit))
+                }
                 for (index, source) in sources.enumerated() {
                     try Task.checkCancellation()
                     let current = origin.attachments + added

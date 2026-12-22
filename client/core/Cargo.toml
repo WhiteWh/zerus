@@ -13,6 +13,7 @@ publish = false
 zerus-desktop-read-policy = { path = "../../crates/desktop-read-policy" }
 base64 = "0.22"
 infer = { version = "0.22", default-features = false, features = ["alloc"] }
+lz4_flex = { version = "0.11.7", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 # Reading Qt's macOS preference plist once, at the switch (settings).
 plist = { version = "1.10", default-features = false, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

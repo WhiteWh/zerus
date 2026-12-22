@@ -146,8 +146,26 @@ internal suspend fun RelayApi.workspacePushReadiness(connection:Connection):Work
         }
     }
 
+/** Repair a missed source through the previously admitted route only. */
+private suspend fun RelayApi.snapshotBase(connection: Connection, machine: String, hash: String): JSONObject? {
+    val id = UUID.randomUUID().toString()
+    return try {
+        kotlinx.coroutines.withTimeoutOrNull(2000L) {
+            val submitted = post(connection, machine, operation = "snapshot_base_v1",
+                payload = JSONObject().put("base", hash), id = id, attempt = SendAttempt())
+            val receipt = await(connection, submitted, maxPolls = 5, pollDelayMs = 180)
+            if (receipt.string("state") == "completed" && receipt.string("request_id") == id)
+                receipt.optJSONObject("result") else null
+        }
+    } catch (error: Exception) {
+        currentCoroutineContext().ensureActive()
+        null
+    }
+}
+
 internal suspend fun RelayApi.encryptedComputers(connection:Connection):JSONObject=withContext(Dispatchers.Default) {
     val state=synchronizeWorkspace(connection);val membership=state.requireActive();val journal=journal()
+    var repairAvailable = true
     val candidates=mutableListOf<WorkspaceCatalogCandidate>();val unavailable=mutableSetOf<String>();val seen=mutableSetOf<String>();var after="";var pages=0;var privateBytes=0L
     while(true) {
         check(++pages<=41) { "The workspace computer catalog exceeds its safety limit." }
@@ -165,8 +183,34 @@ internal suspend fun RelayApi.encryptedComputers(connection:Connection):JSONObje
                 val sender=membership.senderAtKnownHead(envelope,journal.head(connection,h.membershipRevision));require(sender.role=="computer")
                 journal.open(connection,envelope,h)
             };require(bytes.size<=1024*1024)
-            privateBytes+=bytes.size;check(privateBytes<=16L*1024*1024) { "The encrypted computer catalog exceeds this phone's safety limit." }
-            val privateRow=JSONObject(String(bytes,Charsets.UTF_8));val binding=privateRow.getJSONObject("encrypted_transport")
+            val wire = JSONObject(String(bytes, Charsets.UTF_8))
+            val synced = wire.has(SnapshotSync.FIELD)
+            var decoded = if (synced) {
+                require(wire.length() == 1)
+                snapshotSync.decode(connection.id, h, computer, wire.getJSONObject(SnapshotSync.FIELD))
+            } else bytes
+            val previous = state.routes[computer]
+            if (decoded == null && repairAvailable && h.expiresAt > catalogNowSeconds() &&
+                previous?.gatewayId == gateway && previous.routeId == h.routeId && row.optBoolean("online")) {
+                repairAvailable = false
+                val frame = wire.getJSONObject(SnapshotSync.FIELD)
+                val base = WorkspaceProtocol.string(frame, "base")
+                val source = snapshotBase(connection, computer, base)
+                if (source != null) {
+                    require(source.isNull("base") && source.string("hash") == base)
+                    snapshotSync.decode(connection.id, h, computer, source)
+                    decoded = snapshotSync.decode(connection.id, h, computer, frame)
+                }
+            }
+            privateBytes += maxOf(bytes.size, decoded?.size ?: 0)
+            check(privateBytes<=16L*1024*1024) { "The encrypted computer catalog exceeds this phone's safety limit." }
+            if (decoded == null) {
+                unavailable += computer
+                check(unavailable.size <= 4096)
+                continue
+            }
+            val privateRow = if (synced) JSONObject(String(decoded, Charsets.UTF_8)) else wire
+            val binding=privateRow.getJSONObject("encrypted_transport")
             val nativeId=WorkspaceProtocol.string(privateRow,"machine_id")
             require(privateRow.string("id")==computer && nativeId==computer && binding.string("gateway_id")==gateway && binding.string("route_id")==h.routeId && binding.string("machine_id")==nativeId)
             val route=WorkspaceRoute.parse(JSONObject().put("computer_id",computer).put("gateway_id",gateway).put("route_id",h.routeId).put("machine_id",nativeId))
@@ -257,6 +301,9 @@ internal suspend fun RelayApi.encryptedPost(connection:Connection,body:JSONObjec
     val recipient=membership.members[route.gatewayId] ?: error("The executing gateway is no longer enrolled.")
     require(recipient.role=="computer")
     val boundBody=JSONObject(body.toString()).put("encrypted_transport",JSONObject().put("gateway_id",route.gatewayId).put("route_id",route.routeId).put("machine_id",route.machineId))
+    if (body.string("operation") == "inspect") {
+        boundBody.getJSONObject("encrypted_transport").put(SnapshotSync.FIELD, true)
+    }
     if (inspectionHint != null) {
         require(body.string("operation") == "inspect" && body.getJSONObject("payload").length() == 0)
         boundBody.getJSONObject("encrypted_transport").put(ChatSync.FIELD, inspectionHint)

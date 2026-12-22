@@ -17,7 +17,7 @@ mod processes;
 pub(crate) mod stamps;
 // Upstream's display-only startup sample; the fork's listing does not use it yet.
 mod startup;
-pub(crate) use startup::Startup;
+pub(crate) use startup::{Prefix, Startup};
 mod organization;
 mod tasks;
 mod team;
@@ -30,7 +30,10 @@ use crate::config::Config;
 use crate::state::changes;
 use crate::state::watch_source as source;
 use activity::Subscription;
-use catalog::{Digest32, Sent};
+use catalog::{Digest32, Packed, Sent};
+// Upstream's indexed listing and live walk (unused by the fork loop) name it here.
+#[allow(unused_imports)]
+use crate::state::watch_source::LIVE_REFRESH_LIMIT;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;

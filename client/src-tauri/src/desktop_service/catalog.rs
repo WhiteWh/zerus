@@ -488,6 +488,7 @@ async fn walk(
                     request.as_object_mut().unwrap().remove("preferred");
                     value = relay.request(shared, configuration, request, &stop).await?;
                 }
+                let searched = value["window_more"].is_boolean();
                 windows.observe(&value);
                 let page = CatalogPage::checked(value, &id, epoch, computer)?;
                 cursor = page.next_cursor.clone();
@@ -507,7 +508,9 @@ async fn walk(
                     // membership, consume the publish hint or advance deltas.
                     loading_reads += 1;
                     if page.items.is_empty() {
-                        if cursor.is_some() {
+                        // Only an empty sequential page can mean we caught
+                        // up with the writer. Keep scanning a sparse query.
+                        if !searched && cursor.is_some() {
                             tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                     } else {

@@ -129,7 +129,7 @@ object EventHistoryCodec {
         return (0 until raw.length()).map { index ->
             val value = raw.getJSONObject(index)
             val at = value.getDouble("at"); require(at.isFinite())
-            val files = value.getJSONArray("attachments"); require(files.length() <= 8)
+            val files = value.getJSONArray("attachments"); require(files.length() <= AttachmentPolicy.MAX_FILES)
             Event(value.getString("id"), value.getString("role"), value.getString("text"), value.getString("time"), at,
                 value.getString("request_id"), (0 until files.length()).map { position ->
                     val file = files.getJSONObject(position)

@@ -152,6 +152,34 @@ pub(super) fn pending_questions(record: &Value, session: &Value, live_pane: bool
     }
 }
 
+/// A guarded mobile listing may carry a complete observation. Keep the
+/// inspection fallback for oversized sets and incomplete or invalid identities.
+/// The connector needs only the public question identity and optional bit.
+pub(super) fn mobile_attention(session: &Value, questions: &[Value]) -> Option<Value> {
+    let run = session["run_id"].as_str().filter(|id| !id.is_empty())?;
+    let conversation = session["conversation_id"].as_str().filter(|id| !id.is_empty())?;
+    if questions.len() > 64 {
+        return None;
+    }
+    let mut items = Vec::new();
+    for card in questions {
+        if card["run_id"] != run || card["conversation_id"] != conversation
+            || card["answer_delivery"]["status"] == "submitted"
+        {
+            continue;
+        }
+        let valid = |v: &&str| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control);
+        let id = card["question_id"].as_str().filter(valid)?;
+        let hash = card["question_hash"].as_str().filter(valid)?;
+        let mut item = json!({"question_id": id, "question_hash": hash});
+        if card["optional"] == true && card["source"] == "codex_async" {
+            item["optional"] = json!(true);
+        }
+        items.push(item);
+    }
+    Some(Value::Array(items))
+}
+
 /// At most this many optional question IDs are listed per session, the newest;
 /// the count stays exact.
 const OPTIONAL_IDS: usize = 32;
@@ -563,6 +591,29 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_snapshot_only_projects_current_unanswered_question_identities() {
+        let session = json!({"run_id":"run","conversation_id":"thread"});
+        let mut question = json!({"run_id":"run","conversation_id":"thread","question_id":"id",
+            "question_hash":"digest","questions":["private"],"answer":"private","optional":true,"source":"codex_async"});
+        let observe = |q: &Value| mobile_attention(&session, std::slice::from_ref(q));
+        assert_eq!(observe(&question), Some(json!([{"question_id":"id","question_hash":"digest","optional":true}])));
+        question["source"] = json!("hook");
+        assert_eq!(observe(&question), Some(json!([{"question_id":"id","question_hash":"digest"}])));
+        for field in ["conversation_id", "run_id"] {
+            let mut foreign = question.clone();
+            foreign[field] = json!("other");
+            assert_eq!(observe(&foreign), Some(json!([])));
+        }
+        question["answer_delivery"] = json!({"status":"submitted"});
+        assert_eq!(observe(&question), Some(json!([])));
+        assert_eq!(mobile_attention(&session, &[]), Some(json!([])));
+        assert!(mobile_attention(&session, &vec![question.clone(); 65]).is_none());
+        question["answer_delivery"] = Value::Null;
+        question["question_hash"] = json!("");
+        assert!(observe(&question).is_none());
+    }
 
     #[test]
     fn repeated_current_fields_apply_without_advancing_the_stored_timestamp() {

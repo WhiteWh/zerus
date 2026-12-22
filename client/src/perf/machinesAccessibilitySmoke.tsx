@@ -26,6 +26,8 @@ Object.assign(window, { __TAURI_INTERNALS__: { transformCallback: () => 1, invok
   if (command === "cancel_content_search") return null;
   if (command === "settings_get") return { values: {}, revision: 0 };
   if (command === "machines_view") return { ...machinesPage(), busy: true, refreshing: true };
+  if (command === "machine_resolve" && (args.alias === "first" || args.alias === "second"))
+    return { ...machinesPage(), effective: { alias: args.alias, pending: true, error: false, text: "Reading…", hostname: "", user: "", port: "", key: "" } };
   if (command === "machine_resolve" && args.alias === "fixture-peer") return { ...view, effective: { alias: args.alias, pending: false, error: false, text: "Synthetic connection read", hostname: "peer.example.invalid", user: "fixture", port: "22", key: "" } };
   failures.push(`Unexpected synthetic IPC: ${command}`);
   throw Error(`Unexpected synthetic IPC: ${command}`);
@@ -65,6 +67,36 @@ async function run() {
     check(cards()[1] === initial[1] && details.isConnected && details.open, "refresh preserves the selected card and disclosure");
     check(!remove.disabled && !refresh.disabled, "actions return after refresh");
 
+    // Two peers with no overrides. Hold each read across a painted frame.
+    details.open = false;
+    const peers = ["first", "second"].map(alias => ({ ...view.machines[0], alias, hostname: "", user: "" }));
+    setMachinesPage({ ...machinesPage(), machines: [...view.machines, ...peers] });
+    const fields = () => ["host", "user", "port", "key"].map(id => document.getElementById("mach-" + id) as HTMLInputElement);
+    const hints = () => fields().map(field => field.placeholder).join("|");
+    const scheduleTop = () => document.querySelector(".mach-schedule")!.getBoundingClientRect().top;
+    const reply = (alias: string, port: string) => setMachinesPage({ ...machinesPage(), effective: {
+      alias, pending: false, error: false, transport: "ssh", distribution: "", hgs_path: "", hostname: alias + ".example", user: alias, port, key: "/keys/" + alias, text: "Details for " + alias,
+    } });
+    for (const [i, peer] of peers.entries()) {
+      cards()[i + 2].click(); await frame();
+      const top = scheduleTop();
+      check(hints() === "|||", "first read shows neither another peer's values nor temporary defaults");
+      check(details.isConnected && details.getAttribute("aria-busy") === "true", "details stay mounted during the read");
+      reply(peer.alias, String(2200 + i)); await frame();
+      check(top === scheduleTop(), "reading inherited values does not move the reconnect schedule");
+    }
+    const firstHints = "Inherited: first.example|Inherited: first|Inherited: 2200|Inherited: /keys/first";
+    details.open = true;
+    cards()[2].click();
+    check(hints() === firstHints, "revisit paints the selected peer immediately");
+    await frame();
+    check(hints() === firstHints && details.open && details.textContent?.includes("Details for first"), "pending read preserves the peer's hints and expanded details");
+    const current = fields();
+    reply("first", "2222"); await frame();
+    check(hints() === firstHints.replace("2200", "2222"), "fresh values replace inherited hints");
+    check(fields().every((field, i) => field === current[i] && !field.value), "refresh never remounts or writes into the SSH fields");
+    initial[1].click(); await frame();
+
     button("Add machine").click(); await frame();
     check(cards().length === 3 && cards()[2].classList.contains("draft"), "unsaved draft is listed");
     check(document.activeElement === document.getElementById("mach-alias"), "draft focuses its alias field");
@@ -91,7 +123,7 @@ async function run() {
     check(calls.every((command) => startupReads.has(command)), `unexpected IPC: ${calls.filter((command) => !startupReads.has(command)).join(", ")}`);
     const card_geometry = cards().map((card) => { const { x, y, width, height } = card.getBoundingClientRect(); return { x, y, width, height }; });
     // The fixture window owns this render while the native accessibility read runs.
-    report({ failures, card_geometry, accessibility_lists: [{ name: "Machines", buttons: ["Computer, Not connected fixture-local", "Computer, Not connected fixture-peer", "New machine"] }], cases: ["local and peer selection", "draft add/discard", "saved buttons remain mounted", "no machine write or SSH"] });
+    report({ failures, card_geometry, accessibility_lists: [{ name: "Machines", buttons: ["Computer, Not connected fixture-local", "Computer, Not connected fixture-peer", "New machine"] }], cases: ["local and peer selection", "delayed SSH hints and rapid peer changes", "draft add/discard", "saved buttons remain mounted", "no machine write or SSH"] });
   } catch (error) { dispose(); throw error; }
 }
 void run().catch((error) => report({ failures: [String(error)] }));

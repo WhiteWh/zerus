@@ -23,6 +23,8 @@ root = pathlib.Path(os.environ['MOBILE_PEERS_TEST_ROOT'])
 alias = sys.argv[-2]
 windows = (root / ('windows-' + alias)).exists()
 if sys.argv[-1].startswith('echo "hgs-remote-v2|'):
+    with (root / 'probes').open('a') as file:
+        file.write(alias + '\n')
     print(r'hgs-remote-v2|%OS%|%SystemRoot%|Windows_NT|C:\Windows' if windows else 'hgs-remote-v2|%OS%|%SystemRoot%|:OS|:SystemRoot'); sys.exit(0)
 if windows:
     # Exercise the real Linux gateway's Windows argv encoding and stdin frames.
@@ -51,6 +53,36 @@ else:
     args = shlex.split(sys.argv[-1])[1:]
 with (root / 'calls').open('a') as file:
     file.write(json.dumps([alias, args]) + '\n')
+if args == ['--help'] and (root / 'legacy-help').exists():
+    print('mobile-peer ABI 1\nmobile-peer-read-ready-v10'); sys.exit(0)
+if args == ['swarm', '__mobile-peer-local', '--json', '--ready'] and (root / 'ready-mode').exists():
+    import select
+    mode, machine = (root / 'ready-mode').read_text().split()
+    def assert_empty():
+        if select.select([sys.stdin], [], [], .08)[0] and os.read(0, 1):
+            (root / 'early-input').touch()
+    assert_empty()
+    if mode == 'reconfigure':
+        path = root / 'a/machines.local.json'
+        machines = json.loads(path.read_text())
+        machines['machines'][alias]['port'] = 2200
+        path.write_text(json.dumps(machines))
+    if mode == 'exit': sys.exit(0)
+    if mode == 'stall': time.sleep(8); sys.exit(0)
+    sys.stdout.write('mobile-peer-read-ready-v1 '); sys.stdout.flush()
+    assert_empty()
+    if mode == 'partial': sys.exit(0)
+    print(machine, flush=True)
+    request = sys.stdin.buffer.read()
+    if request:
+        (root / 'received').touch()
+        sys.stdout.buffer.write(bytes([255, 0, 13, 10])); sys.exit(7)
+    sys.exit(0)
+if args == ['--help'] and (root / 'reconfigure').exists():
+    path = root / 'a/machines.local.json'
+    machines = json.loads(path.read_text())
+    machines['machines'][alias].update(json.loads((root / 'reconfigure').read_text()))
+    path.write_text(json.dumps(machines))
 if (root / ('offline-' + alias)).exists():
     print('synthetic private error', file=sys.stderr); sys.exit(255)
 if (root / ('old-' + alias)).exists() or (root / ('flip-' + alias)).exists():
@@ -179,6 +211,96 @@ class PeerFixture(unittest.TestCase):
 
 
 class MobilePeers(PeerFixture):
+    def test_ready_read_is_one_ssh_call_with_native_text_and_json(self):
+        row = self.call('a', 'mobile-peers', '--json').json()['peers'][0]
+        self.assertIs(row['posix_ready'], True)
+        direct = self.call('b', '--help').stdout
+        self.assertEqual(self.call('a', 'mobile-peer', '--json', '--ready', data=self.request()).stdout, direct)
+        batch = self.request(['__mobile-catalog', '--json', '--accounts'])
+        self.assertEqual(self.call('a', 'mobile-peer', '--json', '--ready', data=batch).json()['projects']['node_id'], self.ids['b'])
+        self.assertEqual(self.calls()[2:], [['b', ['swarm', '__mobile-peer-local', '--json', '--ready']]] * 2)
+        self.assertEqual((self.root / 'probes').read_text().splitlines(), ['b'])
+        self.assertNotIn('posix_ready', json.dumps(self.remembered()))
+
+    def test_ready_hint_requires_exact_support_and_a_posix_shell(self):
+        for marker in ('legacy-help', 'windows-b'):
+            (self.root / marker).touch()
+            row = self.call('a', 'mobile-peers', '--json').json()['peers'][0]
+            self.assertTrue(row['online'])
+            self.assertNotIn('posix_ready', row)
+            (self.root / marker).unlink()
+
+    def test_ready_withholds_input_on_partial_missing_foreign_or_reconfigured_banner(self):
+        for mode in ('partial', 'exit', 'foreign', 'reconfigure'):
+            machine = self.ids['c' if mode == 'foreign' else 'b']
+            (self.root / 'ready-mode').write_text(mode + ' ' + machine)
+            before = len(self.calls())
+            self.call('a', 'mobile-peer', '--json', '--ready', data=self.request(), ok=False)
+            self.assertEqual(len(self.calls()), before + 1)
+            self.assertFalse((self.root / 'early-input').exists())
+            self.assertFalse((self.root / 'received').exists())
+
+    def test_ready_rejects_mutation_and_wrong_target_without_native_dispatch(self):
+        mutation = self.request(['swarm', 'preference', 'set', 'mobile_delivery', 'away', '--json'])
+        result = self.call('a', 'mobile-peer', '--json', '--ready', data=mutation, ok=False)
+        self.assertIn('read-only', result.stderr)
+        self.assertEqual(self.calls(), [])
+        local = {k: v for k, v in mutation.items() if k != 'via'}
+        result = self.call('b', 'swarm', '__mobile-peer-local', '--json', '--ready', data=local, ok=False)
+        self.assertIn('read-only', result.stderr)
+        wrong = self.request(['ls', '--json', '--local'], target=self.ids['c'])
+        self.call('a', 'mobile-peer', '--json', '--ready', data=wrong, ok=False)
+        self.assertFalse((self.root / 'native-called').exists())
+
+    def test_ready_waits_for_complete_banner_and_preserves_binary_result_without_retry(self):
+        (self.root / 'ready-mode').write_text('split ' + self.ids['b'])
+        env = dict(self.env, HGS_CONFIG_DIR=str(self.root / 'a'), HGS_STATE_DIR=str(self.root / 'a/state'))
+        result = subprocess.run([str(HGS), 'swarm', 'mobile-peer', '--json', '--ready'],
+                                input=json.dumps(self.request()).encode(), env=env, capture_output=True, timeout=5)
+        self.assertEqual((result.returncode, result.stdout), (7, bytes([255, 0, 13, 10])))
+        self.assertFalse((self.root / 'early-input').exists())
+        self.assertTrue((self.root / 'received').exists())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_ready_silent_peer_times_out_before_any_input(self):
+        (self.root / 'ready-mode').write_text('stall ' + self.ids['b'])
+        result = self.call('a', 'mobile-peer', '--json', '--ready', data=self.request(), ok=False, timeout=6)
+        self.assertIn('readiness timed out', result.stderr)
+        self.assertFalse((self.root / 'early-input').exists())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_guarded_catalog_is_one_fixed_read_not_an_argv_batch(self):
+        for extra in ([], ['--accounts']):
+            argv = ['__mobile-catalog', '--json', *extra]
+            row = self.call('a', 'mobile-peer', '--json', data=self.request(argv)).json()
+            self.assertEqual(row['schema'], 1)
+            self.assertEqual(row['projects']['node_id'], self.ids['b'])
+            self.assertEqual(row['digests'], self.call('b', 'task', 'digests', '--json').json())
+            self.assertEqual(row['accounts'], self.call('b', 'account', 'ls').json() if extra else None)
+        self.assertEqual(len(self.calls()), 4)
+        for request in [self.request(argv, payload={}), self.request(argv + ['--json']),
+                        self.request(['__mobile-catalog', 'send']), self.request(argv, target=self.ids['c'])]:
+            self.call('a', 'mobile-peer', '--json', data=request, ok=False)
+        self.assertEqual(len(self.calls()), 6)
+
+    def test_shell_probe_is_shared_only_within_one_verified_call(self):
+        for windows in (False, True):
+            if windows:
+                (self.root / 'windows-b').touch()
+            self.assertTrue(self.call('a', 'mobile-peers', '--json').json()['peers'][0]['online'])
+            self.call('a', 'mobile-peer', '--json', data=self.request())
+            self.assertEqual(self.calls()[-4:], [
+                ['b', ['--help']], ['b', ['swarm', '__mobile-peer-identity', '--json']],
+                ['b', ['--help']], ['b', ['swarm', '__mobile-peer-local', '--json']]])
+        self.assertEqual((self.root / 'probes').read_text().splitlines(), ['b'] * 4)
+
+    def test_route_changed_during_help_never_receives_native_input(self):
+        for change in (dict(port=2200), dict(enabled=False)):
+            (self.root / 'reconfigure').write_text(json.dumps(change))
+            result = self.call('a', 'mobile-peer', '--json', data=self.request(), ok=False)
+            self.assertIn('route changed', result.stderr)
+        self.assertEqual(self.calls(), [['b', ['--help']]] * 2)
+
     def test_windows_target_is_projected_with_another_direct_peer_and_keeps_its_own_identity(self):
         (self.root / 'windows-b').touch()
         path = self.root / 'a/machines.local.json'
@@ -221,7 +343,7 @@ class MobilePeers(PeerFixture):
     def test_discovery_is_direct_enabled_and_does_not_export_connection_settings(self):
         result = self.call('a', 'mobile-peers', '--json').json()
         self.assertEqual(result['local'], dict(machine_id=self.ids['a'], name='a'))
-        self.assertEqual(result['peers'], [dict(via='b', machine_id=self.ids['b'], name='b', online=True, error=None, identity='verified')])
+        self.assertEqual(result['peers'], [dict(via='b', machine_id=self.ids['b'], name='b', online=True, error=None, identity='verified', posix_ready=True)])
         self.assertEqual({alias for alias, _ in self.calls()}, {'b'})
         self.assertNotIn('c', [row['via'] for row in result['peers']])
         for private in ['private-fixture', 'private-key', 'hostname', 'identity_file']:
@@ -336,6 +458,27 @@ class MobilePeers(PeerFixture):
         self.assertFalse((self.root / 'native-called').exists())
         local['target_machine_id'] = self.ids['b']
         self.call('a', '__mobile-peer-local', '--json', data=local, ok=False)
+
+    @unittest.skipUnless(sys.platform in ('linux', 'darwin'), 'Unix mobile listing')
+    def test_mobile_snapshot_requires_the_guard_and_exact_local_listing(self):
+        from input_listing_custody import ListingWorker
+        state = self.root / 'a' / 'state'
+        state.mkdir(mode=0o700, exist_ok=True)
+        env = dict(self.env, HGS_CONFIG_DIR=str(state.parent))
+        self.listing_workers.callback(ListingWorker(HGS, state, env).close)
+        self.assertIn('Mobile listing ABI: guarded-snapshot-v1', self.call('a', '--help').stdout.splitlines())
+        args = ['ls', '--json', '--local', '--no-archives']
+        guarded = ['--expect-machine', self.ids['a']]
+        normal = self.call('a', *args).json()
+        self.assertNotIn('guarded_snapshot_v1', normal)
+        mobile = self.call('a', *guarded, *args, '--mobile-snapshot').json()
+        self.assertEqual(mobile['guarded_snapshot_v1'], self.ids['a'])
+        self.assertNotIn('ended_launches', mobile)
+        self.assertEqual(mobile['sessions'], normal['sessions'])
+        self.call('a', *args, '--mobile-snapshot', ok=False)
+        self.call('a', *guarded, *args[:-1], '--mobile-snapshot', ok=False)
+        wrong = self.call('a', '--expect-machine', self.ids['b'], *args, '--mobile-snapshot', ok=False)
+        self.assertIn('identity changed', wrong.stderr)
 
     def test_cli_version_travels_with_the_exact_local_and_peer_snapshot(self):
         # The synthetic SSH peer has its own resident publisher. A pipe
@@ -501,7 +644,8 @@ class MobilePeers(PeerFixture):
                                CLAUDE_CONFIG_DIR=str(self.root / 'claude')),
         }
         argv = ['task', 'mobile-send', '--json']
-        for spelling in (['mobile-peer', '--json'], ['swarm', 'mobile-peer', '--json']):
+        for spelling in (['mobile-peer', '--json'], ['swarm', 'mobile-peer', '--json'],
+                         ['swarm', 'mobile-peer', '--json', '--ready']):
             for name, extra in agents.items():
                 with self.subTest(spelling=spelling[0], agent=name):
                     env = dict(self.env, HGS_CONFIG_DIR=str(self.root / 'a'), HGS_STATE_DIR=str(state), **extra)

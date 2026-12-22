@@ -575,6 +575,13 @@ pub fn image_identity() -> Option<FileIdentity> {
         modified_nanos: stat.vst_mtimensec,
     })
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrivateFileVersion {
+    pub id: FileIdentity,
+    pub length: u64,
+    pub changed: (i64, i64),
+}
+
 impl FileIdentity {
     /// The identity of a file this process has open. (Unix callers need its
     /// metadata as well and use `with_metadata`.)
@@ -594,7 +601,7 @@ impl FileIdentity {
     }
     /// Verify identity without opening the file: closing another descriptor
     /// would release this process's POSIX record locks on the same file.
-    pub fn private_file_at(directory: &fs::File, name: &std::ffi::CStr) -> io::Result<(Self, u64)> {
+    pub(crate) fn private_file_at(directory: &fs::File, name: &std::ffi::CStr) -> io::Result<PrivateFileVersion> {
         use std::os::fd::AsRawFd;
         let stat = Self::linked_stat(|| {
             let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
@@ -616,15 +623,16 @@ impl FileIdentity {
         // dev_t and ino_t have platform-specific widths and signedness.
         #[allow(clippy::unnecessary_cast)]
         let (device, inode) = (stat.st_dev as u64, stat.st_ino as u64);
-        Ok((
-            Self {
+        Ok(PrivateFileVersion {
+            id: Self {
                 device,
                 inode,
                 modified,
                 modified_nanos,
             },
-            stat.st_size as u64,
-        ))
+            length: stat.st_size as u64,
+            changed: (stat.st_ctime, stat.st_ctime_nsec),
+        })
     }
     // Even fstatat can sample a retired inode during rename or WAL
     // removal. Look up the same name once more, never use that inode.
@@ -830,6 +838,14 @@ pub fn describe(pid: u32) -> Option<ProcessImage> {
 pub fn describe(_: u32) -> Option<ProcessImage> {
     None
 }
+
+#[cfg(target_os = "linux")]
+mod watch_processes;
+#[cfg(target_os = "macos")]
+#[path = "unix/macos_watch.rs"]
+mod watch_processes;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use watch_processes::watch_process_table;
 
 /// Every process with its parent and process group, as ps lists them.
 pub fn process_table() -> std::result::Result<BTreeMap<u32, ProcessRow>, String> {

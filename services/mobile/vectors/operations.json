@@ -17,7 +17,7 @@
   "accounts.MAX_CATALOG_BYTES": 131072,
   "accounts.REFRESH_SECONDS": 300,
   "attachment_reads.NATIVE_OUTPUT_BYTES": 14046552,
-  "attachments.LIMITS": {"max_count":8,"max_file_bytes":10485760,"max_request_bytes":30408704,"max_text_bytes":65536,"max_total_bytes":20971520},
+  "attachments.LIMITS": {"max_count":32,"max_file_bytes":10485760,"max_request_bytes":30408704,"max_text_bytes":65536,"max_total_bytes":20971520},
   "attachments.MAX_QUEUE_BYTES": 104857600,
   "attachments.MAX_READ_BYTES": 524288,
   "context.ATTACHMENT_READ_GRACE": 5,

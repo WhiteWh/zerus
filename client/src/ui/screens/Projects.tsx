@@ -25,11 +25,13 @@ import { createProjectFolders } from "./project-folders";
 const ProjectToolsDialog = lazy(() => import("./ProjectToolsDialog"));
 const ProjectToolsPairingDialog = lazy(() => import("./ProjectToolsPairingDialog"));
 import type { ProjectToolsBinding } from "./project-tools";
+import type { FolderTransfer } from "./FolderTransferDialog";
 const ProjectSwarmDialog = lazy(() => import("./ProjectSwarmDialog"));
 const WorktreeOverviewDialog = lazy(() => import("./WorktreeOverviewDialog"));
 const ProjectWorktrees = lazy(() => import("./ProjectWorktrees"));
 const ProjectCloneDialog = lazy(() => import("./ProjectCloneDialog"));
 const ProjectFolderDialog = lazy(() => import("./ProjectFolderDialog"));
+const FolderTransferDialog = lazy(() => import("./FolderTransferDialog"));
 import { catalogName, createCatalogEdits } from "./project-catalog";
 import { tr } from "../../i18n";
 import { legacyProjectStatus } from "../../store/legacyProjects";
@@ -191,6 +193,7 @@ export function ProjectsScreen() {
   const folders = createMemo(() => sortFolders(project()?.folders ?? [], sort()));
   const selected = () => project()?.folders.find(f => f.key === selectedFolder()) ?? folders()[0]?.folder;
   const [removal, setRemoval] = createSignal<Removal>();
+  const [transfer, setTransfer] = createSignal<FolderTransfer>();
   const reviewRemoval = (p: Project, folder: Folder, origin: HTMLElement) => {
     if (folderEdits.enabled(p.id, folder)) setRemoval({ project: p.id, name: p.name, folder: { ...folder }, origin });
   };
@@ -312,7 +315,6 @@ export function ProjectsScreen() {
     const rect = origin.getBoundingClientRect();
     const x = e.clientX || rect.left, y = e.clientY || rect.bottom;
     const current = project();
-    const others = projects().filter((p) => p.accessible && p.id !== current?.id);
     const folder = current?.folders[index] ?? NO_FOLDER;
     const asked = ++menuAsked;
     // ProjectsDialog.cpp:556-558, checked as the menu opens: this computer's folder must exist.
@@ -321,16 +323,25 @@ export function ProjectsScreen() {
     const now = project()?.folders.find((f) => f.key === folder.key) ?? NO_FOLDER;
     if (left || asked !== menuAsked || project()?.id !== current?.id || selected()?.key !== folder.key
       || now.key !== folder.key || now.machine !== folder.machine || now.path !== folder.path) return;
+    const hasDestination = projects().some(p => p.accessible && p.id && p.id !== current?.id);
+    const destinationEntry = (copy: boolean): MenuEntry => ({
+      label: copy ? tr("Copy to project…") : tr("Move to project…"),
+      icon: copy ? "folder" : "arrow-right",
+      disabled: !current || !hasDestination || !folderEdits.enabled(current.id, folder),
+      hint: hasDestination ? editHint() : tr("No other projects available"),
+      action: () => {
+        if (current && folderEdits.enabled(current.id, folder))
+          setTransfer({ source: current, folder: { ...folder }, copy, origin });
+      },
+    });
     setMenu({ x, y, items: [
       { label: tr("New session…"), icon: "plus", ...launch, action: () => { if (current) void newSessionInFolder(current.id, folder); } },
       { label: tr("Open folder"), icon: "folder-open", disabled: !current || !folderEdits.enabled(current.id, folder) || folder.machine !== machineCards[""]?.host || launch.disabled, action: () => { if (current) void folderEdits.openFolder(current.id, folder); } },
       // ProjectsDialog.cpp:565-566: always enabled, copies the path the row shows.
       { label: tr("Copy folder path"), icon: "copy", hint: folder.path, action: () => { void copy(folder.path); } },
       { separator: true },
-      { heading: tr("Copy to") },
-      ...others.map((p) => ({ label: p.name, icon: "folder", disabled: !current || !folderEdits.enabled(current.id, folder) || !folderEdits.enabled(p.id), action: () => { if (current) void folderEdits.transfer(current.id, folder, p.id, true); } })),
-      { heading: tr("Move to") },
-      ...others.map((p) => ({ label: p.name, icon: "arrow-right", disabled: !current || !folderEdits.enabled(current.id, folder) || !folderEdits.enabled(p.id), action: () => { if (current) void folderEdits.transfer(current.id, folder, p.id, false); } })),
+      destinationEntry(true),
+      destinationEntry(false),
       { separator: true },
       { label: tr("Edit folder…"), icon: "pencil", disabled: !current || !folderEdits.enabled(current.id, folder), action: () => { if (current) void folderEdits.open(current.id, folder, origin); } },
       { label: tr("Remove folder from project"), icon: "minus", disabled: !current || !folderEdits.enabled(current.id, folder), action: () => { if (current) reviewRemoval(current, folder, origin); } },
@@ -540,6 +551,13 @@ export function ProjectsScreen() {
           </section>
         )}</Show>
       </main>
+      <Suspense><Show when={transfer()} keyed>{target => (
+        <FolderTransferDialog target={target} projects={projects()} enabled={folderEdits.enabled(target.source.id, target.folder)} reason={editHint()}
+          close={closeCurrent(transfer, target, () => setTransfer(undefined))} confirm={id => {
+            setTransfer(undefined);
+            void folderEdits.transfer(target.source.id, target.folder, id, target.copy);
+          }} />
+      )}</Show></Suspense>
       <Show when={removal()} keyed>{target => (
         <RemoveFolderDialog target={target} enabled={folderEdits.enabled(target.project, target.folder)}
           close={closeCurrent(removal, target, () => setRemoval(undefined))} remove={() => {

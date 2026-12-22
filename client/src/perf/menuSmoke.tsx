@@ -75,41 +75,43 @@ async function sample(name: string, open: () => void, replies?: () => Promise<vo
 
 async function run() {
   await document.fonts.ready;
-  // Real session caller, with only the native reads replaced by controlled IPC.
+  // Real session caller, with native commands replaced by controlled IPC.
   // No real CLI, account, session, filesystem action or installed app is used.
   const row = { name: "codex/example/menu", agent: "codex", state: "running", status: "ready", run_id: "menu-run", conversation_id: "menu-conversation", cwd: "/example/menu" };
   applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }], upserts: [{ computer: "", key: "run:menu-run", row }] });
   const session = toSession("", "run:menu-run", row);
-  const folder = deferred<unknown>(), inspect = deferred<unknown>(), clear = deferred<unknown>();
-  const native = window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string) => Promise<unknown> } };
-  native.__TAURI_INTERNALS__ = { invoke: (command) => {
-    if (command === "session_folder_status") return folder.promise;
+  const inspect = deferred<unknown>(), clear = deferred<unknown>();
+  const native = window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string, args?: unknown) => Promise<unknown> } };
+  const opened: unknown[] = [];
+  native.__TAURI_INTERNALS__ = { invoke: (command, args) => {
+    check(command !== "session_folder_status", "session row unexpectedly checked folders");
     if (command === "inspect_session") return inspect.promise;
     if (command === "composer_clear_control") return clear.promise;
+    if (command === "session_folder_open") { opened.push(args); return Promise.resolve(null); }
     return Promise.reject(new Error(`Unexpected native command: ${command}`));
   } };
   applySkin(skins[0]);
   await sample("session async reads", () => sessionContextMenu(new MouseEvent("contextmenu", { clientX: innerWidth - 12, clientY: innerHeight - 12, button: 2 }), session), async () => {
     await sleep(40);
     check(!!menu() && !painted(), "session async reads: painted before final capabilities");
-    folder.resolve({ folder: true, shell: true, folder_hint: "" });
+    inspect.resolve({ run_id: row.run_id, conversation_id: row.conversation_id, terminal_supported: true });
     await sleep(40);
-    check(!painted(), "session async reads: painted before inspection and Clear finished");
-    inspect.resolve({ run_id: row.run_id, conversation_id: row.conversation_id, fork_supported: true });
+    check(!painted(), "session async reads: painted before Clear finished");
     clear.resolve({ enabled: true, reason: "", run: row.run_id, conversation: row.conversation_id });
   });
-  for (const label of ["Open folder", "Clear session…"]) {
+  for (const label of ["Open terminal", "Open folder", "Clear session…"]) {
     const button = buttons().find((b) => b.textContent?.trim() === label);
     check(button && button.getAttribute("aria-disabled") !== "true", `${label}: final state missing`);
   }
   const slowRow = { ...row, name: "codex/example/slow-menu", run_id: "slow-menu-run", conversation_id: "slow-menu-conversation" };
   applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key: "run:slow-menu-run", row: slowRow }] });
   const slowSession = toSession("", "run:slow-menu-run", slowRow);
-  const slowFolder = deferred<unknown>(), slowInspect = deferred<unknown>(), slowClear = deferred<unknown>();
-  native.__TAURI_INTERNALS__ = { invoke: (command) => {
-    if (command === "session_folder_status") return slowFolder.promise;
+  const slowInspect = deferred<unknown>(), slowClear = deferred<unknown>();
+  native.__TAURI_INTERNALS__ = { invoke: (command, args) => {
+    check(command !== "session_folder_status", "slow session row unexpectedly checked folders");
     if (command === "inspect_session") return slowInspect.promise;
     if (command === "composer_clear_control") return slowClear.promise;
+    if (command === "session_folder_open") { opened.push(args); return Promise.resolve(null); }
     return Promise.reject(new Error(`Unexpected native command: ${command}`));
   } };
   await sample("stalled inspection opens within bound", () => sessionContextMenu(new MouseEvent("contextmenu", { clientX: innerWidth - 12, clientY: innerHeight - 12, button: 2 }), slowSession), async () => {
@@ -117,22 +119,37 @@ async function run() {
     await sleep(230);
     check(!!painted(), "stalled inspection: no menu after the preparation bound");
     buttons()[1]?.focus(); const focused = document.activeElement;
-    slowFolder.resolve({ folder: true, shell: true, folder_hint: "" });
     slowClear.resolve({ enabled: true, reason: "", run: slowRow.run_id, conversation: slowRow.conversation_id });
     await frame(); await frame();
-    for (const label of ["Open folder", "Clear session…"]) {
+    for (const label of ["Open terminal", "Clear session…"]) {
       const button = buttons().find((b) => b.textContent?.trim() === label);
       check(button && button.getAttribute("aria-disabled") !== "true", `${label}: blocked behind stalled inspection`);
     }
     check(document.activeElement === focused, "partial replies stole keyboard focus");
-    const fork = buttons().find((b) => b.textContent?.trim() === "Fork session…"), checking = fork?.title;
+    const terminal = buttons().find((b) => b.textContent?.trim() === "Open terminal");
     await sleep(80);
-    slowInspect.resolve({ run_id: slowRow.run_id, conversation_id: slowRow.conversation_id, fork_supported: true });
+    slowInspect.resolve({ run_id: slowRow.run_id, conversation_id: slowRow.conversation_id, terminal_supported: false, cwd: "/example/new folder" });
     await frame(); await frame();
-    check(fork?.title !== checking, "late inspection did not update its existing button");
+    check(terminal?.getAttribute("aria-disabled") === "true" && terminal.isConnected, "late inspection did not update its existing button");
     check(document.activeElement === focused, "late inspection stole keyboard focus");
   }, 260); // 180 ms budget plus frame/timer scheduling allowance.
+  check(!opened.length, "menu preparation opened a folder");
+  buttons().find((b) => b.textContent?.trim() === "Open folder")?.click();
+  const request = opened[0] as { kind: string; input: import("../store/sessionFolders").FolderRequest } | undefined;
+  check(!menu() && opened.length === 1 && request?.kind === "folder" && request.input.directory === "/example/new folder"
+    && request.input.target.run_id === slowRow.run_id && request.input.target.conversation_id === slowRow.conversation_id,
+    "Open folder did not use the inspected context row");
   delete native.__TAURI_INTERNALS__;
+  // The project filter and folder destinations share the same bounded window.
+  await sample("large project filter", () => setMenu({
+    x: innerWidth - 10, y: innerHeight - 10, items: [{ label: "All projects" }],
+    projects: { length: 5000, at: i => ({ label: "Project " + (i + 1) }) },
+  }));
+  check(buttons().length < 25, "project filter mounted the whole catalog");
+  buttons()[0]?.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+  await frame();
+  check(document.activeElement?.textContent?.trim() === "Project 5000", "project filter could not reach the last choice");
+  check(buttons().length < 25, "project filter lost its bound on navigation");
   // Every other context/dropdown caller shares this exact layer and CSS.
   for (const skin of skins.slice(0, 2)) {
     applySkin(skin);

@@ -1,4 +1,5 @@
 import type { ActivityEvent, ClaudeNativeInput, EventAttachment, LocalMessage, TerminalOutboxReceipt, Reply } from "../../types";
+import { MAX_MESSAGE_ATTACHMENTS } from "../../attachmentLimits";
 import { eventKey, inheritedEvent, opencodePromptId } from "../../store/activity";
 import type { ActivityItem, InboxItem, LocalItem, MediaMessage, OutboxItem, RouteLine, ToolEvent, TranscriptItem, VoiceState } from "./types";
 import type { RouteActivity } from "../../store/questionRouteActivity";
@@ -190,7 +191,7 @@ function dshPromptMatch(event: ActivityEvent, request: string, message: unknown,
 
 /** Files are addressed by the original request and native receipt index. */
 export function receiptFiles(id: string, files: unknown): files is EventAttachment[] {
-  return Array.isArray(files) && files.length <= 8 && files.every((file, index) =>
+  return Array.isArray(files) && files.length <= MAX_MESSAGE_ATTACHMENTS && files.every((file, index) =>
     file && typeof file === "object" && file.request_id === id && file.index === index
     && typeof file.name === "string" && typeof file.mime === "string" && typeof file.reference === "string"
     && typeof file.bytes === "number" && Number.isFinite(file.bytes) && file.bytes >= 0);

@@ -1,0 +1,11 @@
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+index d167af8b7515..97303c28ba59 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+@@ -4021,5 +4021,5 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+             val revision = UUID.randomUUID().toString(); val detachedId = UUID.randomUUID().toString()
+             try {
+-                require(origin.attachments.size + uris.size <= AttachmentPolicy.MAX_FILES) { "Attach at most 8 files." }
++                require(origin.attachments.size + uris.size <= AttachmentPolicy.MAX_FILES) { AttachmentPolicy.FILE_LIMIT_MESSAGE }
+                 for (uri in uris) added += attachmentStore.importDocument(uri, origin.attachments + added)
+                 val newIds = added.map { it.id }.toSet()

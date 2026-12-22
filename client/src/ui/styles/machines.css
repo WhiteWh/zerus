@@ -63,6 +63,8 @@
   .mach-retry-field input { width: 80px; }
   .mach-retry-defaults { font-size: var(--fs-xs); }
   .mach-effective { padding: 8px 10px; border-radius: var(--z-radius-md); background: var(--z-color-tile); border: 1px solid var(--z-color-card-border); font-size: var(--fs-sm); line-height: 1.5; color: var(--z-color-text-2); }
+  .mach-effective .set-spinner { margin-inline-start: 8px; vertical-align: middle; visibility: hidden; animation-play-state: paused; }
+  .mach-effective[aria-busy="true"] .set-spinner { visibility: visible; transition: visibility 0s 200ms; animation-play-state: running; }
   .mach-log { margin: 0; padding: 10px 12px; max-height: 200px; overflow: auto; border-radius: var(--z-radius-md); background: var(--z-color-terminal-bg); color: var(--z-color-terminal-fg); font-family: var(--z-font-mono); font-size: var(--fs-xs); white-space: pre-wrap; }
   .mach-phones { margin-top: 14px; padding-top: 6px; border-top: 1px solid var(--z-color-divider); }
 

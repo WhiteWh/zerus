@@ -1,7 +1,7 @@
-import { createComputed, createMemo, createRoot, createSignal, on, untrack, type Accessor } from "solid-js";
+import { batch, createComputed, createMemo, createRoot, createSignal, on, untrack, type Accessor } from "solid-js";
 import { machineChange, machinePickKey, machineSsh } from "../bridge";
 import { toast } from "./notices";
-import type { MachineChangeRequest, MachineConnection, MachineReference, MachinesView, WslProfile } from "../types";
+import type { Effective, MachineChangeRequest, MachineConnection, MachineReference, MachinesView, WslProfile } from "../types";
 import { loadMachines, machinesPage } from "./machines";
 import { fleetRefresh } from "../bridge";
 import { tr } from "../i18n";
@@ -15,9 +15,35 @@ const blank = (): MachineDraft => ({ alias: "", transport: "ssh", wsl: null, tes
 export interface MachineTools { pickKey: () => Promise<string | null>; ssh: (reference: MachineReference) => Promise<string | null> }
 const aliasValid = (alias: string) => /^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,79}$/.test(alias);
 
+/** A selection still starts a fresh SSH read. While it runs, only reuse
+ * display hints from the same saved connection, never as editable values. */
+function connectionDetails(view: Accessor<MachinesView>, selected: Accessor<string>) {
+  const saved = new Map<string, Effective>();
+  let revision: string | undefined, local: string | undefined;
+  return createMemo(() => {
+    const snapshot = view(), alias = selected(), reply = snapshot.effective;
+    if (!snapshot.loaded || !snapshot.connection_revision || snapshot.connection_revision !== revision || snapshot.local !== local) {
+      saved.clear();
+      revision = snapshot.connection_revision;
+      local = snapshot.local;
+    }
+    // Bound the cache to the current native machine list (at most 64).
+    const peers = new Set(snapshot.machines.map(row => row.alias));
+    for (const key of saved.keys()) if (!peers.has(key)) saved.delete(key);
+    if (!snapshot.loaded || !peers.has(alias)) return;
+    if (reply && !reply.pending && reply.alias === alias) {
+      if (reply.error) saved.delete(alias);
+      else if (revision) saved.set(alias, reply);
+      return reply;
+    }
+    return saved.get(alias);
+  });
+}
+
 /** One page draft, one explicit write. Reads never replace unsaved fields. */
 export function createMachineEditor(view: Accessor<MachinesView>, write: (request: MachineChangeRequest) => Promise<void>, reload: (force?: boolean) => Promise<unknown>, changed: () => Promise<unknown>, tools?: MachineTools) {
   const [selected, setSelected] = createSignal(new URLSearchParams(location.search).get("machine") ?? LOCAL_MACHINE);
+  const effective = connectionDetails(view, selected);
   const [draft, setDraft] = createSignal<MachineDraft>(blank());
   const [writing, setWriting] = createSignal(false);
   const [tool, setTool] = createSignal<"key" | "ssh">();
@@ -45,7 +71,7 @@ export function createMachineEditor(view: Accessor<MachinesView>, write: (reques
       transport: row?.transport ?? "ssh", wsl: row?.wsl ?? null, test_runner: row?.test_runner ?? "",
       hostname: row?.hostname ?? "", user: row?.user ?? "", port: row?.port ? String(row.port) : "", identity_file: row?.identity_file ?? "", enabled: row?.enabled ?? true, revision: view().connection_revision ?? "" });
   };
-  const apply = (next: string) => { setSelected(next); seed(next); setNotice(undefined); };
+  const apply = (next: string) => batch(() => { setSelected(next); seed(next); setNotice(undefined); });
   const edit = <K extends keyof MachineDraft>(key: K, value: MachineDraft[K]) => {
     if (editingLocked() || selected() === LOCAL_MACHINE) return;
     setDraft((old) => ({ ...old, [key]: value, dirty: true }));
@@ -139,7 +165,7 @@ export function createMachineEditor(view: Accessor<MachinesView>, write: (reques
     if (selected() !== LOCAL_MACHINE && !isNew() && !view().machines.some((m) => m.alias === selected())) apply(LOCAL_MACHINE);
     else seed(selected());
   }));
-  return { selected, draft, notice, prompt, busy, editingLocked, refresh, isNew, valid, validAlias, validPort, canReset, duplicate, edit, setTransport, editWsl, choose, save, reset, remove, confirm, cancel, pickKey, openSsh, clearNotice: () => setNotice(undefined) };
+  return { selected, draft, effective, notice, prompt, busy, editingLocked, refresh, isNew, valid, validAlias, validPort, canReset, duplicate, edit, setTransport, editWsl, choose, save, reset, remove, confirm, cancel, pickKey, openSsh, clearNotice: () => setNotice(undefined) };
 }
 
 export const machineEditor = createRoot(() => createMachineEditor(machinesPage, machineChange, loadMachines, fleetRefresh, {

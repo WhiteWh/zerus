@@ -39,6 +39,31 @@ existing Rust copy. Installation does not start or switch a gateway. Follow the
 explicit [per-computer cutover](../../../docs/mobile-deployment.md#move-a-computer-to-the-rust-connector)
 procedure; existing Python gateways remain supported until they move.
 
+In encrypted workspaces, the local computer publishes before peer discovery.
+Each successful local refresh can start one guarded inventory and a complete
+route manifest. Up to four peers collect listings concurrently. Their uploads
+run one at a time in completion order and recheck each binding before release.
+Local refreshes continue while that batch runs. The connector waits one poll
+interval after polling peers, then uses the next successful local refresh.
+It never queues missed polls or sends a partial manifest that would withdraw
+the other routes.
+
+On Unix, each inventory checks the login shell, CLI and machine identity.
+On compatible POSIX routes the connector can use a [single SSH command for
+frequent reads](../../../docs/mobile-architecture.md#one-hop-implementation-contract).
+The remote helper must first return its protocol version and the expected
+machine UUID on that connection. Other calls keep the separate capability
+probe. Both paths reload the enabled route and compare connection options
+before sending input. The remote helper verifies the machine at dispatch.
+No failed handshake retries the operation.
+
+When both CLIs advertise `mobile-peer-catalog-v1` and the peer supports task
+exchange, one guarded read collects projects, task digests and, when due,
+the account catalog. The peer accepts only the fixed projections and no
+input. Older peers and failed batch reads fall back to the individual calls.
+Phone support for [compressed computer snapshots](../../../docs/encrypted-workspaces.md#compressed-computer-snapshots)
+is negotiated independently for each encrypted reader.
+
 With native `hooks-health-v1`, `hooks_status` reads content-free configuration and
 observed-callback metadata for an exact current session/run/conversation. Unknown
 native trust/effective settings remain unknown. No account-wide or repair call
@@ -177,6 +202,28 @@ when it saves space after base64url encoding. In that case the result is
 receipt. The phone verifies the envelope before expanding at most 1 MiB.
 Earlier gateways and recovery before sealing may send the original full
 receipt. Once sealed, exact retries reuse the stored ciphertext.
+
+### Encrypted snapshot refresh
+
+Every successful v2 heartbeat posts the route manifest and complete presence
+and notification signals, including withdrawals. The connector also checks
+each reader's current authorization. After an explicit successful snapshot
+acknowledgement, an unchanged route and recipient can skip the full encrypted
+upload until the first heartbeat at or after 30 seconds. This does not delay
+new replies, questions, session changes, read state or membership changes.
+
+For ordinary listings, only host metrics and each row's goal observation
+clock are ignored when comparing the prepared packet. Every upload retains
+the original values. Tiered inventory compares the exact packet, including
+its retained revision. The comparison also covers the current membership,
+recipient identity, reader opt-in and deadline.
+
+The connector keeps at most 4,096 acknowledgements in memory, one per journal
+snapshot slot. A failed heartbeat clears them. Withdrawal discards the
+affected slots. After restart the connector publishes a full snapshot even
+if it can reuse the journal's ciphertext. An unconfirmed upload invalidates
+the previous acknowledgement before any retry. The relay and phone formats
+are unchanged.
 
 ### Opt-in encrypted inventory
 
@@ -360,7 +407,7 @@ One tokio `current_thread` runtime runs two loops, as Python's two tasks do:
   `mobile_projects` (`swarm get` every 15 s, kept stale after a failure),
   `mobile_accounts` (`account ls` every 30 s and one background `account
   inspect` at a time, each account at most every 300 s), `mobile_attention`
-  on two live tracked Codex sessions per heartbeat and `mobile_capabilities`.
+  on live tracked Codex sessions and `mobile_capabilities`.
   Every other listing key is forwarded, as Python forwards it;
   `test_bb_heartbeat` fails on any key nobody reviewed. A heartbeat beyond the
   relay's 1 MiB or JSON limits is not sent. On a computer whose `hgs --help`
@@ -375,6 +422,20 @@ One tokio `current_thread` runtime runs two loops, as Python's two tasks do:
   timer for `away_N`. Before then, after the stream ends (restarted after
   5, 15 and 60 s, then every 5 minutes), for peers and for requests routed to
   this computer, it runs `ls` as before. Windows hosts keep `ls`.
+- **Encrypted local snapshots** use a fresh guarded listing even when watch
+  is available. On Linux and macOS with paged archives and the exact
+  `Mobile listing ABI: guarded-snapshot-v1` help line, the connector reads
+  `mobile identity` on first use and runs
+  `hgs --expect-machine UUID ls --json --local --no-archives --mobile-snapshot`.
+  Each call verifies the UUID and must return it in `guarded_snapshot_v1`.
+  A failed observation triggers a fresh identity check. A changed machine
+  stops the connector generation. Older CLIs keep the separate identity read.
+  The listing skips ended-launch evidence and may include `mobile_attention_v1`
+  from the current question index. Each complete set has at most 64 items
+  containing only question ID and hash (1–256 bytes each) and an optional
+  true flag. An empty set clears cached cards. Missing or invalid sets, peers
+  and older CLIs use the rotating fallback of up to two inspections per
+  heartbeat. Both versioned fields stay local. Answer checks are unchanged.
 - **Requests**: upload undelivered receipts, then long-poll
   (`wait=1` until the first capability probe, else 25) and run each claimed
   request in claim order, then upload again. The probe reads `hgs --help`

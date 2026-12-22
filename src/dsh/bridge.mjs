@@ -16,6 +16,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 
 export const name = 'hgs-native-dsh';
+const MAX_MESSAGE_ATTACHMENTS = 32;
 
 // zerus-ppd26. One host serves every DeepSeek session of its agent home, so
 // its own environment names no session: hgs starts it without the markers of
@@ -472,8 +473,8 @@ export function apply(ctx, config) {
     if (!agent) throw new Error('Resume this session before attaching files');
     const uploads = fileUploadService();
     if (!uploads) throw new Error('This DeepSeek host does not support file attachments');
-    if (!Array.isArray(p.files) || p.files.length === 0 || p.files.length > 8)
-      throw new Error('Expected 1 to 8 DeepSeek file attachments');
+    if (!Array.isArray(p.files) || p.files.length === 0 || p.files.length > MAX_MESSAGE_ATTACHMENTS)
+      throw new Error(`Expected 1 to ${MAX_MESSAGE_ATTACHMENTS} DeepSeek file attachments`);
     let total = 0;
     for (const file of p.files) {
       const data = file?.data;

@@ -3,16 +3,17 @@ package app.zerus.mobile
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 internal const val OUTGOING_WARNING_DISMISSAL_NOTICE =
-    "This only removes the warning from this phone. Delivery may still be confirmed later."
+    "Dismiss to send other messages. The original stays in Drafts under Outgoing messages and can still be confirmed."
 
 @Composable internal fun OutgoingRecovery(message: OutgoingMessage, checking: Boolean, onCheck: () -> Unit, onReview: () -> Unit,
     dismissing: Boolean = false) {
@@ -30,8 +31,9 @@ internal const val OUTGOING_WARNING_DISMISSAL_NOTICE =
                 if (checking) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Default.Refresh, "Check previous message delivery")
             }
-            IconButton(onClick = onReview, enabled = !dismissing, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Default.MoreVert, "Review previous message")
+            TextButton(onClick = onReview, enabled = !dismissing,
+                modifier = Modifier.semantics { contentDescription = "Review previous message" }) {
+                Text("Review")
             }
         }
     }

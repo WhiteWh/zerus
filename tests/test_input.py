@@ -1846,6 +1846,22 @@ while True: signal.pause()
         self.assertIn("Inspect the attached image at", receipt["submitted_text"])
         self.assertIn(str(path), receipt["submitted_text"])
 
+    def test_message_file_limit_and_last_attachment_round_trip(self):
+        files = [dict(name=f"shot-{i}.png", mime="image/png", reference=f"[Image #{i}]",
+                      data_base64=base64.b64encode(bytes([i])).decode()) for i in range(1, 34)]
+        self.assertIn("32 attachments", self.send(self.payload(attachments=files), success=False))
+        self.assertFalse(self.received())
+        receipt = self.send(self.payload(text="[Image #32]", attachments=files[:32]))
+        self.assertEqual(len(receipt["attachments"]), 32)
+        self.assertEqual(receipt["submitted_text"].count("Inspect the attached image at"), 32)
+        history = json.loads(subprocess.check_output([str(HGS), "inspect", self.name], env=self.env))
+        public = history["attachment_messages"][0]["attachments"]
+        self.assertEqual([f["index"] for f in public], list(range(32)))
+        result = json.loads(subprocess.check_output([
+            str(HGS), "attachment", self.name, "--request", receipt["request_id"],
+            "--index", "31", "--conversation", self.conversation_id], env=self.env))
+        self.assertEqual(result["data_base64"], files[31]["data_base64"])
+
     def test_attachment_history_fetch_and_conversation_binding(self):
         data=b"downloaded attachment"
         payload=self.payload(text="",attachments=[dict(name="file.txt",mime="text/plain",data_base64=base64.b64encode(data).decode())])

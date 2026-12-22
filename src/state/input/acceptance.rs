@@ -486,7 +486,9 @@ pub(in crate::state) fn pending_zerus_submission(record: &Value) -> Option<Value
     let text = receipt["text"].as_str()?;
     let (sender, _, _) = crate::session_reference::sender_message(text)?;
     let files = receipt["attachments"].as_array()?;
-    if files.len() > 8 || attachments::terminal_text(text, files) != receipt["submitted_text"] {
+    if files.len() > attachments::MAX_ATTACHMENTS
+        || attachments::terminal_text(text, files) != receipt["submitted_text"]
+    {
         return None;
     }
     Some(json!({"request_id":receipt["request_id"],"run_id":receipt["run_id"],

@@ -7,8 +7,11 @@ use std::fs::OpenOptions;
 #[cfg(all(test, unix))]
 use std::fs;
 use std::io::{Read, Write};
+pub(super) use zerus_client_core::attachments::MAX_ATTACHMENTS;
+use zerus_client_core::attachments::{MAX_ATTACHMENT_BYTES, MAX_TOTAL_BYTES};
+
 const ATTACHMENT_TARGET_CHANGED: &str = "Session changed; drop the files again in its Terminal";
-const MAX_FILE: u64 = 10 * 1024 * 1024;
+const MAX_FILE: u64 = MAX_ATTACHMENT_BYTES as u64;
 
 fn receipt(path: &Path) -> Result<Value> {
     let file = crate::platform::refuse_link(OpenOptions::new().read(true))
@@ -129,7 +132,7 @@ pub(super) fn terminal_text(text: &str, files: &[Value]) -> String {
 }
 
 pub(super) fn public_files(receipt: &Value) -> Vec<Value> {
-    receipt["attachments"].as_array().into_iter().flatten().take(8).enumerate()
+    receipt["attachments"].as_array().into_iter().flatten().take(MAX_ATTACHMENTS).enumerate()
         .map(|(index,file)|json!({"request_id":receipt["request_id"],"index":index,"name":file["name"],"mime":file["mime"],"bytes":file["bytes"],"reference":file["reference"]})).collect()
 }
 fn message_text(receipt: &Value) -> String {
@@ -515,8 +518,8 @@ pub(super) fn prepare_native(request: &Value) -> Result<NativeStage> {
     let files = request["attachments"]
         .as_array()
         .ok_or("Invalid attachments")?;
-    if files.len() > 8 {
-        return Err("At most 8 attachments are allowed".into());
+    if files.len() > MAX_ATTACHMENTS {
+        return Err(format!("At most {MAX_ATTACHMENTS} attachments are allowed"));
     }
     let request_id = uuid::Uuid::parse_str(string(request, "request_id"))
         .map_err(|_| "Invalid attachment request")?;
@@ -538,7 +541,7 @@ pub(super) fn prepare_native(request: &Value) -> Result<NativeStage> {
             .decode(data)
             .map_err(|_| "Invalid attachment data")?;
         total += bytes.len();
-        if bytes.is_empty() || bytes.len() > MAX_FILE as usize || total > 20 * 1024 * 1024 {
+        if bytes.is_empty() || bytes.len() > MAX_FILE as usize || total > MAX_TOTAL_BYTES {
             return Err("Attachments exceed the size limit".into());
         }
         private_dir(dir)?;
@@ -660,7 +663,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let index = flag("--index")
         .parse::<usize>()
         .map_err(|_| "Invalid attachment index")?;
-    if index >= 8 {
+    if index >= MAX_ATTACHMENTS {
         return Err("Invalid attachment index".into());
     }
     // zerus-ucck P3c: the conversation it names selects among sessions that

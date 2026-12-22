@@ -1,5 +1,6 @@
 import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Icon } from "../lib/icons";
+import { projectWindow } from "./project-window";
 import { ProviderGlyph } from "../sessions/SessionCard";
 import { agentKind } from "../../store/catalog";
 import { menuItemActivates } from "../sessions/actions-ui";
@@ -98,16 +99,7 @@ function ProjectMenu(props: { options: ProjectOptions; items: MenuEntry[] }) {
   let scroll!: HTMLDivElement, header!: HTMLDivElement;
   const [offset, setOffset] = createSignal(0);
   const [focused, setFocused] = createSignal(-1);
-  const indices = createMemo(() => {
-    const n = props.options.length;
-    const start = Math.max(0, Math.min(offset(), n - page) - 3);
-    const end = Math.min(n, start + page + 6);
-    const result = Array.from({ length: end - start }, (_, i) => start + i);
-    const keep = focused();
-    if (keep >= 0 && keep < start) result.unshift(keep);
-    if (keep >= end && keep < n) result.push(keep);
-    return result;
-  });
+  const indices = createMemo(() => projectWindow(props.options.length, offset(), page, focused()));
   const navigate = (e: KeyboardEvent) => {
     const last = props.options.length - 1;
     const current = focused();

@@ -1578,8 +1578,8 @@ mod tests {
     #[test]
     fn maximum_legal_payload_expands_each_hostile_attachment_path_once() {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let encoded = STANDARD.encode(vec![b'x'; MAX_TOTAL / 8]);
-        let references: Vec<_> = (1..=8).map(|i| format!("[File #{i}]")).collect();
+        let encoded = STANDARD.encode(vec![b'x'; MAX_TOTAL / MAX_ATTACHMENTS]);
+        let references: Vec<_> = (1..=MAX_ATTACHMENTS).map(|i| format!("[File #{i}]")).collect();
         let label_text = references.join(" ");
         let mut text = label_text.repeat(MAX_TEXT / label_text.len() + 1);
         text.truncate(MAX_TEXT);
@@ -1600,10 +1600,14 @@ mod tests {
         );
         let paths: Vec<_> = references.iter().enumerate().map(|(i, reference)|json!({
             "name":format!("file-{i}.txt"),"mime":"text/plain","reference":reference,
-            "path":format!("/private/{}file-{i}.txt", "\\\"".repeat(1900)),"bytes":MAX_TOTAL/8,
+            "path":format!("/private/{}file-{i}.txt", "\\\"".repeat(1900)),"bytes":MAX_TOTAL/MAX_ATTACHMENTS,
         })).collect();
-        let (submitted, pasted) = payload.terminal_text(&paths, "codex");
-        assert!(pasted.len() <= 1 << 20);
+        let (submitted, _) = payload.terminal_text(&paths, "codex");
+        for agent in crate::state::AGENTS {
+            let (text, pasted) = payload.terminal_text(&paths, agent);
+            assert_eq!(text, submitted, "{agent}");
+            assert!(pasted.len() <= 1 << 20, "{agent}");
+        }
         for path in &paths {
             let escaped = serde_json::to_string(&path["path"]).unwrap();
             assert_eq!(submitted.matches(&escaped).count(), 1);
@@ -1637,8 +1641,8 @@ mod tests {
         request["text"] = json!("x".repeat(MAX_TEXT + 1));
         assert!(Payload::parse(&serde_json::to_vec(&request).unwrap()).is_err());
         request["text"] = json!("");
-        request["attachments"][7]["data_base64"] =
-            json!(STANDARD.encode(vec![b'x'; MAX_TOTAL / 8 + 1]));
+        request["attachments"][MAX_ATTACHMENTS - 1]["data_base64"] =
+            json!(STANDARD.encode(vec![b'x'; MAX_TOTAL / MAX_ATTACHMENTS + 1]));
         assert!(Payload::parse(&serde_json::to_vec(&request).unwrap()).is_err());
         request["attachments"] = json!([]);
         request["text"] = json!("x");

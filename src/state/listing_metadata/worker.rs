@@ -1,6 +1,7 @@
 //! One certificate-aware worker per root. An older resident worker may own
 //! the original lease and publish to the compatibility index independently.
 use super::*;
+use super::accounting::Accounting;
 use fs2::FileExt;
 use std::{
     process::{Command, Stdio},
@@ -105,13 +106,31 @@ pub(in crate::state) fn request(root: &Path) {
 /// Keep the common mutation fence usable when no older publisher is present.
 /// Legacy discovery is only needed to settle abandoned advisory intents.
 /// A verified empty cache can also spare the census a second open.
-fn maintain_shared(root: &Path, work: &mut Option<repair::Background>) -> anyhow::Result<bool> {
+fn maintain_shared(
+    root: &Path,
+    work: &mut Option<repair::Background>,
+    #[cfg(target_os = "macos")] idle: &mut Option<Connection>,
+) -> anyhow::Result<bool> {
     let read = Store::read(root).and_then(|store| {
-        Ok(store.db.query_row(
+        let flags = store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM intents), NOT EXISTS(SELECT 1 FROM sources)",
             [], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
-        )?)
+        )?;
+        // On Darwin, closing the last connection between hooks repeatedly
+        // checkpoints and recreates the shared WAL under the writer gate.
+        // Hand off to each fresh verified reader only after ending its
+        // transaction. Never reuse this handle for reads or hold a snapshot.
+        #[cfg(target_os = "macos")]
+        {
+            *idle = (store.db.execute_batch("ROLLBACK").is_ok() && store.db.is_autocommit())
+                .then_some(store.db);
+        }
+        Ok(flags)
     });
+    #[cfg(target_os = "macos")]
+    if read.is_err() {
+        *idle = None;
+    }
     if let Ok((false, empty)) = read {
         *work = None;
         return Ok(empty);
@@ -127,19 +146,35 @@ fn maintain_shared(root: &Path, work: &mut Option<repair::Background>) -> anyhow
             }
         }
         Ok((true, _)) | Err(_) => {
-            repair::background_at(root, work)?;
+            repair::settle_abandoned(root, work)?;
         }
         Ok((false, _)) => (),
     }
     Ok(false)
 }
-fn status(root: &Path, index: store::Index, state: &str, reason: &str) {
+fn status(root: &Path, index: store::Index, state: &str, reason: &str, accounting: &Accounting) {
     let write = || -> anyhow::Result<()> {
         let dir = index.directory(directory(root)?)?;
-        let value = json!({"version":1,"state":state,"reason":reason.chars().take(512).collect::<String>(),"at":now()});
-        checked(dir.replace_file("worker-status.json", format!("{value}\n").as_bytes()))
+        let mut value = json!({
+            "version":1, "state":state, "reason":reason.chars().take(512).collect::<String>(),
+            "at":now(), "accounting":accounting,
+        });
+        let mut bytes = format!("{value}\n");
+        if bytes.len() > 4096 {
+            // Escaping a long error can exhaust the status reader's budget.
+            value.as_object_mut().unwrap().remove("accounting");
+            bytes = format!("{value}\n");
+        }
+        checked(dir.replace_file("worker-status.json", bytes.as_bytes()))
     };
     let _ = write();
+}
+
+fn reconcile_ready(root: &Path, reconciliation: &mut reconcile::Reconcile) {
+    if let Ok(Some(_legacy)) = directory(root).and_then(|dir| take(&dir, LEGACY_LEASE)) {
+        // This optional work owns no display transaction or gate.
+        let _ = reconciliation.step(root);
+    }
 }
 
 pub(in crate::state) fn entry() -> Result<i32> {
@@ -163,16 +198,25 @@ pub(in crate::state) fn entry() -> Result<i32> {
             return Ok(0);
         }
         let index = store::Index::Certified;
-        let mut work = None;
+        let mut work: Option<repair::Background> = None;
+        #[cfg(target_os = "macos")]
+        let mut idle = None;
+        #[cfg(target_os = "macos")]
+        let mut active = Instant::now();
         let mut compatibility = None;
+        #[cfg(target_os = "macos")]
+        let mut shared_reader = None;
         let mut reconciliation = reconcile::Reconcile::default();
         let mut census_pause = Instant::now();
         let mut empty_cache = false;
         let mut last_state = String::new();
-        let mut cloned_rows = std::env::var_os("ZERUS_WATCH_PROFILE").map(|_| {
-            eprintln!(r#"ZERUS_LISTING_ACCOUNTING={{"cut":null,"cloned_rows":0}}"#);
-            0usize
-        });
+        let mut accounting = Accounting::new();
+        let mut dirty = false;
+        let mut last_status = Instant::now();
+        let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
+        if profile {
+            accounting.profile(None);
+        }
         loop {
             checked(root.verify())?;
             checked(coverage.verify())?;
@@ -188,11 +232,42 @@ pub(in crate::state) fn entry() -> Result<i32> {
             // Reuse a negative hint only between productive slices of the
             // same short burst. A new writer then costs a raw binding read.
             // Publication still checks the current canonical mutation fence.
-            let skip_seeds = (empty_cache && census_pause.elapsed() < CENSUS_BURST)
-                || maintain_shared(&root.path, &mut compatibility).unwrap_or(false);
+            let shared = if empty_cache && census_pause.elapsed() < CENSUS_BURST {
+                Ok(true)
+            } else {
+                maintain_shared(
+                    &root.path, &mut compatibility,
+                    #[cfg(target_os = "macos")]
+                    &mut shared_reader,
+                )
+            };
+            #[cfg(target_os = "macos")]
+            let observation = {
+                let previous = idle.take();
+                let quiet = work.as_ref().filter(|w| !empty_cache && shared.is_ok()
+                    && compatibility.is_none() && w.quiet());
+                let sample = quiet.and_then(|_| IdlePublication::after_activity(&root.path, active, Instant::now()));
+                if let Some((background, old)) = quiet.zip(previous)
+                    .filter(|(_, old)| sample.as_ref().is_some_and(|new| new.quiet_since(old)))
+                {
+                    // Skip only the certified writer. No event was consumed.
+                    // Continue compatibility, reconciliation and native waits.
+                    idle = Some(old);
+                    reconcile_ready(&root.path, &mut reconciliation);
+                    background.wait_for_activity();
+                    census_pause = Instant::now();
+                    continue;
+                }
+                sample
+            };
+            let skip_seeds = shared.unwrap_or(false);
             empty_cache = false;
             match repair::background_with_hint(&root.path, index, &mut work, skip_seeds) {
                 Ok(stats) => {
+                    #[cfg(target_os = "macos")]
+                    if !stats.complete || stats.published_cut.is_some() || stats.wal_busy {
+                        active = Instant::now();
+                    }
                     anyhow::ensure!(
                         stats.entries <= 256
                             && stats.rows <= 128
@@ -200,13 +275,16 @@ pub(in crate::state) fn entry() -> Result<i32> {
                             && stats.seed_bytes <= 512 << 10,
                         "Metadata worker step exceeded its bound"
                     );
-                    if let Some(total) = &mut cloned_rows {
-                        *total = total.saturating_add(stats.cloned_rows);
-                        // The cut comes back from the same successful commit
-                        // as this step's counts, including a zero-clone publish.
-                        if let Some(cut) = &stats.published_cut {
-                            eprintln!("ZERUS_LISTING_ACCOUNTING={}", serde_json::json!({"cut": cut, "cloned_rows": total}));
-                        }
+                    if stats.continuing {
+                        // This was an incomplete native drain. No new
+                        // publication or census has started.
+                        thread::yield_now();
+                        continue;
+                    }
+                    dirty |= stats.started.is_some() || stats.cloned_rows != 0;
+                    accounting.record(&stats);
+                    if profile && stats.published_cut.is_some() {
+                        accounting.profile(stats.published_cut.as_ref());
                     }
                     let state = if stats.complete {
                         "ready"
@@ -215,17 +293,22 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     } else {
                         "building"
                     };
-                    if last_state != state {
-                        status(&root.path, index, state, "");
+                    // A small generation can complete in one ready -> ready
+                    // slice. Coalesce those samples without writing per event.
+                    if last_state != state || (dirty && last_status.elapsed() >= Duration::from_secs(30)) {
+                        status(&root.path, index, state, "", &accounting);
+                        last_status = Instant::now();
+                        dirty = false;
                         last_state = state.into();
                     }
                     if stats.complete {
-                        if let Ok(Some(_legacy)) =
-                            directory(&root.path).and_then(|dir| take(&dir, LEGACY_LEASE))
+                        #[cfg(target_os = "macos")]
+                        if stats.done && !stats.wal_busy && stats.published_cut.is_none()
+                            && stats.entries == 0 && work.as_ref().is_some_and(repair::Background::quiet)
                         {
-                            // This optional work owns no display transaction or gate.
-                            let _ = reconciliation.step(&root.path);
+                            idle = observation;
                         }
+                        reconcile_ready(&root.path, &mut reconciliation);
                     }
                     // A resident stream closes its gap before each new cut.
                     // Idle polling is fixed-size native metadata, never a census.
@@ -239,13 +322,17 @@ pub(in crate::state) fn entry() -> Result<i32> {
                         thread::yield_now();
                         continue;
                     }
-                    thread::sleep(Duration::from_millis(if stats.complete {
-                        200
-                    } else if stats.done {
-                        2000
+                    if let Some(background) = work.as_ref().filter(|_| stats.complete && !stats.wal_busy) {
+                        background.wait_for_activity();
                     } else {
-                        1
-                    }));
+                        thread::sleep(Duration::from_millis(if stats.wal_busy {
+                            50
+                        } else if stats.done {
+                            2000
+                        } else {
+                            1
+                        }));
+                    }
                     census_pause = Instant::now();
                 }
                 Err(error) => {
@@ -254,7 +341,7 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     let pending = publication_pending(&error);
                     if last_state != "unavailable" || !pending {
                         let _ = gap_at(&root.path, index);
-                        status(&root.path, index, "unavailable", &public_index_error(&error));
+                        status(&root.path, index, "unavailable", &public_index_error(&error), &accounting);
                     }
                     last_state = "unavailable".into();
                     work = None;
@@ -264,6 +351,33 @@ pub(in crate::state) fn entry() -> Result<i32> {
         }
     };
     run().map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shared_reader_keeps_the_wal_without_pinning_a_snapshot_or_writer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dir = checked(Directory::open(&root)).unwrap();
+    let cache = checked(dir.ensure_child("listing-metadata")).unwrap();
+    cache.replace_file("enabled", b"1\n").unwrap();
+    drop(Store::open(&root).unwrap());
+    let mut work = None;
+    let mut idle = None;
+    for _ in 0..2 {
+        assert!(maintain_shared(&root, &mut work, &mut idle).unwrap());
+        assert!(idle.as_ref().unwrap().is_autocommit());
+        let writer = Store::open(&root).unwrap();
+        assert!(writer.checkpoint().unwrap());
+        writer.db.execute("UPDATE meta SET serial=serial+1 WHERE id=1", []).unwrap();
+        drop(writer);
+        assert!(cache.path.join("index.sqlite3-wal").metadata().unwrap().len() > 0);
+    }
+    // Refuse the next read while another worker owns recovery.
+    let _legacy = take(&cache, LEGACY_LEASE).unwrap().unwrap();
+    cache.replace_file("disabled", b"1\n").unwrap();
+    assert!(!maintain_shared(&root, &mut work, &mut idle).unwrap());
+    assert!(idle.is_none());
 }
 
 #[cfg(all(test, target_os = "linux"))]

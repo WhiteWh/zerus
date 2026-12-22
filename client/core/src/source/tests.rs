@@ -115,6 +115,35 @@ fn consumer_owned_items_still_count_until_application_finishes() {
 }
 
 #[test]
+fn only_queued_catalog_deltas_wake_the_host_and_keep_the_permit() {
+    let (mut sender, receiver) = channel(Command::spawn);
+    let (signal, hints) = mpsc::channel();
+    sender.set_catalog_wake(Arc::new(move || signal.send(()).unwrap()));
+    let source = endpoint(&sender, "peer");
+    let send = |topic: &str| {
+        let frame = Box::new(Frame {
+            v: 1,
+            seq: 1,
+            body: zerus_watch_protocol::Body::Delta(zerus_watch_protocol::Delta {
+                topic: topic.into(),
+                cursor: 1,
+                upsert: vec![],
+                remove: vec![],
+            }),
+        });
+        let permit = sender.reserve(512, &AtomicBool::new(false)).unwrap();
+        source.frame(1, frame, Instant::now(), permit)
+    };
+    assert!(send("other"));
+    assert!(hints.try_recv().is_err());
+    assert!(send(zerus_watch_protocol::topic::CATALOG));
+    assert_eq!(hints.try_iter().count(), 1);
+    assert_eq!(sender.usage().bytes, 1024);
+    drop(receiver);
+    assert_eq!(sender.usage().bytes, 0);
+}
+
+#[test]
 fn frame_age_is_preserved_instead_of_renewed_at_consumption() {
     let (sender, receiver) = channel(Command::spawn);
     let received_at = Instant::now() - Duration::from_secs(60);

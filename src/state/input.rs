@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::time::Duration;
+use zerus_client_core::attachments::{
+    MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES as MAX_FILE, MAX_TOTAL_BYTES as MAX_TOTAL,
+};
 
 pub(super) const SEND_TARGET_CHANGED: &str = "session identity changed; refresh before sending";
 
@@ -36,8 +39,6 @@ pub(super) mod native_readiness;
 pub(in crate::state) struct PublicSend(());
 
 const MAX_TEXT: usize = 64 * 1024;
-const MAX_FILE: usize = 10 * 1024 * 1024;
-const MAX_TOTAL: usize = 20 * 1024 * 1024;
 const MAX_JSON: usize = 29 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -87,8 +88,8 @@ fn validate(request: &Request) -> Result<Vec<Vec<u8>>> {
     if zerus_client_core::send::is_terminal_command(&request.text) {
         return Err("use Terminal for slash commands and shell commands".into());
     }
-    if request.attachments.len() > 8 {
-        return Err("at most 8 attachments are allowed".into());
+    if request.attachments.len() > MAX_ATTACHMENTS {
+        return Err(format!("at most {MAX_ATTACHMENTS} attachments are allowed"));
     }
     if request.text.trim().is_empty() && request.attachments.is_empty() {
         return Err("message is empty".into());

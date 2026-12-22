@@ -254,10 +254,20 @@ notices. The send action explains a blocked submission on request; unknown
 delivery and saved-draft recovery remain visible. Each bubble shows Sending, Sent, Not sent, or
 Delivery unknown; unknown delivery blocks another send to the same conversation
 until its exact receipt or native delivery row confirms it, or an explicit review.
-Opening a verified conversation checks an uncertain message's saved receipt once;
-an unavailable receipt leaves it saved and never resends it. The composer identifies
-that original message with **Check delivery** and **Review**, leaving the next
-message's input hint clear. Sent means the computer accepted the
+A verified conversation checks the blocking message's receipt on opening or
+when delivery becomes uncertain. While the chat stays open, verified refreshes
+can check again after intervals of at least 10, 30 and 90 seconds. Checks never
+overlap or resubmit the message. **Check delivery** remains available manually.
+Under **Review**, **Dismiss warning** unblocks sending and leaves the current
+composition alone. **Edit a copy** also clears the warning and puts the original
+text and attachments into the editor, keeping an existing composition in Saved
+drafts. Both actions preserve the original for late confirmation. Even after
+dismissal or a restart, open **Drafts → Outgoing messages → Review → Edit a copy**
+to recover a retained unknown delivery. The matching chat opens when available.
+Otherwise the editable copy stays in Saved drafts. Check the conversation before
+manually sending a copy to avoid a duplicate.
+
+Sent means the computer accepted the
 input, not that the model read or answered it. New text is never cleared by an
 older receipt. Native user delivery rows reconcile bubbles by exact request UUID.
 Without such a row, reconciliation requires an unambiguous exact text/time match
@@ -283,13 +293,18 @@ identity. A fresh app launch clears an interrupted selection without discarding
 the draft or its existing files. Pending selection can also be canceled from
 Updates, Saved drafts, or any open conversation; a late canceled result cannot
 attach to a newer selection. Active imports continue to block installation.
-The supported gateway limits are eight files, 10 MiB per file, 20 MiB total,
-and 64 KiB of message text. The picker remains bound to its original composition
+The supported gateway limits are 32 files, 10 MiB per file, 20 MiB total,
+and 64 KiB of message text. Selection and sending also respect each gateway's
+advertised file count. Until the gateway reports a valid limit, the app uses
+eight files per message. Larger saved drafts remain editable and keep every
+file. The picker remains bound to its original composition
 if navigation or typing changes. Files remain recoverable with unsent and
 uncertain messages.
 
-An unopened conversation immediately shows “Loading conversation…” while its
-messages load. A resolved empty conversation keeps “No messages yet.” during
+An unopened conversation shows “Loading conversation…” and, when space permits,
+a labeled catalog preview while waiting for messages. A preview has no read or
+send authority. The first message layout starts at the saved reading position,
+a known new reply, or the latest messages. A resolved empty conversation keeps “No messages yet.” during
 background reads instead of returning to the initial placeholder. Opening cached
 messages immediately shows a pinned status beneath the session tools, distinguishing
 saved messages from checking activity and loading history. The status remains outside
@@ -549,7 +564,11 @@ When a reply read from recent inspection later gains a canonical history ID,
 unambiguous native-provided aliases carry its existing read position forward.
 A later unseen reply remains unread; equal text never establishes this identity.
 Initial indexing keeps the recent inspected conversation visible; incomplete
-sources and shortened message bodies are disclosed. Search covers the loaded
+sources and shortened message bodies are disclosed. A first visit does not label
+every retained inspection row as unread. In the open chat, a count requires
+a prior read position and either a verified history total or newer loaded replies
+after a recognized read row. A matching computer acknowledgement suppresses the
+badge without marking additional messages. Search covers the loaded
 window. A confirmed own message stays visible when it falls out of the native
 inspection tail.
 
@@ -900,8 +919,9 @@ the read in flight or its failure, the recent window, history pagination, the
 viewport position and the shared read acknowledgement (pending, confirmed or
 failed), plus an explicit **Refresh now**. It never says the conversation is
 current, and it is presentation only: answering, sending and read marks keep
-their own verified-frame checks. An explicit refresh shows progress at once; an
-automatic one stays quiet for its delay, so polling never flickers. The paths
+their own verified-frame checks. An explicit refresh shows progress at once.
+Automatic polls of a verified chat stay quiet even when slow. A failed check
+keeps the editor and transcript in place and shows its error in the strip. The paths
 that decide `mark_read` report their observed outcome through
 `ZerusViewModel.noteSharedRead`; `ConversationSyncStatus` is plain Kotlin with
 JVM tests.
@@ -932,8 +952,15 @@ using the same isolated emulator procedure. Run with `-e scenario recovery`, the
 force-stop the test app and run `-e scenario restart` without clearing its data.
 These phases check physical dismissal during a pending receipt lookup, persisted
 warning state and editor, a distinct next send, and exact original confirmation.
-On fresh test data, `-e scenario timeout` exercises the actual 45-second send and
-manual receipt deadlines. It does not shorten production timeouts.
+On fresh test data for each run, `-e scenario late` verifies an automatic receipt
+after an initial unknown result, and `-e scenario copy` verifies that two files,
+a parked draft and a subsequent edit survive recovery without a second send.
+Run `-e scenario save`, then `-e scenario restore` after force-stopping the app
+without clearing data to check file recovery directly from Drafts. The separate
+`MobileActivityLatencySmokeInstrumentation` runner accepts `-e scenario backlog`
+to check a 200-message first visit and a slow background refresh.
+Use `-e scenario timeout` for the actual 45-second send and manual receipt
+deadlines. Dismissal prevents late errors from reopening the warning.
 
 `QuestionDeliverySmokeInstrumentation` exercises physical Next/Enter/Send all controls,
 retained per-question answers, one complete synthetic answer, confirmed and missing

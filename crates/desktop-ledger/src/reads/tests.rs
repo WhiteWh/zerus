@@ -55,6 +55,32 @@ fn seen<'a>(mark: &'a ReadMark, read: bool) -> Snapshot<'a> {
 }
 
 #[test]
+fn automatic_reply_page_is_atomic_bounded_and_preserves_delivery_backoff() {
+    let mut db = db();
+    active(&mut db);
+    let first = mark("peer", "one");
+    let other = mark("peer", "two");
+    let mut attention = other.clone();
+    attention.attention_signature = Some("question".into());
+    for invalid in [attention, mark("elsewhere", "two")] {
+        assert!(enqueue_replies(&mut db, &[first.clone(), invalid], 1).is_err());
+        assert_eq!(status(&db).unwrap()["pending"], 0);
+    }
+    assert!(enqueue_replies(&mut db, &vec![first.clone(); PAGE_ROWS + 1], 1).is_err());
+    let batch = [first, other];
+    enqueue_replies(&mut db, &batch, 1).unwrap();
+    let delivery = take(&mut db, 20, 1).unwrap();
+    assert_eq!(delivery.pending.mark, batch[0]);
+    enqueue_replies(&mut db, &batch, 2).unwrap();
+    finish(&mut db, &delivery, Outcome::Failed, 3).unwrap();
+    enqueue_replies(&mut db, &batch, 4).unwrap();
+    assert_eq!(status(&db).unwrap()["pending"], 2);
+    assert_eq!(take(&mut db, 21, 4).unwrap().pending.mark, batch[1]);
+    assert!(take(&mut db, 22, 4).is_none());
+    assert_eq!(one(&db), delivery.pending);
+}
+
+#[test]
 fn passive_intent_is_durable_but_cannot_dispatch() {
     let mut db = db();
     put(&mut db, 10, &mark("", "s"));

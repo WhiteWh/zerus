@@ -144,7 +144,7 @@ pub(super) fn trust(b: &Binding, s: &Snapshot) -> Result<Value, String> {
 }
 
 /// Return the actual scope for the audit. Only Trust everything can
-/// follow a Codex disclosure to an independently verified Git root.
+/// follow a Claude or Codex disclosure to an independently verified Git root.
 pub(crate) fn child_folder(
     q: &Value,
     agent: &str,
@@ -158,7 +158,7 @@ pub(crate) fn child_folder(
             && crate::state::native_identity(q, "conversation_id") == Some(""),
         "The startup prompt changed",
     )?;
-    checked_folder(q, agent, folder, all && agent == "codex")
+    checked_folder(q, agent, folder, all && matches!(agent, "codex" | "claude"))
 }
 
 fn checked_folder(
@@ -193,7 +193,7 @@ fn checked_folder(
         folder,
         expected.2,
         expected.3,
-        agent == "kimi",
+        agent,
         repository_ok,
     )
 }
@@ -315,7 +315,7 @@ fn folder_item(
     folder: &str,
     option: &str,
     label: &str,
-    kimi: bool,
+    agent: &str,
     repository_ok: bool,
 ) -> Result<String, String> {
     let repository = item["question"] == "Trust this Git repository?";
@@ -341,7 +341,13 @@ fn folder_item(
     // The repository card names the root it would grant, in the note its
     // producer writes: the member's folder itself, or the repository's main
     // checkout as Git resolves it. Anything else stays the person's.
-    let scope = if repository {
+    let (scope, label) = if repository && agent == "claude" {
+        let checkout = main_checkout(folder).ok_or("The repository's main checkout is unknown")?;
+        need(checkout != folder, "The prompt grants a different repository")?;
+        let affirmative = crate::state::claude_repository_choice(item, &checkout)
+            .ok_or("The Claude repository disclosure changed")?;
+        (checkout, affirmative)
+    } else if repository {
         // The producer emits the note and its root on one line, the root as
         // the note's last words after its colon (state::codex_trust parse
         // and card). The root is required, and it must canonicalize to the
@@ -362,9 +368,9 @@ fn folder_item(
             same_checkout(&root, &checkout),
             "The prompt grants a different repository",
         )?;
-        checkout
+        (checkout, label)
     } else {
-        folder.to_owned()
+        (folder.to_owned(), label)
     };
     let choices = item["options"]
         .as_array()
@@ -377,7 +383,7 @@ fn folder_item(
     let count = choices
         .iter()
         .filter(|o| {
-            o["id"] == option && (o["label"] == label || kimi && o["label"] == "Trust and continue")
+            o["id"] == option && (o["label"] == label || agent == "kimi" && o["label"] == "Trust and continue")
         })
         .count();
     need(count == 1, "The reviewed folder-trust choice changed")?;

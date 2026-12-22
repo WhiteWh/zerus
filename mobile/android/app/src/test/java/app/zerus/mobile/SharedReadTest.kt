@@ -16,6 +16,15 @@ class SharedReadTest {
     private fun mark(reply:String?,attention:String?,conversation:String="conversation")=JSONObject().put("conversation_id",conversation)
         .put("reply_id",reply ?: JSONObject.NULL).put("attention_signature",attention ?: JSONObject.NULL).put("at",1.0)
 
+    @Test fun chatSuppressesTheSameAcknowledgedReplyButNotANewerOne() {
+        val session = row(mark("7:100.5", null))
+        assertTrue(SharedReadPolicies.alreadyReadInChat(session, target, null))
+        assertTrue(SharedReadPolicies.alreadyReadInChat(session, target, CurrentRead("7:100.5", null, true)))
+        assertFalse(SharedReadPolicies.alreadyReadInChat(session, target, CurrentRead("8:102", null, true)))
+        assertFalse(SharedReadPolicies.alreadyReadInChat(session, target.copy(run = "other"), null))
+        assertFalse(SharedReadPolicies.alreadyReadInChat(row(mark("7:100.5", null, "other")), target, null))
+    }
+
     @Test fun expiredJournalReplyCannotResurrectOldPhoneHistoryAsNewDesktopReply() {
         val expired=row(mark("7:100.5",null),reply="",attention=null)
         assertFalse(SharedReadPolicies.replyRead(expired)) // No invented current reply identity.

@@ -97,8 +97,15 @@ class NativeClaudeTrust(unittest.TestCase):
         self.card = state["pending_questions"][0]
         self.assertTrue(self.card["can_answer"])
         body = self.card["questions"][0]["body"]
-        self.assertIn("83 tool permissions", body)
-        self.assertIn("These will apply without asking.", body)
+        # 2.1.353 replaces the permissions count with a single warning.
+        # Check the full text Claude actually presented in this terminal.
+        if "Trust this folder?" in self.screen():
+            warning = "Files here can run code without asking."
+            self.assertIn(warning, self.screen())
+            self.assertEqual(body, f"{work}\n\n{warning}")
+        else:
+            self.assertIn("83 tool permissions", body)
+            self.assertIn("These will apply without asking.", body)
         self.assertIn(str(work), body)
         self.assertNotIn("SOPS_AGE_KEY", body)
         self.assertFalse((self.root / "sent-keys").exists())

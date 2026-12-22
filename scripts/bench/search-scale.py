@@ -21,7 +21,7 @@ import uuid
 MARKER = '.zerus-scale-fixture'
 
 
-def generate(root, current, archives, *, distinct_transcripts=False, with_jobs=True, folders=()):
+def generate(root, current, archives, *, distinct_transcripts=False, with_jobs=True, folders=(), canonical_saved=0):
     state = root / 'state'
     (state / 'archives').mkdir(parents=True, mode=0o700)
     (root / MARKER).write_text('Disposable synthetic search fixture\n')
@@ -46,6 +46,10 @@ def generate(root, current, archives, *, distinct_transcripts=False, with_jobs=T
             pid=None, process_start=None, cwd='/srv/example/project', launch_dir='/srv/example/project',
             run_id=str(uuid.UUID(int=n+1)), conversation_id=str(uuid.UUID(int=100000+n)),
             shell_jobs=jobs, active_tools={}, subagents={}, base=['codex'], transcript=str(transcript))
+        # Presence of this field requires a canonical read even when the
+        # session is no longer pausing. Keep every other input identical.
+        if n < canonical_saved:
+            record["pausing"] = False
         if folders:
             folder = str(folders[n % len(folders)])
             record.update(cwd=folder, launch_dir=folder)

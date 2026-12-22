@@ -18,6 +18,62 @@ function setup(write = vi.fn(async () => {}), tools?: MachineTools) {
 }
 
 describe("Machines connection editor", () => {
+  it("switches the draft and selection together, keeping only the selected machine's own SSH hints", () => {
+    const t = setup();
+    try {
+      const peer = view().machines[0];
+      const base = { ...view(), machines: [peer, { ...peer, alias: "second", hostname: "" }] };
+      const first = { alias: peer.alias, pending: false, error: false, transport: "ssh" as const, distribution: "", hgs_path: "", hostname: "one.example", user: "one", port: "22", key: "/key", text: "First" };
+      const second = { ...first, alias: "second", hostname: "two.example", text: "Second" };
+      t.setView(base);
+      createRoot(dispose => {
+        createComputed(() => {
+          const selected = t.editor.selected();
+          if (selected !== LOCAL_MACHINE) expect(t.editor.draft().alias).toBe(selected);
+        });
+        t.editor.choose(first.alias);
+        t.setView({ ...base, effective: first });
+        t.editor.choose(second.alias);
+        expect(t.editor.effective()).toBeUndefined();
+        t.setView({ ...base, effective: second });
+        t.editor.choose(first.alias);
+        expect(t.editor.effective()).toEqual(first);
+        t.setView({ ...base, effective: { ...first, pending: true, hostname: "" } });
+        expect(t.editor.effective()).toEqual(first);
+        expect(t.editor.draft().hostname).toBe(peer.hostname);
+        t.editor.choose(second.alias);
+        expect(t.editor.effective()).toEqual(second);
+        expect(t.editor.draft().hostname).toBe("");
+        t.editor.edit("user", "typing");
+        t.setView({ ...base, effective: { ...second, user: "changed" } });
+        expect(t.editor.draft().user).toBe("typing");
+        expect(t.editor.effective()?.user).toBe("changed");
+        dispose();
+      });
+    } finally { t.dispose(); }
+  });
+
+  it("drops saved hints on errors, removal, or a changed or missing connection revision", () => {
+    const t = setup();
+    try {
+      const info = { alias: "fixture-peer", pending: false, error: false, transport: "ssh" as const, distribution: "", hgs_path: "", hostname: "one.example", user: "one", port: "22", key: "", text: "First" };
+      t.editor.choose(info.alias);
+      t.setView({ ...view(), effective: info });
+      t.setView({ ...view(), effective: { ...info, error: true, text: "failed" } });
+      expect(t.editor.effective()?.error).toBe(true);
+      t.setView(view());
+      expect(t.editor.effective()).toBeUndefined();
+      for (const change of [view("new"), view(""), { ...view(), local: "another" }, { ...view(), machines: [] }, { ...view(), loaded: false }]) {
+        t.setView({ ...view(), effective: info });
+        expect(t.editor.effective()).toEqual(info);
+        t.setView(change);
+        t.setView(view());
+        t.editor.choose(info.alias);
+        expect(t.editor.effective()).toBeUndefined();
+      }
+    } finally { t.dispose(); }
+  });
+
   it("keeps exact unsaved fields and original revision through list updates without a reactive loop", () => {
     const t = setup();
     try {

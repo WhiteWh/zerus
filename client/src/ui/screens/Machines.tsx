@@ -7,7 +7,7 @@ import { Icon } from "../lib/icons";
 import { OS_NAME } from "../lib/os-icons";
 import { MachineTile, type MachineState } from "../components/MachineTile";
 import { MachineLabel } from "../components/MachineLabel";
-import { Actions, Lines, Status } from "../components/Status";
+import { Actions, Lines, Spinner, Status } from "../components/Status";
 const MachineColorDialog = lazy(() => import("./MachineColorDialog"));
 const MachineSetupDialog = lazy(() => import("./MachineSetupDialog"));
 const MachineConnectionDialog = lazy(() => import("./MachineConnectionDialog"));
@@ -84,7 +84,8 @@ function Editor(props: { local: LocalState; peers: { row: MachineRow; state: Pee
   const row = () => peer()?.row;
   const name = () => (isLocal() ? props.local.name : editor.isNew() ? tr("New machine") : selected());
   const draft = editor.draft;
-  const effective = () => (view().effective?.alias === selected() ? view().effective : null);
+  const effective = editor.effective;
+  const resolving = () => view().effective?.alias !== selected() || !!view().effective?.pending;
   const check = () => (view().check?.alias === selected() ? view().check : null);
   const setupResult = () => setup.result()?.target === selected() ? setup.result() : undefined;
   const setupCheck = () => setupResult()?.followup ? check() : null;
@@ -94,7 +95,10 @@ function Editor(props: { local: LocalState; peers: { row: MachineRow; state: Pee
     setup.clearResult(selected());
     void testConnection(selected());
   };
-  const hint = () => placeholders(draft().dirty ? null : effective(), selected());
+  // On first visit, don't paint generic examples for a frame before the
+  // inherited values arrive. Drafts still use the ordinary editing hints.
+  const hint = createMemo(() => !draft().dirty && row() && !effective()
+    ? undefined : placeholders(draft().dirty ? null : effective(), selected()));
   const [colorEditor, setColorEditor] = createSignal<{ alias: string; origin: HTMLElement }>();
   // Translate only the fixed connection hints emitted by views/machines.rs.
   const sourceHint = () => {
@@ -201,18 +205,18 @@ function Editor(props: { local: LocalState; peers: { row: MachineRow; state: Pee
           </Show>
           <Show when={!wsl()}>
             <Field label={trNoop("Hostname / IP")} id="mach-host">
-              <TextInput historyKey={selected()} id="mach-host" class="field" placeholder={hint().hostname} value={draft().hostname} disabled={editingLocked()} onInput={(e) => editor.edit("hostname", e.currentTarget.value)} />
+              <TextInput historyKey={selected()} id="mach-host" class="field" placeholder={hint()?.hostname} value={draft().hostname} disabled={editingLocked()} onInput={(e) => editor.edit("hostname", e.currentTarget.value)} />
             </Field>
             <Field label={trNoop("SSH user")} id="mach-user">
-              <TextInput historyKey={selected()} id="mach-user" class="field" placeholder={hint().user} value={draft().user} disabled={editingLocked()} onInput={(e) => editor.edit("user", e.currentTarget.value)} />
+              <TextInput historyKey={selected()} id="mach-user" class="field" placeholder={hint()?.user} value={draft().user} disabled={editingLocked()} onInput={(e) => editor.edit("user", e.currentTarget.value)} />
             </Field>
             <Field label={trNoop("Port")} id="mach-port">
-              <TextInput historyKey={selected()} id="mach-port" class="field tabular mach-port" placeholder={hint().port} inputmode="numeric" aria-invalid={!editor.validPort()} aria-describedby={!editor.validPort() ? "mach-port-error" : undefined} value={draft().port} disabled={editingLocked()} onInput={(e) => editor.edit("port", e.currentTarget.value)} />
+              <TextInput historyKey={selected()} id="mach-port" class="field tabular mach-port" placeholder={hint()?.port} inputmode="numeric" aria-invalid={!editor.validPort()} aria-describedby={!editor.validPort() ? "mach-port-error" : undefined} value={draft().port} disabled={editingLocked()} onInput={(e) => editor.edit("port", e.currentTarget.value)} />
               <Show when={!editor.validPort()}><span class="danger hint" id="mach-port-error">{tr("Enter a port from 1 to 65535, or leave it blank for SSH defaults.")}</span></Show>
             </Field>
             <Field label={trNoop("Private key path")} id="mach-key">
               <div class="row">
-                <TextInput historyKey={selected()} id="mach-key" class="field mono grow" placeholder={hint().key} value={draft().identity_file} disabled={editingLocked()} onInput={(e) => editor.edit("identity_file", e.currentTarget.value)} />
+                <TextInput historyKey={selected()} id="mach-key" class="field mono grow" placeholder={hint()?.key} value={draft().identity_file} disabled={editingLocked()} onInput={(e) => editor.edit("identity_file", e.currentTarget.value)} />
                 <ConnectionButton class="btn" title={tr("Choose SSH private key")} onClick={() => void editor.pickKey()}>{tr("Browse…")}</ConnectionButton>
               </div>
             </Field>
@@ -248,16 +252,14 @@ function Editor(props: { local: LocalState; peers: { row: MachineRow; state: Pee
               <ConnectionButton class="btn ghost" disabled={draft().dirty || !draft().revision} title={tr("Restore the SSH settings of a machine from the shared configuration.")} onClick={editor.reset}>{tr("Reset SSH overrides")}</ConnectionButton>
             </Show>
           </Actions>
-          <Show when={effective()}>{(e) => (
-            <Show when={!e().pending} fallback={<Status kind="busy">{e().text}</Status>}>
-              <Show when={!e().error} fallback={<Status kind="error"><Lines text={e().text} /></Status>}>
-                <details class="mach-effective">
-                  <summary>{tr("Saved connection details")}</summary>
-                  <Lines text={e().text} />
-                </details>
-              </Show>
+          <Show when={row()}>
+            <Show when={!effective()?.error} fallback={<Status kind="error"><Lines text={effective()?.text ?? ""} /></Status>}>
+              <details class="mach-effective" aria-busy={resolving()}>
+                <summary>{tr("Saved connection details")}<Spinner size={12} /></summary>
+                <Lines text={effective()?.text ?? tr("Loading…")} />
+              </details>
             </Show>
-          )}</Show>
+          </Show>
         </section>
       </Show>
       <Show when={editor.notice()}>{(n) => <Status kind={n().error ? "error" : "muted"}><Lines text={n().text} /></Status>}</Show>
@@ -328,7 +330,7 @@ export function MachinesScreen() {
   });
   // Selection or a newly saved list revision refreshes inherited SSH values.
   // The primitive key stays stable while resolve replies update the view.
-  const connectionSelection = createMemo(() => `${selected()}\n${view().connection_revision ?? ""}\n${view().loaded}`);
+  const connectionSelection = createMemo(() => `${selected()}\n${view().local}\n${view().connection_revision ?? ""}\n${view().loaded}`);
   createEffect(on(connectionSelection, () => {
     const key = selected();
     if (view().loaded && key !== LOCAL && key !== NEW_MACHINE) void resolveMachine(key);

@@ -874,6 +874,47 @@ mod tests {
     }
 
     #[test]
+    fn implicit_codex_launch_shares_native_usage_but_never_relabels_a_switch() {
+        use super::super::store::detail::handle;
+        let (dir, mut db, mut record, at) = fixture();
+        let run = |q| handle(dir.path(), q, at - 1).unwrap();
+        let before = run(json!({"action":"status"}));
+        run(
+            json!({"action":"configure","epoch":before["epoch"],"days":14,"mib":16,"enabled":true,"confirm":true}),
+        );
+        record["run_identity_version"] = json!(1);
+        record["startup_kind"] = json!("new");
+        record["supervisor"] = json!({"pid":42,"start":"fixture"});
+        record["agent_home"] = Value::Null;
+        // The supervisor records a null ID when the launcher relies on the native default.
+        for (i, account) in [
+            Value::Null,
+            Value::Null,
+            json!("native-codex"),
+            json!("native-codex"),
+            json!("work"),
+            json!("work"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            record["account_id"] = account;
+            append(&record, &usage(at + i as i64, 10 * (i as u64 + 1)));
+            drain(&mut db, &record);
+        }
+        let res = run(json!({"action":"read","from":at-1,"until":at+10}));
+        let rows = res["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_ne!(rows[2][3], "");
+        assert_eq!(rows[0][3], rows[2][3]);
+        assert_eq!(rows[1][3], rows[2][3]);
+        assert_eq!(rows[3][3], "");
+        assert_ne!(rows[4][3], "");
+        assert_ne!(rows[4][3], rows[2][3]);
+        assert!(!res.to_string().contains("native-codex"));
+    }
+
+    #[test]
     fn local_detail_conserves_input_and_preserves_version_and_privacy() {
         use super::super::store::detail::handle;
         let (dir, mut db, mut record, at) = fixture();

@@ -428,15 +428,28 @@ class MainActivity : ComponentActivity() {
             TextButton(onClick = { model.checkReceipt(draft); review = null }) { Text("Check receipt") }
         }, dismissButton = { TextButton(onClick = { review = null }) { Text("Cancel") } }) }
     reviewOutgoing?.let { message ->
+        // A receipt can settle while the person is reading the review.
+        val current = model.outgoing.singleOrNull { it.requestId == message.requestId }
+        if (current != message) {
+            LaunchedEffect(message) { if (reviewOutgoing == message) reviewOutgoing = null }
+            return@let
+        }
         val canDismiss = !message.deliveryDismissed && message.status in listOf("uncertain", "failed")
         ZerusAlertDialog(onDismissRequest = { reviewOutgoing = null }, title = { Text("Review delivery") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(if (message.status == "uncertain") "This message may already have reached ${message.target.session}. Check its receipt and conversation for confirmation."
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(if (message.status == "uncertain") "The original may have arrived. Check the conversation before sending a copy to avoid a duplicate."
                 else if (message.error.isNotBlank()) message.error
                 else "This message was not accepted. Review it before trying again.")
+            if (canDismiss) {
+                Text(OUTGOING_WARNING_DISMISSAL_NOTICE, color = Muted, style = MaterialTheme.typography.bodySmall)
+            }
+            if (model.canCopyUnconfirmed(message)) {
+                Text("Make an editable copy with the original files. Your current draft is kept separately. Nothing is sent.",
+                    color = Muted, style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = { model.copyUnconfirmed(message); reviewOutgoing = null }) { Text("Edit a copy") }
+            }
             if (message.text.isNotBlank()) SelectionContainer { Text(message.text, maxLines = 8, overflow = TextOverflow.Ellipsis) }
             AttachmentRows(message.attachments.map(Attachment::displayed), message.target, model)
-            if (canDismiss) Text(OUTGOING_WARNING_DISMISSAL_NOTICE, color = Muted, style = MaterialTheme.typography.bodySmall)
             if (message.status == "failed") Text("Your current composition is kept in Saved drafts. Preparing again does not send the message.", color = Muted, style = MaterialTheme.typography.bodySmall)
         } }, confirmButton = {
             if (message.status == "failed") TextButton(enabled = "outgoing:${message.requestId}" !in model.receiptFlights && "dismiss:${message.requestId}" !in model.receiptFlights,
@@ -889,8 +902,8 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
 @Composable private fun rememberConversationLoad(model: ZerusViewModel, target: Target): ConversationLoadPresentation.Status? {
     var opening by remember(target.key) { mutableStateOf(true) }
     // The opening inspection and canonical history can finish in either order.
-    // Keep their first refresh visible until the owned window is ready; later
-    // automatic polls retain the ordinary five-second progress threshold.
+    // Keep the first refresh visible until the owned window is ready. Subsequent
+    // quiet checks leave the loaded conversation and toolbar in place.
     LaunchedEffect(target.key, model.detailBusy, model.olderLoading, model.readPositionReady, model.activityVerified) {
         if (model.activityVerified && model.readPositionReady && !model.detailBusy && !model.olderLoading) opening = false
     }
@@ -906,7 +919,8 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
     val hasContent = model.conversationEvents.isNotEmpty() ||
         target.archiveId.isBlank() && model.conversationQuestions.isNotEmpty() || model.speech.outgoing.any { it.belongsTo(target) }
     return ConversationLoadPresentation.status(hasContent, model.detailBusy, model.detailProgress,
-        model.olderLoading, historyProgress, model.demo, resolved = model.activity != null, opening = opening)
+        model.olderLoading, historyProgress && model.conversationSync.phase == ConversationSyncPhase.Paging, model.demo,
+        resolved = model.activity != null, opening = opening)
 }
 
 @Composable private fun ConversationReadTiming(model: ZerusViewModel, status: ConversationLoadPresentation.Status?) {
@@ -933,7 +947,9 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
     val target = session.target
     val raw = model.activity
     val archived = target.archiveId.isNotBlank()
-    val events = if (model.demo) model.conversationEvents else VoiceHistory.merge(target, model.conversationEvents, model.speech.outgoing)
+    val events = remember(target, model.demo, model.conversationEvents, model.speech.outgoing) {
+        if (model.demo) model.conversationEvents else VoiceHistory.merge(target, model.conversationEvents, model.speech.outgoing)
+    }
     LaunchedEffect(target, model.speech.ready) { if (!model.demo && model.speech.ready) model.speech.refreshProfiles() }
     LaunchedEffect(target, model.conversationEvents, model.speech.ready, model.activityVerified) {
         if (!model.demo && model.activityVerified) model.speech.observe(target, model.conversationEvents)
@@ -962,7 +978,7 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
     val unreadBoundary = model.firstUnreadEventId.takeIf { id -> events.any { it.id == id } }.orEmpty()
     val savedViewport = model.conversationViewport(target)
     val readReady = model.readPositionReady || model.demo
-    val unread = UnreadPresentation.conversationBadge(model.unreadCount(target), model.loadedUnreadCount(target))
+    val unread = remember(model, target) { derivedStateOf { model.chatUnread(target) } }.value
     var unavailableSaved by remember(target.key) { mutableStateOf(false) }
     var latestPending by remember(target.key) { mutableStateOf(false) }
     var ownCursor by remember(target.key) { mutableStateOf<String?>(null) }
@@ -987,14 +1003,14 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
     }
     SideEffect { previousRowKeys = rowKeys }
     // The bounded-window notice is a status detail now (zerus-a4mub.10), not a list item.
-    val keys = ConversationViewport.keys(events, unreadBoundary, warning.isNotBlank(), hasBoundedNotice = false,
-        conversationLoading = conversationLoading, queueVisible = queueVisible, questionsVisible = questions.isNotEmpty(), eventKey = { rowKeys.key(it.id) })
-    val rowKeysHolder = remember(target.key) { mutableStateOf(rowKeys) }
-    val eventIdsHolder = remember(target.key) { mutableStateOf(events.mapTo(mutableSetOf()) { it.id }) }
-    SideEffect {
-        rowKeysHolder.value = rowKeys
-        eventIdsHolder.value = events.mapTo(mutableSetOf()) { it.id }
+    val keys = remember(events, rowKeys, unreadBoundary, warning.isNotBlank(), conversationLoading, queueVisible, questions.isNotEmpty()) {
+        ConversationViewport.keys(events, unreadBoundary, warning.isNotBlank(), hasBoundedNotice = false,
+            conversationLoading = conversationLoading, queueVisible = queueVisible, questionsVisible = questions.isNotEmpty(), eventKey = { rowKeys.key(it.id) })
     }
+    val rowKeysHolder = remember(target.key) { mutableStateOf(rowKeys) }
+    val eventIds = remember(events) { events.mapTo(mutableSetOf()) { it.id } }
+    val eventIdsHolder = rememberUpdatedState(eventIds)
+    SideEffect { rowKeysHolder.value = rowKeys }
     val currentRowKeys by rowKeysHolder
     val currentEventIds by eventIdsHolder
     fun displayedEventId(key: String): String? {
@@ -1004,17 +1020,23 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
     // Measure the intended messages on the first layout when the cache was ready
     // before navigation. The normal opening effect still owns later arrivals.
     val initialAnchor = remember(target.key) { positions[target.key] }
-    val initialPosition = remember(target.key) {
-        if (events.isEmpty() || !readReady) null
-        else UnreadPresentation.opening(initialAnchor, savedViewport, unreadBoundary, keys, rowKeys::key)
+    // A cold open first composes the placeholder. Seed the real list when its
+    // rows arrive so it never measures the oldest batch before jumping to the tail.
+    var positioned by remember(target.key) { mutableStateOf(false) }
+    val ready = positioned || readReady && (events.isNotEmpty() || questions.isNotEmpty())
+    val initialPosition = remember(target.key, ready) {
+        if (!ready) null else UnreadPresentation.opening(initialAnchor, savedViewport, unreadBoundary, keys, rowKeys::key)
     }
-    val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = when {
-            initialPosition == null -> 0
-            initialPosition.anchor == null -> keys.lastIndex
-            else -> keys.indexOf(initialPosition.anchor.itemKey).coerceAtLeast(0)
-        },
-        initialFirstVisibleItemScrollOffset = initialPosition?.anchor?.offset ?: 0)
+    if (ready && !positioned) SideEffect { positioned = true }
+    val listState = key(target.key, ready) {
+        rememberLazyListState(
+            initialFirstVisibleItemIndex = when {
+                initialPosition == null -> 0
+                initialPosition.anchor == null -> keys.lastIndex
+                else -> keys.indexOf(initialPosition.anchor.itemKey).coerceAtLeast(0)
+            },
+            initialFirstVisibleItemScrollOffset = initialPosition?.anchor?.offset ?: 0)
+    }
     val cardVisible by remember(listState) { derivedStateOf {
         listState.layoutInfo.visibleItemsInfo.any { it.key == "history:questions" &&
             it.offset < listState.layoutInfo.viewportEndOffset && it.offset + it.size > listState.layoutInfo.viewportStartOffset }
@@ -1302,9 +1324,10 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
         atLatest = follow.following && !model.hasNewer, unreadLabel = unread?.label.orEmpty(),
         read = model.sharedReadStatus(target))
     val short = shortWindow()
-    // Keep the latest bubble clear while typing. A short landscape window
-    // already hides these controls while the keyboard occupies the viewport.
-    val inlineNavigation = if (short) !imeVisible else imeVisible
+    // Keep navigation off the recovery text and buttons, as when typing.
+    // The question queue has priority in the inline slot.
+    val recoveringDelivery = offeredQuestionCount == 0 && outgoing.any { it.status == "uncertain" && it.blocksSending }
+    val inlineNavigation = if (short) !imeVisible else imeVisible || recoveringDelivery
     val navigationButtons: @Composable (Modifier) -> Unit = { modifier ->
         if ((events.isNotEmpty() || questions.isNotEmpty()) && !(questions.isNotEmpty() && cardVisible))
             Row(modifier,horizontalArrangement = Arrangement.spacedBy(if (short) 2.dp else 8.dp),verticalAlignment = Alignment.CenterVertically) {
@@ -1433,9 +1456,14 @@ private class MainListPullMotion(private val scope:CoroutineScope,private val ma
             }
             if (loadStatus?.initial == true && !queueVisible) Column(Modifier.align(Alignment.Center).padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (raw == null && session.preview.isNotBlank() && !short && !imeVisible) {
+                    Text("Session preview", color = Muted, style = MaterialTheme.typography.labelSmall)
+                    Text(session.preview.take(512), color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 4, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                }
                 Text(loadStatus.text, Modifier.semantics { if (!obscured) liveRegion = LiveRegionMode.Polite }, color = Muted, style = MaterialTheme.typography.bodyMedium)
             }
-            if (!short && !imeVisible) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
+            if (!short && !inlineNavigation) navigationButtons(Modifier.align(Alignment.BottomEnd).padding(16.dp))
             }
             RoundVideoRecordingOverlay(model.speech, Modifier.matchParentSize()) { videoOverlayVisible = it }
         }
@@ -1523,7 +1551,7 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
                     Row {
                         if (outgoing.status == "uncertain") TextButton(onClick = { model.checkOutgoing(outgoing) },
                             enabled = "outgoing:" + outgoing.requestId !in model.receiptFlights) { Text("Check delivery") }
-                        if (!outgoing.deliveryDismissed) TextButton(onClick = { onReview(outgoing) },
+                        if (!outgoing.deliveryDismissed || outgoing.status == "uncertain" && outgoing.inDrafts) TextButton(onClick = { onReview(outgoing) },
                             enabled = "dismiss:" + outgoing.requestId !in model.receiptFlights) { Text("Review") }
                     }
                 }
@@ -1612,7 +1640,8 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
         if(target.agentId.isNotBlank()) model.childSendReason(target) else NativeParser.messageBlockReason(model.activity)
     }
         else "Refresh to verify the session before sending."
-    val canSend = (editor.text.isNotBlank() || draft.attachments.isNotEmpty()) && (draft.attachments.isEmpty() || model.attachmentReason(target).isBlank()) && !model.sendingBlocked(target) && !model.contextBlocked(target) &&
+    val fileReason = model.attachmentReason(target, draft.attachments.size)
+    val canSend = (editor.text.isNotBlank() || draft.attachments.isNotEmpty()) && fileReason.isBlank() && !model.sendingBlocked(target) && !model.contextBlocked(target) &&
         draft.status == "editing" && !model.demo && online && target.run.isNotBlank() && model.storageReady && blockReason.isBlank()
     val previous = model.outgoing.lastOrNull { it.belongsTo(target) && it.blocksSending }
     val pendingSelection = model.hasPendingAttachmentSelection(target)
@@ -1622,8 +1651,10 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
         !model.storageReady -> "Private storage is not ready. Sending is unavailable."
         draft.status == "submitting" -> "Sending the saved draft. Wait for its result."
         draft.status != "editing" -> "Review the saved draft before sending again."
-        draft.attachments.isNotEmpty() && model.attachmentReason(target).isNotBlank() -> model.attachmentReason(target)
+        fileReason.isNotBlank() -> fileReason
         blockReason.isNotBlank() -> blockReason
+        !online && model.conversationReadOffline(target) -> "Offline. Your draft will stay here until you send it."
+        !online && model.detailBusy -> "Checking the session before you can send."
         !online || target.run.isBlank() -> "Refresh to verify the session before sending."
         previous?.status == "uncertain" -> "Delivery unknown. Check the previous message before sending again."
         previous?.status == "sending" -> "Sending your previous message. You can write the next message."
@@ -1657,14 +1688,9 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
             Box(Modifier.weight(1f, fill = false).fillMaxWidth().heightIn(max = 280.dp)
                 .verticalScroll(rememberScrollState())) { SpeechComposerStatus(model) }
         }
-        if (!online && !model.demo && draft.status == "editing" && editor.text.isNotBlank()) {
-            val notice = when {
-                model.conversationReadOffline(target) -> "Offline. Your draft will stay here until you send it."
-                model.detailBusy -> "Checking the session before you can send."
-                else -> "Refresh the session to send your draft."
-            }
-            Text(notice, Modifier.padding(horizontal = 12.dp), color = Muted, style = MaterialTheme.typography.labelMedium)
-        } else if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) ContextFooter(model, session) {
+        // Connection state is in the pinned strip and the disabled-send explanation.
+        // Replacing this footer during a poll changes the transcript height.
+        if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) ContextFooter(model, session) {
             model.edit(target, editor.text.toString())
             model.draft(target)
         }
@@ -1701,7 +1727,7 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
             focusRequester = focusRequester, onFocusChanged = { focused = it },
             leading = {
                 IconButton(onClick = { restorePickerFocus = focused; pickerStarted = false; onAttach(target) },
-                    enabled = !recording && !model.demo && model.storageReady && !model.updateInstallPreparing && model.attachmentReason(target).isBlank() && draft.status == "editing" && model.pickerDraft == null && !model.attachmentPreparing && !model.attachmentImporting) {
+                    enabled = !recording && !model.demo && model.storageReady && !model.updateInstallPreparing && model.attachmentReason(target, draft.attachments.size + 1).isBlank() && draft.status == "editing" && model.pickerDraft == null && !model.attachmentPreparing && !model.attachmentImporting) {
                     Icon(Icons.Default.AttachFile, "Attach files", Modifier.size(24.dp).rotate(45f), tint = Muted)
                 }
             }, action = {

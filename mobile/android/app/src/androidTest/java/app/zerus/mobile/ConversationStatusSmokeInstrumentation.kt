@@ -200,7 +200,11 @@ class ConversationStatusSmokeInstrumentation : Instrumentation() {
             fun unmoved(stage: String) {
                 check(editor()?.text?.toString() == draft) { "$stage: the draft changed" }
                 check(bounds(checkNotNull(editor())) == editorBefore) { "$stage: the editor moved ${bounds(checkNotNull(editor()))} from $editorBefore" }
-                check(bounds(checkNotNull(text(anchorText)) { "$stage: the shown message disappeared" }) == messageBefore) { "$stage: the shown message moved" }
+                val messageNow = bounds(checkNotNull(text(anchorText)) { "$stage: the shown message disappeared" })
+                check(messageNow == messageBefore) {
+                    shot("$stage-shifted")
+                    "$stage: the shown message moved from $messageBefore to $messageNow"
+                }
                 check(bounds(statusNode()).height() == strip.height()) { "$stage: the status strip changed height" }
             }
 

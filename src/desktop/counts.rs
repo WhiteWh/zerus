@@ -1,54 +1,102 @@
 //! Shared host presentation counts, maintained during bounded catalog writes.
 //! No row scan at startup/status and no local marks or effect authority.
 use anyhow::Result;
-use rusqlite::{functions::FunctionFlags, Connection};
+use rusqlite::{
+    functions::{Context, FunctionFlags},
+    Connection,
+};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
-// The two row triggers normally run back-to-back. Share their projection
-// regardless of trigger order, with an exact input comparison and a one-row
-// cap. A cache miss or a rollback can never change either computed value.
+// A Watch write and the two triggers can share one projection. Only the exact
+// bytes SQLite sees are a hit, even on rollback or a change of trigger order.
+const CACHE_BYTES: usize = 64 << 10;
 type Projection = (i64, String);
-#[derive(Default)]
-struct LastRow(Option<(String, Projection)>);
 
-impl LastRow {
-    fn project(&mut self, raw: String) -> rusqlite::Result<Projection> {
-        if let Some((old, projected)) = self.0.take() {
-            if old == raw {
-                return Ok(projected);
+fn project(value: &Value) -> Projection {
+    let row = zerus_client_core::view::row(value);
+    let flags =
+        i64::from(row.state != "archived") | (i64::from(!row.muted && row.needs_attention) << 1);
+    (flags, super::catalog_read::windows::hint(row))
+}
+
+#[derive(Default)]
+struct Rows {
+    last: Option<(String, Projection)>,
+    // At most one VALUES group, released even when SQLite rejects the frame.
+    prepared: VecDeque<(String, Projection)>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RowCache(Arc<Mutex<Rows>>);
+
+impl RowCache {
+    fn rows(&self) -> std::sync::MutexGuard<'_, Rows> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn prepare(&self, raw: &str, value: &Value) {
+        if raw.len() <= CACHE_BYTES {
+            let mut rows = self.rows();
+            if rows.prepared.len() == zerus_desktop_catalog::INSERT_ROWS {
+                rows.prepared.pop_front();
+            }
+            rows.prepared.push_back((raw.to_owned(), project(value)));
+        }
+    }
+
+    pub(super) fn clear_prepared(&self) {
+        self.rows().prepared.clear();
+    }
+
+    fn lookup<T>(
+        &self,
+        ctx: &Context<'_>,
+        select: impl FnOnce(&Projection) -> T,
+    ) -> rusqlite::Result<T> {
+        if let rusqlite::types::ValueRef::Text(raw) = ctx.get_raw(0) {
+            let mut rows = self.rows();
+            // The first trigger consumes the next prepared row. Any other
+            // order or byte mismatch is safe to handle via the SQL input.
+            if rows
+                .prepared
+                .front()
+                .is_some_and(|(s, _)| s.as_bytes() == raw)
+            {
+                rows.last = rows.prepared.pop_front();
+            }
+            if let Some((_, projected)) = rows.last.as_ref().filter(|(s, _)| s.as_bytes() == raw) {
+                return Ok(select(projected));
             }
         }
+        // Direct SQL, legacy sources and large rows still work independently.
+        let raw: String = ctx.get(0)?;
         let value: Value = serde_json::from_str(&raw)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-        let row = zerus_client_core::view::row(&value);
-        let flags = i64::from(row.state != "archived")
-            | (i64::from(!row.muted && row.needs_attention) << 1);
-        let projected = (flags, super::catalog_read::windows::hint(row));
-        if raw.len() <= 64 << 10 {
-            self.0 = Some((raw, projected.clone()));
+        let projected = project(&value);
+        let result = select(&projected);
+        if raw.len() <= CACHE_BYTES {
+            self.rows().last = Some((raw, projected));
         }
-        Ok(projected)
+        Ok(result)
     }
 }
 
-pub fn register(db: &Connection) -> Result<()> {
-    let last = std::sync::Arc::new(std::sync::Mutex::new(LastRow::default()));
-    let flags = last.clone();
+pub(super) fn register(db: &Connection) -> Result<RowCache> {
+    let cache = RowCache::default();
+    let flags = cache.clone();
+    let hints = cache.clone();
     let options = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     db.create_scalar_function("desktop_shared_flags", 1, options, move |ctx| {
-        let mut last = flags
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        last.project(ctx.get(0)?).map(|p| p.0)
+        flags.lookup(ctx, |p| p.0)
     })?;
     db.create_scalar_function("desktop_window_hint", 1, options, move |ctx| {
-        let mut last = last
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(last.project(ctx.get(0)?).ok().map(|p| p.1))
+        Ok(hints.lookup(ctx, |p| p.1.clone()).ok())
     })?;
-    Ok(())
+    Ok(cache)
 }
 
 pub fn migrate(db: &Connection) -> Result<()> {

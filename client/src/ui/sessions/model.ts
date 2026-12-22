@@ -203,7 +203,9 @@ function measureSessions(rows: readonly Session[]) {
     const s = countRow(row), up = online(s);
     addHeader(header, s, up, computerConnected(s.computer));
     if (s.parent) parents++;
-    if (s.subagents) rosters++;
+    // countRow tracks top-level changes. Also track the array length
+    // when reconcile updates an existing roster in place.
+    if (s.subagents && row.subagents?.length) rosters++;
     if (countedAttention(s, up)) shownAttention++;
     if (!inScope(s, "")) continue;
     all++;
@@ -269,8 +271,11 @@ export const [hiddenFormerParentKey, setHiddenFormerParentKey] = createSignal<st
 // needs the selection when it can reveal a child or replace its roster.
 const rosterSelection = createMemo(() => {
   const key = selectedKey();
-  if (!key || !catalog.rows[key]) return undefined;
-  return subagentOpen() || catalog.rows[key].subagents?.length || followedFor(key).value?.subagents
+  const row = key && catalog.rows[key];
+  if (!row) return undefined;
+  // An empty inspection map is common. Keep it out of the structural
+  // list unless it can override a nonempty catalog roster.
+  return subagentOpen() || row.subagents?.length || rosterFor(row, followedFor(key).value).length
     ? key : undefined;
 });
 

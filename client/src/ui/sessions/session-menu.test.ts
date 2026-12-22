@@ -83,7 +83,7 @@ afterEach(() => {
 
 describe("the owner's compact session row menu", () => {
   it("copies the launch ID of the selected shell row without inventing a conversation", () => {
-    const row = { name: "sh/p/tools", agent: "sh", created: 55, state: "running", tracked: false,
+    const row = { name: "sh/p/tools", agent: "sh", created: 55, state: "running", tracked: false, cwd: "/tmp/tools",
       launch_id: "cdd45678-1000-4000-8000-0123456789ab" };
     const key = "name:" + row.name;
     applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key, row }] });
@@ -93,11 +93,15 @@ describe("the owner's compact session row menu", () => {
     expect(entry.disabled).toBe(false);
     entry.action?.();
     expect(copyText).toHaveBeenCalledWith(row.launch_id);
+    menuItem("Open folder", items).action?.();
+    expect(sessionFolderOpen).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      directory: row.cwd, folder_launch: { id: row.launch_id, created: 55 },
+    }), "folder");
     applyBatch({ ...emptyBatch(), removes: [{ computer: "", key }] });
   });
   it("an archived row has no terminal entry and no Mute or Mark group, and no doubled separators", () => {
     const expected = [
-      "Compact session row", "---", "Copy restore command", "Copy session ID", "---",
+      "Compact session row", "---", "Open folder", "Copy restore command", "Copy session ID", "---",
       "Rename…", "Move to project…", "---", "Forget archived session…",
     ];
     expect(labels(sessionMenu(archivedSession("", "Local", archived("codex"))))).toEqual(expected);
@@ -109,7 +113,7 @@ describe("the owner's compact session row menu", () => {
     const live = toSession("", "run:run-live", { name: "codex/example/live", agent: "codex", state: "running", status: "ready", run_id: "run-live", conversation_id: "conv-live" });
     expect(labels(sessionMenu(live))).toEqual([
       "Mark needs attention", "Mute", "Keep cache warm", "---", "Add to favorites", "Compact session row", "---",
-      "Open terminal", "Copy connect command", "Copy session ID", "---",
+      "Open terminal", "Open folder", "Copy connect command", "Copy session ID", "---",
       "Clear session…", "Rename…", "Move to project…", "Switch agent or account…", "---", "Terminate session…",
     ]);
     expect(menuItem("Terminate session…", sessionMenu(live))).toMatchObject({ icon: "circle-stop", danger: true });
@@ -235,6 +239,52 @@ const menuItem = (label: string, items = menu()?.items ?? []) => {
 };
 
 describe("session context targeting", () => {
+  it("opens the inspected folder of the clicked row without selecting it or probing the filesystem", async () => {
+    const [open, target] = contextRows();
+    setSelectedKey(open.key); setSubagentOpen("open-child");
+    const directory = "/tmp/example worktree";
+    vi.mocked(inspectSession).mockResolvedValueOnce({
+      run_id: target.runId, conversation_id: target.conversationId, cwd: directory,
+    } as import("../../types").Details);
+    sessionContextMenu(contextEvent(), target);
+    await vi.waitFor(() => expect(visibleMenu()?.sessionKey).toBe(target.key));
+    const entry = menuItem("Open folder");
+    expect(entry).toMatchObject({ icon: "folder-open", disabled: false, hint: "Open session folder in file manager\n" + directory });
+    expect(sessionFolderStatus).not.toHaveBeenCalled();
+    expect(sessionFolderOpen).not.toHaveBeenCalled();
+    setMenu(undefined);
+    entry.action?.();
+    expect(sessionFolderOpen).toHaveBeenCalledExactlyOnceWith({
+      target: { computer: "", name: target.name, run_id: target.runId, conversation_id: target.conversationId },
+      directory, archive_id: null, agent_id: null,
+    }, "folder");
+    expect(selectedKey()).toBe(open.key);
+    expect(subagentOpen()).toBe("open-child");
+    expect(composerOpen).not.toHaveBeenCalled();
+    expect(sessionTerminalOpen).not.toHaveBeenCalled();
+  });
+
+  it("refuses a peer path, unknown directory, mismatched inspection or replaced conversation", () => {
+    const [, target] = contextRows();
+    const peer = menuItem("Open folder", sessionMenu({ ...target, computer: "peer" }));
+    expect(peer).toMatchObject({ disabled: true, hint: "Available only for sessions on this computer" });
+    peer.action?.();
+    for (const change of [{ cwd: "" }, { cwd: "relative" }, { run_id: "other-run" }, { conversation_id: "other-conversation" }]) {
+      const item = menuItem("Open folder", sessionMenu(target, {
+        run_id: target.runId, conversation_id: target.conversationId, cwd: target.cwdPath, ...change,
+      } as import("../../types").Details));
+      expect(item.disabled).toBe(true);
+      item.action?.();
+    }
+    const original = menuItem("Open folder", sessionMenu(target));
+    expect(original.disabled).toBe(false);
+    applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key: target.catalogKey, row: {
+      name: target.name, agent: "codex", run_id: target.runId, conversation_id: "replacement", cwd: target.cwdPath,
+    } }] });
+    original.action?.();
+    expect(sessionFolderOpen).not.toHaveBeenCalled();
+  });
+
   it("opens within the bound while capability inspection is stalled, without checking folders", async () => {
     vi.useFakeTimers();
     try {

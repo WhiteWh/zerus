@@ -63,6 +63,8 @@ mod scope;
 
 pub(crate) struct Tmux;
 
+mod watch_screens;
+
 /// `tmux ARGS` with captured output. With `check`, a failure becomes tmux's own
 /// message, or "tmux command failed" when it printed none.
 fn tmux(args: &[String], check: bool) -> Result<Output> {
@@ -163,6 +165,24 @@ fn direct_command(mut arguments: Vec<String>, command: &[String]) -> Vec<String>
         }
     }
     arguments
+}
+
+const PANE_FORMAT: &str = "#{session_name}\t#{session_id}\t#{pane_id}\t#{pane_dead}\t#{@hgs_run}";
+
+fn pane_rows(stdout: &[u8]) -> Vec<PaneRow> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.splitn(5, '\t').collect();
+            (fields.len() == 5).then(|| PaneRow {
+                session: fields[0].into(),
+                session_id: fields[1].into(),
+                pane: fields[2].into(),
+                dead: fields[3].into(),
+                run_marker: fields[4].into(),
+            })
+        })
+        .collect()
 }
 
 /// The `-t` operand of a session command.
@@ -590,27 +610,23 @@ impl TerminalBackend for Tmux {
     fn panes(&self) -> Result<Vec<PaneRow>> {
         let output = picker(
             crate::state::effort::PickerRead::Panes,
-            &owned(&[
-                "list-panes",
-                "-a",
-                "-F",
-                "#{session_name}\t#{session_id}\t#{pane_id}\t#{pane_dead}\t#{@hgs_run}",
-            ]),
+            &owned(&["list-panes", "-a", "-F", PANE_FORMAT]),
             false,
         )?;
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let fields: Vec<&str> = line.splitn(5, '\t').collect();
-                (fields.len() == 5).then(|| PaneRow {
-                    session: fields[0].into(),
-                    session_id: fields[1].into(),
-                    pane: fields[2].into(),
-                    dead: fields[3].into(),
-                    run_marker: fields[4].into(),
-                })
-            })
-            .collect())
+        Ok(pane_rows(&output.stdout))
+    }
+    fn panes_for(&self, name: &str) -> Result<Vec<PaneRow>> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_~-".contains(&b)) {
+            return self.panes();
+        }
+        // -s includes all windows. A single active window cannot prove
+        // the singleton invariant checked at hook admission.
+        let target = session_target(Target::Name(name));
+        let output = tmux(&owned(&["list-panes", "-s", "-t", &target, "-F", PANE_FORMAT]), false)?;
+        if !output.status.success() {
+            return self.panes();
+        }
+        Ok(pane_rows(&output.stdout))
     }
     fn shell_folder(&self, name: &str) -> Option<super::ShellFolder> {
         // The exact session's active pane. Keep the path between separators
@@ -818,6 +834,9 @@ impl TerminalBackend for Tmux {
             true,
         )?
         .stdout)
+    }
+    fn watch_screens(&self, panes: &[(&str, &str)], until: std::time::Instant) -> Option<Vec<Vec<u8>>> {
+        watch_screens::capture(panes, until)
     }
     fn capture_until(
         &self,

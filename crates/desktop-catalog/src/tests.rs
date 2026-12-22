@@ -115,6 +115,116 @@ fn snapshot_keeps_unknown_fields_and_sequence_encoded_items_compatible() {
 }
 
 #[test]
+fn grouped_values_preserve_source_order_and_rollback_the_whole_page() {
+    let (mut db, source) = setup();
+    db.execute_batch("PRAGMA reverse_unordered_selects=ON;")
+        .unwrap();
+    // Two full groups and a shorter tail. Reuse prepared
+    // statements with distinct keys, escaped text and approval flags.
+    let rows: Vec<_> = (0..3 * INSERT_ROWS - 1)
+        .rev()
+        .map(|n| {
+            let mut entry = item(n);
+            entry.row["phase"] = json!(if n % 2 == 0 { "input" } else { "idle" });
+            entry.row["summary"] = json!(format!("分支 {n}\n\"{n}\""));
+            entry
+        })
+        .collect();
+    let first = snapshot(2, 0, true, 1, rows.clone());
+    put(&mut db, &source, &first);
+    let stored = || {
+        db.prepare("SELECT key,json,bytes,approval FROM desktop_catalog_rows ORDER BY id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let actual = stored();
+    assert_eq!(actual.len(), rows.len());
+    for (entry, (key, raw, bytes, approval)) in rows.iter().zip(actual) {
+        assert_eq!(key, entry.key);
+        assert_eq!(raw, entry.row.to_string());
+        assert_eq!(bytes, charge(&key, &raw));
+        assert_eq!(approval, entry.row["phase"] == "input");
+    }
+
+    // The duplicate at the end of the second group passes identity
+    // validation. SQLite rejects it after the first group succeeded.
+    let before = status(&db, "peer").unwrap();
+    let mut broken = rows[..2 * INSERT_ROWS].to_vec();
+    *broken.last_mut().unwrap() = rows[0].clone();
+    let error = apply(&mut db, &source, &snapshot(3, 0, true, 2, broken)).unwrap_err();
+    assert!(error.to_string().contains("UNIQUE constraint failed"));
+    let after = status(&db, "peer").unwrap();
+    assert_eq!(after.stored_rows, before.stored_rows);
+    assert_eq!(after.stored_bytes, before.stored_bytes);
+    assert!(!after.complete);
+    // The failed generation must leave every page of the original intact,
+    // including the rows beyond the first display page.
+    let mut expected = rows.iter();
+    let mut cursor = None;
+    loop {
+        let current = page(&db, "peer", cursor.as_ref()).unwrap();
+        assert!(!current.rows.is_empty() && current.rows.len() <= PAGE_ROWS);
+        for row in current.rows {
+            let entry = expected.next().unwrap();
+            assert_eq!(row.key, entry.key);
+            assert_eq!(row.json, entry.row.to_string());
+        }
+        cursor = current.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(expected.next().is_none());
+}
+
+#[test]
+fn prepared_rows_match_sql_bytes_and_never_publish_a_rejected_page() {
+    let (mut db, source) = setup();
+    let mut first = item(1);
+    first.row["summary"] = json!("東京 \"quoted\"\n");
+    let mut page = snapshot(2, 0, true, 1, vec![first.clone(), item(2)]);
+    let Body::Snapshot(payload) = &mut page.body else {
+        unreachable!()
+    };
+    payload.items.as_mut().unwrap()[1] = json!([item(2).key, item(2).row]);
+    let mut prepared = Vec::new();
+    let mut record = |raw: &str, value: &Value| {
+        assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), *value);
+        prepared.push(raw.to_owned());
+    };
+    apply_with_rows(&mut db, &source, &page, &mut record).unwrap();
+    first.row["summary"] = json!("changed");
+    let update = delta(3, 2, vec![first.clone()], &[]);
+    apply_with_rows(&mut db, &source, &update, &mut record).unwrap();
+    let mut invalid = item(4);
+    invalid.key = item(5).key;
+    let rejected = snapshot(4, 0, true, 3, vec![item(3), invalid]);
+    assert!(apply_with_rows(&mut db, &source, &rejected, record).is_err());
+    assert_eq!(prepared.len(), 4);
+    assert_eq!(prepared[3], item(3).row.to_string());
+    let stored: Vec<String> = db
+        .prepare("SELECT json FROM desktop_catalog_rows ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stored, [prepared[2].clone(), prepared[1].clone()]);
+    assert_eq!(visible(&db), vec![first.row, item(2).row]);
+    assert!(!status(&db, "peer").unwrap().complete);
+}
+
+#[test]
 fn snapshot_swap_is_atomic_and_preserves_exact_private_rows() {
     let (mut db, source) = setup();
     assert_eq!(

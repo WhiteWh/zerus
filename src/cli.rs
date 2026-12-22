@@ -53,6 +53,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs external register|checkpoint|handoff|inbox|ack|list --json   cooperative external chats (external-workstream-v1)
        hgs path-ref describe|validate|map   explicit lexical identity (JSON stdin)
        hgs mobile-peers --json        guarded direct-peer discovery (mobile-peer ABI 1)
+       Mobile peer catalog ABI: mobile-peer-catalog-v1
        hgs approval-log begin|finish|list|detail  local automatic-approval journal (JSON stdin)
        hgs desktop serve|status [--json]   per-user background desktop service
        hgs desktop revoke --json          revoke desktop writers before Qt rollback
@@ -807,7 +808,11 @@ fn unix_only(command: &str, unix: bool) -> Result<()> {
 fn help_text() -> Cow<'static, str> {
     let usage = advertised(usage_text(cfg!(unix)), std::env::consts::OS);
     let usage = if cfg!(any(target_os = "linux", target_os = "macos")) {
-        Cow::Owned(format!("{usage}\n{}\n", state::LISTING_METADATA_MARKER))
+        Cow::Owned(format!(
+            "{usage}\n{}\n{}\n",
+            state::LISTING_METADATA_MARKER,
+            crate::mobile_peers::READY_MARKER,
+        ))
     } else {
         usage
     };
@@ -1122,6 +1127,14 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             }));
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if args[2..] == ["ls", "--json", "--local", "--no-archives", "--mobile-snapshot"] {
+            let query = state::ListingQuery { mobile: true, ..Default::default() };
+            let mut listing = local_json_archives_with(&config, false, Some(&query))?;
+            listing["guarded_snapshot_v1"] = json!(actual);
+            println!("{listing}");
+            return Ok(0);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if args.get(guarded_at).is_some_and(|a|a=="effort"||a=="settings")
             || (args.get(guarded_at).is_some_and(|a|a=="__state")&&args.get(guarded_at+1).is_some_and(|a|a=="effort"||a=="settings")) {
             state::remember_picker_caller_machine(&config,expected);
@@ -1408,6 +1421,8 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             println!("WSL local receiver ABI: wsl-local-v1 (OpenCode existing-only)");
             #[cfg(target_os = "linux")]
             println!("WSL file snapshot ABI: wsl-file-snapshot-v1");
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            println!("Mobile listing ABI: guarded-snapshot-v1");
             println!("Desktop creation ABI: guarded-create-v1");
             println!("Account transfer ABI: revision-copy-v1");
             println!("{}", crate::host_access::gate::MARKER);
@@ -3617,20 +3632,20 @@ pub(crate) fn local_status_counts(_config: &Config) -> Result<Value> {
 }
 
 // This rank rides only the internal page rows. The complete catalog strips it.
-const WATCH_TERMINAL_RANK: &str = "_watch_terminal_rank";
+pub(crate) const WATCH_TERMINAL_RANK: &str = "_watch_terminal_rank";
 
 pub(crate) struct IndexedListing {
     pub listing: Value,
     pub cut: state::WatchCut,
     pub changes: Vec<(String, Value)>,
+    pub saved_checks: state::SavedChecks,
 }
 
 pub(crate) fn local_indexed_listing(
     config: &Config,
     initial: bool,
     startup: &crate::watch::Startup,
-    mut send_preview: impl FnMut(String),
-    mut save: impl FnMut(&mut Value, Box<serde_json::value::RawValue>) -> anyhow::Result<()>,
+    prefix: &mut crate::watch::Prefix,
 ) -> anyhow::Result<IndexedListing> {
     const MAX_PAGES: usize = 4096;
     let root = state::watch_source::state_root();
@@ -3639,7 +3654,7 @@ pub(crate) fn local_indexed_listing(
     state::repair_listing_watch(&root);
     let walk = state::WatchWalk::start(&root, initial).inspect_err(|error| {
         if initial && state::listing_publication_pending(error) {
-            startup.publish(startup.sample(&root), &mut send_preview);
+            startup.publish(startup.sample(&root), |body| prefix.preview(body));
         }
     })?;
     let launches = state::launches::Evidence::read();
@@ -3651,13 +3666,23 @@ pub(crate) fn local_indexed_listing(
     let mut issues_truncated = false;
     let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
     let profile_started = Instant::now();
+    #[cfg(target_os = "linux")]
+    let mut last_probe = profile_started;
     for _ in 0..MAX_PAGES {
         let page_started = Instant::now();
+        #[cfg(target_os = "linux")]
+        if !initial && page_started.duration_since(last_probe) >= Duration::from_millis(100) {
+            if walk.retired(&root) {
+                return Err(state::WatchCut::retry_listing());
+            }
+            last_probe = page_started;
+        }
         let query = state::ListingQuery {
             paged: true,
             cursor: cursor.clone(),
             page_size: 512,
             counts: false,
+            mobile: false,
             watch: Some(&walk),
         };
         let replies = state::ListingReplies::default();
@@ -3691,24 +3716,28 @@ pub(crate) fn local_indexed_listing(
                 && row.get(WATCH_TERMINAL_RANK).is_none()
                 && row.get(state::watch_source::UNCLAIMED_TERMINAL).is_none()
         };
-        if initial && cursor.is_none() && next.is_some() && startup.pending() {
-            let sample = rows
-                .iter()
-                .zip(&wires)
-                .filter(|(row, _)| saved(row))
-                .filter_map(|(_, wire)| serde_json::from_str(wire.as_ref()?.get()).ok())
-                .take(zerus_watch_protocol::PREVIEW_ROWS)
-                .collect::<Vec<_>>();
-            if !sample.is_empty() && walk.verify_first_page(&root).is_ok() {
-                startup.publish(sample, &mut send_preview);
+        if initial && next.is_some() && prefix.check(startup, cursor.is_none(), &walk, &root) {
+            if cursor.is_none() && startup.pending() {
+                let sample = rows
+                    .iter()
+                    .zip(&wires)
+                    .filter(|(row, _)| saved(row))
+                    .filter_map(|(_, wire)| serde_json::from_str(wire.as_ref()?.get()).ok())
+                    .take(zerus_watch_protocol::PREVIEW_ROWS)
+                    .collect::<Vec<_>>();
+                startup.publish(sample, |body| prefix.preview(body));
             }
+            prefix.page(&rows, &wires, terminal_listing.sessions.len());
         }
         for (row, wire) in rows.iter_mut().zip(wires) {
             if saved(row) {
-                save(row, wire.ok_or_else(|| anyhow::anyhow!("Missing indexed row body"))?)?;
+                prefix.save(row, wire.ok_or_else(|| anyhow::anyhow!("Missing indexed row body"))?)?;
             }
         }
         sessions.extend(rows);
+        if initial && next.is_some() {
+            prefix.advance(startup, &walk, &root, &sessions);
+        }
         if result.is_none() {
             result = Some(page);
         }
@@ -3760,6 +3789,7 @@ pub(crate) fn local_indexed_listing(
                 if sessions.iter().any(|row| row["parent"].is_object()) {
                     state::parent_link::decorate(&mut sessions);
                 }
+                let saved_checks = walk.saved_checks.take();
                 let (cut, changes) = walk.finish(&root)?;
                 let ended = launches.ended(&sessions);
                 if !ended.is_empty() {
@@ -3775,6 +3805,7 @@ pub(crate) fn local_indexed_listing(
                 return Ok(IndexedListing {
                     listing: result,
                     cut,
+                    saved_checks,
                     changes: changes.into_iter().map(|r| (r.source, r.row)).collect(),
                 });
             }
@@ -3839,7 +3870,9 @@ fn local_json_archives_attempt(
     let mut phases = crate::state::slow_calls::Phases::start();
     // Before the terminal lists: a launch's session that this listing does not
     // show existed before it began and has ended.
-    let launches = watch_terminal.is_none().then(state::launches::Evidence::read);
+    // The mobile connector never consumes ended launches.
+    let launches = (watch_terminal.is_none() && !ordinary.is_some_and(|q| q.mobile))
+        .then(state::launches::Evidence::read);
     phases.mark("launches");
     // A listing that fails is an error: no sessions would show live ones as stopped.
     let local_terminal;
@@ -4005,6 +4038,9 @@ fn fleet_list<T>(
 }
 
 fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
+    if has(args, "--mobile-snapshot") {
+        return Err(Error::new(2, "Mobile snapshots require a guarded local listing"));
+    }
     let dry = global_dry || has(args, "--dry-run");
     if dry && !platform::local_sessions() {
         return Ok(0); // this machine's listing runs no command
@@ -4047,6 +4083,7 @@ fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
             cursor,
             page_size,
             counts: false,
+            mobile: false,
             watch: None,
         };
         let local = || {

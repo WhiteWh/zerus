@@ -84,14 +84,20 @@ final class OrderedStatePersistenceTests: XCTestCase {
     func testEditsPublishImmediatelyAndCoalesceIntoOneWrite() async throws {
         let sink = Sink()
         let store = persistence(sink)
+        defer { store.close() }
+        let saved = expectation(description: "The debounced write completes without another edit")
+        store.onResult = { error in
+            XCTAssertNil(error)
+            saved.fulfill()
+        }
         store.edit { $0 + 1 }
         store.edit { $0 + 1 }
         XCTAssertEqual(store.edit { $0 + 1 }, 3)
         XCTAssertEqual(store.state, 3)
         XCTAssertEqual(sink.written, [])
-        try await Task.sleep(for: .milliseconds(350))
+        let result = await XCTWaiter.fulfillment(of: [saved], timeout: 10)
+        XCTAssertEqual(result, .completed)
         XCTAssertEqual(sink.written, [3])
-        store.close()
     }
 
     func testContinuousEditingIsWrittenByTheMaximumDelay() async throws {

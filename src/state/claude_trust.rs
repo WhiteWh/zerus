@@ -9,16 +9,78 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const TITLE: &str = "Accessing workspace:";
+const FOLDER_TITLE: &str = "Trust this folder?";
+const FOLDER_WARNING: &str = "Files here can run code without asking.";
+const PERMISSIONS_LINK: &str = "Learn more: https://code.claude.com/docs/en/permissions";
 const HINT: &str = "Enter to confirm · Esc to cancel";
 const GUIDE: &str = "Security guide";
 const LINKED_GUIDE: &str = "Security guide: https://code.claude.com/docs/en/security";
 const LABELS: [&str; 2] = ["No, exit", "Yes, I trust this folder"];
 
+const REPO_TITLE: &str = "Trust this repository?";
+const REPO_NOTE: &str = "This folder is part of the repository at:";
+const REPO_WARNING: &str = "Saying yes trusts that whole repository, including anything added there later, and its settings can run commands.";
+const REPO_LABELS: [&str; 2] = ["No, exit", "Yes, I trust this repository"];
+const WORKTREE_LABELS: [&str; 2] = ["No, exit", "Yes, I trust this folder and its repository"];
+
 struct Panel {
+    repository: Option<String>,
     /// The rows between the title and the guide, verbatim: the folder and the
     /// disclosure. Claude drops the blank rows between them in a short terminal.
     rows: Vec<String>,
     selected: usize,
+    // When the guide fixes the entire warning, rows must name only the folder.
+    fixed_warning: Option<&'static str>,
+}
+
+// Only an exact, unabbreviated absolute path can be the grant.
+fn root_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() > 1 && path.trim() == path
+        && !path.chars().any(char::is_control) && !path.contains('…')
+}
+
+// Long repository disclosures frame every path row with a bar. Keep
+// those breaks in the question. Never guess whether a break ate a space.
+const FRAME: &str = "│ ";
+fn root_rows(scope: &str) -> Option<Vec<String>> {
+    if scope.len() > 4096 { return None; }
+    if !scope.starts_with(FRAME) {
+        return root_path(scope).then(|| vec![scope.to_owned()]);
+    }
+    let rows: Vec<_> = scope.split('\n').map(|row| {
+        let part = row.strip_prefix(FRAME)?;
+        (!part.is_empty() && !part.contains('…') && !part.chars().any(char::is_control))
+            .then(|| part.to_owned())
+    }).collect::<Option<_>>()?;
+    (rows.len() <= 16 && rows[0].starts_with('/')).then_some(rows)
+}
+
+impl Panel {
+    fn labels(&self) -> [&'static str; 2] {
+        match (&self.repository, self.fixed_warning) {
+            (None, _) => LABELS,
+            (Some(_), None) => WORKTREE_LABELS,
+            (Some(_), Some(_)) => REPO_LABELS,
+        }
+    }
+}
+
+/// Read the exact scope and affirmative label from the two native worktree
+/// disclosures. The launch policy independently verifies the root with Git.
+pub(crate) fn repository_choice(item: &Value, checkout: &str) -> Option<&'static str> {
+    if item["question"] != "Trust this Git repository?" || !root_path(checkout) { return None; }
+    let (_, body) = item["body"].as_str()?.split_once("\n\n")?;
+    let (warning, scope) = body.rsplit_once("\n\n")?;
+    if warning.is_empty() || warning.contains(REPO_NOTE) { return None; }
+    let scope = scope.strip_prefix(REPO_NOTE)?.strip_prefix('\n')?;
+    let (root, label) = if let Some(root) = scope.strip_suffix(REPO_WARNING).and_then(|s| s.strip_suffix('\n')) {
+        (root, WORKTREE_LABELS[1])
+    } else if warning == FOLDER_WARNING {
+        (scope, REPO_LABELS[1])
+    } else {
+        return None;
+    };
+    shows(&root_rows(root)?, checkout).then_some(label)
 }
 
 fn normalized(text: &str) -> String {
@@ -44,7 +106,7 @@ fn parse(screen: &str) -> Option<Panel> {
     }
     let rows = all.get(divider..)?;
     // Rule, title, folder, guide, two options and the hint.
-    if rows.len() < 7 || rows[0].chars().count() < 40 || !rows[0].chars().all(|c| c == '─') || rows[1] != TITLE {
+    if rows.len() < 7 || rows[0].chars().count() < 40 || !rows[0].chars().all(|c| c == '─') || !matches!(rows[1], TITLE | FOLDER_TITLE | REPO_TITLE) {
         return None;
     }
     // From the end: the hint, the two options and the guide. Claude Code 2.1.341
@@ -55,7 +117,12 @@ fn parse(screen: &str) -> Option<Panel> {
     let first = second - 1;
     // Reject clipped panels, quoted dialogs and unknown native option variants.
     let mut selected = None;
-    for (i, expected) in LABELS.iter().enumerate() {
+    let labels = match rows[1] {
+        REPO_TITLE => REPO_LABELS,
+        TITLE if rows[second].strip_prefix("❯ ").unwrap_or(rows[second]) == WORKTREE_LABELS[1] => WORKTREE_LABELS,
+        _ => LABELS,
+    };
+    for (i, expected) in labels.iter().enumerate() {
         let row = rows[first + i];
         let label = if let Some(label) = row.strip_prefix("❯ ") {
             if selected.replace(i).is_some() { return None; }
@@ -64,6 +131,53 @@ fn parse(screen: &str) -> Option<Panel> {
         if label != *expected { return None; }
     }
     let guide = previous(rows, first).filter(|&i| i > 1)?;
+    if matches!(rows[1], FOLDER_TITLE | REPO_TITLE) {
+        // Claude Code 2.1.353 shows the same warning with an inline link
+        // or a separate permissions URL. Never combine this title with the
+        // older guide. Keep the warning in the disclosure and its identity.
+        let warning = match rows[guide] {
+            PERMISSIONS_LINK => previous(rows, guide).filter(|&i| rows[i] == FOLDER_WARNING)?,
+            "Files here can run code without asking. Learn more" => guide,
+            _ => return None,
+        };
+        if warning <= 2 || rows[2..warning].iter().all(|row| row.is_empty()) { return None; }
+        let mut path: Vec<String> = rows[2..warning].iter().map(|row| row.to_string()).collect();
+        let mut repository = None;
+        if rows[1] == REPO_TITLE {
+            let start = path.iter().position(|row| !row.is_empty())?;
+            let framed = path[start].starts_with(FRAME);
+            let marker = if framed { "│ Opened from " } else { "Opened from " };
+            let end = path.iter().position(|row| row.starts_with(marker))?;
+            let root = path.get(start..end)?.join("\n");
+            root_rows(&root)?;
+            repository = Some(root);
+            let opened = path[end].strip_prefix(marker)?;
+            if opened.is_empty() { return None; }
+            path[end] = opened.to_owned();
+            path.drain(..end);
+            if framed {
+                for row in path.iter_mut().skip(1).take_while(|row| !row.is_empty()) {
+                    *row = row.strip_prefix(FRAME)?.to_owned();
+                }
+            }
+        }
+        return Some(Panel { rows: path, repository, selected: selected?, fixed_warning: Some(FOLDER_WARNING) });
+    }
+    // Older Claude shows the Git scope AFTER the security guide.
+    let mut repository = None;
+    let guide = if labels == WORKTREE_LABELS {
+        let note = rows[2..first].iter().position(|row| *row == REPO_NOTE)? + 2;
+        let scope = rows.get(note + 1..first)?;
+        let count = scope.iter().take_while(|row| row.starts_with(FRAME)).count().max(1);
+        let root = scope.get(..count)?.join("\n");
+        root_rows(&root)?;
+        if normalized(&scope[count..].join(" ")) != REPO_WARNING { return None; }
+        repository = Some(root);
+        previous(rows, note).filter(|&i| i > 1)?
+    } else {
+        guide
+    };
+    if rows[2..guide].contains(&REPO_NOTE) { return None; }
     // The folder and at least one row of disclosure stand under the title.
     if rows[2..guide].iter().filter(|row| !row.is_empty()).count() < 2 { return None; }
     let mut disclosure: Vec<_> = rows[2..guide].iter().map(|row| row.to_string()).collect();
@@ -75,7 +189,7 @@ fn parse(screen: &str) -> Option<Panel> {
         if warning != "Files here can run code and change settings without asking." { return None; }
         disclosure.push(warning.to_owned());
     }
-    Some(Panel { rows: disclosure, selected: selected? })
+    Some(Panel { rows: disclosure, repository, selected: selected?, fixed_warning: None })
 }
 
 /// The disclosure, once the launch directory names the folder. The folder starts
@@ -88,6 +202,9 @@ fn disclosure(panel: &Panel, launch_dir: &str) -> Option<String> {
     let run = rows[start..].iter().take_while(|row| !row.is_empty()).count();
     let end = (1..=run).map(|len| start + len).find(|&end| shows(&panel.rows[start..end], launch_dir))?;
     let disclosure = rows[end..].join("\n").trim().to_owned();
+    if let Some(warning) = panel.fixed_warning {
+        return disclosure.is_empty().then(|| warning.to_owned());
+    }
     (!disclosure.is_empty()).then_some(disclosure)
 }
 
@@ -120,21 +237,36 @@ fn eligible(record: &Value) -> bool {
 
 fn card(record: &Value, panel: &Panel) -> Option<Value> {
     let folder = string(record, "launch_dir");
-    let disclosure = disclosure(panel, folder)?;
+    let mut disclosure = disclosure(panel, folder)?;
     if !eligible(record) { return None; }
+    let labels = panel.labels();
+    let mut title = FOLDER_TITLE;
+    if let Some(root) = &panel.repository {
+        title = "Trust this Git repository?";
+        disclosure.push_str(&format!("\n\n{REPO_NOTE}\n{root}"));
+        if panel.fixed_warning.is_none() {
+            disclosure.push('\n');
+            disclosure.push_str(REPO_WARNING);
+        }
+    }
     // The same text is one request in a roomy and in a compact terminal: the
     // identity holds the disclosure with its whitespace collapsed.
-    let hash = format!("{:x}", Sha256::digest(json!([
+    let mut identity = json!([
         record["run_id"], record["pane"], record["pid"], record["process_start"],
-        record["expected_id"], folder, normalized(&disclosure), LABELS
-    ]).to_string()));
+        record["expected_id"], folder, normalized(&disclosure), labels
+    ]);
+    if let Some(root) = &panel.repository {
+        // Preserve spaces in paths even when disclosure wrapping is normalized.
+        identity.as_array_mut()?.push(json!(root));
+    }
+    let hash = format!("{:x}", Sha256::digest(identity.to_string()));
     Some(json!({"question_id":format!("claude-trust:{hash}"),"question_hash":hash,
         "tool_call_id":"claude_folder_trust","agent_id":"main","run_id":record["run_id"],
         "conversation_id":record["conversation_id"],"created_at":0,"source":"claude_folder_trust",
         "can_answer":true,"answer_transport":"claude_tui","answer_unavailable_reason":"",
-        "questions":[{"id":"trust","header":"Folder trust","question":"Trust this folder?",
+        "questions":[{"id":"trust","header":"Folder trust","question":title,
             "body":format!("{}\n\n{}",folder,disclosure),"multi_select":false,"allow_other":false,
-            "options":LABELS.iter().enumerate().map(|(i,label)|json!({"id":format!("trust_{i}"),"label":label})).collect::<Vec<_>>()}]}))
+            "options":labels.iter().enumerate().map(|(i,label)|json!({"id":format!("trust_{i}"),"label":label})).collect::<Vec<_>>()}]}))
 }
 
 /// The card this producer writes for `record` at `screen`, its startup panel:
@@ -188,6 +320,8 @@ pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Resul
 fn acknowledged(screen: &str) -> bool {
     !screen.trim().is_empty()
         && !screen.contains(TITLE)
+        && !screen.contains(FOLDER_TITLE)
+        && !screen.contains(REPO_TITLE)
         && !key_hint::shows(screen, "Enter to confirm")
 }
 
@@ -197,6 +331,66 @@ mod tests {
     const SCREEN: &str = include_str!("../../tests/fixtures/claude-folder-trust.txt");
     fn record() -> Value { json!({"agent":"claude","run_id":"run","run_identity_version":1,
         "supervisor":{},"launch_dir":"/work/example"}) }
+    #[test]
+    fn worktree_trust_binds_both_paths_warning_and_distinct_choice() {
+        let old = include_str!("../../tests/fixtures/claude-repository-trust-2.1.346.txt");
+        let new = include_str!("../../tests/fixtures/claude-repository-trust-2.1.353.txt");
+        let linked = new.replace(" Learn more", &format!("\n {PERMISSIONS_LINK}"));
+        for (screen, labels) in [(old, WORKTREE_LABELS), (new, REPO_LABELS), (linked.as_str(), REPO_LABELS)] {
+            let question = produced(&record(), screen).unwrap();
+            let item = &question["questions"][0];
+            assert_eq!(repository_choice(item, "/work/main"), Some(labels[1]));
+            assert_eq!(repository_choice(item, "/work/other"), None);
+            assert_eq!(item["options"][1]["label"], labels[1]);
+            assert_eq!(item["options"][1]["id"], "trust_1");
+            assert!(!acknowledged(screen));
+            let changed = screen.replace("/work/main", "/work/other");
+            assert_ne!(question["question_hash"], produced(&record(), &changed).unwrap()["question_hash"]);
+            let selected = screen.replace("❯ No, exit", "  No, exit").replace("  Yes, I trust", "❯ Yes, I trust");
+            assert_eq!(snapshot(&record(), &selected), Some((question["question_hash"].clone(), 1)));
+            for invalid in [
+                screen.replace("/work/example", "/work/another"),
+                screen.replace("/work/main", "relative"),
+                screen.replace("/work/main", "/work/m…"),
+                screen.replace("/work/main", "/work/main\n /second"),
+                screen.replace(labels[1], LABELS[1]),
+                screen.replace("No, exit", "Always trust"),
+                screen.replace("enter to confirm", "enter to exit"),
+            ] {
+                assert!(produced(&record(), &invalid).is_none(), "{invalid}");
+            }
+        }
+        assert!(produced(&record(), &old.replace("whole repository", "folder")).is_none());
+        assert!(produced(&record(), &new.replace("Files here", "Scripts here")).is_none());
+        assert!(produced(&record(), &new.replace("Opened from ", "")).is_none());
+    }
+
+    #[test]
+    fn framed_roots_match_the_verified_checkout_across_native_wraps_only() {
+        let old = include_str!("../../tests/fixtures/claude-repository-trust-2.1.346.txt");
+        let new = include_str!("../../tests/fixtures/claude-repository-trust-2.1.353.txt");
+        for (screen, label) in [(old, WORKTREE_LABELS[1]), (new, REPO_LABELS[1])] {
+            let framed = screen.replace("/work/main", "│ /work/ma\n │ in\n │ with spaces")
+                .replace("Opened from /work/example", "│ Opened from /work/ex\n │ ample");
+            let question = produced(&record(), &framed).unwrap();
+            let item = &question["questions"][0];
+            assert_eq!(repository_choice(item, "/work/main with spaces"), Some(label));
+            for other in ["/work/ma", "/work/main", "/work/main with spaces/other", "/work/maint with spaces"] {
+                assert!(repository_choice(item, other).is_none());
+            }
+            let changed = framed.replace("│ in", "│ it");
+            assert_ne!(snapshot(&record(), &framed), snapshot(&record(), &changed));
+            for invalid in ["in", "│ …", "│", ""] {
+                assert!(produced(&record(), &framed.replace("│ in", invalid)).is_none());
+            }
+            if screen == new {
+                for invalid in ["Opened from ", "│ From ", "│ Opened from /other"] {
+                    assert!(produced(&record(), &framed.replace("│ Opened from ", invalid)).is_none());
+                }
+            }
+        }
+    }
+
     // Claude Code 2.1.341 at 80 columns, in 24 rows and in 16 rows where Claude
     // drops the blank rows, with its lowercase key hint.
     const SCREEN_2_1_341: &str = include_str!("../../tests/fixtures/claude-folder-trust-2.1.341.txt");
@@ -261,6 +455,39 @@ mod tests {
             ] {
                 assert!(parse(&invalid).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn claude_2_1_353_binds_the_exact_folder_and_keeps_the_native_warning() {
+        let rule = "─".repeat(80);
+        let full = format!(
+            "{rule}\n Trust this folder?\n\n /work/example\n\n Files here can run code without asking.\n Learn more: https://code.claude.com/docs/en/permissions\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n"
+        );
+        let inline = full.replace(&format!("\n {PERMISSIONS_LINK}"), " Learn more");
+        let question = produced(&record(), &full).unwrap();
+        assert_eq!(question["questions"][0]["body"], "/work/example\n\nFiles here can run code without asking.");
+        assert_eq!(snapshot(&record(), &full), snapshot(&record(), &inline));
+        let compact = inline.replace("\n\n", "\n").replace("/work/example", "/work/\n example");
+        assert_eq!(snapshot(&record(), &full), snapshot(&record(), &compact));
+        let moved = full.replace("❯ No, exit", "  No, exit").replace("  Yes, I trust", "❯ Yes, I trust");
+        assert_eq!(snapshot(&record(), &moved), Some((question["question_hash"].clone(), 1)));
+        assert!(!acknowledged("Trust this folder?"));
+        for changed in [
+            full.replace("/work/example", "/work/other"),
+            full.replace("/work/example", "/work/example\n /other"),
+            full.replace(PERMISSIONS_LINK, LINKED_GUIDE),
+            full.replace("/permissions", "/security"),
+            full.replace(FOLDER_TITLE, TITLE),
+            full.replace("without asking.", "without asking?"),
+            inline.replace("Learn more", "Learn"),
+            inline.replace("enter to confirm", "enter to continue"),
+            inline.replace("Yes, I trust this folder", "Allow all"),
+            inline.replace("❯ No, exit", "  No, exit"),
+            format!("Example output\n{full}"),
+            format!("{full}\n❯ "),
+        ] {
+            assert!(produced(&record(), &changed).is_none(), "{changed}");
         }
     }
 
