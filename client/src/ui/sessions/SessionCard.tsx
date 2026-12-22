@@ -592,6 +592,32 @@ export function RowChips(props: { session: Session; room?: number; onChip?: (kin
   );
 }
 
+/** Keep file and publication indicators independent. A missing observation
+ * for a known checkout must not look like a verified, clean branch. */
+function CompactGitMarks(props: { session: Session }) {
+  const git = () => props.session.git;
+  const freshness = createMemo(() => {
+    const g = git();
+    return g ? gitFreshness(g, Math.max(now() * 1000, Date.now())) : { fresh: false, verified: false };
+  }, undefined, { equals: (a, b) => a?.fresh === b.fresh && a.verified === b.verified });
+  const details = createMemo(() => git() ? gitDetails(props.session, freshness()) : tr("Git status is unavailable or out of date."));
+  const tip = steadyTitle(details);
+  const local = () => !!(git()?.changed || git()?.conflicts);
+  const remote = () => !freshness().verified ? "git-unknown" : git()?.ahead ? "git-push" : undefined;
+  return (
+    <span class="cc-git" data-icons={Number(local()) + Number(!!remote())} role="img" aria-label={tip.title()}
+      title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave}>
+      <Show when={local()}>
+        <Icon name={git()?.conflicts ? "git-conflict" : "git-diff"} size={16} stroke={2}
+          class={!freshness().fresh ? "unverified" : git()?.conflicts ? "conflict" : undefined} />
+      </Show>
+      <Show when={remote()}>{(name) =>
+        <Icon name={name()} class={freshness().verified ? "remote" : "remote unverified"} size={16} stroke={2} />
+      }</Show>
+    </span>
+  );
+}
+
 export function GitMarks(props: { session: Session }) {
   // The shared second tick drives expiry but can predate a newly arrived
   // observation. Use the actual render time for both the icon and the title.
@@ -1092,6 +1118,10 @@ export function CompactCard(props: { session: Session; selected: boolean; onExpa
       <FavoriteMark session={s()} />
       <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
       <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
+      <Show when={s().status !== "ended" && s().state !== "archived" && s().gitMetadataState !== "not_repo"
+          && (s().git || s().gitRoot || s().branch || s().gitMetadataState === "ok" || s().gitMetadataState === "unavailable")}>
+        <CompactGitMarks session={s()} />
+      </Show>
       <StatusBadge kind={badgeKind(s())} caption={statusCaption(s())} phase={s().caption} />
       <OptionalQuestionsChip session={s()} />
       <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} compact live={!s().discovered && s().parent?.state === "live" && s().parent?.source !== "launch"} onOpen={props.onOpenParent} />}</Show>

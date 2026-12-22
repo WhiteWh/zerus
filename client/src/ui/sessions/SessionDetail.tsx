@@ -197,6 +197,11 @@ function Header() {
         <Show when={headerState(s())} fallback={<span class={`hbadge t-${tone()}`}>{headerCaption()}</span>}>
           {(state) => <span class="dh-state"><StatusBadge kind={state().kind} caption={state().caption} title={state().title} /></span>}
         </Show>
+        {/* Stopped and paused sessions offer Resume right after their status. */}
+        <Show when={resume()}>{(entry) =>
+          <button type="button" class="icon-btn" data-tip={entry().label} aria-label={entry().label}
+            onClick={() => resume()?.action()}><Icon name="play" size={16} /></button>
+        }</Show>
         <button class="icon-btn" data-tip={folders().folder.hint} aria-label={tr("Open session folder in file manager")} disabled={folders().folder.disabled} onClick={() => folders().folder.action?.()}><Icon name="folder-open" size={16} /></button>
         <button class="icon-btn" data-tip={tr("Open shell in session folder")} aria-label={tr("Open shell in session folder")} disabled={folders().shell.disabled} onClick={() => folders().shell.action?.()}><Icon name="square-terminal" size={16} /></button>
         <button class="icon-btn" data-tip={identity().caption} aria-label={identity().caption} disabled={!identity().value} onClick={copyId}><Icon name="copy" size={15} /></button>

@@ -7,7 +7,6 @@
 import { createRoot } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { invoke } from "@tauri-apps/api/core";
-import { inTauri } from "../bridge";
 import { settings, setSetting } from "./settings";
 import { parseRules, withEntry, type AgentRules, type PoolEntry } from "../ui/sessions/project-agents";
 
@@ -77,6 +76,10 @@ async function migrate(known: Set<string>) {
     } catch { /* tried again at the next start */ }
   }
 }
+
+// Checked here rather than imported from the bridge: this runs at import
+// time, and tests that mock the bridge would otherwise fail to load.
+const inTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 createRoot(() => {
   if (!inTauri()) return;
