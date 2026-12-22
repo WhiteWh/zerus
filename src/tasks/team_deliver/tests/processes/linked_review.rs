@@ -155,13 +155,13 @@ fn t44_lead_checkout_copy_requires_an_exact_person_verdict() {
         "{prompt}"
     );
     let projection =
-        zerus_client_core::teams::evidence::project(&evidence, TEAM, u64::from(f.body.node))
+        zerus_client_core::upstream_teams::evidence::project(&evidence, TEAM, u64::from(f.body.node))
             .unwrap();
     assert_eq!(projection.task_review.unwrap().card, Some(c));
     let mut stale = evidence.clone();
     stale["task_review"]["attempt"] = json!(uuid::Uuid::new_v4().to_string());
     assert!(
-        zerus_client_core::teams::evidence::project(&stale, TEAM, u64::from(f.body.node)).is_err()
+        zerus_client_core::upstream_teams::evidence::project(&stale, TEAM, u64::from(f.body.node)).is_err()
     );
     f.h.run(&person(), choose(c, true)).unwrap();
     assert!(f.h.run(&person(), choose(c, false)).is_err());
@@ -217,7 +217,7 @@ fn technical_reviewer_reads_only_the_assigned_node_and_cannot_accept() {
     assert_eq!(e["task_review"]["state"], "passed");
     assert_eq!(e["task_review"]["actor"]["member"], "m3");
     let projection =
-        zerus_client_core::teams::evidence::project(&e, TEAM, u64::from(f.body.node)).unwrap();
+        zerus_client_core::upstream_teams::evidence::project(&e, TEAM, u64::from(f.body.node)).unwrap();
     assert_eq!(projection.task_review.unwrap().state, "passed");
     assert_eq!(f.h.accept_decision(f.body.node), 0);
     f.h.run(&lead(&f), Accept { node: f.body.node }).unwrap();

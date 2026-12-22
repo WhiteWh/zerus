@@ -11,8 +11,9 @@ mod editing;
 mod evidence;
 mod estimate_preview;
 mod fixtures;
-// WhiteWh fork: `hgs guide team` and `team-lead` are the fork's own pages.
-#[cfg(any())]
+// WhiteWh fork: `hgs guide team` and `team-lead` are the fork's own pages, so
+// the page checks inside stay off; the rework test still uses its helper.
+#[cfg(unix)]
 mod guides;
 mod harness;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

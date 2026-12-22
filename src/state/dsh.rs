@@ -1252,6 +1252,51 @@ fn connect(path: &Path) -> io::Result<fs::File> {
         }
     }
 }
+
+/// The native host command for `record`, built on `command` (the installed
+/// harness). The variables a native host never takes from the process that
+/// starts it are removed here; see the comment inside.
+fn host_command(mut command: Command, record: &Value, overlay: &Path) -> Command {
+    #[cfg(target_os = "linux")]
+    {
+        let runtime = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+        if runtime.join("systemd/private").exists() && crate::platform::available("systemd-run") {
+            // setsid detaches the terminal, but systemd still kills every
+            // descendant in the GUI's cgroup on restart. A sibling scope
+            // preserves the caller's environment and private log descriptors,
+            // while giving the native host an independent lifetime.
+            command = Command::new("systemd-run");
+            command
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "--expand-environment=no",
+                    "--unit",
+                ])
+                .arg(format!("hgs-dsh-{}", uuid::Uuid::new_v4()))
+                .args(["--", "dsh"])
+                .env("XDG_RUNTIME_DIR", runtime);
+        }
+    }
+    command.args(host_arguments(overlay, !Path::new(string(record, "agent_home")).join("profiles/hgs/package.json").exists()))
+        .env("DSH_HOME", string(record, "agent_home"))
+        .current_dir(home());
+    // The variables a native host never takes from the process that starts
+    // it: those of the session that process runs in (`host::SESSION_CONTEXT`,
+    // which the Windows session host also drops) and its terminal's name. One
+    // host serves every DeepSeek session of its agent home, so whichever
+    // session happened to start it is not the session of any hosted agent.
+    for name in crate::state::backend::host::SESSION_CONTEXT
+        .iter()
+        .chain(&["HGS_TERMINAL_NAME"])
+    {
+        command.env_remove(name);
+    }
+    command
+}
+
 /// The official harness as a session would start it. On Windows its npm shim
 /// resolves to node and the package's script, never through cmd.exe.
 #[cfg(unix)]
@@ -1848,43 +1893,7 @@ fn ensure_host(record: &Value) -> Result<bool> {
     let mut command = dsh_command().map_err(|_| {
         format!("Install the official harness: npm install -g @deepseek-ai/dsh@{VERSION}")
     })?;
-    #[cfg(target_os = "linux")]
-    {
-        let runtime = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
-        if runtime.join("systemd/private").exists() && crate::platform::available("systemd-run") {
-            // setsid detaches the terminal, but systemd still kills every
-            // descendant in the GUI's cgroup on restart. A sibling scope
-            // preserves the caller's environment and private log descriptors,
-            // while giving the native host an independent lifetime.
-            command = Command::new("systemd-run");
-            command
-                .args([
-                    "--user",
-                    "--scope",
-                    "--quiet",
-                    "--collect",
-                    "--expand-environment=no",
-                    "--unit",
-                ])
-                .arg(format!("hgs-dsh-{}", uuid::Uuid::new_v4()))
-                .args(["--", "dsh"])
-                .env("XDG_RUNTIME_DIR", runtime);
-        }
-    }
-    command.args(host_arguments(&overlay, !Path::new(string(record, "agent_home")).join("profiles/hgs/package.json").exists()))
-        .env("DSH_HOME", string(record, "agent_home"))
-        .current_dir(home());
-    // The variables a native host never takes from the process that starts
-    // it: those of the session that process runs in (`host::SESSION_CONTEXT`,
-    // which the Windows session host also drops) and its terminal's name. One
-    // host serves every DeepSeek session of its agent home, so whichever
-    // session happened to start it is not the session of any hosted agent.
-    for name in crate::state::backend::host::SESSION_CONTEXT
-        .iter()
-        .chain(&["HGS_TERMINAL_NAME"])
-    {
-        command.env_remove(name);
-    }
+    command = host_command(command, record, &overlay);
     command
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
@@ -6513,7 +6522,7 @@ mod compatibility_tests {
     #[test]
     fn a_native_host_never_takes_the_markers_of_the_session_that_starts_it() {
         let record = json!({"agent_home":"/nonexistent/hgs-native-home"});
-        let command = host_command(&record, Path::new("/nonexistent/hgs.patch.json"));
+        let command = host_command(Command::new("dsh"), &record, Path::new("/nonexistent/hgs.patch.json"));
         let envs: BTreeMap<String, Option<String>> = command
             .get_envs()
             .map(|(key, value)| {

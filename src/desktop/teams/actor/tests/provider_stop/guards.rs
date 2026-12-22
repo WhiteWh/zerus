@@ -252,7 +252,7 @@ fn releases(h: &Harness) -> Vec<JournalEntry> {
 fn check_feed_projection(entry: &JournalEntry) {
     use zerus_client_core::{
         actions::Exit,
-        teams::drawers::{self, DrawerKind, DrawerRead},
+        upstream_teams::drawers::{self, DrawerKind, DrawerRead},
     };
     let page = drawers::decode(
         &DrawerRead {

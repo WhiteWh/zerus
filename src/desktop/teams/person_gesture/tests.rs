@@ -426,13 +426,13 @@ fn confirmation_of_a_produced_owner_card_uses_the_same_facts_and_plain_words() {
     let ops::Operation::DecideCard { card, decision } = request.operation else {
         unreachable!()
     };
-    let plan = wire::Plan::from_call(&zerus_client_core::teams::action::TeamCall {
+    let plan = wire::Plan::from_call(&zerus_client_core::upstream_teams::action::TeamCall {
         request_id: request.request_id,
         team: request.team,
         team_name: "Untrusted renderer title".into(),
         expected_revision: Some(request.expected_revision),
         confirmed: false,
-        action: zerus_client_core::teams::action::TeamAction::Decide { card, decision },
+        action: zerus_client_core::upstream_teams::action::TeamAction::Decide { card, decision },
     })
     .unwrap();
     let mut input = json!({"op":"team_person_prepare","scope":scope,"plan":plan});

@@ -4,7 +4,7 @@
 use super::*;
 use crate::teams::store::Store;
 use std::time::Duration;
-use zerus_client_core::teams::action::TeamAction;
+use zerus_client_core::upstream_teams::action::TeamAction;
 use zerus_replica::{Actor as TaskActor, Position, ProjectStore, Stage, Target};
 
 const MACHINE: &str = "00000000-0000-4000-8000-0000000000aa";

@@ -67,7 +67,7 @@ fn lead_cli_saved_cards_restarts_service_and_advances_through_acceptance() {
         "",
     );
     let projected =
-        zerus_client_core::teams::evidence::project(&evidence, TEAM, u64::from(node)).unwrap();
+        zerus_client_core::upstream_teams::evidence::project(&evidence, TEAM, u64::from(node)).unwrap();
     assert_eq!(projected.active_attempt.unwrap().attempt, f.body.id);
     let active = &evidence["active_attempt"];
     assert_eq!(active["attempt"], f.body.id);
@@ -113,7 +113,7 @@ fn lead_cli_saved_cards_restarts_service_and_advances_through_acceptance() {
     );
     row["team"] = json!(TEAM);
     let waiting = |row: &Value| {
-        zerus_client_core::teams::view::waiting(&json!({"rows":[row]}))
+        zerus_client_core::upstream_teams::view::waiting(&json!({"rows":[row]}))
             .items
             .remove(0)
     };
@@ -166,7 +166,7 @@ fn lead_cli_saved_cards_restarts_service_and_advances_through_acceptance() {
         "",
     );
     let projected =
-        zerus_client_core::teams::evidence::project(&evidence, TEAM, u64::from(node)).unwrap();
+        zerus_client_core::upstream_teams::evidence::project(&evidence, TEAM, u64::from(node)).unwrap();
     assert_eq!(
         projected.choices[0].chosen_id.as_deref(),
         Some("above_form")
@@ -180,7 +180,7 @@ fn lead_cli_saved_cards_restarts_service_and_advances_through_acceptance() {
         let mut damaged = evidence.clone();
         damaged["choices"][0][field] = bad;
         assert!(
-            zerus_client_core::teams::evidence::project(&damaged, TEAM, u64::from(node)).is_err()
+            zerus_client_core::upstream_teams::evidence::project(&damaged, TEAM, u64::from(node)).is_err()
         );
     }
     assert_eq!(

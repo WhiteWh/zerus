@@ -274,7 +274,7 @@ pub(crate) fn fixture_project_tool_run(name: &str, id: &str, run: &str) {
     fixture_project_tool_run_with(name, id, run, json!({}));
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(crate) fn fixture_project_tool_run_with(name: &str, id: &str, run: &str, extra: Value) {
     let pid = std::process::id();
     let mut record = json!({"version":1,"agent":"qwen","session_id":id,"name":name,

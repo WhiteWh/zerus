@@ -583,7 +583,7 @@ fn same_named_teams_have_distinct_identity_on_generic_and_task_prepares() {
     );
     for id in [TEAM, TEAM_B] {
         let team = h.store.team(id).unwrap().unwrap();
-        let plan = wire::Plan::from_call(&zerus_client_core::teams::action::TeamCall {
+        let plan = wire::Plan::from_call(&zerus_client_core::upstream_teams::action::TeamCall {
             team: id.into(),
             team_name: "Renderer must not choose this name".into(),
             request_id: uuid::Uuid::new_v4().to_string(),

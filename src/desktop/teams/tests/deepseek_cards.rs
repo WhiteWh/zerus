@@ -73,7 +73,7 @@ fn deepseek_host_cards_match_the_waiting_view_fixtures() {
 fn member_removed_feed(h: &Harness) -> Value {
     use zerus_client_core::{
         actions::Exit,
-        teams::drawers::{decode, DrawerKind, DrawerRead},
+        upstream_teams::drawers::{decode, DrawerKind, DrawerRead},
     };
     let rows: Vec<_> = h
         .store

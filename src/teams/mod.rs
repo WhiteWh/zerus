@@ -220,7 +220,9 @@ fn turn_off(state: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+// WhiteWh fork: this drives upstream's Teams poller, which the fork's own
+// poller (zerus_client_core::teams) replaced.
+#[cfg(any())]
 mod preview_client_tests;
 
 #[cfg(test)]

@@ -382,7 +382,7 @@ fn fixture() {
                 .unwrap_err()
             }
             "guard-mark" => {
-                mark_unconfirmed(&mut value);
+                mark_unconfirmed(&mut value, "fixture-model", "high");
                 assert_eq!(value, record);
                 owner.actor().unwrap_err()
             }

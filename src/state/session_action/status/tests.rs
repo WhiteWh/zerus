@@ -460,7 +460,7 @@ fn a_terminal_refusal_never_acquires_a_controlling_terminal() {
     let _master = unsafe { fs::File::from_raw_fd(fd) };
     assert_eq!(unsafe { libc::grantpt(fd) }, 0);
     assert_eq!(unsafe { libc::unlockpt(fd) }, 0);
-    let mut name = [0i8; 256];
+    let mut name = [0 as libc::c_char; 256];
     assert_eq!(
         unsafe { libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) },
         0

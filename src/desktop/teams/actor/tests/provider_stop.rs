@@ -585,7 +585,7 @@ fn confirmation_with_another_binding() {
 fn provider_projection(key: &str, item: &crate::teams::store::InboxItem) {
     use zerus_client_core::{
         actions::Exit,
-        teams::drawers::{self, DrawerKind, DrawerRead},
+        upstream_teams::drawers::{self, DrawerKind, DrawerRead},
     };
     let page = drawers::decode(
         &DrawerRead {
