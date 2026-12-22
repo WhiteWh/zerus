@@ -2504,7 +2504,9 @@ fn claude_model_opened(
             // The list wraps around: a repeated row means every row was seen.
             let position = &picker.rows.selected().position;
             if visited.contains(position) || visited.len() >= 64 {
-                return Err(seen.refusal("model is not offered by Claude's model picker"));
+                // WhiteWh fork: a running Claude keeps the model list it read
+                // at start, so a model released since needs a new process.
+                return Err(seen.refusal("model is not offered by Claude's model picker; Claude lists the models it knew when this session started, so restart the session to choose a newer one"));
             }
             visited.push(position.clone());
             let key = if picker.section == Some(ClaudeSection::Collapsed) { "Enter" } else { "Down" };
