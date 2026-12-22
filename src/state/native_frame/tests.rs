@@ -456,7 +456,8 @@ fn a_tab_and_a_space_are_one_whitespace_run() {
     assert_eq!(parse("claude", &fixture(LIMITS).replace("  What do you want to do?", "\tWhat do you want to do?")).unwrap().fingerprint, choice.fingerprint);
 }
 
-const ANSWERABLE: [&str; 34] = [
+const ANSWERABLE: [&str; 36] = [
+    "claude-repository-trust-2.1.346.txt", "claude-repository-trust-2.1.353.txt",
     // WhiteWh fork fixtures: the Chrome extension chooser and the Windows
     // read-outside-folders approval (claude_approval).
     "claude-chrome-detected.txt", "claude-read-outside-windows.txt",
