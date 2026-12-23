@@ -738,7 +738,7 @@ mod tests {
     fn numbers_are_ids_or_names() {
         assert!(valid_number("cb898728"));
         assert!(valid_number("cb898728-5b79-4a89-a8f0-d94cc3d7d375"));
-        assert!(valid_number("claude/AI/gb10-setup"));
+        assert!(valid_number("claude/project/tag"));
         assert!(!valid_number("cb89"));
         assert!(!valid_number("hello world"));
     }
