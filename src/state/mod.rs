@@ -1510,6 +1510,27 @@ fn matches_reference(reference: &crate::session_reference::Reference, record: &V
         } else { string(record, "conversation_id") == reference.conversation }
 }
 
+/// WhiteWh fork (`hgs find`): at most `limit` saved sessions whose session,
+/// conversation or run ID starts with `number`, or whose name is `number`.
+pub(crate) fn sessions_numbered(number: &str, limit: usize) -> Result<Vec<Value>> {
+    local_sessions()?;
+    let _guard = lock(None)?;
+    let number = number.trim().to_ascii_lowercase();
+    let named = number.contains('/');
+    Ok(records()?
+        .into_iter()
+        .filter(|record| {
+            if named {
+                return string(record, "name").to_ascii_lowercase() == number;
+            }
+            ["session_id", "conversation_id", "run_id"]
+                .iter()
+                .any(|key| !string(record, key).is_empty() && string(record, key).to_ascii_lowercase().starts_with(&number))
+        })
+        .take(limit)
+        .collect())
+}
+
 /// The current name of the one saved session a reference names, following
 /// renames: a resolution, never an authorisation (zerus-ucck P1c).
 pub(crate) fn resolve_reference(reference: &crate::session_reference::Reference) -> Result<String> {

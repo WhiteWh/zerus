@@ -952,6 +952,8 @@ pub fn worker() -> Result<()> {
     if let Err(error) = service::record(&config) {
         eprintln!("hgs swarm: record the worker version: {error:#}");
     }
+    // WhiteWh fork: each machine this computer reaches can reach it back.
+    crate::reverse_lane::listen();
     // Task #20 of team c536f0e5 (P2.6c): the worker waits for a change to
     // the catalog or the tasks, or a member's wake file, instead of a 3 s
     // pass; the periodic sync of each member is then every 5 minutes.

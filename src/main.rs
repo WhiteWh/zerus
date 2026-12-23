@@ -39,6 +39,7 @@ mod presence;
 mod private_stores;
 mod project_tool;
 mod remote_shell;
+mod reverse_lane;
 mod project_launcher;
 mod screen;
 mod self_exec;

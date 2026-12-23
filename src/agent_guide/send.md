@@ -1,5 +1,8 @@
 Message another session (hgs guide send)
 
+A session on a computer that only reaches this one (no SSH back) is
+reached the same way: hgs find ID gives its reference; no tunnel or address.
+
 1. Read the target's identity:
      hgs [@h] inspect SESSION | jq '{run_id,conversation_id,activity,reply_id}'
 2. Submit JSON on stdin with a fresh UUID per message:

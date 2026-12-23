@@ -1,12 +1,12 @@
 Zerus agent coordination (hgs guide)
 
-Zerus runs agent sessions here and on peers. [@h] is an optional @alias: run
-on that peer over SSH (hgs machine ls). Names look like provider/project/tag.
+Zerus runs agent sessions here and on peers. [@h] is an optional @alias
+(hgs machine ls). Names look like provider/project/tag.
 
   hgs self --json         your name, run and zerus:// reference
   hgs [@h] ls             sessions here and on peers
   hgs [@h] inspect SESSION --summary   status, activity, usage
-  hgs inspect 'zerus://session?...'   a pasted reference
+  hgs inspect 'zerus://session?...'   a pasted reference; a bare ID: hgs find ID
   hgs guide send          message another session and read its reply
   hgs guide wait          wait for a result another session owes you
   hgs guide team          lead or work in an agent team

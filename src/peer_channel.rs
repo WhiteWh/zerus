@@ -147,6 +147,9 @@ pub fn routed(command: &str, args: &[String]) -> Option<bool> {
         ) || verb == "catalog" && args.get(1).is_some_and(|op| op == "get")) => Some(true),
         // Unlike the team reads, recovery get never consumes stdin.
         "recovery" if args == ["get"] => Some(false),
+        // WhiteWh fork: the reverse lane's waiting call and its lookups.
+        "__reverse-lane" if json => Some(true),
+        crate::reverse_lane::FIND => Some(false),
         _ => None,
     }
 }

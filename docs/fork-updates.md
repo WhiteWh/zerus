@@ -487,6 +487,34 @@ in Zerus Next the same two switches and startup, task 102,
   `zerus-relay --database <db> provision --name <workspace> --computer-name <name>`,
   then save the printed computer credential in Mobile connection.
 
+## Reverse lane: both directions over a one-way pairing
+
+A computer that lists another among its machines (`hgs machine ls`) reaches
+it over SSH, but the other computer often cannot open SSH back (no SSH
+server, NAT, a firewall). The swarm worker of the first computer keeps one
+waiting call to each of its machines (`hgs @peer __reverse-lane wait --json`,
+at most four minutes each, then again). While that call waits, the peer
+knows the computer by its machine identity and name, and its agents reach
+the computer's sessions without SSH, tunnels or addresses:
+
+- `hgs find ID` finds a session by its session, conversation or run ID (at
+  least six characters of it) or its full name, here, on every machine and on
+  every computer that waits on this one, and prints its `zerus://` reference.
+- `hgs inspect '<reference>'` and `hgs send '<reference>' --json` reach a
+  session on such a computer as they reach a configured machine.
+- `hgs @NAME ls|inspect|send|send-cancel|history|read` works for a computer
+  that waits on this one under NAME, when NAME is no configured machine.
+
+The computer that took a request runs it on itself as a call guarded by its
+own identity, so it never travels to a third computer. Only reads, sends and
+lookups travel this way; launches, stops and person-only commands do not. A
+request nobody took within 150 seconds was not sent. A taken request is never
+offered again: an answer that did not come back leaves a send uncertain, and
+the caller inspects the session instead of resending. Requests and answers
+are kept under the state folder in `reverse-lane/` and removed after ten
+minutes. `HGS_REVERSE_LANE=0` in the worker's environment turns the waiting
+calls off.
+
 ## Windows SSH peers
 
 The desktop on one Windows PC can manage another Windows PC over SSH; see

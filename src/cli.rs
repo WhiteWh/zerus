@@ -166,6 +166,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] wait begin|begin-external|publish-external|ack|finish|cancel|list|check-provider --json   explicit waits (JSON stdin)
        hgs [@host] team OPERATION --json   agent teams: plan, run, report and decide tasks (JSON stdin or --json-file PATH)
        hgs team outbox take|ack --json   a lead computer's worker collects its remote members' kept reports
+       hgs find NUMBER [--json]   a session by its ID or name here, on machines and on computers that reach this one (reverse-lane-v1)
        hgs [@host] rules get|set|migrate --json   owner-managed iron rules, iron-rules-v1 (JSON stdin)
        hgs run --json [--wait] | --list --json   a build Zerus tracks as this session's work (JSON stdin)
        hgs test config|map|affected|durations|coverage|tools …   the project's tests (.zerus/tests.toml; hgs guide tests)
@@ -1092,6 +1093,11 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     if args.first().is_some_and(|a| a == "__peer") {
         return crate::peer_channel::command(&config, &args[1..]);
     }
+    // WhiteWh fork: a paired computer's worker waits here for this
+    // computer's requests to it (src/reverse_lane.rs).
+    if args.first().is_some_and(|a| a == "__reverse-lane") {
+        return crate::reverse_lane::command(&config, &args[1..]);
+    }
     // Task #28 (2): a sandboxed member's host reads go to its team worker.
     if let Some(answer) = state::sandbox_read(&args) {
         return answer.map_err(|error| Error::new(1, error));
@@ -1314,6 +1320,10 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             } else if let Some(alias) = crate::swarm::peer_for_machine(&config, &reference.machine, REFERENCE_PEER_BUDGET) {
                 found = alias;
                 &found
+            } else if let Some(name) = crate::reverse_lane::peer_for_machine(&reference.machine) {
+                // WhiteWh fork: a computer that reaches this one, over its waiting call.
+                found = name;
+                &found
             } else {
                 return Err(Error::new(1, REFERENCE_PEER_MISSING));
             };
@@ -1506,6 +1516,27 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             }
             return sandbox_folder(args);
         }
+        // WhiteWh fork: a session by its number on any paired computer.
+        "find" => {
+            if !target.is_empty() && !config.is_self(&target) {
+                return Err(Error::new(1, "hgs find searches this computer and every computer paired with it; omit @host"));
+            }
+            if dry {
+                return Err(Error::new(1, "hgs find does not support --dry-run"));
+            }
+            return crate::reverse_lane::find(&config, args);
+        }
+        crate::reverse_lane::FIND => {
+            if !target.is_empty() && !config.is_self(&target) {
+                return remote(&config, &target, command, args, dry);
+            }
+            let number = match args {
+                [number, json] if json == "--json" && crate::reverse_lane::valid_number(number) => number,
+                _ => return Err(Error::new(2, "usage: hgs __find-session NUMBER --json")),
+            };
+            println!("{}", crate::reverse_lane::find_local(&config, number)?);
+            return Ok(0);
+        }
         "delegate" | "review" => {
             if !target.is_empty() && !config.is_self(&target) {
                 return Err(Error::new(1, format!("hgs {command} runs in the session that asks for it; omit @host")));
@@ -1541,6 +1572,10 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             // WhiteWh fork: the computer's own name need not be its alias here.
             if let Some(alias) = crate::swarm::peer_for_machine(&config, &reference.machine, REFERENCE_PEER_BUDGET) {
                 return remote(&config, &alias, command, args, false);
+            }
+            // WhiteWh fork: a computer that reaches this one answers over its waiting call.
+            if let Some(name) = crate::reverse_lane::peer_for_machine(&reference.machine) {
+                return remote_via(&config, &name, command, args, false, Some(&reference.machine));
             }
             return Err(Error::new(1, REFERENCE_PEER_MISSING));
         }
@@ -2286,7 +2321,7 @@ pub(crate) const REFERENCE_SELECTOR: &str = "session-reference-selector-v1";
 /// WhiteWh fork: how long a reference's computer is looked for among the
 /// configured peers when its host name is not an alias here.
 const REFERENCE_PEER_BUDGET: Duration = Duration::from_secs(12);
-const REFERENCE_PEER_MISSING: &str = "The referenced computer is not among the computers configured here (hgs machine ls); add it, or choose its configured @host";
+const REFERENCE_PEER_MISSING: &str = "The referenced computer is not among the computers configured here (hgs machine ls) and has not reached this one lately; add it, or choose its configured @host";
 
 /// A session command, other than `inspect`, whose session is a reference.
 fn is_reference_call(command: &str, args: &[String]) -> bool {
@@ -3064,7 +3099,7 @@ fn remote_via(
         }
         "session-action-status" if machine.is_none() => return Err(Error::new(2,"A remote lifecycle receipt read requires --expect-machine ID before session-action-status")),
         "archives" | "session-action-status" | "kill" | "terminate" | "pause" | "inspect" | "reference" | "processes" | "worktrees" | "git-status" | "git-diff" | "repository" | "dirs" | "listing-index" | "project" | "archive" | "rename"
-        | "send" | "send-now" | "send-cancel" | "session-action" | "terminal" | "history" | "history-projection" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "search" | "schedules" | "graph" | "wait" | "team" | "rules" | "guide" | "dsh" | "opencode" | "attachment" | "file-read" | "recovery" | "swarm" | "read" | "favorite" | "notifications" | "keep-warm" | "question-routing" | "speech" | "analytics" | "voice" | "hooks" | "parent" | "delivery" | "path-info" | "test" | "--help" => {
+        | "send" | "send-now" | "send-cancel" | "session-action" | "terminal" | "history" | "history-projection" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "search" | "schedules" | "graph" | "wait" | "team" | "rules" | "guide" | "dsh" | "opencode" | "attachment" | "file-read" | "recovery" | "swarm" | "read" | "favorite" | "notifications" | "keep-warm" | "question-routing" | "speech" | "analytics" | "voice" | "hooks" | "parent" | "delivery" | "path-info" | "test" | "--help" | "__reverse-lane" | crate::reverse_lane::FIND => {
             flags = vec![
                 "-o".into(),
                 "BatchMode=yes".into(),
@@ -3115,6 +3150,17 @@ fn remote_via(
         Some(machine) => ["--expect-machine".to_owned(), machine.to_owned()].into_iter().chain(remote_args).collect(),
         None => remote_args,
     };
+    // WhiteWh fork: a computer this one cannot open SSH to, but which waits
+    // on this computer's reverse lane, takes the command from there.
+    if let Some(peer) = crate::reverse_lane::lane_for(config, target, machine) {
+        if global_dry || has(&args, "--dry-run") {
+            return Err(Error::new(2, format!("{target} is reached over its own waiting call, which runs no dry run")));
+        }
+        let reads_stdin = routed_words(command, &args)
+            .and_then(|(verb, words)| crate::peer_channel::routed(verb, words))
+            .unwrap_or(false);
+        return crate::reverse_lane::forward(&peer, command, &args, remote_args, reads_stdin);
+    }
     let wrapped_path_info = command == "--expect-machine" && args.get(1).is_some_and(|actual| actual == "path-info");
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut _startup_proof = None;
@@ -3186,6 +3232,9 @@ fn remote_via(
             state::LISTING_METADATA_MARKER,
             platform::join(&remote_args)
         ))
+    } else if command == "__reverse-lane" || command == crate::reverse_lane::FIND {
+        // WhiteWh fork: an older peer would read the name as an agent launch.
+        platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qF '{}'; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to use the reverse lane' >&2; exit 1; fi", crate::reverse_lane::MARKER, platform::join(&remote_args)))
     } else if command == "wait" {
         // Old peers otherwise interpret an unknown command as an agent launch.
         // Probe the same installed executable without consuming JSON stdin.
@@ -3284,6 +3333,7 @@ fn remote_via(
             "repository" => vec![("repository-clone-v1", false)],
             "delivery" => vec![("delivery-receipt-v1", true)],
             "wait" => vec![("hgs [@host] wait", false)],
+            "__reverse-lane" | crate::reverse_lane::FIND => vec![(crate::reverse_lane::MARKER, false)],
             "rules" => vec![("iron-rules-v1", false)],
             "team" => vec![("hgs [@host] team OPERATION", false)],
             "favorite" => vec![("session-favorite-v1", true)],
