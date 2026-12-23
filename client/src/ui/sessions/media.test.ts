@@ -53,6 +53,10 @@ describe("agent-named media", () => {
     expect(toolMedia([{ tool: "pwsh", detail: "Mode  Name\n-a--- C:\\x\\assets\\icon.png" }])).toEqual([]);
     expect(toolMedia([{ tool: "pwsh", detail: "Saved C:\\x\\shot.png" }])).toEqual(["C:\\x\\shot.png"]);
     expect(toolMedia([{ tool: "read", detail: "<path>D:\\x\\shot.png</path>\n<type>image</type>" }])).toEqual(["D:\\x\\shot.png"]);
+    // A path template in a script is no picture (owner, 2026-12-23: a tile
+    // "download" said "The file reference is invalid.").
+    expect(toolMedia([{ tool: "Bash", detail: "cat > a.py <<'E'\ns.save(OUT+'/%s.png'%name)  # saved\nE" }])).toEqual([]);
+    expect(toolMedia([{ tool: "Bash", detail: "saved \"$OUT/${name}.png\" and /work/${x}/b.png" }])).toEqual([]);
   });
 
   it("puts a tool group's pictures on its item", () => {

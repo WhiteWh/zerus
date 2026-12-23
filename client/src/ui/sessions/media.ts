@@ -61,7 +61,9 @@ const READ = /<path>([^<\r\n]+)<\/path>\s*<type>image<\/type>/g;
 // An absolute path on its own: never the tail of a URL (`https://host/a.png`,
 // `//host/a.png`) or of a relative link (`../_static/logo.png`), so the
 // character before it is the start, a space, a quote or an opening bracket.
-const PATH = /(?<=^|[\s"'(<\[=])(?:[A-Za-z]:[\\/]|\/(?!\/))[^\s"'<>|*?()\]]*\.(?:png|jpe?g|gif|webp)/gim;
+// A path with %, $ or braces is a template in code (`OUT+'/%s.png'`,
+// `"$DIR/${name}.png"`), never a file a tool made.
+const PATH = /(?<=^|[\s"'(<\[=])(?:[A-Za-z]:[\\/]|\/(?!\/))[^\s"'<>|*?()\]%${}]*\.(?:png|jpe?g|gif|webp)/gim;
 // Do not treat paths from web fetches or search results as session files.
 const WEB = /^(?:web[_-]?(?:fetch|search)|websearch|webfetch|fetch|web-search-.*)$/i;
 // A path a shell or listing printed counts only on a line that says the

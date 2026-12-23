@@ -17,6 +17,8 @@ function VideoFrame(props: VideoSource & { failed: () => void }) {
   return <canvas ref={canvas} aria-hidden="true" />;
 }
 
+const GUESS_MISSES = ["missing", "invalid", "not_media", "unknown_folder"];
+
 function MediaTile(props: { scope: MediaScope; href: string; quiet?: boolean }) {
   const [broken, setBroken] = createSignal(false);
   const [visible, setVisible] = createSignal(false);
@@ -41,9 +43,10 @@ function MediaTile(props: { scope: MediaScope; href: string; quiet?: boolean }) 
   const note = () => broken() ? mediaFailure(kind()) : mediaNote(tile(), props.scope.machine);
   const manual = () => tile()?.state === "click";
   const name = () => tile()?.name || mediaName(props.href);
-  // A guessed picture (a tool group's) that is not on this computer is not
-  // shown: only a picture the agent named says "Not found".
-  const hidden = () => props.quiet && tile()?.state === "error" && (tile() as { code?: string } | undefined)?.code === "missing";
+  // A guessed picture (a tool group's) that is not on this computer, or that
+  // is no file reference at all, is not shown: only a picture the agent named
+  // says "Not found" or "The file reference is invalid."
+  const hidden = () => props.quiet && tile()?.state === "error" && GUESS_MISSES.includes((tile() as { code?: string } | undefined)?.code ?? "");
   return (
     <Show when={!hidden()}>
     <button ref={tileButton} disabled={!tile() || tile()?.state === "loading"} class="media-tile" classList={{ manual: manual(), video: kind() === "video", empty: !url() || broken() }} data-media={props.href}
