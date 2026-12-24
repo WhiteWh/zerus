@@ -8,6 +8,7 @@ import net from 'node:net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { spawn } from 'node:child_process';
 import { checkCommand } from './command-guard.mjs';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
@@ -101,6 +102,62 @@ const CALL_TOKENS = 4096;
 // A conversation's calls and jobs make room only from its own oldest tokens:
 // another conversation's live token is never evicted (zerus-ppd26.5, .13).
 const CONVERSATION_TOKENS = 512;
+// WhiteWh fork. A sandboxed call on Windows runs at Low integrity and can open
+// no pipe of this host or of the session host, so `hgs ls` there needed one
+// approval card each. This relay runs hgs's own fixed list of reads for it
+// (`hgs __dsh-read` decides, state/dsh/windows_proof.rs), outside the sandbox
+// and without a shell. It listens on loopback only and serves only the live
+// token of a tool call; the reads run as that call's own session.
+export const READ_PORT = 'HGS_DSH_READ_PORT';
+const READ_REQUEST = 64 * 1024, READ_OUTPUT = 8 * 1024 * 1024, READ_SECONDS = 50, READS = 8;
+export function readRelay({ command, tokens, environment, start = spawn }) {
+  let running = 0;
+  const server = net.createServer(socket => {
+    let text = '', handled = false;
+    const reply = value => { if (!socket.destroyed) socket.end(tokens.redact(JSON.stringify(value)) + '\n'); };
+    socket.setEncoding('utf8');
+    socket.setTimeout((READ_SECONDS + 5) * 1000, () => socket.destroy());
+    socket.on('error', () => {});
+    socket.on('data', chunk => {
+      if (handled) return;
+      text += chunk;
+      if (text.length > READ_REQUEST) { socket.destroy(); return; }
+      if (!chunk.includes('\n')) return;
+      handled = true;
+      let request;
+      try { request = JSON.parse(text); } catch { socket.destroy(); return; }
+      const session = tokens.conversation(request?.token);
+      if (session === undefined) return reply({ error: 'no live tool call holds this token' });
+      if (!Array.isArray(request.argv) || !request.argv.every(word => typeof word === 'string'))
+        return reply({ error: 'invalid read' });
+      if (running >= READS) return reply({ error: 'too many reads at once; retry' });
+      running++;
+      const child = start(command, ['__dsh-read'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, ...environment(session), DSH_SESSION_ID: session, [CALL_TOKEN]: request.token } });
+      const out = [], err = [];
+      let size = 0, failure, done = false;
+      const finish = value => {
+        if (done) return;
+        done = true; running--; clearTimeout(timer); reply(value);
+      };
+      const stop = reason => { failure ??= reason; child.kill(); };
+      const timer = setTimeout(() => stop('the read did not finish in time'), READ_SECONDS * 1000);
+      const collect = parts => data => {
+        size += data.length;
+        if (size > READ_OUTPUT) stop('the answer is too long; ask for less'); else parts.push(data);
+      };
+      child.stdout.on('data', collect(out));
+      child.stderr.on('data', collect(err));
+      child.stdin.on('error', () => {});
+      child.on('error', error => finish({ error: String(error?.message ?? error) }));
+      child.on('close', code => finish(failure ? { error: failure } : { exit: code ?? 1,
+        stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }));
+      socket.on('close', () => { if (!done) stop('the caller left'); });
+      child.stdin.end(JSON.stringify(request.argv));
+    });
+  });
+  return server;
+}
 // What the host's socket serves in place of a live token (zerus-ppd26.5).
 export const HIDDEN_TOKEN = '[hidden call token]';
 export function callTokens(limit = CALL_TOKENS, share = CONVERSATION_TOKENS) {
@@ -514,6 +571,15 @@ export function apply(ctx, config) {
   const shellTools = new Set(['bash', 'pwsh']);
   const callContext = new AsyncLocalStorage(), tokens = callTokens();
   const identities = typeof config.shellIdentities === 'string' && config.shellIdentities ? config.shellIdentities : null;
+  let readPort;
+  if (process.platform === 'win32' && typeof config.readCommand === 'string' && config.readCommand) {
+    const relay = readRelay({ command: config.readCommand, tokens,
+      environment: session => callEnvironment(readIdentity(identities, session)) });
+    // Without the relay a sandboxed read asks for approval, as before.
+    relay.on('error', () => { readPort = undefined; });
+    relay.listen(0, '127.0.0.1', () => { readPort = String(relay.address().port); });
+    ctx.effect(() => () => relay.close());
+  }
   let spawns;
   const currentEnvironment = () => callContext.getStore();
   // A changed service or a stale wrapper can be repaired before the next
@@ -544,7 +610,8 @@ export function apply(ctx, config) {
     callEnvironmentInstalled();
     const session = identitySession(exec.agent);
     const token = session === undefined ? undefined : tokens.open(session);
-    const env = Object.freeze({ ...callEnvironment(readIdentity(identities, session)), [CALL_TOKEN]: token });
+    const env = Object.freeze({ ...callEnvironment(readIdentity(identities, session)), [CALL_TOKEN]: token,
+      ...(token && readPort ? { [READ_PORT]: readPort } : {}) });
     try { return await callContext.run(env, () => observeShell(exec, next)); }
     finally { if (token) tokens.close(token); }
   });

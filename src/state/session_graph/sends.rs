@@ -56,6 +56,14 @@ pub(crate) fn caller_host_for_home(
         .collect())
 }
 
+/// On Windows the start records its one host beside the pipe.
+#[cfg(windows)]
+pub(crate) fn caller_host_for_home(
+    agent_home: &str,
+) -> std::result::Result<Vec<(u32, String)>, &'static str> {
+    Ok(crate::state::dsh::windows_proof::recorded_host(agent_home)?.into_iter().collect())
+}
+
 /// Whether a marked claim names a DeepSeek session, whose commands only the
 /// hosted caller proof can bind to it: by the name's agent alone, before any
 /// binding is read.
@@ -412,6 +420,10 @@ pub(crate) fn hosted_proof_refusal() -> Option<String> {
         return None;
     }
     let (Some(name), Some(run)) = (nonempty_env("HGS_SESSION"), nonempty_env("HGS_RUN_ID")) else {
+        // A host started before this hgs gives a call no markers on Windows.
+        #[cfg(windows)]
+        return Some("It carries no session markers. A DeepSeek host started by an older hgs gives none; they come after that host's next start.".into());
+        #[cfg(not(windows))]
         return Some("It carries no session markers.".into());
     };
     match hosted_caller(&name, &run, nonempty_env("HGS_SESSION_ID").as_deref()) {

@@ -1098,6 +1098,18 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     if args.first().is_some_and(|a| a == "__reverse-lane") {
         return crate::reverse_lane::command(&config, &args[1..]);
     }
+    // WhiteWh fork: a sandboxed DeepSeek call's reads go through its host's
+    // bridge, which runs them here as `__dsh-read` outside the sandbox.
+    #[cfg(windows)]
+    let mut args = if args.first().is_some_and(|arg| arg == "__dsh-read") {
+        state::dsh::windows_proof::relayed_args().map_err(|error| Error::new(1, error))?
+    } else {
+        args
+    };
+    #[cfg(windows)]
+    if let Some(answer) = state::dsh::windows_proof::sandbox_read(&args) {
+        return answer.map_err(|error| Error::new(1, error));
+    }
     // Task #28 (2): a sandboxed member's host reads go to its team worker.
     if let Some(answer) = state::sandbox_read(&args) {
         return answer.map_err(|error| Error::new(1, error));

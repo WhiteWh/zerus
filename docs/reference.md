@@ -14516,9 +14516,26 @@ member's `hgs run` runs in `codex sandbox` on its own folder, never above it:
 the command must start in that folder. Codex keeps `.git` read-only, so its
 commits go through the `git-commit` template.
 
-This needs a running team: a sandboxed DeepSeek session outside a team is told
-so. `hgs self` answers a DeepSeek tool command from the binding of its
-`DSH_SESSION_ID`, in or outside a sandbox. The worker runs a member's `hgs run` at Low integrity but outside
+The member's queue above needs a running team. **Reads of any sandboxed DeepSeek
+session**, in a team or not, need none: `hgs ls`, `inspect` (also `--summary`),
+`find`, `self`, `task list` and `task get` go to the session's own DeepSeek
+host, whose bridge runs them outside the sandbox as that session, so they ask
+for no approval card. The bridge listens on this computer's loopback only,
+answers only the token of a live tool call and passes the arguments to
+`hgs __dsh-read`, which refuses everything but these reads. Any other command
+that needs more than the sandbox still asks the person.
+
+**A DeepSeek session's own commands on Windows.** `hgs send`, `hgs self` and the
+other commands that act as the session prove it as on Linux and macOS: the
+bridge gives each tool call its session's markers and a one-call token, and hgs
+checks the token with the host over its named pipe. The pipe's server process
+must be the host Zerus recorded when it started it (process ID and creation
+time) and an ancestor of the command. `hgs send` still has to run outside the
+sandbox, which the person allows once per command. A host started by an older
+hgs has no such record; its sessions get this after the host's next start,
+which Zerus never forces.
+
+The worker runs a member's `hgs run` at Low integrity but outside
 DeepSeek's own confinement, so the run, like any Low process, may use the
 network and named pipes of Low processes.
 

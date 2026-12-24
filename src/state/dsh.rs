@@ -21,8 +21,9 @@ use std::{
 pub(in crate::state) mod host_identity;
 #[cfg(target_os = "linux")]
 mod pid_namespace;
-#[cfg(unix)]
 mod shell_identity;
+#[cfg(windows)]
+pub(crate) mod windows_proof;
 pub(crate) mod witness;
 mod outbox;
 pub(super) use outbox::{send_when_idle, status as outbox_status, valid_message_id as outbox_message_id};
@@ -324,7 +325,6 @@ pub(super) fn read_id(id: &str) -> Result<Value> { PROVIDER.read_id(id) }
 /// markers that the hosted caller proof checks against the saved binding.
 pub(super) fn save(record: &mut Value) -> Result<()> {
     PROVIDER.save(record)?;
-    #[cfg(unix)]
     if let Err(error) = shell_identity::write(record) {
         eprintln!("hgs: {}'s identity could not be refreshed; tool calls may carry stale or missing session markers: {error}", string(record, "name"));
     }
@@ -333,7 +333,6 @@ pub(super) fn save(record: &mut Value) -> Result<()> {
 /// Forgets the binding and the identity its tool calls carried.
 fn remove(record: &Value) -> Result<()> {
     PROVIDER.remove(record)?;
-    #[cfg(unix)]
     shell_identity::remove(record);
     Ok(())
 }
@@ -951,7 +950,6 @@ pub(crate) fn host_key(agent_home: &str) -> String {
 /// and read together, so a peer that answers a byte at a time cannot hold the
 /// command longer. An adapter that does not advertise call tokens, no answer
 /// in time, a malformed reply or an unknown token is an error, never an answer.
-#[cfg(unix)]
 pub(crate) fn call_token_conversation(
     agent_home: &str,
     token: &str,
@@ -988,7 +986,6 @@ pub(crate) fn call_token_conversation(
         .ok_or(UNKNOWN)
 }
 /// Why one request to a recorded host has no answer.
-#[cfg(unix)]
 enum Unanswered {
     /// No connection, write, read or well-formed `ok` reply within the deadline.
     NoAnswer,
@@ -1041,6 +1038,18 @@ fn host_request(
         }
     }
     host_response(&mut stream, deadline)
+}
+
+/// On Windows the pipe's server process stands for the socket's peer.
+#[cfg(windows)]
+fn host_request(
+    agent_home: &str,
+    host: (u32, &str),
+    deadline: Instant,
+    method: &str,
+    params: Value,
+) -> std::result::Result<Value, Unanswered> {
+    windows_proof::request(agent_home, host, deadline, method, params)
 }
 
 /// Read one complete, bounded host reply. XNU may already have shut the
@@ -1868,13 +1877,14 @@ fn ensure_host(record: &Value) -> Result<bool> {
     let overlay = dir.join("hgs.patch.json");
     // The bridge reads each hosted session's own markers from here, one
     // file per native conversation that `save` writes (zerus-ppd26).
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut config = bridge_config(&socket, agent_hint::for_account("native-dsh"));
-    #[cfg(unix)]
-    {
-        let identities = shell_identity::folder(record);
-        private_dir(&identities)?;
-        config["shellIdentities"] = json!(identities);
+    let identities = shell_identity::folder(record);
+    private_dir(&identities)?;
+    config["shellIdentities"] = json!(identities);
+    // A sandboxed call's reads run through the bridge (`windows_proof`).
+    #[cfg(windows)]
+    if let Ok(hgs) = crate::self_exec::current() {
+        config["readCommand"] = json!(hgs);
     }
     atomic(
         &overlay,
@@ -1906,6 +1916,8 @@ fn ensure_host(record: &Value) -> Result<bool> {
     let mut child = {
         let child = crate::platform::spawn_detached(&mut command).map_err(|e| e.to_string())?;
         atomic(&dir.join("host.pid"), &child.id().to_string())?;
+        #[cfg(windows)]
+        windows_proof::record_host(&dir, child.id())?;
         child
     };
     let deadline = Instant::now() + Duration::from_secs(HOST_START_SECONDS);
@@ -2915,9 +2927,9 @@ pub(super) fn claim_live(record: &Value, limit: Duration) -> Result<bool> {
         Err(_) => Ok(false),
     }
 }
-#[cfg(not(unix))]
-pub(super) fn claim_live(_: &Value, _: std::time::Duration) -> Result<bool> {
-    Ok(false)
+#[cfg(windows)]
+pub(super) fn claim_live(record: &Value, limit: Duration) -> Result<bool> {
+    windows_proof::claim_live(record, limit)
 }
 
 /// The listing projection of `record` from a host's `list` answer, for the

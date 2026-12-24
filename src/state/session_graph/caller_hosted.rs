@@ -4,42 +4,28 @@
 //! only the host. Each tool call of a host this hgs started carries its own
 //! session's markers and a fresh per-call token the host keeps while that
 //! call (or a job it started) is live; this proof ties the two together.
-#[cfg(unix)]
-use super::caller_hosts;
 use super::*;
-#[cfg(unix)]
 use crate::state::provider_binding::Provider;
 
 /// What this proof establishes and what it does not, stated with its result.
 pub(crate) const HOSTED_LIMIT: &str = "One DeepSeek host process serves every session of its agent home: process ancestry proves only that this command runs under the host that serves the session, and the host's per-call token proves which conversation's tool call started it. The host socket's peer credentials prove that the answering socket is the recorded host's, which never hands its listener to a child, and everything that socket serves hides a live token printed whole; a call can always disclose its own token, split or encoded. A same-user process that reads another tool call's environment can copy that call's token; that is deliberate instrumentation and outside this proof.";
 
 /// The most rename shadows the proof follows from a claimed label.
-#[cfg(unix)]
 const RENAME_LINKS: usize = 4;
 
 /// The longest the proof waits for the host to answer for a token.
-#[cfg(unix)]
 const TOKEN_WAIT: Duration = Duration::from_secs(2);
 
-#[cfg(unix)]
 const NOT_HOSTED: &str = "The markers name no DeepSeek session.";
-#[cfg(unix)]
 const NO_TOKEN: &str = "This command carries no DeepSeek per-call token; only a tool call of a host started by this hgs version can be proven.";
-#[cfg(unix)]
 const BINDING: &str = "Cannot verify the DeepSeek session binding the markers name.";
-#[cfg(unix)]
 const OTHER_HOME: &str = "This command's DeepSeek home is not the session's agent home.";
-#[cfg(unix)]
 const NO_HOST: &str = "No live DeepSeek host is recorded for the session's agent home.";
-#[cfg(unix)]
 const NOT_UNDER_HOST: &str =
     "This command does not run under the DeepSeek host that serves the session.";
-#[cfg(unix)]
 const ANCESTRY: &str = "Cannot read this command's process ancestry up to its DeepSeek host.";
-#[cfg(unix)]
 const OTHER_CONVERSATION: &str =
     "The DeepSeek host holds this tool call's token for another conversation.";
-#[cfg(unix)]
 const HOST_CHANGED: &str = "The DeepSeek host changed while this tool call was being proven.";
 
 /// Proves that this process is a tool call of the hosted DeepSeek session
@@ -87,7 +73,6 @@ const HOST_CHANGED: &str = "The DeepSeek host changed while this tool call was b
 ///
 /// The limit is [`HOSTED_LIMIT`]: the token shows which conversation's tool
 /// call started this command, not that no other same-user process read it.
-#[cfg(unix)]
 pub(crate) fn hosted_caller(
     name: &str,
     run: &str,
@@ -163,10 +148,7 @@ pub(crate) fn hosted_caller(
         return Err(OTHER_HOME);
     }
     // 3. The host record of that agent home, through the shared reader.
-    let named: Vec<_> = caller_hosts::deepseek_home(agent_home)?
-        .into_iter()
-        .filter_map(|host| host.birth.map(|birth| (host.pid, birth)))
-        .collect();
+    let named: Vec<_> = super::caller_host_for_home(agent_home)?;
     if named.is_empty() {
         return Err(NO_HOST);
     }
@@ -215,25 +197,22 @@ fn same_home(home: &str, agent_home: &str) -> bool {
             if a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino())
 }
 
+/// On Windows spellings differ by case and separators too.
+#[cfg(windows)]
+fn same_home(home: &str, agent_home: &str) -> bool {
+    home == agent_home
+        || matches!((crate::platform::canonical(home), crate::platform::canonical(agent_home)), (Ok(a), Ok(b))
+            if a.is_dir() && a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
 /// The host's birth, read again after its answer. A test stands in a host
 /// replaced in between here (zerus-ppd26.6): no real race can be timed there.
-#[cfg(unix)]
 fn host_birth(pid: u32) -> Option<String> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if tests::REPLACED_HOST.with(std::cell::Cell::get) {
         return Some("a replaced host".into());
     }
     crate::platform::process_identity(pid).map(|identity| identity.birth)
-}
-
-/// DeepSeek hosts run only on Linux and macOS; nothing else proves one.
-#[cfg(not(unix))]
-pub(crate) fn hosted_caller(
-    _name: &str,
-    _run: &str,
-    _session: Option<&str>,
-) -> std::result::Result<Option<Value>, &'static str> {
-    Err("DeepSeek tool calls are proven only on Linux and macOS.")
 }
 
 #[cfg(all(test, unix))]
