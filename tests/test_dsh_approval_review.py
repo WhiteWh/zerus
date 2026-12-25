@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { evidence, parseDecision, review, reviewText } from '%(dir)s/approval-review.mjs';
+import { evidence, parseDecision, review, reviewText, scripts } from '%(dir)s/approval-review.mjs';
 import { dangerCheck, journalReview, reviewEnabled } from '%(dir)s/bridge.mjs';
 
 assert.deepEqual(parseDecision('{"decision":"allow"}'), { allow: true });
@@ -45,6 +45,14 @@ assert.equal((await judge({ async *stream() { await new Promise(() => {}); } }))
 clearTimeout(hang);
 
 const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'review-'));
+fs.writeFileSync(path.join(folder, 'a b.ps1'), 'Restart-Computer');
+fs.writeFileSync(path.join(folder, 'long.py'), 'x'.repeat(20000));
+const named = await scripts(`pwsh -File "${path.join(folder, 'a b.ps1')}"; python long.py; . ./gone.ps1; & '//srv/x/y.ps1'; python long.py`, folder);
+assert.deepEqual(named.map(s => path.basename(s.file)), ['a b.ps1', 'long.py']);
+assert.equal(named[0].text, 'Restart-Computer');
+assert.ok(named[1].text.length < 16100 && named[1].text.includes('[cut'));
+await review({ llm: answer('{"decision":"allow"}'), session, tool: 'pwsh', call: { callId: 'c1', cwd: folder, command: "& './a b.ps1'" } });
+assert.ok(answer.options.messages[0].content[0].text.includes('Restart-Computer'));
 const policy = path.join(folder, 'policy.json');
 const write = value => fs.writeFileSync(policy, value);
 assert.equal(await reviewEnabled(policy), false);

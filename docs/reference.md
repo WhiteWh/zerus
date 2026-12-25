@@ -5868,7 +5868,8 @@ sets it for this computer; it is off by default and separate from the switch
 above. A DeepSeek shell command that needs more than its sandbox asks for one
 approval. With the check on, the session's own model first judges that exact
 command from the person's own messages, the session's recent shell commands and
-the command itself. Messages of other sessions and queued tasks, model prose
+the command itself, with the text of up to four local scripts it names.
+Messages of other sessions and queued tasks, model prose
 and tool output never authorize anything. A command judged safe runs once
 without a card. Every other one shows its card with the reason first:
 irreversible deletion, a reboot, a change that can cut off a server, weakened
