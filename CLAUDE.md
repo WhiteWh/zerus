@@ -312,6 +312,10 @@ identity. Unknown delivery never authorizes replay. Ordinary questions, startup
 trust and broader persistent permission changes remain manual: the person
 answers them, or an agent does at the person's request, a standing one included.
 An agent may turn this opt-in on at the person's request.
+The danger check of DeepSeek approval cards (`hgs approval-review`, WhiteWh fork)
+is its own opt-in, off by default: the session's model may answer one sandboxed
+shell command it judges safe, journaled before delivery. Any doubt, failure or
+missing journal entry leaves the card to the person.
 
 Settings > Automatic approvals > Child sessions is a separate standing
 choice on the computer running the child. Trust everything (dangerous)

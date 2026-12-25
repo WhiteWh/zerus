@@ -55,6 +55,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs mobile-peers --json        guarded direct-peer discovery (mobile-peer ABI 1)
        Mobile peer catalog ABI: mobile-peer-catalog-v1
        hgs approval-log begin|finish|list|detail  local automatic-approval journal (JSON stdin)
+       hgs approval-review on|off|status [--json]  check DeepSeek approval cards for danger; safe ones run without asking
        hgs desktop serve|status [--json]   per-user background desktop service
        hgs desktop revoke --json          revoke desktop writers before Qt rollback
        hgs desktop watch|request --json    private local desktop-v1 IPC
@@ -1098,6 +1099,10 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     if args.first().is_some_and(|a| a == "__reverse-lane") {
         return crate::reverse_lane::command(&config, &args[1..]);
     }
+    // WhiteWh fork: the DeepSeek bridge journals its danger check's answers.
+    if args.first().is_some_and(|arg| arg == "__dsh-review") {
+        return state::dsh::approval_review::journal().map_err(|error| Error::new(1, error));
+    }
     // WhiteWh fork: a sandboxed DeepSeek call's reads go through its host's
     // bridge, which runs them here as `__dsh-read` outside the sandbox.
     #[cfg(windows)]
@@ -1644,6 +1649,13 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     }
     if command == "tunnel" {
         return crate::tunnel::dispatch(&config, &target, args, dry);
+    }
+    // WhiteWh fork: this computer's danger check of DeepSeek approval cards.
+    if command == "approval-review" {
+        if !(target.is_empty() || config.is_self(&target)) || dry {
+            return Err(Error::new(1, "hgs approval-review sets this computer's check; run it there, without --dry-run"));
+        }
+        return state::dsh::approval_review::command(args).map_err(|error| Error::new(1, error));
     }
     if command == "approval-log" {
         return crate::approval_log::dispatch(&config, &target, args, dry);

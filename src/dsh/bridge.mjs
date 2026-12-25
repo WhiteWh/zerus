@@ -10,6 +10,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { checkCommand } from './command-guard.mjs';
+import { review } from './approval-review.mjs';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -157,6 +158,52 @@ export function readRelay({ command, tokens, environment, start = spawn }) {
     });
   });
   return server;
+}
+// The danger check's switch, read for every card: only the exact file
+// `hgs approval-review on` writes turns it on. hgs verifies it again.
+export async function reviewEnabled(file) {
+  if (typeof file !== 'string' || !file) return false;
+  try { return isDeepStrictEqual(JSON.parse(await fs.readFile(file, 'utf8')), { version: 1, enabled: true }); }
+  catch { return false; }
+}
+// One journal step of the danger check: `hgs __dsh-review` with JSON on stdin.
+// Undefined is a refusal, and a refused `begin` leaves the card to the person.
+export function journalReview(command, request, { start = spawn, ms = 15_000 } = {}) {
+  return new Promise(resolve => {
+    let child;
+    try { child = start(command, ['__dsh-review'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] }); }
+    catch { resolve(undefined); return; }
+    let out = '';
+    const timer = setTimeout(() => { child.kill(); resolve(undefined); }, ms);
+    child.stdin.on('error', () => {});
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', data => { if (out.length < 65536) out += data; });
+    child.on('error', () => { clearTimeout(timer); resolve(undefined); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code !== 0) { resolve(undefined); return; }
+      try { resolve(JSON.parse(out)); } catch { resolve(undefined); }
+    });
+    child.stdin.end(JSON.stringify(request));
+  });
+}
+// Judges one card before it is shown. True only after a clear "allow" whose
+// journal entry is durable; else the note the card shows, if any.
+export async function dangerCheck({ request, call, settings, identity, llm, judge = review, journal = journalReview, id = randomUUID() }) {
+  // Only an exact shell command of a top-level session's own call is judged.
+  if (!call?.exact || !call.command || !identity || !settings?.command) return { allow: false };
+  if (!await reviewEnabled(settings.policy)) return { allow: false };
+  const session = request.agent.session;
+  const verdict = await judge({ llm, session, call, tool: request.toolName, reason: request.reason ?? '', signal: request.signal });
+  if (!verdict.allow) return { allow: false, note: verdict.failed ? `Danger check: not done, ${verdict.reason}.`
+    : `Danger check: ${verdict.reason || 'this command needs your decision'}` };
+  const entry = await journal(settings.command, { op: 'begin', session: identity.session, conversation: session.id, run: identity.run, id,
+    tool: request.toolName, command: call.command, reason: String(request.reason ?? '').slice(0, 2048) });
+  if (!entry?.id) return { allow: false, note: 'Danger check: safe, but it could not be recorded, so you are asked.' };
+  const finish = status => journal(settings.command, { op: 'finish', id: entry.id, request_id: entry.request_id, status });
+  if (request.signal?.aborted) { void finish('cancelled'); return { allow: false }; }
+  void finish('approved');
+  return { allow: true };
 }
 // What the host's socket serves in place of a live token (zerus-ppd26.5).
 export const HIDDEN_TOKEN = '[hidden call token]';
@@ -804,9 +851,16 @@ export function apply(ctx, config) {
       }
     });
   }, { prepend: true });
-  ctx.on('approval/request', (request, next) => {
+  ctx.on('approval/request', async (request, next) => {
     const sessionId = request.agent?.session?.id;
     if (!owned.has(sessionId) || closing) return next();
+    // A team's safe actions match the exact shell command of this call only:
+    // one Zerus cannot tie to the call, or cut short, is never shown here.
+    const call = request.callId ? shellCalls.get(JSON.stringify([sessionId, request.callId])) : undefined;
+    const checked = await dangerCheck({ request, call, settings: config.review, llm: ctx.llm,
+      identity: readIdentity(identities, sessionId) }).catch(() => ({ allow: false }));
+    if (checked.allow) return 'allowed-once';
+    if (closing) return next();
     return new Promise(resolve => {
       const id = randomUUID();
       const abort = () => { questions.delete(id); resolve('cancelled'); };
@@ -815,12 +869,9 @@ export function apply(ctx, config) {
         questions.delete(id); request.signal?.removeEventListener('abort', abort);
         resolve(answer.answers[0].selected[0] === 'Allow once' ? 'allowed-once' : 'rejected');
       };
-      // A team's safe actions match the exact shell command of this call only:
-      // one Zerus cannot tie to the call, or cut short, is never shown here.
-      const call = request.callId ? shellCalls.get(JSON.stringify([sessionId, request.callId])) : undefined;
       const command = call?.exact ? call.command : undefined;
       questions.set(id, { id, sessionId, approval: true, settle, tool: request.toolName, command, items: [{ id: 'decision',
-        header: 'Approval required', question: `Allow ${request.toolName}?`, detail: request.reason ?? request.displayReason?.en ?? '',
+        header: 'Approval required', question: `Allow ${request.toolName}?`, detail: [checked.note, request.reason ?? request.displayReason?.en].filter(Boolean).join('\n\n'),
         options: [{ label: 'Allow once' }, { label: 'Reject' }] }] });
       request.signal?.addEventListener('abort', abort, { once: true });
     });

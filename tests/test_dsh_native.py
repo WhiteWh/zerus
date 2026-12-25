@@ -109,6 +109,7 @@ class NativeHarness(unittest.TestCase):
             source = source.replace('applyPermissions(handle.agent, p.permissionMode);', '')
             bridge.write_text(source)
             shutil.copyfile(REPO / 'src/dsh/command-guard.mjs', cls.root / 'command-guard.mjs')
+            shutil.copyfile(REPO / 'src/dsh/approval-review.mjs', cls.root / 'approval-review.mjs')
         patch = [
             {'id': 'llm-deepseek', 'disabled': True},
             {'id': 'agent-default-model', 'config': {'provider': 'hgs-test', 'model': 'test-a', **getattr(cls, 'DEFAULT_EFFORT', {})}},

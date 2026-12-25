@@ -22,6 +22,7 @@ pub(in crate::state) mod host_identity;
 #[cfg(target_os = "linux")]
 mod pid_namespace;
 mod shell_identity;
+pub(crate) mod approval_review;
 #[cfg(windows)]
 pub(crate) mod windows_proof;
 pub(crate) mod witness;
@@ -304,6 +305,7 @@ fn compatible_adapter(ping: &Value) -> bool {
 }
 const BRIDGE: &str = include_str!("../dsh/bridge.mjs");
 const COMMAND_GUARD: &str = include_str!("../dsh/command-guard.mjs");
+const APPROVAL_REVIEW: &str = include_str!("../dsh/approval-review.mjs");
 const CONFIG_PRESETS: &str = include_str!("../dsh/config-presets.mjs");
 const CONFIG_MODELS: &str = include_str!("../dsh/config-models.mjs");
 fn binding_path(name: &str) -> PathBuf {
@@ -1863,6 +1865,7 @@ fn ensure_host(record: &Value) -> Result<bool> {
     }
     let script = dir.join("hgs-bridge.mjs");
     atomic(&dir.join("command-guard.mjs"), COMMAND_GUARD)?;
+    atomic(&dir.join("approval-review.mjs"), APPROVAL_REVIEW)?;
     atomic(&script, BRIDGE)?;
     let socket = endpoint(&dir);
     // The startup lock excludes competing HGS starters. Only unlink a stale
@@ -1881,10 +1884,14 @@ fn ensure_host(record: &Value) -> Result<bool> {
     let identities = shell_identity::folder(record);
     private_dir(&identities)?;
     config["shellIdentities"] = json!(identities);
-    // A sandboxed call's reads run through the bridge (`windows_proof`).
-    #[cfg(windows)]
     if let Ok(hgs) = crate::self_exec::current() {
-        config["readCommand"] = json!(hgs);
+        // The danger check journals each answer through hgs (`approval_review`).
+        config["review"] = json!({"command":hgs,"policy":approval_review::path()});
+        // A sandboxed call's reads run through the bridge (`windows_proof`).
+        #[cfg(windows)]
+        {
+            config["readCommand"] = json!(hgs);
+        }
     }
     atomic(
         &overlay,

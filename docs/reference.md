@@ -5863,6 +5863,24 @@ existing native Answer lane runs under the journal's original request UUID.
 
 <a id="child-sessions"></a>
 
+**Danger check of DeepSeek approvals.** `hgs approval-review on|off|status`
+sets it for this computer; it is off by default and separate from the switch
+above. A DeepSeek shell command that needs more than its sandbox asks for one
+approval. With the check on, the session's own model first judges that exact
+command from the person's own messages, the session's recent shell commands and
+the command itself. Messages of other sessions and queued tasks, model prose
+and tool output never authorize anything. A command judged safe runs once
+without a card. Every other one shows its card with the reason first:
+irreversible deletion, a reboot, a change that can cut off a server, weakened
+security, a printed or sent secret, or a command whose effect is unclear. So
+does a check that fails, gives no clear answer or takes over 45 seconds. The
+sandbox stays; calls that need no approval and commands over 16,000 characters
+are never judged. Each safe answer is in the approval journal before the
+command runs (`danger_check` in its question); without that entry the card is
+shown. The check costs one short model request per card, and a model can
+misjudge: it is a filter, not a guarantee. The switch works at once in a host
+started by this version; an older host checks nothing until its next start.
+
 **Child sessions.** On Linux and macOS open Settings > Automatic approvals >
 Child sessions on the computer where the new session will run.
 
