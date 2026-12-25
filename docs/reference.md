@@ -5469,8 +5469,8 @@ computer until you choose a file action. Activity never executes its HTML.
 Right-clicking keeps the selected text highlighted. With a selection, the link
 menu offers **Copy selection** first. Ctrl+C (Command+C on Mac) copies that
 selection while the menu is open.
-Claude's recorded thinking appears in
-full as a quieter **Thinking** card: the same Markdown at the same size, without
+DeepSeek's reasoning (the first 8,000 characters of each step) and Claude's
+recorded thinking in full appear as a quieter **Thinking** card: the same Markdown at the same size, without
 the card fill and with dimmer text. Adjacent tool events collapse into groups.
 Reading older history preserves scroll and selection. Sessions and subagents
 keep four Activity controls centered above the message field. The eye toggles
@@ -6070,6 +6070,8 @@ exact native composer, preserves earlier input and leaves the message waiting
 if the terminal holds an unsent draft.
 A compatible OpenCode service or
 DeepSeek bridge can accept an exact next-turn offer while the agent works.
+DeepSeek reads such a message at its next step, after the current tool call,
+together with earlier messages of yours still waiting in its queue.
 Desktop can send a new message or advance its original waiting entries and
 files as soon as that route is available. The existing native inbox keeps its
 order. Questions, approvals and active DeepSeek recovery keep their normal

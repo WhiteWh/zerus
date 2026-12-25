@@ -3310,10 +3310,24 @@ fn native_events(records: &Value) -> Vec<Value> {
     let mut events: Vec<Value> = Vec::new();
     let mut turn_key = String::new();
     let mut last_answer: Option<usize> = None;
+    let mut last_seq = 0;
     for record in records.as_array().into_iter().flatten() {
         let e = &record["event"];
         let data = &e["data"];
         let kind = string(e, "type");
+        // DeepSeek writes almost all of its progress between tool calls as
+        // reasoning. Show it like Claude's thinking; it is never a reply. It
+        // takes the unused number before its own message's.
+        if kind == "assistant/message" {
+            let text = reasoning_text(&data["message"]);
+            let seq = e["seq"].as_i64().unwrap_or(0);
+            if !text.trim().is_empty() && seq > last_seq {
+                last_seq = seq;
+                events.push(json!({"type":"AgentThinking","agent_id":"","seq":seq,
+                    "at":e["time"].as_f64().unwrap_or(0.0)/1000.0,"detail":text,"tool":"","source":"dsh_native",
+                    "message_id":format!("{}:thinking",string(&data["message"],"id"))}));
+            }
+        }
         if kind == "turn/start" {
             turn_key = format!("dsh-turn-{}", e["seq"].as_u64().unwrap_or(0));
             last_answer = None;
@@ -3374,9 +3388,16 @@ fn native_events(records: &Value) -> Vec<Value> {
             event["dsh_request_id"] = data["source"]["rpcId"].clone();
             event["dsh_message_id"] = data["id"].clone();
         }
+        last_seq = e["seq"].as_i64().unwrap_or(0) + 1;
         events.push(event);
     }
     events
+}
+/// One step's reasoning, bounded: a page holds up to 150 messages.
+fn reasoning_text(message: &Value) -> String {
+    let parts = message["content"].as_array().into_iter().flatten();
+    let text = parts.filter(|p| p["type"] == "reasoning").map(|p| string(p, "text")).collect::<Vec<_>>().join("\n");
+    journal::clipped(&json!(text), 8000)
 }
 fn message_text(value: &Value) -> String {
     let content = value.get("content").unwrap_or(value);
@@ -5291,6 +5312,31 @@ mod current_read_tests {
         assert_eq!(merged["advisor_consultation"]["wait_id"].as_str(), Some("wa1"));
         assert_eq!(merged["message_id"], notice["message_id"]);
         assert!(merged["seq"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod thinking_events {
+    use super::*;
+
+    #[test]
+    fn reasoning_shows_before_its_step_and_never_as_the_reply() {
+        let step = |seq: u64, content: Value| json!({"event":{"type":"assistant/message","seq":seq,"time":1000.0,
+            "data":{"message":{"id":format!("m{seq}"),"content":content}}}});
+        let events = native_events(&json!([
+            {"event":{"type":"turn/start","seq":1,"time":1000.0,"data":{}}},
+            step(3, json!([{"type":"reasoning","text":"Check the port."},{"type":"tool-call","id":"c"}])),
+            {"event":{"type":"tool/call","seq":4,"time":1000.0,"data":{"name":"pwsh","arguments":"{}"}}},
+            step(7, json!([{"type":"reasoning","text":"я".repeat(9000)},{"type":"text","text":"Done."}])),
+            step(8, json!([{"type":"reasoning","text":" "}])),
+            {"event":{"type":"turn/end","seq":9,"time":1000.0,"data":{"reason":{"kind":"completed"}}}},
+        ]));
+        let shown: Vec<_> = events.iter().map(|e| (string(e, "type"), e["seq"].as_i64().unwrap())).collect();
+        assert_eq!(shown, [("AgentThinking", 3), ("PreToolUse", 5), ("AgentThinking", 7), ("AgentMessage", 8), ("Stop", 10)]);
+        assert_eq!(events[0]["detail"], "Check the port.");
+        assert_eq!(events[0]["message_id"], "m3:thinking");
+        assert_eq!(string(&events[2], "detail").chars().count(), 8001);
+        assert!(events[2]["reply_id"].is_null() && events[3]["reply_id"] == "dsh-turn-1");
     }
 }
 

@@ -830,6 +830,81 @@ class InputWitnessBinding(unittest.TestCase):
 
 
 
+# The real bridge's queue offer over a stand-in Agent with the engine's inbox.
+QUEUE_HARNESS = r"""
+import net from 'node:net';
+const [bridgeUrl, socket, status, waiting] = process.argv.slice(2);
+const { apply } = await import(bridgeUrl);
+const ID = 'session-00000000-0000-4000-8000-000000000001', listeners = {}, effects = [], log = [];
+const session = { id: ID, header: { origin: 'user' }, get seq() { return log.length; }, snapshotEvents: (a = 0, b = log.length) => log.slice(a, b) };
+const lists = { 'next-turn': [], 'next-step': [] };
+const splice = (target, start, removedCount, inserted) => {
+  start = Math.min(start, lists[target].length);
+  lists[target].splice(start, removedCount, ...inserted);
+  log.push({ seq: log.length, type: 'agent/inbox/spliced', data: { target, start, removedCount, inserted } });
+  for (const message of inserted) for (const on of listeners['agent/inbox/inserted'] ?? []) on({ agent, message });
+};
+const agent = { id: ID, session, status, model: { current: () => ({ provider: 'fixture', model: 'm' }), select() {} },
+  inbox: { get nextTurn() { return [...lists['next-turn']]; }, get nextStep() { return [...lists['next-step']]; },
+    remove: id => { for (const t in lists) { const i = lists[t].findIndex(m => m.id === id); if (i >= 0) splice(t, i, 1, []); } },
+    append: (target, message) => splice(target, Infinity, 0, [message]) },
+  followup(message) { splice('next-turn', Infinity, 0, [message]); },
+  steer(message) { splice('next-step', Infinity, 0, [message]); } };
+const user = (id, rpcId) => ({ id, role: 'user', source: rpcId ? { kind: 'user', rpcId } : { kind: 'goal' }, content: [{ type: 'text', text: id }] });
+if (waiting === 'yes') for (const m of [user('old1', 'r1'), user('goal'), user('old2', 'r2')]) splice('next-turn', Infinity, 0, [m]);
+const ctx = new Proxy({
+  sessionController: { prompt: async p => { agent.followup({ ...user('new', p.requestId), content: p.content }); return { accepted: true }; },
+    list: async () => ({ items: [] }), projections: async () => ({ values: {} }),
+    agents: { composeAgent: async () => ({}), presetForObservation() {}, serializeImageAdmission() {} } },
+  agents: { get: id => (id === ID ? agent : undefined), roots: () => [agent] }, goals: { get: () => null },
+  get: name => (name === 'sessions' ? { flush: async () => true } : undefined),
+  on: (name, listener) => { (listeners[name] ??= []).push(listener); return () => {}; },
+  effect: run => { effects.push(run()); },
+}, { get: (target, key) => (key in target ? target[key] : undefined) });
+apply(ctx, { socket });
+await Promise.all(effects);
+const call = (method, params = {}) => new Promise((resolve, reject) => {
+  const client = net.connect(socket);
+  let data = '';
+  client.on('data', chunk => { data += chunk; });
+  client.on('end', () => resolve(JSON.parse(data)));
+  client.on('error', reject);
+  client.write(JSON.stringify({ method, params }) + '\n');
+});
+const { value: { generation } } = await call('ping');
+const requestId = '00000000-0000-4000-8000-0000000000aa';
+const sent = await call('outbox-queue-send', { sessionId: ID, requestId, generation, mode: 'queue', content: [{ type: 'text', text: 'X' }] });
+const proof = await call('outbox-proof', { sessionId: ID, requestId, generation, queue: true, waitMs: 0 });
+const ids = target => lists[target].map(m => m.id);
+process.stdout.write(JSON.stringify({ sent, proof, turn: ids('next-turn'), step: ids('next-step') }));
+process.exit(0);
+"""
+
+
+@unittest.skipUnless(shutil.which('node'), 'Node.js required')
+class QueueOffer(unittest.TestCase):
+    def offer(self, status, waiting):
+        with tempfile.TemporaryDirectory(prefix='hgs-dsh-queue-', dir=os.environ.get('ZERUS_TEST_SHORT_TMPDIR')) as root:
+            socket = '//./pipe/hgs-dsh-test-' + Path(root).name if os.name == 'nt' else str(Path(root) / 'host.sock')
+            result = subprocess.run(['node', '--input-type=module', '-', BRIDGE.as_uri(), socket, status, waiting],
+                                    input=QUEUE_HARNESS, text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        value = json.loads(result.stdout)
+        self.assertTrue(value['sent']['ok'] and value['sent']['value']['accepted'], value)
+        self.assertEqual(value['proof']['value']['queued']['id'], 'new', value)
+        return value['turn'], value['step']
+
+    def test_a_working_agent_reads_the_message_at_its_next_step(self):
+        self.assertEqual(self.offer('running', 'no'), ([], ['new']))
+
+    def test_earlier_messages_of_the_person_go_first(self):
+        self.assertEqual(self.offer('running', 'yes'), (['goal'], ['old1', 'old2', 'new']))
+        self.assertEqual(self.offer('idle', 'yes'), (['goal'], ['old1', 'old2', 'new']))
+
+    def test_an_idle_agent_starts_an_ordinary_turn(self):
+        self.assertEqual(self.offer('idle', 'no'), (['new'], []))
+
+
 
 @unittest.skipUnless(shutil.which('node'), 'Node.js required')
 class LifecycleEnds(unittest.TestCase):

@@ -992,6 +992,17 @@ export function apply(ctx, config) {
             if (compact) compact.status = 'cancelled';
             recovery.get(scope.sessionId)?.finish(undefined);
           }
+          // A working Agent reads the message at its next step, not after the
+          // whole turn. Earlier input of the person left in next-turn goes
+          // first, with its own message IDs, so the order stays.
+          if (scope.nativeQueue && typeof this.steer === 'function'
+            && (this.status === 'running' || this.inbox.nextTurn.length)) {
+            for (const earlier of this.inbox.nextTurn.filter(item => rpcIdOf(item))) {
+              this.inbox.remove(earlier.id);
+              this.inbox.append('next-step', earlier);
+            }
+            return this.steer(message);
+          }
         }
         return Reflect.apply(original, this, [message, ...args]);
       };
@@ -1272,11 +1283,11 @@ export function apply(ctx, config) {
     if (agent?.session !== record.session) return null;
     const [event] = record.session.snapshotEvents(record.spliceSeq, record.spliceSeq + 1);
     if (event?.type !== 'agent/inbox/spliced' || event.seq !== record.spliceSeq
-      || event.data.target !== 'next-turn' || (event.data.removedCount ?? 0) !== 0 || event.data.inserted.length !== 1) return null;
+      || !['next-turn', 'next-step'].includes(event.data.target) || (event.data.removedCount ?? 0) !== 0 || event.data.inserted.length !== 1) return null;
     const [message] = event.data.inserted;
     if (message.id !== record.messageId || rpcIdOf(message) !== requestId || !Array.isArray(message.content)) return null;
-    const inbox = agent.inbox.nextTurn;
-    const pending = inbox.slice(-WITNESS_LIMIT).find(item => item.id === message.id && rpcIdOf(item) === requestId);
+    const inbox = [...agent.inbox.nextTurn.slice(-WITNESS_LIMIT), ...agent.inbox.nextStep.slice(-WITNESS_LIMIT)];
+    const pending = inbox.find(item => item.id === message.id && rpcIdOf(item) === requestId);
     const digest = witnessDigest(message.content), attachmentIds = witnessAttachments(message.content);
     if (!pending || witnessDigest(pending.content) !== digest
       || JSON.stringify(witnessAttachments(pending.content)) !== JSON.stringify(attachmentIds)) return null;
